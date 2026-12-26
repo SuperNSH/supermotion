@@ -1711,6 +1711,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             if let Some(audio_job) = pending_seg_audio.as_ref() {
                 audio_job.abort();
             }
+            lanes.abort();
         }
         lanes.finish(&failures);
 
@@ -2205,6 +2206,25 @@ impl<T> ChunkScheduler<T> {
         self.not_empty.notify_all();
         self.not_full.notify_all();
     }
+
+    fn abort(&self) {
+        let drained = {
+            let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.closed = true;
+            state.total_queued = 0;
+            state.lane_tail.fill(None);
+            let mut drained = Vec::with_capacity(state.mailboxes.len());
+            for mailbox in &mut state.mailboxes {
+                if !mailbox.is_empty() {
+                    drained.push(std::mem::take(mailbox));
+                }
+            }
+            self.not_empty.notify_all();
+            self.not_full.notify_all();
+            drained
+        };
+        drop(drained);
+    }
 }
 
 fn task_has_eager_pixels(task: &Task) -> bool {
@@ -2263,7 +2283,8 @@ fn paint(
         work.pop_matching_ordered(worker_id, |task| can_paint_gpu || !task.is_gpu(), Some(Task::index))
     {
         if shared.cancel.is_cancelled() || shared.failures.failed.load(Ordering::Acquire) {
-            continue;
+            work.abort();
+            break;
         }
         let outcome = match task {
             Task::Paint { sink, index, key, list, on_gpu } => {
@@ -2676,6 +2697,17 @@ impl Lanes {
         };
         let queue = ChunkScheduler::new(first.len(), threads, chunk_size, max_in_flight, max_queued);
         let mut painters = Vec::with_capacity(threads);
+        struct PainterAbortGuard<T> {
+            queue: Arc<ChunkScheduler<T>>,
+            clean: bool,
+        }
+        impl<T> Drop for PainterAbortGuard<T> {
+            fn drop(&mut self) {
+                if !self.clean {
+                    self.queue.abort();
+                }
+            }
+        }
         for index in 0..threads {
             let work = Arc::clone(&queue);
             let shared = shared.clone();
@@ -2683,9 +2715,11 @@ impl Lanes {
             let handle = thread::Builder::new()
                 .name(format!("supermotion-paint-{index}"))
                 .spawn(move || {
+                    let mut abort_guard = PainterAbortGuard { queue: Arc::clone(&work), clean: false };
                     let failures = shared.failures.clone();
-                    if let Err(error) = paint(work, index, shared, can_paint_gpu) {
-                        record_failure(&failures, error);
+                    match paint(work, index, shared, can_paint_gpu) {
+                        Ok(()) => abort_guard.clean = true,
+                        Err(error) => record_failure(&failures, error),
                     }
                 })
                 .map_err(|error| Error::io("spawning a paint thread", error))?;
@@ -2808,8 +2842,10 @@ impl Lanes {
                                 }
                                 let _ = events.send(Event::Encoders(vec![spawned.cancel_handle()]));
                                 let writer = OrderedWriter::new(spawned, 8)?;
-                                pump_frames(writer, jobs, hashes, first, total, events, cancel, flatten, profiler)
-                                    .map(|_| ())
+                                pump_frames(
+                                    writer, jobs, hashes, first, total, events, cancel, &failures, flatten, profiler,
+                                )
+                                .map(|_| ())
                             };
                             if let Err(error) = run() {
                                 record_failure(&failures, error);
@@ -2840,8 +2876,9 @@ impl Lanes {
                         .name(format!("supermotion-pump-{lane}"))
                         .spawn(move || {
                             let _done = done;
-                            let pumped =
-                                pump_frames(writer, jobs, hashes, first, total, events, cancel, flatten, profiler);
+                            let pumped = pump_frames(
+                                writer, jobs, hashes, first, total, events, cancel, &failures, flatten, profiler,
+                            );
                             let committed = pumped.and_then(|complete| match segments {
                                 Some(segments) if complete => segments.commit(lane),
                                 _ => Ok(()),
@@ -2892,9 +2929,19 @@ impl Lanes {
         }
     }
 
+    fn abort(&self) {
+        if let Some(queue) = &self.queue {
+            queue.abort();
+        }
+    }
+
     fn finish(&mut self, failures: &FailureSlot) {
         if let Some(queue) = self.queue.take() {
-            queue.close();
+            if failures.failed.load(Ordering::Acquire) || self.shared.cancel.is_cancelled() {
+                queue.abort();
+            } else {
+                queue.close();
+            }
         }
         for opened in self.open.iter_mut().flatten() {
             opened.sink = None;
@@ -4010,6 +4057,7 @@ fn drain_ordered_frames(
     Ok(next.saturating_sub(first) == total)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pump_frames(
     writer: OrderedWriter,
     jobs: Receiver<FrameJob>,
@@ -4018,6 +4066,7 @@ fn pump_frames(
     total: u32,
     events: Sender<Event>,
     cancel: Cancel,
+    failures: &FailureSlot,
     flatten: bool,
     profiler: Arc<Profiler>,
 ) -> Result<bool, Error> {
@@ -4030,6 +4079,10 @@ fn pump_frames(
         // why: ffmpeg exits with an error after a cut stream, which is not a failure once the render was stopped.
         let _ = writer.abort(CANCEL_GRACE);
         return Err(Error::Cancelled);
+    }
+    if matches!(result, Ok(false)) && failures.failed.load(Ordering::Acquire) {
+        let _ = writer.abort(CANCEL_GRACE);
+        return Ok(false);
     }
     // why: when ffmpeg dies its stderr names the cause, while the pump only sees a closed writer channel.
     let finish_started = Instant::now();
@@ -8441,5 +8494,32 @@ mount(() => <Composition id="det" width={128} height={64} fps={30} durationInFra
             assert_eq!(last, 3);
             scheduler.close();
         });
+    }
+
+    #[test]
+    fn chunk_scheduler_abort_clears_stalled_queue_and_wakes_waiters() {
+        let failures = FailureSlot::default();
+        let cancel = Cancel::new();
+        let token = Arc::new(());
+        let scheduler = ChunkScheduler::<Arc<()>>::new(1, 2, 1, 2, 4);
+        for _ in 0..3 {
+            scheduler.push(0, Arc::clone(&token), false, &failures, &cancel).unwrap();
+        }
+        let (first, guard_first) = scheduler.try_pop(0).unwrap();
+        let (second, guard_second) = scheduler.try_pop(1).unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let waiter = Arc::clone(&scheduler);
+            scope.spawn(move || {
+                let result = waiter.pop_matching_ordered(1, |_| true, Some(|_: &Arc<()>| 0u32));
+                tx.send(result.is_none()).unwrap();
+            });
+            thread::sleep(Duration::from_millis(20));
+            scheduler.abort();
+            let exited_empty = rx.recv_timeout(Duration::from_secs(2)).expect("waiter must wake on abort");
+            assert!(exited_empty);
+        });
+        drop((first, guard_first, second, guard_second));
+        assert_eq!(Arc::strong_count(&token), 1);
     }
 }
