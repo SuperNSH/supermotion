@@ -312,9 +312,9 @@ struct Cache {
     env_maps: FxHashMap<usize, (Weak<EnvMap>, GpuEnv)>,
     luts: FxHashMap<[u8; 32], (Weak<Lut3D>, wgpu::TextureView)>,
     samplers: FxHashMap<SamplerKey, wgpu::Sampler>,
-    pipelines: FxHashMap<(u32, PipelineKind), wgpu::RenderPipeline>,
+    pipelines: FxHashMap<(u32, PipelineKind, bool), wgpu::RenderPipeline>,
     reflected_pipelines: FxHashMap<(u32, PipelineKind), wgpu::RenderPipeline>,
-    focus_pipelines: FxHashMap<(u32, PipelineKind), wgpu::RenderPipeline>,
+    focus_pipelines: FxHashMap<(u32, PipelineKind, bool), wgpu::RenderPipeline>,
     custom_pipelines: FxHashMap<CustomPipelineKey, (wgpu::RenderPipeline, u64)>,
     custom_order: BTreeMap<u64, CustomPipelineKey>,
     custom_clock: u64,
@@ -343,6 +343,9 @@ struct GpuEnv {
 #[derive(Default)]
 struct Lane {
     shadow_maps: Option<ShadowMaps>,
+    point_shadow_maps: Option<ShadowMaps>,
+    shadow_layer_keys: Vec<u64>,
+    point_shadow_layer_keys: Vec<u64>,
     targets: FxHashMap<(u32, u32, u32), TargetEntry>,
     accums: FxHashMap<(u32, u32), wgpu::TextureView>,
     glows: FxHashMap<(u32, u32), [wgpu::TextureView; 2]>,
@@ -354,7 +357,8 @@ struct Lane {
     frame_buffer: Option<wgpu::Buffer>,
     shadow_layer_buffer: Option<wgpu::Buffer>,
     shadow_frame_group: Option<wgpu::BindGroup>,
-    frame_group_shadowed: Option<(Option<wgpu::TextureView>, u64, wgpu::BindGroup)>,
+    frame_group_shadowed:
+        Option<(wgpu::TextureView, wgpu::TextureView, Option<wgpu::TextureView>, u64, wgpu::BindGroup)>,
     frame_group_unshadowed: Option<(Option<wgpu::TextureView>, u64, wgpu::BindGroup)>,
     draw_buffer: Option<(wgpu::Buffer, u64)>,
     shader_buffer: Option<(wgpu::Buffer, u64)>,
@@ -436,7 +440,8 @@ struct ShadowMaps {
 struct ReflectSlot {
     frame_buffer: wgpu::Buffer,
     tone_buffer: wgpu::Buffer,
-    frame_group_shadowed: Option<(wgpu::TextureView, Option<wgpu::TextureView>, u64, wgpu::BindGroup)>,
+    frame_group_shadowed:
+        Option<(wgpu::TextureView, wgpu::TextureView, Option<wgpu::TextureView>, u64, wgpu::BindGroup)>,
     frame_group_unshadowed: Option<(Option<wgpu::TextureView>, u64, wgpu::BindGroup)>,
     tone_group: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     snapshot: Option<TransmissionCache>,
@@ -556,9 +561,9 @@ struct PreparedFrame {
     tone_bytes: [u8; TONE_BYTES],
     post: Option<[u8; POST_BYTES]>,
     post_lut: Option<([u8; 32], Weak<Lut3D>, wgpu::TextureView)>,
-    pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline>,
+    pipelines: FxHashMap<(PipelineKind, bool), wgpu::RenderPipeline>,
     reflect_pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline>,
-    focus_pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline>,
+    focus_pipelines: FxHashMap<(PipelineKind, bool), wgpu::RenderPipeline>,
     custom_pipelines: Vec<wgpu::RenderPipeline>,
     custom_reflect_pipelines: Vec<Option<wgpu::RenderPipeline>>,
     custom_focus_pipelines: Vec<Option<wgpu::RenderPipeline>>,
@@ -579,12 +584,16 @@ struct ShadowSet {
     lights: Vec<ShadowLight>,
     layers: Vec<ShadowLayer>,
     size: u32,
+    point_size: u32,
+    dir_layers: u32,
+    point_layers: u32,
     bytes: Vec<u8>,
 }
 
 struct ShadowLight {
     light: usize,
     first: usize,
+    array_first: usize,
     size: f32,
     softness: f32,
     strength: f32,
@@ -597,6 +606,8 @@ struct ShadowLayer {
     texel: f32,
     depth_bias: DepthBias,
     bounds: [f32; 4],
+    is_point: bool,
+    array_layer: u32,
 }
 
 struct WorldTriangle {
@@ -712,6 +723,15 @@ impl GpuRenderer {
                     },
                 ),
                 entry(6, fragment, uniform(false)),
+                entry(
+                    7,
+                    fragment,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                ),
             ],
         });
         let shadow_frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2186,7 +2206,7 @@ impl GpuRenderer {
         let mut draw_bytes: Vec<u8> = Vec::with_capacity(scene.objects.len() * alignment as usize);
         let mut shader_bytes: Vec<u8> = Vec::new();
         let mut instance_floats: Vec<f32> = Vec::new();
-        let mut pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline> = FxHashMap::default();
+        let mut pipelines: FxHashMap<(PipelineKind, bool), wgpu::RenderPipeline> = FxHashMap::default();
         let mut custom_map: FxHashMap<CustomPipelineKey, usize> = FxHashMap::default();
         let mut custom_pipelines: Vec<wgpu::RenderPipeline> = Vec::new();
         let mut custom_shaders: Vec<(CustomPipelineKey, &ShaderMaterial)> = Vec::new();
@@ -2283,8 +2303,11 @@ impl GpuRenderer {
                             );
                             Some((idx, offset))
                         } else {
-                            if let std::collections::hash_map::Entry::Vacant(slot) = pipelines.entry(pipeline) {
-                                let Some(pipe) = cache.pipelines.get(&(samples, pipeline)).cloned() else {
+                            let clipped = material.clip_plane.is_some();
+                            if let std::collections::hash_map::Entry::Vacant(slot) =
+                                pipelines.entry((pipeline, clipped))
+                            {
+                                let Some(pipe) = cache.pipelines.get(&(samples, pipeline, clipped)).cloned() else {
                                     cache_hit_all = false;
                                     break;
                                 };
@@ -2420,8 +2443,11 @@ impl GpuRenderer {
                             }
                             Some(pair)
                         } else {
-                            if let std::collections::hash_map::Entry::Vacant(slot) = pipelines.entry(pipeline) {
-                                let Some(pipe) = cache.pipelines.get(&(samples, pipeline)).cloned() else {
+                            let clipped = material.clip_plane.is_some();
+                            if let std::collections::hash_map::Entry::Vacant(slot) =
+                                pipelines.entry((pipeline, clipped))
+                            {
+                                let Some(pipe) = cache.pipelines.get(&(samples, pipeline, clipped)).cloned() else {
                                     cache_hit_all = false;
                                     break;
                                 };
@@ -2555,7 +2581,10 @@ impl GpuRenderer {
                             );
                             Some((idx, offset))
                         } else {
-                            pipelines.entry(pipeline).or_insert_with(|| cache.pipeline(self, samples, pipeline));
+                            let clipped = material.clip_plane.is_some();
+                            pipelines
+                                .entry((pipeline, clipped))
+                                .or_insert_with(|| cache.pipeline(self, samples, pipeline, clipped));
                             None
                         };
                         let draw_offset = draw_bytes.len() as u32;
@@ -2667,7 +2696,10 @@ impl GpuRenderer {
                             }
                             Some(pair)
                         } else {
-                            pipelines.entry(pipeline).or_insert_with(|| cache.pipeline(self, samples, pipeline));
+                            let clipped = material.clip_plane.is_some();
+                            pipelines
+                                .entry((pipeline, clipped))
+                                .or_insert_with(|| cache.pipeline(self, samples, pipeline, clipped));
                             None
                         };
                         push_instanced_draws(
@@ -2839,8 +2871,9 @@ impl GpuRenderer {
                             push_custom_params(&mut shader_bytes, shader, transparent, mat.blending, shader_alignment);
                         Some((idx, offset))
                     } else {
-                        if let std::collections::hash_map::Entry::Vacant(slot) = pipelines.entry(pipeline) {
-                            let Some(pipe) = cache.pipelines.get(&(samples, pipeline)).cloned() else {
+                        let clipped = mat.clip_plane.is_some();
+                        if let std::collections::hash_map::Entry::Vacant(slot) = pipelines.entry((pipeline, clipped)) {
+                            let Some(pipe) = cache.pipelines.get(&(samples, pipeline, clipped)).cloned() else {
                                 world_hit_all = false;
                                 break;
                             };
@@ -2899,7 +2932,10 @@ impl GpuRenderer {
                             push_custom_params(&mut shader_bytes, shader, transparent, mat.blending, shader_alignment);
                         Some((idx, offset))
                     } else {
-                        pipelines.entry(pipeline).or_insert_with(|| cache.pipeline(self, samples, pipeline));
+                        let clipped = mat.clip_plane.is_some();
+                        pipelines
+                            .entry((pipeline, clipped))
+                            .or_insert_with(|| cache.pipeline(self, samples, pipeline, clipped));
                         None
                     };
                     let draw_offset = draw_bytes.len() as u32;
@@ -2980,8 +3016,8 @@ impl GpuRenderer {
             let (forward, right, up) = camera_basis(&scene.camera);
             let mut cache = self.cache_write();
             pipelines
-                .entry(PipelineKind::Reflector)
-                .or_insert_with(|| cache.pipeline(self, samples, PipelineKind::Reflector));
+                .entry((PipelineKind::Reflector, false))
+                .or_insert_with(|| cache.pipeline(self, samples, PipelineKind::Reflector, false));
             for draw in &draws {
                 if matches!(
                     draw.pipeline,
@@ -3046,8 +3082,8 @@ impl GpuRenderer {
         if !contacts.is_empty() {
             let mut cache = self.cache_write();
             pipelines
-                .entry(PipelineKind::Contact)
-                .or_insert_with(|| cache.pipeline(self, samples, PipelineKind::Contact));
+                .entry((PipelineKind::Contact, false))
+                .or_insert_with(|| cache.pipeline(self, samples, PipelineKind::Contact, false));
         }
         let contacts: Vec<_> = contacts
             .into_iter()
@@ -3083,7 +3119,7 @@ impl GpuRenderer {
             .any(|draw| draw.pipeline == PipelineKind::Refractive)
             .then(|| Refraction::mip_count((width, height)));
         let refracts = refraction_levels.is_some();
-        let mut focus_pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline> = FxHashMap::default();
+        let mut focus_pipelines: FxHashMap<(PipelineKind, bool), wgpu::RenderPipeline> = FxHashMap::default();
         let mut custom_focus_pipelines: Vec<Option<wgpu::RenderPipeline>> = vec![None; custom_pipelines.len()];
         let active_dof = scene.dof.filter(Dof::is_active);
         let layered = active_dof.is_some() && draws.iter().any(|draw| draw.pipeline.is_layer());
@@ -3116,8 +3152,9 @@ impl GpuRenderer {
                         continue;
                     }
                     let kind = draw.pipeline;
-                    if let std::collections::hash_map::Entry::Vacant(entry) = focus_pipelines.entry(kind) {
-                        if let Some(pipe) = cache.focus_pipelines.get(&(samples, kind)) {
+                    let key = (kind, draw.clipped);
+                    if let std::collections::hash_map::Entry::Vacant(entry) = focus_pipelines.entry(key) {
+                        if let Some(pipe) = cache.focus_pipelines.get(&(samples, kind, draw.clipped)) {
                             entry.insert(pipe.clone());
                         } else {
                             need_write = true;
@@ -3125,8 +3162,9 @@ impl GpuRenderer {
                     }
                 }
                 for &kind in extra_kinds {
-                    if let std::collections::hash_map::Entry::Vacant(entry) = focus_pipelines.entry(kind) {
-                        if let Some(pipe) = cache.focus_pipelines.get(&(samples, kind)) {
+                    let key = (kind, false);
+                    if let std::collections::hash_map::Entry::Vacant(entry) = focus_pipelines.entry(key) {
+                        if let Some(pipe) = cache.focus_pipelines.get(&(samples, kind, false)) {
                             entry.insert(pipe.clone());
                         } else {
                             need_write = true;
@@ -3146,11 +3184,13 @@ impl GpuRenderer {
                         continue;
                     }
                     focus_pipelines
-                        .entry(draw.pipeline)
-                        .or_insert_with(|| cache.focus_pipeline(self, samples, draw.pipeline));
+                        .entry((draw.pipeline, draw.clipped))
+                        .or_insert_with(|| cache.focus_pipeline(self, samples, draw.pipeline, draw.clipped));
                 }
                 for &kind in extra_kinds {
-                    focus_pipelines.entry(kind).or_insert_with(|| cache.focus_pipeline(self, samples, kind));
+                    focus_pipelines
+                        .entry((kind, false))
+                        .or_insert_with(|| cache.focus_pipeline(self, samples, kind, false));
                 }
             }
         }
@@ -3510,19 +3550,27 @@ impl GpuRenderer {
             }
         }
 
-        let maps = prepared
+        let dir_maps = prepared
             .shadow
             .as_ref()
-            .filter(|set| !set.layers.is_empty())
-            .map(|set| lane.shadow_maps(&self.device, set.layers.len() as u32, set.size))
+            .filter(|set| set.dir_layers > 0)
+            .map(|set| lane.shadow_maps(&self.device, set.dir_layers, set.size))
             .cloned();
-        let shadow_view = maps.as_ref().map_or(&self.unshadowed, |maps| &maps.array);
+        let point_maps = prepared
+            .shadow
+            .as_ref()
+            .filter(|set| set.point_layers > 0)
+            .map(|set| lane.point_shadow_maps(&self.device, set.point_layers, set.point_size))
+            .cloned();
+        let has_shadow = dir_maps.is_some() || point_maps.is_some();
+        let shadow_view = dir_maps.as_ref().map_or(&self.unshadowed, |maps| &maps.array);
+        let point_shadow_view = point_maps.as_ref().map_or(&self.unshadowed, |maps| &maps.array);
         let shadow_group = lane.shadow_frame_group(self);
         let shadow_layer_buffer = lane.shadow_layer_buffer(&self.device, self.shadow_stride).clone();
         let env_view = prepared.env.as_ref().map(|env| &env.view);
-        let frame_group = lane.frame_group(self, maps.is_some(), shadow_view, env_view, &prepared.gobos);
+        let frame_group = lane.frame_group(self, has_shadow, shadow_view, point_shadow_view, env_view, &prepared.gobos);
 
-        if let (Some(maps), Some(set), Some(default_group)) = (maps.as_ref(), &prepared.shadow, &default_group) {
+        if let (true, Some(set), Some(default_group)) = (has_shadow, &prepared.shadow, &default_group) {
             lane.write_buffer(
                 &self.device,
                 &self.queue,
@@ -3531,12 +3579,50 @@ impl GpuRenderer {
                 &shadow_layer_buffer,
                 &set.bytes,
             );
+            if lane.shadow_layer_keys.len() != set.dir_layers as usize {
+                lane.shadow_layer_keys.resize(set.dir_layers as usize, u64::MAX);
+            }
+            if lane.point_shadow_layer_keys.len() != set.point_layers as usize {
+                lane.point_shadow_layer_keys.resize(set.point_layers as usize, u64::MAX);
+            }
             for (index, layer) in set.layers.iter().enumerate() {
+                let target_maps = if layer.is_point {
+                    point_maps.as_ref().expect("point shadow maps allocated")
+                } else {
+                    dir_maps.as_ref().expect("directional shadow maps allocated")
+                };
+                let array_idx = layer.array_layer as usize;
+                let shadow_frustum = frustum_planes(layer.view_projection);
+                let visible: Vec<&PreparedDraw> = prepared
+                    .draws
+                    .iter()
+                    .filter(|draw| draw.casts_shadow)
+                    .filter(|draw| {
+                        draw.world_bounds.is_none_or(|[min, max]| aabb_in_frustum(&shadow_frustum, min, max))
+                    })
+                    .collect();
+                let is_empty = shadow_face_is_empty(layer, !visible.is_empty());
+                let key = shadow_layer_key(
+                    layer,
+                    is_empty,
+                    &visible,
+                    &prepared.draw_bytes,
+                    bytemuck::cast_slice(&prepared.instance_floats),
+                    &prepared.shader_bytes,
+                );
+                let cached_slot = if layer.is_point {
+                    &mut lane.point_shadow_layer_keys[array_idx]
+                } else {
+                    &mut lane.shadow_layer_keys[array_idx]
+                };
+                if *cached_slot == key {
+                    continue;
+                }
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("supermotion-3d shadow"),
+                    label: Some(if layer.is_point { "supermotion-3d point shadow" } else { "supermotion-3d shadow" }),
                     color_attachments: &[],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &maps.views[index],
+                        view: &target_maps.views[array_idx],
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(1.0),
                             store: wgpu::StoreOp::Store,
@@ -3547,20 +3633,19 @@ impl GpuRenderer {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_bind_group(0, &shadow_group, &[index as u32 * self.shadow_stride as u32]);
-                pass.set_viewport(0.0, 0.0, layer.size as f32, layer.size as f32, 0.0, 1.0);
-                let shadow_frustum = frustum_planes(layer.view_projection);
-                let casters = prepared.draws.iter().filter(|draw| draw.casts_shadow).filter(|draw| {
-                    draw.world_bounds.is_none_or(|[min, max]| aabb_in_frustum(&shadow_frustum, min, max))
-                });
-                self.record_casters(
-                    &mut pass,
-                    prepared,
-                    casters.map(|draw| (draw, draw.instances())),
-                    default_group,
-                    shader_group.as_ref(),
-                    (world_buffer.as_ref(), instance_buffer.as_ref()),
-                );
+                if !is_empty {
+                    pass.set_bind_group(0, &shadow_group, &[index as u32 * self.shadow_stride as u32]);
+                    pass.set_viewport(0.0, 0.0, layer.size as f32, layer.size as f32, 0.0, 1.0);
+                    self.record_casters(
+                        &mut pass,
+                        prepared,
+                        visible.into_iter().map(|draw| (draw, draw.instances())),
+                        default_group,
+                        shader_group.as_ref(),
+                        (world_buffer.as_ref(), instance_buffer.as_ref()),
+                    );
+                }
+                *cached_slot = key;
             }
         }
         let mut contact_groups: Vec<wgpu::BindGroup> = Vec::with_capacity(prepared.contacts.len());
@@ -3687,13 +3772,16 @@ impl GpuRenderer {
             }
             let slot = &mut lane.reflect_slots[index];
             let r_frame_group = {
-                let cached = if maps.is_some() {
-                    slot.frame_group_shadowed.as_ref().and_then(|(held_shadow, held_env, held_gobos, group)| {
-                        (held_shadow == shadow_view
-                            && held_env.as_ref() == env_view
-                            && *held_gobos == prepared.gobos.id)
-                            .then(|| group.clone())
-                    })
+                let cached = if has_shadow {
+                    slot.frame_group_shadowed.as_ref().and_then(
+                        |(held_shadow, held_point, held_env, held_gobos, group)| {
+                            (held_shadow == shadow_view
+                                && held_point == point_shadow_view
+                                && held_env.as_ref() == env_view
+                                && *held_gobos == prepared.gobos.id)
+                                .then(|| group.clone())
+                        },
+                    )
                 } else {
                     slot.frame_group_unshadowed.as_ref().and_then(|(held_env, held_gobos, group)| {
                         (held_env.as_ref() == env_view && *held_gobos == prepared.gobos.id).then(|| group.clone())
@@ -3731,10 +3819,20 @@ impl GpuRenderer {
                                 binding: 6,
                                 resource: prepared.gobos.placements.as_entire_binding(),
                             },
+                            wgpu::BindGroupEntry {
+                                binding: 7,
+                                resource: wgpu::BindingResource::TextureView(point_shadow_view),
+                            },
                         ],
                     });
-                    if maps.is_some() {
-                        let held = (shadow_view.clone(), env_view.cloned(), prepared.gobos.id, group.clone());
+                    if has_shadow {
+                        let held = (
+                            shadow_view.clone(),
+                            point_shadow_view.clone(),
+                            env_view.cloned(),
+                            prepared.gobos.id,
+                            group.clone(),
+                        );
                         slot.frame_group_shadowed = Some(held);
                     } else {
                         slot.frame_group_unshadowed = Some((env_view.cloned(), prepared.gobos.id, group.clone()));
@@ -3943,9 +4041,9 @@ impl GpuRenderer {
                 for transparent in [false, true] {
                     if transparent && !reflect_groups.is_empty() {
                         pass.set_pipeline(if scene_mrt {
-                            &prepared.focus_pipelines[&PipelineKind::Reflector]
+                            &prepared.focus_pipelines[&(PipelineKind::Reflector, false)]
                         } else {
-                            &prepared.pipelines[&PipelineKind::Reflector]
+                            &prepared.pipelines[&(PipelineKind::Reflector, false)]
                         });
                         let mut bound_mesh: Option<usize> = None;
                         for (reflector, snap_group) in prepared.reflectors.iter().zip(&reflect_groups) {
@@ -3963,9 +4061,9 @@ impl GpuRenderer {
                     }
                     if transparent && !contact_groups.is_empty() {
                         pass.set_pipeline(if scene_mrt {
-                            &prepared.focus_pipelines[&PipelineKind::Contact]
+                            &prepared.focus_pipelines[&(PipelineKind::Contact, false)]
                         } else {
-                            &prepared.pipelines[&PipelineKind::Contact]
+                            &prepared.pipelines[&(PipelineKind::Contact, false)]
                         });
                         let mut bound_mesh: Option<usize> = None;
                         for (contact, map_group) in prepared.contacts.iter().zip(&contact_groups) {
@@ -3984,7 +4082,7 @@ impl GpuRenderer {
                     if transparent && refracts {
                         break;
                     }
-                    let mut active: Option<PipelineKind> = None;
+                    let mut active: Option<(PipelineKind, bool)> = None;
                     let mut active_custom: Option<usize> = None;
                     let mut bound_mesh: Option<usize> = None;
                     for (draw, group) in prepared.draws.iter().zip(&draw_groups) {
@@ -4012,13 +4110,13 @@ impl GpuRenderer {
                             if let Some(sg) = shader_group.as_ref() {
                                 pass.set_bind_group(2, sg, &[shader_offset]);
                             }
-                        } else if active != Some(draw.pipeline) {
+                        } else if active != Some((draw.pipeline, draw.clipped)) {
                             pass.set_pipeline(if scene_mrt {
-                                &prepared.focus_pipelines[&draw.pipeline]
+                                &prepared.focus_pipelines[&(draw.pipeline, draw.clipped)]
                             } else {
-                                &prepared.pipelines[&draw.pipeline]
+                                &prepared.pipelines[&(draw.pipeline, draw.clipped)]
                             });
-                            active = Some(draw.pipeline);
+                            active = Some((draw.pipeline, draw.clipped));
                             active_custom = None;
                         }
                         let bind_group = group.as_ref().unwrap_or(default_group);
@@ -4088,7 +4186,7 @@ impl GpuRenderer {
             });
             pass.set_bind_group(0, &frame_group, &[]);
             if let Some(default_group) = &default_group {
-                let mut active: Option<PipelineKind> = None;
+                let mut active: Option<(PipelineKind, bool)> = None;
                 let mut active_custom: Option<usize> = None;
                 let mut bound_mesh: Option<usize> = None;
                 for (draw, group) in prepared.draws.iter().zip(&draw_groups) {
@@ -4114,13 +4212,13 @@ impl GpuRenderer {
                         if let Some(sg) = shader_group.as_ref() {
                             pass.set_bind_group(2, sg, &[shader_offset]);
                         }
-                    } else if active != Some(draw.pipeline) {
+                    } else if active != Some((draw.pipeline, draw.clipped)) {
                         pass.set_pipeline(if trans_mrt {
-                            &prepared.focus_pipelines[&draw.pipeline]
+                            &prepared.focus_pipelines[&(draw.pipeline, draw.clipped)]
                         } else {
-                            &prepared.pipelines[&draw.pipeline]
+                            &prepared.pipelines[&(draw.pipeline, draw.clipped)]
                         });
-                        active = Some(draw.pipeline);
+                        active = Some((draw.pipeline, draw.clipped));
                         active_custom = None;
                     }
                     if draw.pipeline == PipelineKind::Refractive {
@@ -4367,7 +4465,14 @@ impl GpuRenderer {
         }
     }
 
-    fn scene_pipeline(&self, samples: u32, kind: PipelineKind, reflected: bool, mrt: bool) -> wgpu::RenderPipeline {
+    fn scene_pipeline(
+        &self,
+        samples: u32,
+        kind: PipelineKind,
+        reflected: bool,
+        mrt: bool,
+        clipped: bool,
+    ) -> wgpu::RenderPipeline {
         let additive_blend = Some(additive_blend_state());
         let (vs_entry, v_layout, instanced, fs_entry, cull_mode, depth_write, blend) = match kind {
             PipelineKind::OpaquePlainNoCoatBack => {
@@ -4495,6 +4600,8 @@ impl GpuRenderer {
         } else {
             fs_entry
         };
+        // why: Metal diverges along MSAA quad diagonals between fragment shaders with and without discard.
+        let fs_entry = if !clipped && !reflected && samples == 1 { unclipped_fs_entry(fs_entry) } else { fs_entry };
         let color_target = wgpu::ColorTargetState { format: RADIANCE, blend, write_mask: wgpu::ColorWrites::ALL };
         let focus_target = if kind.is_layer() {
             wgpu::ColorTargetState {
@@ -5764,9 +5871,30 @@ impl Lane {
         if !self.shadow_maps.as_ref().is_some_and(|maps| maps.layers >= layers && maps.size == size) {
             let (texture, array) = shadow_array(device, "supermotion-3d shadow map", size, layers);
             self.shadow_maps = Some(ShadowMaps { layers, size, texture, array, views: Vec::new() });
+            self.shadow_layer_keys.clear();
             self.frame_group_shadowed = None;
         }
         let maps = self.shadow_maps.as_mut().expect("shadow maps allocated");
+        while maps.views.len() < layers as usize {
+            let base_array_layer = maps.views.len() as u32;
+            maps.views.push(maps.texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                base_array_layer,
+                array_layer_count: Some(1),
+                ..Default::default()
+            }));
+        }
+        maps
+    }
+
+    fn point_shadow_maps(&mut self, device: &wgpu::Device, layers: u32, size: u32) -> &ShadowMaps {
+        if !self.point_shadow_maps.as_ref().is_some_and(|maps| maps.layers >= layers && maps.size == size) {
+            let (texture, array) = shadow_array(device, "supermotion-3d point shadow map", size, layers);
+            self.point_shadow_maps = Some(ShadowMaps { layers, size, texture, array, views: Vec::new() });
+            self.point_shadow_layer_keys.clear();
+            self.frame_group_shadowed = None;
+        }
+        let maps = self.point_shadow_maps.as_mut().expect("point shadow maps allocated");
         while maps.views.len() < layers as usize {
             let base_array_layer = maps.views.len() as u32;
             maps.views.push(maps.texture.create_view(&wgpu::TextureViewDescriptor {
@@ -5892,8 +6020,14 @@ impl Lane {
         if let Some(size) = wgpu::BufferSize::new(len)
             && len.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
         {
-            let mut view = self.staging_belt(device, direct_mappable_ring).write_buffer(encoder, target, 0, size);
-            view.copy_from_slice(bytes);
+            let align = const { wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).unwrap() };
+            let slice = self.staging_belt(device, direct_mappable_ring).allocate(size, align);
+            // why: wgpu's StagingBelt::write_buffer panics when the device is lost; the readback reports the loss instead.
+            if let Ok(mut view) = slice.get_mapped_range_mut() {
+                view.copy_from_slice(bytes);
+                drop(view);
+                encoder.copy_buffer_to_buffer(slice.buffer(), slice.offset(), target, 0, size.get());
+            }
         } else {
             queue.write_buffer(target, 0, bytes);
         }
@@ -5917,7 +6051,9 @@ impl Lane {
             let slice = self.staging_belt(device, true).allocate(size, align);
             let buffer = slice.buffer().clone();
             let offset = slice.offset();
-            slice.get_mapped_range_mut().expect("staging belt slice mapped").copy_from_slice(bytes);
+            if let Ok(mut view) = slice.get_mapped_range_mut() {
+                view.copy_from_slice(bytes);
+            }
             return BufferSpan { buffer, offset, size: len };
         }
         let buffer = fallback(self, device, len);
@@ -5991,12 +6127,21 @@ impl Lane {
         renderer: &GpuRenderer,
         has_shadow: bool,
         shadow_view: &wgpu::TextureView,
+        point_shadow_view: &wgpu::TextureView,
         env: Option<&wgpu::TextureView>,
         gobos: &GpuSurface,
     ) -> wgpu::BindGroup {
-        let held = if has_shadow { &self.frame_group_shadowed } else { &self.frame_group_unshadowed };
-        if let Some((held, held_gobos, group)) = held
-            && held.as_ref() == env
+        if has_shadow {
+            if let Some((held_shadow, held_point, held_env, held_gobos, group)) = &self.frame_group_shadowed
+                && held_shadow == shadow_view
+                && held_point == point_shadow_view
+                && held_env.as_ref() == env
+                && *held_gobos == gobos.id
+            {
+                return group.clone();
+            }
+        } else if let Some((held_env, held_gobos, group)) = &self.frame_group_unshadowed
+            && held_env.as_ref() == env
             && *held_gobos == gobos.id
         {
             return group.clone();
@@ -6016,10 +6161,15 @@ impl Lane {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&renderer.env_sampler) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&gobos.textures) },
                 wgpu::BindGroupEntry { binding: 6, resource: gobos.placements.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(point_shadow_view) },
             ],
         });
-        let slot = if has_shadow { &mut self.frame_group_shadowed } else { &mut self.frame_group_unshadowed };
-        *slot = Some((env.cloned(), gobos.id, group.clone()));
+        if has_shadow {
+            self.frame_group_shadowed =
+                Some((shadow_view.clone(), point_shadow_view.clone(), env.cloned(), gobos.id, group.clone()));
+        } else {
+            self.frame_group_unshadowed = Some((env.cloned(), gobos.id, group.clone()));
+        }
         group
     }
 
@@ -6754,24 +6904,36 @@ impl Cache {
         DrawMaps { textures, sampler_keys, samplers, surface }
     }
 
-    fn pipeline(&mut self, renderer: &GpuRenderer, samples: u32, kind: PipelineKind) -> wgpu::RenderPipeline {
+    fn pipeline(
+        &mut self,
+        renderer: &GpuRenderer,
+        samples: u32,
+        kind: PipelineKind,
+        clipped: bool,
+    ) -> wgpu::RenderPipeline {
         self.pipelines
-            .entry((samples, kind))
-            .or_insert_with(|| renderer.scene_pipeline(samples, kind, false, false))
+            .entry((samples, kind, clipped))
+            .or_insert_with(|| renderer.scene_pipeline(samples, kind, false, false, clipped))
             .clone()
     }
 
     fn reflected_pipeline(&mut self, renderer: &GpuRenderer, samples: u32, kind: PipelineKind) -> wgpu::RenderPipeline {
         self.reflected_pipelines
             .entry((samples, kind))
-            .or_insert_with(|| renderer.scene_pipeline(samples, kind, true, false))
+            .or_insert_with(|| renderer.scene_pipeline(samples, kind, true, false, true))
             .clone()
     }
 
-    fn focus_pipeline(&mut self, renderer: &GpuRenderer, samples: u32, kind: PipelineKind) -> wgpu::RenderPipeline {
+    fn focus_pipeline(
+        &mut self,
+        renderer: &GpuRenderer,
+        samples: u32,
+        kind: PipelineKind,
+        clipped: bool,
+    ) -> wgpu::RenderPipeline {
         self.focus_pipelines
-            .entry((samples, kind))
-            .or_insert_with(|| renderer.scene_pipeline(samples, kind, false, true))
+            .entry((samples, kind, clipped))
+            .or_insert_with(|| renderer.scene_pipeline(samples, kind, false, true, clipped))
             .clone()
     }
 
@@ -7898,6 +8060,96 @@ fn box_corners(min: Vec3, max: Vec3) -> [Vec3; 8] {
     ]
 }
 
+fn unclipped_fs_entry(entry: &'static str) -> &'static str {
+    match entry {
+        "fs_plain_no_coat" => "fs_plain_no_coat_unclipped",
+        "fs_plain_no_coat_double" => "fs_plain_no_coat_double_unclipped",
+        "fs_plain" => "fs_plain_unclipped",
+        "fs_plain_double" => "fs_plain_double_unclipped",
+        "fs_opaque" => "fs_opaque_unclipped",
+        "fs_opaque_double" => "fs_opaque_double_unclipped",
+        "fs_transparent" => "fs_transparent_unclipped",
+        "fs_transparent_double" => "fs_transparent_double_unclipped",
+        "fs_transparent_focus" => "fs_transparent_focus_unclipped",
+        "fs_transparent_double_focus" => "fs_transparent_double_focus_unclipped",
+        _ => entry,
+    }
+}
+
+fn pack_shadow_first(first: usize, array_first: usize) -> f32 {
+    (first | (array_first << 6)) as f32
+}
+
+fn shadow_face_is_empty(layer: &ShadowLayer, has_casters_in_frustum: bool) -> bool {
+    !has_casters_in_frustum || layer.bounds[0] >= layer.bounds[2] || layer.bounds[1] >= layer.bounds[3]
+}
+
+fn shadow_layer_key(
+    layer: &ShadowLayer,
+    is_empty: bool,
+    visible: &[&PreparedDraw],
+    draw_bytes: &[u8],
+    instance_bytes: &[u8],
+    shader_bytes: &[u8],
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = rustc_hash::FxHasher::default();
+    layer.is_point.hash(&mut hasher);
+    layer.array_layer.hash(&mut hasher);
+    layer.size.hash(&mut hasher);
+    is_empty.hash(&mut hasher);
+    if is_empty {
+        return hasher.finish();
+    }
+    for value in layer.view_projection.to_cols_array() {
+        value.to_bits().hash(&mut hasher);
+    }
+    for value in layer.bounds {
+        value.to_bits().hash(&mut hasher);
+    }
+    visible.len().hash(&mut hasher);
+    for draw in visible {
+        match &draw.mesh {
+            DrawMesh::Static(geometry) => {
+                0u8.hash(&mut hasher);
+                (Arc::as_ptr(geometry) as usize).hash(&mut hasher);
+                geometry.count.hash(&mut hasher);
+            }
+            DrawMesh::Instanced { geometry, instances } => {
+                1u8.hash(&mut hasher);
+                (Arc::as_ptr(geometry) as usize).hash(&mut hasher);
+                geometry.count.hash(&mut hasher);
+                let start = instances.start as usize * INSTANCE_FLOATS * 4;
+                let end = (instances.end as usize * INSTANCE_FLOATS * 4).min(instance_bytes.len());
+                if start < end {
+                    instance_bytes[start..end].hash(&mut hasher);
+                }
+            }
+            DrawMesh::World => {
+                2u8.hash(&mut hasher);
+            }
+        }
+        draw.range.start.hash(&mut hasher);
+        draw.range.end.hash(&mut hasher);
+        draw.clipped.hash(&mut hasher);
+        let draw_start = draw.draw_offset as usize;
+        let draw_end = (draw_start + DRAW_BYTES as usize).min(draw_bytes.len());
+        if draw_start < draw_end {
+            draw_bytes[draw_start..draw_end].hash(&mut hasher);
+        }
+        if let Some((idx, offset)) = draw.custom {
+            idx.hash(&mut hasher);
+            offset.hash(&mut hasher);
+            let s_start = offset as usize;
+            let s_end = shader_bytes.len();
+            if s_start < s_end {
+                shader_bytes[s_start..s_end].hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
+}
+
 fn shadow_set(scene: &Scene, boxes: &[BoundBox], stride: u64) -> Result<Option<ShadowSet>> {
     if boxes.is_empty() || !scene.lights.iter().any(shadow::casts) {
         return Ok(None);
@@ -7914,13 +8166,26 @@ fn shadow_set(scene: &Scene, boxes: &[BoundBox], stride: u64) -> Result<Option<S
     let mut bytes = vec![0u8; layer_count * stride as usize];
     let mut lights = Vec::new();
     let mut layers = Vec::with_capacity(layer_count);
+    let mut dir_layers = 0u32;
+    let mut point_layers = 0u32;
     for (light_index, light) in scene.lights.iter().enumerate() {
         if !shadow::casts(light) {
             continue;
         }
+        let is_point = matches!(light.kind, LightKind::Point);
         let plan = &plans[lights.len()];
         let first = layers.len();
+        let array_first = if is_point { point_layers as usize } else { dir_layers as usize };
         for (face, &view_projection) in plan.view_projections.iter().enumerate() {
+            let array_layer = if is_point {
+                let id = point_layers;
+                point_layers += 1;
+                id
+            } else {
+                let id = dir_layers;
+                dir_layers += 1;
+                id
+            };
             layers.push(ShadowLayer {
                 view_projection,
                 size: plan.size as u32,
@@ -7934,6 +8199,8 @@ fn shadow_set(scene: &Scene, boxes: &[BoundBox], stride: u64) -> Result<Option<S
                     plan.softness,
                     plan.shadow_radius,
                 ),
+                is_point,
+                array_layer,
             });
             let at = (first + face) * stride as usize;
             bytes[at..at + SHADOW_LAYER_BYTES as usize]
@@ -7942,14 +8209,18 @@ fn shadow_set(scene: &Scene, boxes: &[BoundBox], stride: u64) -> Result<Option<S
         lights.push(ShadowLight {
             light: light_index,
             first,
+            array_first,
             size: plan.size as f32,
             softness: plan.softness,
             strength: plan.strength,
             radius: plan.shadow_radius,
         });
     }
-    let size = layers.iter().map(|layer| layer.size).max().unwrap_or(1).next_power_of_two();
-    Ok(Some(ShadowSet { lights, layers, size, bytes }))
+    let size =
+        layers.iter().filter(|layer| !layer.is_point).map(|layer| layer.size).max().unwrap_or(1).next_power_of_two();
+    let point_size =
+        layers.iter().filter(|layer| layer.is_point).map(|layer| layer.size).max().map_or(0, u32::next_power_of_two);
+    Ok(Some(ShadowSet { lights, layers, size, point_size, dir_layers, point_layers, bytes }))
 }
 
 fn texel_bounds(
@@ -8229,7 +8500,10 @@ fn frame_uniform_with(
         let radiance = light.color * light.intensity;
         let shadow = shadows.and_then(|set| set.lights.iter().find(|entry| entry.light == index));
         let (slot, radius) = match shadow {
-            Some(entry) => ([entry.first as f32, entry.size, entry.softness, entry.strength], entry.radius),
+            Some(entry) => (
+                [pack_shadow_first(entry.first, entry.array_first), entry.size, entry.softness, entry.strength],
+                entry.radius,
+            ),
             None => ([-1.0, 0.0, 0.0, 0.0], 0.0),
         };
         let range = light.distance.unwrap_or(0.0);
@@ -8346,12 +8620,12 @@ fn frame_uniform_with(
     frame.f32s(&lens);
     if let Some(set) = shadows {
         let mut layers = SliceBytes::new(&mut out[SHADOWS_OFFSET..]);
-        let inv_layer_size = 1.0 / set.size as f32;
         for layer in &set.layers {
             let (offset, scale) = match layer.depth_bias {
                 DepthBias::Orthographic => (0.0, 0.0),
                 DepthBias::Perspective { offset, scale, .. } => (offset, scale),
             };
+            let inv_layer_size = 1.0 / if layer.is_point { set.point_size } else { set.size } as f32;
             layers.mat4(&layer.view_projection);
             layers.f32s(&[layer.texel, inv_layer_size, offset, scale]);
             layers.f32s(&layer.bounds);
@@ -9222,5 +9496,145 @@ mod tests {
             let early = src.find("if dc >= 1.0").expect("early depth exit");
             assert!(qx < early && qy < early);
         }
+    }
+
+    #[test]
+    fn scene_unclipped_entry_points_have_no_kill_in_naga() {
+        let src = include_str!("scene.wgsl");
+        let module = wgpu::naga::front::wgsl::parse_str(src).expect("scene.wgsl parses");
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        );
+        validator.validate(&module).expect("scene.wgsl validates");
+
+        fn block_has_kill(block: &wgpu::naga::Block, module: &wgpu::naga::Module, seen: &mut Vec<usize>) -> bool {
+            for stmt in block.iter() {
+                match stmt {
+                    wgpu::naga::Statement::Kill => return true,
+                    wgpu::naga::Statement::Block(inner) => {
+                        if block_has_kill(inner, module, seen) {
+                            return true;
+                        }
+                    }
+                    wgpu::naga::Statement::If { accept, reject, .. } => {
+                        if block_has_kill(accept, module, seen) || block_has_kill(reject, module, seen) {
+                            return true;
+                        }
+                    }
+                    wgpu::naga::Statement::Switch { cases, .. } => {
+                        for case in cases {
+                            if block_has_kill(&case.body, module, seen) {
+                                return true;
+                            }
+                        }
+                    }
+                    wgpu::naga::Statement::Loop { body, continuing, .. } => {
+                        if block_has_kill(body, module, seen) || block_has_kill(continuing, module, seen) {
+                            return true;
+                        }
+                    }
+                    wgpu::naga::Statement::Call { function, .. } => {
+                        let idx = function.index();
+                        if !seen.contains(&idx) {
+                            seen.push(idx);
+                            if block_has_kill(&module.functions[*function].body, module, seen) {
+                                return true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+
+        let required = [
+            "fs_plain_no_coat_unclipped",
+            "fs_plain_no_coat_double_unclipped",
+            "fs_plain_unclipped",
+            "fs_plain_double_unclipped",
+            "fs_opaque_unclipped",
+            "fs_opaque_double_unclipped",
+            "fs_transparent_unclipped",
+            "fs_transparent_double_unclipped",
+            "fs_transparent_focus_unclipped",
+            "fs_transparent_double_focus_unclipped",
+        ];
+        for name in required {
+            let entry = module
+                .entry_points
+                .iter()
+                .find(|ep| ep.name == name)
+                .unwrap_or_else(|| panic!("missing unclipped entry point: {name}"));
+            let mut seen = Vec::new();
+            assert!(
+                !block_has_kill(&entry.function.body, &module, &mut seen),
+                "entry point {name} must not contain Kill/discard"
+            );
+        }
+    }
+
+    #[test]
+    fn point_shadow_uses_dedicated_array_without_inflating_directional_size() {
+        let mut scene = shadowed_scene(1);
+        scene.lights.push(Light {
+            kind: LightKind::Point,
+            position: Vec3::new(0.0, 2.0, 0.0),
+            intensity: 5.0,
+            cast_shadow: true,
+            ..Default::default()
+        });
+        let set = super::shadow_set(
+            &scene,
+            &[super::caster_box(&Material::default(), Vec3::splat(-0.5), Vec3::splat(0.5), Mat4::IDENTITY)],
+            256,
+        )
+        .expect("shadow_set")
+        .expect("shadow set");
+        assert_eq!(set.dir_layers, 1);
+        assert_eq!(set.point_layers, 6);
+        assert_eq!(set.size, crate::shadow::DEFAULT_SIZE as u32);
+        assert_eq!(set.point_size, crate::shadow::LOCAL_SIZE as u32);
+        assert_eq!(set.layers.len(), 7);
+        assert!(!set.layers[0].is_point);
+        assert_eq!(set.layers[0].array_layer, 0);
+        for (face, layer) in set.layers[1..].iter().enumerate() {
+            assert!(layer.is_point);
+            assert_eq!(layer.array_layer, face as u32);
+        }
+        assert_eq!(set.lights[0].first, 0);
+        assert_eq!(set.lights[0].array_first, 0);
+        assert_eq!(set.lights[1].first, 1);
+        assert_eq!(set.lights[1].array_first, 0);
+    }
+
+    #[test]
+    fn shadow_cache_key_invalidates_on_change_and_skips_empty_faces() {
+        let empty_layer = super::ShadowLayer {
+            view_projection: Mat4::IDENTITY,
+            size: 1024,
+            texel: 1.0 / 512.0,
+            depth_bias: crate::shadow::DepthBias::Orthographic,
+            bounds: [10.0, 10.0, 10.0, 10.0],
+            is_point: true,
+            array_layer: 2,
+        };
+        assert!(super::shadow_face_is_empty(&empty_layer, false));
+        assert!(super::shadow_face_is_empty(&empty_layer, true));
+
+        let active_layer = super::ShadowLayer { bounds: [0.0, 0.0, 1024.0, 1024.0], ..empty_layer };
+        assert!(!super::shadow_face_is_empty(&active_layer, true));
+        assert!(super::shadow_face_is_empty(&active_layer, false));
+
+        let k_empty_a = super::shadow_layer_key(&empty_layer, true, &[], &[], &[], &[]);
+        let k_empty_b = super::shadow_layer_key(&active_layer, true, &[], &[], &[], &[]);
+        assert_eq!(k_empty_a, k_empty_b);
+
+        let moved_layer = super::ShadowLayer { view_projection: Mat4::from_translation(Vec3::X), ..active_layer };
+        let k_active = super::shadow_layer_key(&active_layer, false, &[], &[], &[], &[]);
+        let k_moved = super::shadow_layer_key(&moved_layer, false, &[], &[], &[], &[]);
+        assert_ne!(k_active, k_moved);
+        assert_ne!(k_empty_a, k_active);
     }
 }

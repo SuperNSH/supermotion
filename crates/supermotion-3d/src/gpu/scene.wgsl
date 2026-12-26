@@ -72,6 +72,7 @@ struct SurfaceMap {
 @group(0) @binding(4) var env_sampler: sampler;
 @group(0) @binding(5) var gobo_textures: texture_2d_array<f32>;
 @group(0) @binding(6) var<uniform> gobo_maps: array<SurfaceMap, 12>;
+@group(0) @binding(7) var point_shadow_map: texture_depth_2d_array;
 @group(1) @binding(0) var<uniform> draw: Draw;
 @group(1) @binding(1) var albedo_map: texture_2d<f32>;
 @group(1) @binding(2) var albedo_sampler: sampler;
@@ -569,8 +570,24 @@ fn gobo_light(light: Light, position: vec3f) -> vec3f {
     return sample_placed(gobo_textures, gobo_maps[u32(light.cone.z) - 1u], uv).xyz;
 }
 
+fn sample_shadow_depth(coord: vec2i, array_index: i32, is_point: bool) -> f32 {
+    if is_point {
+        return textureLoad(point_shadow_map, coord, array_index, 0i);
+    }
+    return textureLoad(shadow_map, coord, array_index, 0i);
+}
+
+fn sample_shadow_compare(uv: vec2f, array_index: u32, depth: f32, is_point: bool) -> f32 {
+    if is_point {
+        return textureSampleCompareLevel(point_shadow_map, shadow_sampler, uv, array_index, depth);
+    }
+    return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, array_index, depth);
+}
+
 fn shadow_factor(position: vec3f, normal: vec3f, light: Light) -> f32 {
-    let first = i32(light.shadow.x);
+    let packed_first = u32(light.shadow.x);
+    let first = i32(packed_first & 63u);
+    let array_first = i32(packed_first >> 6u);
     var texel = frame.shadows[first].params.x;
     if light.kind.x > 0.5 {
         let to_light = light.vector.xyz - position;
@@ -580,8 +597,8 @@ fn shadow_factor(position: vec3f, normal: vec3f, light: Light) -> f32 {
     if light.kind.x > 2.5 {
         let samples = i32(light.kind.y);
         var lit = 0.0;
-        for (var sample = 0; sample < samples; sample++) {
-            lit += shadow_layer_factor(offset, texel, light, first + sample);
+        for (var sample_idx = 0; sample_idx < samples; sample_idx++) {
+            lit += shadow_layer_factor(offset, texel, light, first + sample_idx, array_first + sample_idx);
         }
         return lit / f32(samples);
     }
@@ -599,11 +616,12 @@ fn shadow_factor(position: vec3f, normal: vec3f, light: Light) -> f32 {
             face = select(4i, 5i, d.z < 0.0);
         }
     }
-    return shadow_layer_factor(offset, texel, light, first + face);
+    return shadow_layer_factor(offset, texel, light, first + face, array_first + face);
 }
 
-fn shadow_layer_factor(offset: vec3f, texel: f32, light: Light, index: i32) -> f32 {
+fn shadow_layer_factor(offset: vec3f, texel: f32, light: Light, index: i32, array_index: i32) -> f32 {
     let local = light.kind.x > 0.5;
+    let is_point = local && light.kind.y < 0.5;
     let radius = light.kind.z;
     let softness = light.shadow.z;
     let layer = frame.shadows[index];
@@ -612,7 +630,7 @@ fn shadow_layer_factor(offset: vec3f, texel: f32, light: Light, index: i32) -> f
     let ndc = select(clip.xyz, clip.xyz / clip.w, local);
     var u = (ndc.x * 0.5 + 0.5) * size;
     var v = (0.5 - ndc.y * 0.5) * size;
-    if local && light.kind.y < 0.5 {
+    if is_point {
         let last = size * 0.9999999;
         u = clamp(u, 0.0, last);
         v = clamp(v, 0.0, last);
@@ -632,7 +650,7 @@ fn shadow_layer_factor(offset: vec3f, texel: f32, light: Light, index: i32) -> f
     let depth = ndc.z - bias;
     let inv_size = params.y;
     let hi = size - 0.5;
-    let layer_index = u32(index);
+    let layer_index = u32(array_index);
     if radius > 0.0 {
         let max_radius = clamp(size * 0.03125, 2.0, 24.0);
         let min_radius = min(0.5 * max(softness, 1.0), max_radius);
@@ -649,7 +667,7 @@ fn shadow_layer_factor(offset: vec3f, texel: f32, light: Light, index: i32) -> f
             let tap = PCSS_BLOCKER_TAPS[i];
             let sx = clamp(i32(floor(u + tap.x * search_radius)), 0i, max_texel);
             let sy = clamp(i32(floor(v + tap.y * search_radius)), 0i, max_texel);
-            let sample_z = textureLoad(shadow_map, vec2i(sx, sy), index, 0i);
+            let sample_z = sample_shadow_depth(vec2i(sx, sy), array_index, is_point);
             if sample_z < depth {
                 blocker_sum += sample_z;
                 blocker_count += 1u;
@@ -671,7 +689,7 @@ fn shadow_layer_factor(offset: vec3f, texel: f32, light: Light, index: i32) -> f
                 let tap = PCSS_PCF_TAPS[i];
                 let su = clamp(u + tap.x * filter_radius, 0.5, hi) * inv_size;
                 let sv = clamp(v + tap.y * filter_radius, 0.5, hi) * inv_size;
-                lit += textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(su, sv), layer_index, depth);
+                lit += sample_shadow_compare(vec2f(su, sv), layer_index, depth, is_point);
             }
             raw = lit * (1.0 / 24.0);
         }
@@ -691,10 +709,10 @@ fn shadow_layer_factor(offset: vec3f, texel: f32, light: Light, index: i32) -> f
     let u1 = clamp(u + (1.0 - fx + fx / w1x) * softness, 0.5, hi) * inv_size;
     let v0 = clamp(v + (-1.0 - fy + 1.0 / w0y) * softness, 0.5, hi) * inv_size;
     let v1 = clamp(v + (1.0 - fy + fy / w1y) * softness, 0.5, hi) * inv_size;
-    let s00 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u0, v0), layer_index, depth);
-    let s10 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u1, v0), layer_index, depth);
-    let s01 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u0, v1), layer_index, depth);
-    let s11 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u1, v1), layer_index, depth);
+    let s00 = sample_shadow_compare(vec2f(u0, v0), layer_index, depth, is_point);
+    let s10 = sample_shadow_compare(vec2f(u1, v0), layer_index, depth, is_point);
+    let s01 = sample_shadow_compare(vec2f(u0, v1), layer_index, depth, is_point);
+    let s11 = sample_shadow_compare(vec2f(u1, v1), layer_index, depth, is_point);
     let raw = ((w0x * s00 + w1x * s10) * w0y + (w0x * s01 + w1x * s11) * w1y) / 9.0;
     return 1.0 - light.shadow.w * (1.0 - raw);
 }
@@ -1719,10 +1737,26 @@ fn fs_plain_no_coat(input: VertexOutPlain) -> @location(0) vec4f {
 }
 
 @fragment
+fn fs_plain_no_coat_unclipped(input: VertexOutPlain) -> @location(0) vec4f {
+    let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    return shade_plain_no_coat(input.world, normal);
+}
+
+@fragment
 fn fs_plain_no_coat_double(input: VertexOutPlain, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
     if clipped_by_scene(input.world) {
         discard;
     }
+    let mirrored = (draw.flags.w & 2u) != 0u;
+    var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    if front_facing == mirrored {
+        normal = -normal;
+    }
+    return shade_plain_no_coat(input.world, normal);
+}
+
+@fragment
+fn fs_plain_no_coat_double_unclipped(input: VertexOutPlain, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
     let mirrored = (draw.flags.w & 2u) != 0u;
     var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
     if front_facing == mirrored {
@@ -1774,10 +1808,26 @@ fn fs_plain(input: VertexOutPlain) -> @location(0) vec4f {
 }
 
 @fragment
+fn fs_plain_unclipped(input: VertexOutPlain) -> @location(0) vec4f {
+    let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    return shade_plain(input.world, normal);
+}
+
+@fragment
 fn fs_plain_double(input: VertexOutPlain, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
     if clipped_by_scene(input.world) {
         discard;
     }
+    let mirrored = (draw.flags.w & 2u) != 0u;
+    var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    if front_facing == mirrored {
+        normal = -normal;
+    }
+    return shade_plain(input.world, normal);
+}
+
+@fragment
+fn fs_plain_double_unclipped(input: VertexOutPlain, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
     let mirrored = (draw.flags.w & 2u) != 0u;
     var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
     if front_facing == mirrored {
@@ -1796,10 +1846,26 @@ fn fs_opaque(input: VertexOut) -> @location(0) vec4f {
 }
 
 @fragment
+fn fs_opaque_unclipped(input: VertexOut) -> @location(0) vec4f {
+    let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    return shade_opaque(input, normal);
+}
+
+@fragment
 fn fs_opaque_double(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
     if clipped_by_scene(input.world) {
         discard;
     }
+    let mirrored = (draw.flags.w & 2u) != 0u;
+    var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    if front_facing == mirrored {
+        normal = -normal;
+    }
+    return shade_opaque(input, normal);
+}
+
+@fragment
+fn fs_opaque_double_unclipped(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
     let mirrored = (draw.flags.w & 2u) != 0u;
     var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
     if front_facing == mirrored {
@@ -1862,10 +1928,26 @@ fn fs_transparent(input: VertexOut) -> @location(0) vec4f {
 }
 
 @fragment
+fn fs_transparent_unclipped(input: VertexOut) -> @location(0) vec4f {
+    let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    return shade_transparent(input, normal);
+}
+
+@fragment
 fn fs_transparent_double(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
     if clipped_by_scene(input.world) {
         discard;
     }
+    let mirrored = (draw.flags.w & 2u) != 0u;
+    var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    if front_facing == mirrored {
+        normal = -normal;
+    }
+    return shade_transparent(input, normal);
+}
+
+@fragment
+fn fs_transparent_double_unclipped(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
     let mirrored = (draw.flags.w & 2u) != 0u;
     var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
     if front_facing == mirrored {
@@ -2440,10 +2522,32 @@ fn fs_transparent_focus(input: VertexOut) -> SceneFocusOut {
 }
 
 @fragment
+fn fs_transparent_focus_unclipped(input: VertexOut) -> SceneFocusOut {
+    let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    let out = shade_transparent(input, normal);
+    // why: DirectX hands the fragment position's w over as it is, where Metal and Vulkan give its reciprocal.
+    let seen = frame.view_projection * vec4f(input.world, 1.0);
+    return SceneFocusOut(out, focus_layer(out.w, seen, frame.lens));
+}
+
+@fragment
 fn fs_transparent_double_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> SceneFocusOut {
     if clipped_by_scene(input.world) {
         discard;
     }
+    let mirrored = (draw.flags.w & 2u) != 0u;
+    var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    if front_facing == mirrored {
+        normal = -normal;
+    }
+    let out = shade_transparent(input, normal);
+    // why: DirectX hands the fragment position's w over as it is, where Metal and Vulkan give its reciprocal.
+    let seen = frame.view_projection * vec4f(input.world, 1.0);
+    return SceneFocusOut(out, focus_layer(out.w, seen, frame.lens));
+}
+
+@fragment
+fn fs_transparent_double_focus_unclipped(input: VertexOut, @builtin(front_facing) front_facing: bool) -> SceneFocusOut {
     let mirrored = (draw.flags.w & 2u) != 0u;
     var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
     if front_facing == mirrored {
