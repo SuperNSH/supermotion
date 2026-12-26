@@ -1,4 +1,4 @@
-import { open, type App } from "nsh/test";
+import { open, type App, type WorkCounts } from "nsh/test";
 
 import type { StudioAction, StudioLayer, StudioMarker } from "../../../../tsx/native-studio-state";
 
@@ -20,13 +20,28 @@ export async function inspector(size: { width?: number; height?: number } = {}):
   return open("./inspector-panel.tsx", { width: size.width ?? 700, height: size.height ?? 900, platform: "macos" });
 }
 
+export async function tell(app: App, ...orders: Order[]): Promise<void> {
+  await app.type("id:orders", JSON.stringify(orders));
+}
+
 export async function obey(app: App, ...orders: Order[]): Promise<Report> {
-  if (orders.length > 0) await app.type("id:orders", JSON.stringify(orders));
+  if (orders.length > 0) await tell(app, ...orders);
   await app.press("label:Obey");
   return JSON.parse(app.accessibility("id:report")?.name ?? "{}") as Report;
 }
 
 export const state = (app: App): Promise<Report> => obey(app);
+
+export async function atRest(app: App): Promise<WorkCounts> {
+  let last = app.workCounts();
+  for (let look = 0; look < 80; look++) {
+    await app.wait(250);
+    const now = app.workCounts();
+    if (JSON.stringify(now) === JSON.stringify(last)) return now;
+    last = now;
+  }
+  throw new Error("the window was still working after 20 s");
+}
 
 export function layerOf(report: Report, id = "layer-1"): StudioLayer {
   const layer = report.layers.find((item) => item.id === id);

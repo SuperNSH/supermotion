@@ -1,6 +1,6 @@
 import { expect, open, test, type App } from "nsh/test";
 
-import { DIALOGS, type Swept } from "./sweep.ts";
+import { DIALOGS, type Report, type Swept } from "./sweep.ts";
 
 const SCENES = ["empty", "nothing selected", "playing", "a shape", "text", "media", "three", "a group", "a locked layer"];
 
@@ -54,8 +54,10 @@ const MAY_REST: Record<string, readonly string[]> = {
 const RESTS = new Set(Object.values(MAY_REST).flat());
 
 async function sweep(app: App, scene: string): Promise<Swept[]> {
+  const report = (): Report | null => JSON.parse(app.accessibility("id:at-sweep")?.name ?? "null") as Report | null;
   await app.press(`label:sweep: ${scene}`);
-  return JSON.parse(app.accessibility("id:at-sweep")!.name!) as Swept[];
+  await app.waitUntil(() => report()?.sweep === scene, { timeout: 20_000 });
+  return report()!.swept;
 }
 
 test("every command does something where it is offered, in one step of undo, and says what it needs where it is not", async () => {
