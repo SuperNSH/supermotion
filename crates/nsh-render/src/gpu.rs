@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    sync::{Arc, Mutex, OnceLock, PoisonError, mpsc},
+    sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, mpsc},
 };
 
 use rustc_hash::FxHashMap;
@@ -37,7 +37,7 @@ pub enum RenderedFrame {
 }
 
 pub struct Gpu {
-    pipelines: Mutex<FxHashMap<u64, Arc<wgpu::RenderPipeline>>>,
+    pipelines: RwLock<FxHashMap<u64, Arc<wgpu::RenderPipeline>>>,
 }
 
 struct Device {
@@ -53,7 +53,7 @@ struct Device {
 
 impl Gpu {
     pub fn lazy() -> Arc<Gpu> {
-        Arc::new(Gpu { pipelines: Mutex::new(FxHashMap::default()) })
+        Arc::new(Gpu { pipelines: RwLock::new(FxHashMap::default()) })
     }
 
     pub fn available(&self) -> bool {
@@ -196,11 +196,11 @@ impl Gpu {
 
     fn pipeline(&self, device: &Device, shader: &Shader) -> Result<Arc<wgpu::RenderPipeline>, String> {
         let key = shader.hash();
-        if let Some(pipeline) = self.pipelines.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+        if let Some(pipeline) = self.pipelines.read().unwrap_or_else(PoisonError::into_inner).get(&key) {
             return Ok(Arc::clone(pipeline));
         }
         let _compiling = device.compile.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(pipeline) = self.pipelines.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+        if let Some(pipeline) = self.pipelines.read().unwrap_or_else(PoisonError::into_inner).get(&key) {
             return Ok(Arc::clone(pipeline));
         }
         // why: wgpu 30 error scopes are per thread, so this scope sees only this program's errors.
@@ -238,7 +238,7 @@ impl Gpu {
             Some(error) => return Err(format!("the GPU refused the shader: {error}")),
             None => Arc::new(pipeline),
         };
-        self.pipelines.lock().unwrap_or_else(PoisonError::into_inner).insert(key, Arc::clone(&pipeline));
+        self.pipelines.write().unwrap_or_else(PoisonError::into_inner).insert(key, Arc::clone(&pipeline));
         Ok(pipeline)
     }
 }
@@ -249,6 +249,8 @@ fn backend_order() -> Vec<wgpu::Backends> {
         vec![wgpu::Backends::VULKAN, wgpu::Backends::GL, wgpu::Backends::PRIMARY]
     } else if cfg!(windows) {
         vec![wgpu::Backends::VULKAN, wgpu::Backends::DX12, wgpu::Backends::PRIMARY | wgpu::Backends::GL]
+    } else if cfg!(target_os = "macos") {
+        vec![wgpu::Backends::METAL, wgpu::Backends::PRIMARY | wgpu::Backends::GL]
     } else {
         vec![wgpu::Backends::PRIMARY | wgpu::Backends::GL]
     }
@@ -273,7 +275,7 @@ pub(crate) fn open_device(
     for (i, &backends) in order.iter().enumerate() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
-            flags: wgpu::InstanceFlags::empty().with_env(),
+            flags: wgpu::InstanceFlags::DISCARD_HAL_LABELS.with_env(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -342,8 +344,11 @@ fn read_back(
         .map_err(|_| "the shader's frame was never mapped".to_string())?
         .map_err(|e| format!("mapping the shader's frame: {e}"))?;
     let row = (width * 4) as usize;
-    let mut pixels = Vec::with_capacity(row * height as usize);
     let data = readback.slice(..).get_mapped_range().map_err(|e| format!("reading the shader's frame: {e}"))?;
+    if stride as usize == row {
+        return Ok(data[..row * height as usize].to_vec());
+    }
+    let mut pixels = Vec::with_capacity(row * height as usize);
     for y in 0..height as usize {
         let start = y * stride as usize;
         pixels.extend_from_slice(&data[start..start + row]);

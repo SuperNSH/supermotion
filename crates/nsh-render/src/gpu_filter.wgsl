@@ -125,7 +125,7 @@ fn down_box(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (ds == 2u) {
             let uv = vec2<f32>((f32(bx) + 1.0) * info.inv_src_w, (f32(by) + 1.0) * info.inv_src_h);
             acc = textureSampleLevel(src_tex, linear_sampler, uv, 0.0);
-        } else {
+        } else if (ds == 4u) {
             let u0 = (f32(bx) + 1.0) * info.inv_src_w;
             let u1 = (f32(bx) + 3.0) * info.inv_src_w;
             let v0 = (f32(by) + 1.0) * info.inv_src_h;
@@ -134,6 +134,18 @@ fn down_box(@builtin(global_invocation_id) gid: vec3<u32>) {
                 + textureSampleLevel(src_tex, linear_sampler, vec2<f32>(u1, v0), 0.0)
                 + textureSampleLevel(src_tex, linear_sampler, vec2<f32>(u0, v1), 0.0)
                 + textureSampleLevel(src_tex, linear_sampler, vec2<f32>(u1, v1), 0.0)) * 0.25;
+        } else {
+            let fbx = f32(bx);
+            let fby = f32(by);
+            var sum = vec4<f32>(0.0);
+            for (var sy = 0u; sy < 4u; sy++) {
+                let v = (fby + f32(sy * 2u + 1u)) * info.inv_src_h;
+                for (var sx = 0u; sx < 4u; sx++) {
+                    let u = (fbx + f32(sx * 2u + 1u)) * info.inv_src_w;
+                    sum += textureSampleLevel(src_tex, linear_sampler, vec2<f32>(u, v), 0.0);
+                }
+            }
+            acc = sum * 0.0625;
         }
     } else {
         let inv_n = 1.0 / f32(ds * ds);

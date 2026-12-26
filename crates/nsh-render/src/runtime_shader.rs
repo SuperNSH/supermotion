@@ -7,7 +7,7 @@ use std::{
 
 use nsh_scene::display::Pixels;
 use skia_safe::{
-    AlphaType, BlendMode, Color, ColorType, Data, FilterMode, Image, ImageInfo, Matrix, MipmapMode, Paint, Rect,
+    AlphaType, BlendMode, Color, ColorType, Data, FilterMode, Image, ImageInfo, Matrix, MipmapMode, Paint,
     RuntimeEffect, SamplingOptions, Surface, TileMode,
     image::CachingHint,
     runtime_effect::{ChildPtr, ChildType, Uniform, uniform},
@@ -287,12 +287,12 @@ pub fn render_into_surface(
     let canvas = surface.canvas();
     canvas.save();
     canvas.reset_matrix();
-    canvas.clear(Color::TRANSPARENT);
+    canvas.discard();
     canvas.scale((pixel_w as f32 / logical_w, pixel_h as f32 / logical_h));
     let mut paint = Paint::default();
     paint.set_blend_mode(BlendMode::Src);
     paint.set_shader(shader);
-    canvas.draw_rect(Rect::new(0.0, 0.0, logical_w, logical_h), &paint);
+    canvas.draw_paint(&paint);
     canvas.restore();
     Ok(())
 }

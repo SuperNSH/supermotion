@@ -76,6 +76,8 @@ struct PrefixSnapshot {
     items: Arc<Vec<DisplayItem>>,
     image: Image,
     skipped: usize,
+    open_saves: usize,
+    state_indices: Vec<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -182,6 +184,7 @@ pub struct Painter {
     blend_cacheable: Option<HashSet<u64>>,
     atlas_batch: Option<AtlasBatch>,
     current_subframe: Option<(usize, usize)>,
+    has_outgoing_transitions: bool,
     font_version: u32,
 }
 
@@ -229,6 +232,7 @@ impl Painter {
             blend_cacheable: None,
             atlas_batch: None,
             current_subframe: None,
+            has_outgoing_transitions: false,
             font_version: 0,
         }
     }
@@ -685,6 +689,8 @@ impl Painter {
         let pixel_ratio_bits = list.pixel_ratio().to_bits();
         let background = list.background();
         let items = list.items();
+        self.has_outgoing_transitions =
+            items.iter().any(|item| matches!(item, DisplayItem::ShaderBackdrop { item } if reads_outgoing(item)));
 
         let cached_hit = self.prefix_cache.as_ref().is_some_and(|cached| {
             let key = &cached.key;
@@ -704,6 +710,7 @@ impl Painter {
             None
         };
         let start_from = cached.as_ref().map_or(0, |c| c.key.prefix_len);
+        let start_saves = cached.as_ref().map_or(0, |c| c.open_saves);
         let prev_prefix = self
             .prev_list
             .as_ref()
@@ -725,7 +732,7 @@ impl Painter {
                         None => true,
                     }
             })
-            .map(|prev| common_balanced_prefix_from(start_from, &prev.items, items))
+            .map(|prev| common_balanced_prefix_from(start_from, start_saves, &prev.items, items))
             .unwrap_or(start_from);
         let new_snapshot_len = (prev_prefix >= MIN_PREFIX_LEN && prev_prefix < items.len() && prev_prefix > start_from)
             .then_some(prev_prefix);
@@ -739,6 +746,9 @@ impl Painter {
                 let mut src_paint = SkPaint::default();
                 src_paint.set_blend_mode(BlendMode::Src);
                 surface.canvas().draw_image(&cached.image, (0.0, 0.0), Some(&src_paint));
+                for &index in &cached.state_indices {
+                    apply_state_item(surface.canvas(), &cached.items[index]);
+                }
                 self.skipped += cached.skipped;
                 prefix_skipped_base = cached.skipped;
                 paint_from = cached.key.prefix_len;
@@ -770,6 +780,9 @@ impl Painter {
         self.prefix_hits += hit_count_inc;
         if let Some((prefix_len, image, skipped)) = new_snapshot {
             let prefix_items = list.shared_items();
+            let state_indices = open_save_state(&prefix_items[..prefix_len]);
+            let open_saves =
+                state_indices.iter().filter(|&&idx| matches!(prefix_items[idx], DisplayItem::Save)).count();
             self.prefix_cache = Some(PrefixSnapshot {
                 key: PrefixKey {
                     width,
@@ -783,6 +796,8 @@ impl Painter {
                 items: prefix_items,
                 image,
                 skipped,
+                open_saves,
+                state_indices,
             });
             self.prefix_snapshots += 1;
         } else if let Some(cached) = cached {
@@ -832,7 +847,9 @@ impl Painter {
         let mut rest = items;
         while let Some((item, after)) = rest.split_first() {
             rest = after;
-            if let Some(end) = transition_group(item, after) {
+            if self.has_outgoing_transitions
+                && let Some(end) = transition_group(item, after)
+            {
                 self.draw_apart(canvas, item, &after[..end])?;
                 rest = &after[end + 1..];
                 continue;
@@ -846,39 +863,16 @@ impl Painter {
                 DisplayItem::ShaderBackdrop { item } => self.push_backdrop(canvas, item)?,
                 DisplayItem::ShaderFill { item, radii } => self.draw_shader_fill(canvas, item, *radii)?,
                 DisplayItem::RestoreLayer => return Err(RenderError::shader("a RestoreLayer closes no shader layer")),
-                DisplayItem::Save => {
-                    canvas.save();
+                DisplayItem::Save
+                | DisplayItem::Translate { .. }
+                | DisplayItem::Concat(_)
+                | DisplayItem::ClipRect(_)
+                | DisplayItem::ClipRRect { .. }
+                | DisplayItem::ClipPath { .. } => {
+                    apply_state_item(canvas, item);
                 }
                 DisplayItem::Restore => {
                     canvas.restore();
-                }
-                DisplayItem::Translate { x, y } => {
-                    canvas.translate((*x, *y));
-                }
-                DisplayItem::Concat(matrix) => match matrix.affine() {
-                    Some(affine) => {
-                        let matrix = SkMatrix::new_all(
-                            affine.scale_x,
-                            affine.skew_x,
-                            affine.trans_x,
-                            affine.skew_y,
-                            affine.scale_y,
-                            affine.trans_y,
-                            0.0,
-                            0.0,
-                            1.0,
-                        );
-                        canvas.concat(&matrix);
-                    }
-                    None => {
-                        canvas.concat_44(&M44::col_major(&matrix.0));
-                    }
-                },
-                DisplayItem::ClipRect(rect) => {
-                    canvas.clip_rect(sk_rect(*rect), ClipOp::Intersect, true);
-                }
-                DisplayItem::ClipRRect { rect, radii } => {
-                    clip_rrect(canvas, *rect, *radii);
                 }
                 DisplayItem::SaveLayerAlpha { alpha } => {
                     let alpha = alpha.clamp(0.0, 1.0);
@@ -927,9 +921,6 @@ impl Painter {
                     save_layer(canvas, &paint, bounds);
                 }
                 DisplayItem::BackdropFilter { filters, alpha } => draw_backdrop(canvas, filters, *alpha),
-                DisplayItem::ClipPath { shape } => {
-                    canvas.clip_path(&shape_path(shape), ClipOp::Intersect, shape.anti_alias);
-                }
                 DisplayItem::FillPath { shape, paint } => self.draw_fill_path(canvas, shape, paint),
                 DisplayItem::Canvas(canvas_item) => canvas::draw_canvas(self, canvas, canvas_item),
             }
@@ -954,17 +945,26 @@ impl Painter {
     // why: Skia reads pixels back only from a surface's base layer, so a layer whose pixels are read needs its own.
     fn draw_apart(&mut self, canvas: &Canvas, group: &DisplayItem, content: &[DisplayItem]) -> Result<(), RenderError> {
         let mut paint = SkPaint::default();
+        let mut direct_composite = false;
         match group {
             DisplayItem::SaveLayerAlpha { alpha } => {
                 paint.set_alpha_f(alpha.clamp(0.0, 1.0));
+                direct_composite = true;
             }
             DisplayItem::SaveLayerFilter { filters } => {
                 paint.set_image_filter(filter_chain(filters, None));
             }
-            DisplayItem::SaveLayerBlend { alpha, blend } => paint = self.blend_paint(*alpha, *blend),
+            DisplayItem::SaveLayerBlend { alpha, blend } => {
+                paint = self.blend_paint(*alpha, *blend);
+                direct_composite = true;
+            }
             _ => {}
         }
-        save_layer(canvas, &paint, None);
+        if direct_composite {
+            canvas.save();
+        } else {
+            save_layer(canvas, &paint, None);
+        }
         if let Some(seen) = canvas.device_clip_bounds() {
             let size = (seen.width(), seen.height());
             let made = match &mut self.lane {
@@ -986,7 +986,8 @@ impl Painter {
             self.page = page;
             drawn?;
             canvas.reset_matrix();
-            canvas.draw_image(surface.image_snapshot(), (seen.left, seen.top), None);
+            let draw_paint = direct_composite.then_some(&paint);
+            canvas.draw_image(surface.image_snapshot(), (seen.left, seen.top), draw_paint);
         }
         canvas.restore();
         Ok(())
@@ -1728,6 +1729,20 @@ impl Painter {
                 run.style.color = color;
             }
         }
+        if item.fill.is_none()
+            && item.outline.is_none()
+            && spec.shadow.is_none_or(|shadow| shadow.color as u8 == 0)
+            && spec.text.is_ascii()
+            && spec.runs.iter().all(|run| {
+                let text_alpha = if run.style.hidden { 0 } else { run.style.color as u8 };
+                let bg_alpha = run.style.background.map_or(0, |bg| bg.color as u8);
+                let deco_visible = (run.style.underline || run.style.line_through)
+                    && run.style.decoration_color.map_or(text_alpha, |color| color as u8) != 0;
+                text_alpha == 0 && bg_alpha == 0 && !deco_visible
+            })
+        {
+            return;
+        }
         if let Some(fill) = &item.fill {
             self.draw_text_fill(canvas, item, fill, &spec, scale, wrap);
         }
@@ -2128,11 +2143,13 @@ fn at_device_scale<'a>(canvas: &Canvas, item: &'a scene::ShaderItem) -> Fitted<'
     let growth = (matrix.scale_x() * matrix.scale_y() - matrix.skew_x() * matrix.skew_y()).abs().sqrt();
     let largest = MAX_SIDE as f32 / (grown.0.max(grown.1) * item.scale);
     let zoom = growth.min(largest.max(1.0));
-    let scaled = scene::ShaderItem { scale: item.scale * zoom, ..item.clone() };
-    let (width, height) = picture_size(&scaled);
+    let scale = item.scale * zoom;
+    let width = (grown.0 * scale).round().max(0.0) as u32;
+    let height = (grown.1 * scale).round().max(0.0) as u32;
     if !zoom.is_finite() || width == 0 || height == 0 {
         return plain;
     }
+    let scaled = scene::ShaderItem { scale, ..item.clone() };
     let reach = item.overflow * scaled.scale;
     let mut unit = matrix;
     unit.pre_scale((1.0 / zoom, 1.0 / zoom), None);
@@ -2236,20 +2253,26 @@ fn draw_inset_shadow(canvas: &Canvas, shadow: &scene::Shadow, sigma: f32) {
         bottom_left: (shadow.radii.bottom_left - shrink[3]).max(0.0),
         continuous: shadow.radii.continuous,
     };
-    let mut builder = PathBuilder::new();
-    builder.add_rect(sk_rect(rect.inset(-grow)), None, None);
-    if hole.width > 0.0 && hole.height > 0.0 {
-        add_rounded(&mut builder, hole, hole_radii);
-    }
-    builder.set_fill_type(PathFillType::EvenOdd);
-    let path = builder.detach();
     let mut paint = SkPaint::default();
     paint.set_anti_alias(true);
     paint.set_color(rgba_color(shadow.color));
     if sigma > 0.01 {
         paint.set_mask_filter(MaskFilter::blur(skia_safe::BlurStyle::Normal, sigma, None));
     }
-    canvas.draw_path(&path, &paint);
+    let outer = sk_rect(rect.inset(-grow));
+    if !shadow.radii.continuous && hole.width > 0.0 && hole.height > 0.0 {
+        canvas.draw_drrect(RRect::new_rect(outer), rrect(sk_rect(hole), hole_radii), &paint);
+    } else if !shadow.radii.continuous {
+        canvas.draw_rect(outer, &paint);
+    } else {
+        let mut builder = PathBuilder::new();
+        builder.add_rect(outer, None, None);
+        if hole.width > 0.0 && hole.height > 0.0 {
+            add_rounded(&mut builder, hole, hole_radii);
+        }
+        builder.set_fill_type(PathFillType::EvenOdd);
+        canvas.draw_path(&builder.detach(), &paint);
+    }
     canvas.restore();
 }
 
@@ -3227,13 +3250,84 @@ fn scheme_rest<'a>(key: &'a str, scheme: &str) -> Option<&'a str> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LayerOpener {
-    Restore,
+    Save,
+    LayerRestore,
     RestoreLayer,
 }
 
-fn common_balanced_prefix_from(start: usize, a: &[DisplayItem], b: &[DisplayItem]) -> usize {
+fn apply_state_item(canvas: &Canvas, item: &DisplayItem) {
+    match item {
+        DisplayItem::Save => {
+            canvas.save();
+        }
+        DisplayItem::Translate { x, y } => {
+            canvas.translate((*x, *y));
+        }
+        DisplayItem::Concat(matrix) => match matrix.affine() {
+            Some(affine) => {
+                let matrix = SkMatrix::new_all(
+                    affine.scale_x,
+                    affine.skew_x,
+                    affine.trans_x,
+                    affine.skew_y,
+                    affine.scale_y,
+                    affine.trans_y,
+                    0.0,
+                    0.0,
+                    1.0,
+                );
+                canvas.concat(&matrix);
+            }
+            None => {
+                canvas.concat_44(&M44::col_major(&matrix.0));
+            }
+        },
+        DisplayItem::ClipRect(rect) => {
+            canvas.clip_rect(sk_rect(*rect), ClipOp::Intersect, true);
+        }
+        DisplayItem::ClipRRect { rect, radii } => {
+            clip_rrect(canvas, *rect, *radii);
+        }
+        DisplayItem::ClipPath { shape } => {
+            canvas.clip_path(&shape_path(shape), ClipOp::Intersect, shape.anti_alias);
+        }
+        _ => {}
+    }
+}
+
+fn open_save_state(items: &[DisplayItem]) -> Vec<usize> {
+    let mut frames: Vec<Vec<usize>> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            DisplayItem::Save
+            | DisplayItem::SaveLayerAlpha { .. }
+            | DisplayItem::SaveLayerFilter { .. }
+            | DisplayItem::SaveLayerBlend { .. }
+            | DisplayItem::BackdropFilter { .. }
+            | DisplayItem::SaveLayerShader { .. } => {
+                frames.push(vec![i]);
+            }
+            DisplayItem::Restore | DisplayItem::RestoreLayer => {
+                frames.pop();
+            }
+            DisplayItem::Translate { .. }
+            | DisplayItem::Concat(_)
+            | DisplayItem::ClipRect(_)
+            | DisplayItem::ClipRRect { .. }
+            | DisplayItem::ClipPath { .. } => {
+                if let Some(top) = frames.last_mut() {
+                    top.push(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    frames.into_iter().flatten().collect()
+}
+
+fn common_balanced_prefix_from(start: usize, open_saves: usize, a: &[DisplayItem], b: &[DisplayItem]) -> usize {
     let limit = a.len().min(b.len());
-    let mut stack: Vec<LayerOpener> = Vec::new();
+    let mut stack: Vec<LayerOpener> = vec![LayerOpener::Save; open_saves];
     let mut backdrop_depth = 0usize;
     let mut safe_len = start;
     for i in start..limit {
@@ -3242,18 +3336,19 @@ fn common_balanced_prefix_from(start: usize, a: &[DisplayItem], b: &[DisplayItem
             break;
         }
         match item {
-            DisplayItem::Save
-            | DisplayItem::SaveLayerAlpha { .. }
+            DisplayItem::Save => {
+                stack.push(LayerOpener::Save);
+            }
+            DisplayItem::SaveLayerAlpha { .. }
             | DisplayItem::SaveLayerFilter { .. }
             | DisplayItem::SaveLayerBlend { .. }
             | DisplayItem::BackdropFilter { .. } => {
-                stack.push(LayerOpener::Restore);
+                stack.push(LayerOpener::LayerRestore);
             }
-            DisplayItem::Restore => {
-                if stack.pop() != Some(LayerOpener::Restore) {
-                    break;
-                }
-            }
+            DisplayItem::Restore => match stack.pop() {
+                Some(LayerOpener::Save | LayerOpener::LayerRestore) => {}
+                _ => break,
+            },
             DisplayItem::SaveLayerShader { item } => {
                 if item.shader.inputs().contains(ShaderInput::Backdrop) {
                     backdrop_depth = backdrop_depth.saturating_sub(1);
@@ -3291,7 +3386,7 @@ fn common_balanced_prefix_from(start: usize, a: &[DisplayItem], b: &[DisplayItem
             | DisplayItem::FillPath { .. }
             | DisplayItem::Canvas(_) => {}
         }
-        if stack.is_empty() && backdrop_depth == 0 {
+        if backdrop_depth == 0 && stack.iter().all(|opener| *opener == LayerOpener::Save) {
             safe_len = i + 1;
         }
     }
@@ -3684,8 +3779,72 @@ mod tests {
             painter.paint(&list, &mut out).expect("paint open save");
             assert_eq!(out, paint_fresh(&list, false));
         }
-        assert_eq!(painter.prefix_snapshots, 0);
-        assert_eq!(painter.prefix_hits, 0);
+        assert_eq!(painter.prefix_snapshots, 1);
+        assert_eq!(painter.prefix_hits, 2);
+
+        let mut nested_painter = Painter::new();
+        for frame in 0..4 {
+            let mut list = DisplayList::new(SceneSize::new(64.0, 64.0), 1.0, Rgba::BLACK);
+            list.push(DisplayItem::Save);
+            list.push(DisplayItem::ClipRRect {
+                rect: SceneRect::new(2.0, 2.0, 58.0, 58.0),
+                radii: scene::Radii::uniform(6.0),
+            });
+            list.push(DisplayItem::Save);
+            list.push(DisplayItem::Translate { x: 6.0, y: 4.0 });
+            let mut rot = nsh_scene::display::Matrix::IDENTITY;
+            let angle = 0.15_f32;
+            rot.0[0] = angle.cos();
+            rot.0[1] = angle.sin();
+            rot.0[4] = -angle.sin();
+            rot.0[5] = angle.cos();
+            list.push(DisplayItem::Concat(rot));
+            list.push(DisplayItem::ClipRect(SceneRect::new(0.0, 0.0, 52.0, 52.0)));
+            for i in 0..3 {
+                list.push(DisplayItem::FillRect {
+                    rect: SceneRect::new(i as f32 * 6.0, 0.0, 5.0, 5.0),
+                    paint: Fill::solid(Rgba::new(80, 180, 255, 255)),
+                });
+            }
+            list.push(DisplayItem::Save);
+            list.push(DisplayItem::Translate { x: 0.0, y: 20.0 });
+            list.push(DisplayItem::FillRect {
+                rect: SceneRect::new(0.0, 0.0, 8.0, 8.0),
+                paint: Fill::solid(Rgba::new(120, 220, 120, 255)),
+            });
+            list.push(DisplayItem::Restore);
+            list.push(DisplayItem::FillRect {
+                rect: SceneRect::new(frame as f32 * 6.0, 16.0, 12.0, 12.0),
+                paint: Fill::solid(Rgba::new(255, 120, 40, 255)),
+            });
+            list.push(DisplayItem::Restore);
+            list.push(DisplayItem::Restore);
+            nested_painter.paint(&list, &mut out).expect("paint nested open saves");
+            assert_eq!(out, paint_fresh(&list, false));
+        }
+        assert_eq!(nested_painter.prefix_snapshots, 1);
+        assert_eq!(nested_painter.prefix_hits, 2);
+
+        let mut layer_painter = Painter::new();
+        for frame in 0..4 {
+            let mut list = DisplayList::new(SceneSize::new(64.0, 64.0), 1.0, Rgba::BLACK);
+            list.push(DisplayItem::SaveLayerAlpha { alpha: 0.5 });
+            for i in 0..4 {
+                list.push(DisplayItem::FillRect {
+                    rect: SceneRect::new(i as f32 * 6.0, 0.0, 5.0, 5.0),
+                    paint: Fill::solid(Rgba::new(80, 180, 255, 255)),
+                });
+            }
+            list.push(DisplayItem::FillRect {
+                rect: SceneRect::new(frame as f32 * 8.0, 16.0, 10.0, 10.0),
+                paint: Fill::solid(Rgba::new(255, 120, 40, 255)),
+            });
+            list.push(DisplayItem::Restore);
+            layer_painter.paint(&list, &mut out).expect("paint open save layer");
+            assert_eq!(out, paint_fresh(&list, false));
+        }
+        assert_eq!(layer_painter.prefix_snapshots, 0);
+        assert_eq!(layer_painter.prefix_hits, 0);
 
         let mut root_painter = Painter::new();
         for frame in 0..4 {

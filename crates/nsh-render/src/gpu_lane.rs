@@ -134,7 +134,7 @@ impl GpuLane {
     pub(crate) fn shared_texture(&mut self, size: (u32, u32)) -> wgpu::Texture {
         let texture = match self.pool.iter().position(|texture| (texture.width(), texture.height()) == size) {
             Some(index) => {
-                let texture = self.pool.swap_remove(index);
+                let texture = self.pool.remove(index);
                 self.recycle(&texture);
                 texture
             }

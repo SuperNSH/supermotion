@@ -109,7 +109,11 @@ fn intersect(a: Span, b: Span) -> Span {
 }
 
 fn grow(span: Span, by: f32) -> Span {
-    [span[0] - by, span[1] - by, span[2] + by, span[3] + by]
+    grow_xy(span, by, by)
+}
+
+fn grow_xy(span: Span, bx: f32, by: f32) -> Span {
+    [span[0] - bx, span[1] - by, span[2] + bx, span[3] + by]
 }
 
 fn overlaps(a: Span, b: Span) -> bool {
@@ -180,26 +184,36 @@ fn blur_reach(sigma: f32, device_scale: f32, reach_scale: f32, pixel_pad: f32) -
     Some((sigma * reach_scale).max(0.0) * SIGMA_REACH + pixel_pad)
 }
 
-fn filter_reach(
+fn filter_reach_xy(
     filters: &[LayerFilter],
     device_scale: f32,
     offset_scale: f32,
     blur_scale: f32,
     pixel_pad: f32,
-) -> Option<f32> {
-    let mut reach = 0.0;
+    axis_aligned: bool,
+) -> Option<(f32, f32)> {
+    let mut reach_x = 0.0;
+    let mut reach_y = 0.0;
     for filter in filters {
-        reach += match *filter {
-            LayerFilter::Blur { sigma } if sigma > 0.01 => blur_reach(sigma, device_scale, blur_scale, pixel_pad)?,
+        let (rx, ry) = match *filter {
+            LayerFilter::Blur { sigma } if sigma > 0.01 => {
+                let r = blur_reach(sigma, device_scale, blur_scale, pixel_pad)?;
+                (r, r)
+            }
             LayerFilter::Blur { sigma } => {
                 if !sigma.is_finite() {
                     return None;
                 }
-                0.0
+                (0.0, 0.0)
             }
             LayerFilter::DropShadow { offset_x, offset_y, sigma, .. } => {
-                (offset_x.abs() + offset_y.abs()) * offset_scale
-                    + blur_reach(sigma, device_scale, blur_scale, pixel_pad)?
+                let r = blur_reach(sigma, device_scale, blur_scale, pixel_pad)?;
+                if axis_aligned {
+                    (offset_x.abs() * offset_scale + r, offset_y.abs() * offset_scale + r)
+                } else {
+                    let both = (offset_x.abs() + offset_y.abs()) * offset_scale + r;
+                    (both, both)
+                }
             }
             LayerFilter::ColorMatrix(matrix) => {
                 if !matrix.iter().all(|v| v.is_finite())
@@ -207,11 +221,13 @@ fn filter_reach(
                 {
                     return None;
                 }
-                0.0
+                (0.0, 0.0)
             }
         };
+        reach_x += rx;
+        reach_y += ry;
     }
-    reach.is_finite().then_some(reach)
+    (reach_x.is_finite() && reach_y.is_finite()).then_some((reach_x, reach_y))
 }
 
 fn stroke_reach(stroke: &BorderStroke) -> f32 {
@@ -272,7 +288,8 @@ struct Frame {
 
 struct Layer {
     bounds: Span,
-    reach: f32,
+    reach_x: f32,
+    reach_y: f32,
     adds: bool,
 }
 
@@ -369,18 +386,20 @@ impl Walk {
                 if has_amplifying_filter(filters) && !dev_map.is_scale_translate() {
                     return None;
                 }
+                let axis_aligned = dev_map.is_scale_translate() && self.outer.is_scale_translate();
                 let (blur_scale, pixel_pad) = if !has_spatial_filter(filters) {
                     (0.0, 0.0)
                 } else if dev_least < MIN_SCALE {
                     return None;
-                } else if dev_map.is_scale_translate() && self.outer.is_scale_translate() {
+                } else if axis_aligned {
                     (local_scale, 2.0 / self.outer_least.min(1.0))
                 } else {
                     let pad_scale = (local_scale / dev_least).max(1.0 / self.outer_least.min(1.0));
                     (local_scale * std::f32::consts::SQRT_2, 2.0 * std::f32::consts::SQRT_2 * pad_scale)
                 };
-                let reach = filter_reach(filters, device_scale, local_scale, blur_scale, pixel_pad)?;
-                self.open(reach)?;
+                let (reach_x, reach_y) =
+                    filter_reach_xy(filters, device_scale, local_scale, blur_scale, pixel_pad, axis_aligned)?;
+                self.open_xy(reach_x, reach_y)?;
             }
             DisplayItem::SaveLayerBlend { alpha, blend } => {
                 if !alpha.is_finite() {
@@ -500,13 +519,17 @@ impl Walk {
     }
 
     fn open(&mut self, reach: f32) -> Option<()> {
-        if !reach.is_finite() {
+        self.open_xy(reach, reach)
+    }
+
+    fn open_xy(&mut self, reach_x: f32, reach_y: f32) -> Option<()> {
+        if !reach_x.is_finite() || !reach_y.is_finite() {
             return None;
         }
         self.frames.push(Frame {
             saved: self.map,
             saved_clip: self.clip,
-            layer: Some(Layer { bounds: EMPTY, reach, adds: true }),
+            layer: Some(Layer { bounds: EMPTY, reach_x, reach_y, adds: true }),
         });
         Some(())
     }
@@ -515,7 +538,7 @@ impl Walk {
         self.frames.push(Frame {
             saved: self.map,
             saved_clip: self.clip,
-            layer: Some(Layer { bounds: EMPTY, reach: 0.0, adds: false }),
+            layer: Some(Layer { bounds: EMPTY, reach_x: 0.0, reach_y: 0.0, adds: false }),
         });
     }
 
@@ -527,7 +550,7 @@ impl Walk {
             && layer.adds
             && !is_empty(layer.bounds)
         {
-            let mut grown = grow(layer.bounds, layer.reach);
+            let mut grown = grow_xy(layer.bounds, layer.reach_x, layer.reach_y);
             if self.clip_active
                 && let Some(clip) = self.clip
             {
@@ -602,7 +625,7 @@ pub(crate) fn layer(canvas: &Canvas, filters: &[LayerFilter], content: &[Display
     if has_drop_shadow(filters) {
         return None;
     }
-    filter_reach(filters, largest, 1.0, 1.0, 2.0 / least.min(1.0))?;
+    filter_reach_xy(filters, largest, 1.0, 1.0, 2.0 / least.min(1.0), true)?;
     let end = restore_of(content)?;
     let mut walk = Walk::new(root, least);
     for item in &content[..end] {

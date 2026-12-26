@@ -63,10 +63,16 @@ fn pipeline(device: &wgpu::Device, queue: &wgpu::Queue) -> &'static Pipeline {
 }
 
 fn build_pipeline(device: &wgpu::Device, queue: &wgpu::Queue) -> Pipeline {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("nsh blend"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("gpu_blend.wgsl").into()),
-    });
+    // SAFETY: internal WGSL shader; all lookup/buffer/texture indices are clamped or gated by dispatch bounds.
+    let module = unsafe {
+        device.create_shader_module_trusted(
+            wgpu::ShaderModuleDescriptor {
+                label: Some("nsh blend"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("gpu_blend.wgsl").into()),
+            },
+            wgpu::ShaderRuntimeChecks::unchecked(),
+        )
+    };
     let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,

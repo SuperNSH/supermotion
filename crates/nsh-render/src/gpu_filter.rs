@@ -1,5 +1,7 @@
 use std::sync::OnceLock;
 
+use rustc_hash::FxHashMap;
+
 use nsh_scene::display::LayerFilter;
 
 use crate::{gpu::SHARED_TEXTURE_USAGES, gpu_context::SharedGpuContext};
@@ -8,7 +10,7 @@ const WG_X: u32 = 16;
 const WG_Y: u32 = 8;
 const MAX_ATLAS_WIDTH: u32 = 4096;
 const MAX_ATLAS_HEIGHT: u32 = 4096;
-const MAX_COMPUTE_SIGMA: f32 = 32.0;
+const MAX_COMPUTE_SIGMA: f32 = 100.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -73,10 +75,12 @@ pub(crate) struct FilterAtlas {
     info_small: wgpu::Buffer,
     jobs_buf: wgpu::Buffer,
     jobs_cap: u64,
+    jobs_window: u64,
     taps_buf: wgpu::Buffer,
     taps_cap: u64,
     mats_buf: wgpu::Buffer,
     mats_cap: u64,
+    groups: FxHashMap<(u8, u8, u8, bool), wgpu::BindGroup>,
 }
 
 impl FilterAtlas {
@@ -97,10 +101,16 @@ pub(crate) struct FilterTile {
 fn pipelines(device: &wgpu::Device) -> &'static Pipelines {
     static PIPELINES: OnceLock<Pipelines> = OnceLock::new();
     PIPELINES.get_or_init(|| {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("nsh filter"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("gpu_filter.wgsl").into()),
-        });
+        // SAFETY: internal WGSL shader; every buffer/texture index and loop bound is validated on the host before dispatch.
+        let module = unsafe {
+            device.create_shader_module_trusted(
+                wgpu::ShaderModuleDescriptor {
+                    label: Some("nsh filter"),
+                    source: wgpu::ShaderSource::Wgsl(include_str!("gpu_filter.wgsl").into()),
+                },
+                wgpu::ShaderRuntimeChecks::unchecked(),
+            )
+        };
         let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -112,9 +122,9 @@ fn pipelines(device: &wgpu::Device) -> &'static Pipelines {
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         };
-        let storage_ro = || wgpu::BindingType::Buffer {
+        let storage_ro = |has_dynamic_offset| wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Storage { read_only: true },
-            has_dynamic_offset: false,
+            has_dynamic_offset,
             min_binding_size: None,
         };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -131,9 +141,9 @@ fn pipelines(device: &wgpu::Device) -> &'static Pipelines {
                         view_dimension: wgpu::TextureViewDimension::D2,
                     },
                 ),
-                entry(4, storage_ro()),
-                entry(5, storage_ro()),
-                entry(6, storage_ro()),
+                entry(4, storage_ro(true)),
+                entry(5, storage_ro(false)),
+                entry(6, storage_ro(false)),
                 entry(
                     7,
                     wgpu::BindingType::Buffer {
@@ -313,10 +323,12 @@ pub(crate) fn prepare_atlas<'a>(
             info_small,
             jobs_buf: make_storage(device, "nsh filter jobs", 16384),
             jobs_cap: 16384,
+            jobs_window: 0,
             taps_buf: make_storage(device, "nsh filter taps", 16384),
             taps_cap: 16384,
             mats_buf: make_storage(device, "nsh filter mats", 4096),
             mats_cap: 4096,
+            groups: FxHashMap::default(),
         });
     }
     held.as_mut().expect("atlas allocated")
@@ -324,7 +336,9 @@ pub(crate) fn prepare_atlas<'a>(
 
 fn downscale_factor(sigma_x: f32, sigma_y: f32) -> u32 {
     let min_s = sigma_x.min(sigma_y);
-    if min_s >= 12.0 {
+    if min_s >= 28.0 {
+        8
+    } else if min_s >= 12.0 {
         4
     } else if min_s >= 4.0 {
         2
@@ -467,12 +481,14 @@ fn compile_ops(filters: &[LayerFilter], scale: (f32, f32), mats: &mut Vec<[f32; 
     ops
 }
 
-fn ensure_storage(device: &wgpu::Device, buf: &mut wgpu::Buffer, cap: &mut u64, label: &str, needed: u64) {
+fn ensure_storage(device: &wgpu::Device, buf: &mut wgpu::Buffer, cap: &mut u64, label: &str, needed: u64) -> bool {
     if *cap < needed {
         let next = needed.max(64).next_power_of_two();
         *buf = make_storage(device, label, next);
         *cap = next;
+        return true;
     }
+    false
 }
 
 #[derive(Clone, Copy)]
@@ -507,11 +523,26 @@ struct PlannedDispatch {
     max_h: u32,
 }
 
-fn align_jobs(jobs: &mut Vec<TileJob>) {
-    // why: TileJob is 96 bytes; 8 entries = 768 bytes, satisfying wgpu's 256-byte storage offset alignment.
-    let rem = jobs.len() % 8;
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+fn job_alignment(min_align: u32) -> usize {
+    let stride = std::mem::size_of::<TileJob>() as u64;
+    let align = u64::from(min_align).max(1);
+    let lcm = stride / gcd(stride, align) * align;
+    (lcm / stride) as usize
+}
+
+fn align_jobs(jobs: &mut Vec<TileJob>, alignment: usize) {
+    let rem = jobs.len() % alignment;
     if rem != 0 {
-        jobs.resize(jobs.len() + (8 - rem), bytemuck::Zeroable::zeroed());
+        jobs.resize(jobs.len() + (alignment - rem), bytemuck::Zeroable::zeroed());
     }
 }
 
@@ -536,6 +567,30 @@ fn pack_small(sizes: &[(u32, u32)], limit: (u32, u32)) -> Option<Vec<(u32, u32)>
     Some(out)
 }
 
+fn tex_key(r: TexRef) -> u8 {
+    match r {
+        TexRef::Full(i) => i as u8,
+        TexRef::Small(i) => 16 + i as u8,
+    }
+}
+
+fn push_cached_taps(
+    sigma: f32,
+    taps: &mut Vec<[f32; 4]>,
+    cache: &mut FxHashMap<u32, (f32, f32, u32, u32)>,
+) -> (f32, f32, u32, u32) {
+    let key = sigma.to_bits();
+    if let Some(&entry) = cache.get(&key) {
+        return entry;
+    }
+    let (center, max_delta, packed, count) = gaussian_taps(sigma);
+    let tap_offset = taps.len() as u32;
+    taps.extend_from_slice(&packed);
+    let entry = (center, max_delta, tap_offset, count);
+    cache.insert(key, entry);
+    entry
+}
+
 fn zero_job() -> TileJob {
     bytemuck::Zeroable::zeroed()
 }
@@ -554,7 +609,9 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
 
     let mut slot = vec![0usize; tiles.len()];
     let mut jobs: Vec<TileJob> = Vec::new();
+    let job_align = job_alignment(device.limits().min_storage_buffer_offset_alignment);
     let mut taps: Vec<[f32; 4]> = Vec::new();
+    let mut tap_cache: FxHashMap<u32, (f32, f32, u32, u32)> = FxHashMap::default();
     let mut dispatches: Vec<PlannedDispatch> = Vec::new();
 
     for step in 0..max_steps {
@@ -576,7 +633,7 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
             let cm_indices: Vec<usize> =
                 by_kind_src.iter().filter_map(|&(k, s, i)| (k == 0 && s == src).then_some(i)).collect();
             if !cm_indices.is_empty() {
-                align_jobs(&mut jobs);
+                align_jobs(&mut jobs, job_align);
                 let job_start = jobs.len() as u32;
                 let (mut max_w, mut max_h) = (0u32, 0u32);
                 for &i in &cm_indices {
@@ -641,7 +698,7 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
                 }
 
                 if let Some(coords) = small_packed {
-                    align_jobs(&mut jobs);
+                    align_jobs(&mut jobs, job_align);
                     let job_start_d = jobs.len() as u32;
                     let (mut max_sw, mut max_sh) = (0u32, 0u32);
                     for (&(i, ds, sw, sh), &(sx, sy)) in small_list.iter().zip(&coords) {
@@ -673,15 +730,14 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
                         max_h: max_sh,
                     });
 
-                    align_jobs(&mut jobs);
+                    align_jobs(&mut jobs, job_align);
                     let job_start_h = jobs.len() as u32;
                     for (&(i, ds, sw, sh), &(sx, sy)) in small_list.iter().zip(&coords) {
                         let Op::Blur { sigma_x, .. } = tile_ops[i][step] else {
                             unreachable!();
                         };
-                        let (center, max_delta, packed, count) = gaussian_taps(effective_sigma(sigma_x, ds));
-                        let tap_offset = taps.len() as u32;
-                        taps.extend_from_slice(&packed);
+                        let (center, max_delta, tap_offset, count) =
+                            push_cached_taps(effective_sigma(sigma_x, ds), &mut taps, &mut tap_cache);
                         jobs.push(TileJob {
                             src_x: sx,
                             src_y: sy,
@@ -710,15 +766,14 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
                         max_h: max_sh,
                     });
 
-                    align_jobs(&mut jobs);
+                    align_jobs(&mut jobs, job_align);
                     let job_start_v = jobs.len() as u32;
                     for (&(i, ds, sw, sh), &(sx, sy)) in small_list.iter().zip(&coords) {
                         let Op::Blur { sigma_y, .. } = tile_ops[i][step] else {
                             unreachable!();
                         };
-                        let (center, max_delta, packed, count) = gaussian_taps(effective_sigma(sigma_y, ds));
-                        let tap_offset = taps.len() as u32;
-                        taps.extend_from_slice(&packed);
+                        let (center, max_delta, tap_offset, count) =
+                            push_cached_taps(effective_sigma(sigma_y, ds), &mut taps, &mut tap_cache);
                         jobs.push(TileJob {
                             src_x: sx,
                             src_y: sy,
@@ -747,7 +802,7 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
                         max_h: max_sh,
                     });
 
-                    align_jobs(&mut jobs);
+                    align_jobs(&mut jobs, job_align);
                     let job_start_u = jobs.len() as u32;
                     let (mut max_w, mut max_h) = (0u32, 0u32);
                     for (&(i, ds, sw, sh), &(sx, sy)) in small_list.iter().zip(&coords) {
@@ -782,16 +837,15 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
                 }
 
                 if !full_list.is_empty() {
-                    align_jobs(&mut jobs);
+                    align_jobs(&mut jobs, job_align);
                     let job_start_h = jobs.len() as u32;
                     let (mut max_w, mut max_h) = (0u32, 0u32);
                     for &i in &full_list {
                         let Op::Blur { sigma_x, .. } = tile_ops[i][step] else {
                             unreachable!();
                         };
-                        let (center, max_delta, packed, count) = gaussian_taps(sigma_x);
-                        let tap_offset = taps.len() as u32;
-                        taps.extend_from_slice(&packed);
+                        let (center, max_delta, tap_offset, count) =
+                            push_cached_taps(sigma_x, &mut taps, &mut tap_cache);
                         let t = &tiles[i];
                         max_w = max_w.max(t.w);
                         max_h = max_h.max(t.h);
@@ -823,15 +877,14 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
                         max_h,
                     });
 
-                    align_jobs(&mut jobs);
+                    align_jobs(&mut jobs, job_align);
                     let job_start_v = jobs.len() as u32;
                     for &i in &full_list {
                         let Op::Blur { sigma_y, .. } = tile_ops[i][step] else {
                             unreachable!();
                         };
-                        let (center, max_delta, packed, count) = gaussian_taps(sigma_y);
-                        let tap_offset = taps.len() as u32;
-                        taps.extend_from_slice(&packed);
+                        let (center, max_delta, tap_offset, count) =
+                            push_cached_taps(sigma_y, &mut taps, &mut tap_cache);
                         let t = &tiles[i];
                         jobs.push(TileJob {
                             src_x: t.x,
@@ -891,7 +944,7 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
                 }
 
                 if let Some(coords) = small_packed {
-                    align_jobs(&mut jobs);
+                    align_jobs(&mut jobs, job_align);
                     let job_start_d = jobs.len() as u32;
                     let (mut max_sw, mut max_sh) = (0u32, 0u32);
                     for (&(i, ds, sw, sh), &(sx, sy)) in small_list.iter().zip(&coords) {
@@ -923,15 +976,14 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
                         max_h: max_sh,
                     });
 
-                    align_jobs(&mut jobs);
+                    align_jobs(&mut jobs, job_align);
                     let job_start_h = jobs.len() as u32;
                     for (&(i, ds, sw, sh), &(sx, sy)) in small_list.iter().zip(&coords) {
                         let Op::DropShadow { sigma_x, .. } = tile_ops[i][step] else {
                             unreachable!();
                         };
-                        let (center, max_delta, packed, count) = gaussian_taps(effective_sigma(sigma_x, ds));
-                        let tap_offset = taps.len() as u32;
-                        taps.extend_from_slice(&packed);
+                        let (center, max_delta, tap_offset, count) =
+                            push_cached_taps(effective_sigma(sigma_x, ds), &mut taps, &mut tap_cache);
                         jobs.push(TileJob {
                             src_x: sx,
                             src_y: sy,
@@ -960,15 +1012,14 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
                         max_h: max_sh,
                     });
 
-                    align_jobs(&mut jobs);
+                    align_jobs(&mut jobs, job_align);
                     let job_start_v = jobs.len() as u32;
                     for (&(i, ds, sw, sh), &(sx, sy)) in small_list.iter().zip(&coords) {
                         let Op::DropShadow { sigma_y, .. } = tile_ops[i][step] else {
                             unreachable!();
                         };
-                        let (center, max_delta, packed, count) = gaussian_taps(effective_sigma(sigma_y, ds));
-                        let tap_offset = taps.len() as u32;
-                        taps.extend_from_slice(&packed);
+                        let (center, max_delta, tap_offset, count) =
+                            push_cached_taps(effective_sigma(sigma_y, ds), &mut taps, &mut tap_cache);
                         jobs.push(TileJob {
                             src_x: sx,
                             src_y: sy,
@@ -997,7 +1048,7 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
                         max_h: max_sh,
                     });
 
-                    align_jobs(&mut jobs);
+                    align_jobs(&mut jobs, job_align);
                     let job_start_u = jobs.len() as u32;
                     let (mut max_w, mut max_h) = (0u32, 0u32);
                     for (&(i, ds, sw, sh), &(sx, sy)) in small_list.iter().zip(&coords) {
@@ -1041,16 +1092,15 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
                 }
 
                 if !full_list.is_empty() {
-                    align_jobs(&mut jobs);
+                    align_jobs(&mut jobs, job_align);
                     let job_start_h = jobs.len() as u32;
                     let (mut max_w, mut max_h) = (0u32, 0u32);
                     for &i in &full_list {
                         let Op::DropShadow { dx, sigma_x, .. } = tile_ops[i][step] else {
                             unreachable!();
                         };
-                        let (center, max_delta, packed, count) = gaussian_taps(sigma_x);
-                        let tap_offset = taps.len() as u32;
-                        taps.extend_from_slice(&packed);
+                        let (center, max_delta, tap_offset, count) =
+                            push_cached_taps(sigma_x, &mut taps, &mut tap_cache);
                         let t = &tiles[i];
                         max_w = max_w.max(t.w);
                         max_h = max_h.max(t.h);
@@ -1083,15 +1133,14 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
                         max_h,
                     });
 
-                    align_jobs(&mut jobs);
+                    align_jobs(&mut jobs, job_align);
                     let job_start_v = jobs.len() as u32;
                     for &i in &full_list {
                         let Op::DropShadow { dy, sigma_y, color, .. } = tile_ops[i][step] else {
                             unreachable!();
                         };
-                        let (center, max_delta, packed, count) = gaussian_taps(sigma_y);
-                        let tap_offset = taps.len() as u32;
-                        taps.extend_from_slice(&packed);
+                        let (center, max_delta, tap_offset, count) =
+                            push_cached_taps(sigma_y, &mut taps, &mut tap_cache);
                         let t = &tiles[i];
                         jobs.push(TileJob {
                             src_x: t.x,
@@ -1142,7 +1191,7 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
         }
         let copy_indices: Vec<usize> = slot.iter().enumerate().filter_map(|(i, &s)| (s == src).then_some(i)).collect();
         if !copy_indices.is_empty() {
-            align_jobs(&mut jobs);
+            align_jobs(&mut jobs, job_align);
             let job_start = jobs.len() as u32;
             let (mut max_w, mut max_h) = (0u32, 0u32);
             for &i in &copy_indices {
@@ -1184,59 +1233,99 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
     let jobs_bytes = bytemuck::cast_slice(&jobs);
     let taps_bytes = bytemuck::cast_slice(&taps);
     let mats_bytes = bytemuck::cast_slice(&mats);
-    ensure_storage(device, &mut atlas.jobs_buf, &mut atlas.jobs_cap, "nsh filter jobs", jobs_bytes.len() as u64);
-    ensure_storage(device, &mut atlas.taps_buf, &mut atlas.taps_cap, "nsh filter taps", taps_bytes.len() as u64);
-    ensure_storage(device, &mut atlas.mats_buf, &mut atlas.mats_cap, "nsh filter mats", mats_bytes.len() as u64);
+    let job_stride = std::mem::size_of::<TileJob>() as u32;
+    let max_job_bytes = dispatches
+        .iter()
+        .map(|d| u64::from(d.job_count) * u64::from(job_stride))
+        .max()
+        .unwrap_or(u64::from(job_stride))
+        .max(u64::from(job_stride));
+    let mut grew = false;
+    if atlas.jobs_window < max_job_bytes {
+        atlas.jobs_window = max_job_bytes.next_power_of_two().max(u64::from(job_stride) * job_align as u64);
+        grew = true;
+    }
+    let last_end = dispatches
+        .iter()
+        .map(|d| u64::from(d.job_start) * u64::from(job_stride) + atlas.jobs_window)
+        .max()
+        .unwrap_or(atlas.jobs_window);
+    grew |= ensure_storage(
+        device,
+        &mut atlas.jobs_buf,
+        &mut atlas.jobs_cap,
+        "nsh filter jobs",
+        (jobs_bytes.len() as u64).max(last_end),
+    );
+    grew |=
+        ensure_storage(device, &mut atlas.taps_buf, &mut atlas.taps_cap, "nsh filter taps", taps_bytes.len() as u64);
+    grew |=
+        ensure_storage(device, &mut atlas.mats_buf, &mut atlas.mats_cap, "nsh filter mats", mats_bytes.len() as u64);
+    if grew {
+        atlas.groups.clear();
+    }
     queue.write_buffer(&atlas.jobs_buf, 0, jobs_bytes);
     queue.write_buffer(&atlas.taps_buf, 0, taps_bytes);
     queue.write_buffer(&atlas.mats_buf, 0, mats_bytes);
 
-    let view_of = |r: TexRef| match r {
-        TexRef::Full(i) => &atlas.views[i],
-        TexRef::Small(i) => &atlas.small_views[i],
-    };
-    let job_stride = std::mem::size_of::<TileJob>() as u64;
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh filter") });
-    for d in &dispatches {
-        let info_buf = if d.use_small_info { &atlas.info_small } else { &atlas.info_full };
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nsh filter"),
-            layout: &pipes.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view_of(d.src)) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(view_of(d.aux)) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&pipes.sampler) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(view_of(d.dst)) },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &atlas.jobs_buf,
-                        offset: u64::from(d.job_start) * job_stride,
-                        size: wgpu::BufferSize::new(u64::from(d.job_count) * job_stride),
-                    }),
-                },
-                wgpu::BindGroupEntry { binding: 5, resource: atlas.taps_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: atlas.mats_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: info_buf.as_entire_binding() },
-            ],
-        });
-        let pipeline = match d.kind {
-            PassKind::ColorMatrix => &pipes.color_matrix,
-            PassKind::DownBox => &pipes.down_box,
-            PassKind::BlurH => &pipes.blur_h,
-            PassKind::BlurV => &pipes.blur_v,
-            PassKind::UpRgba => &pipes.up_rgba,
-            PassKind::DsH => &pipes.ds_h,
-            PassKind::DsVAlpha => &pipes.ds_v_alpha,
-            PassKind::UpDsComposite => &pipes.up_ds_composite,
-            PassKind::DsVComposite => &pipes.ds_v_composite,
-            PassKind::Copy => &pipes.copy_tiles,
-        };
+    {
         let mut pass = encoder
             .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("nsh filter"), timestamp_writes: None });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(d.max_w.div_ceil(WG_X), d.max_h.div_ceil(WG_Y), d.job_count);
+        for d in &dispatches {
+            let key = (tex_key(d.src), tex_key(d.aux), tex_key(d.dst), d.use_small_info);
+            let group = atlas.groups.entry(key).or_insert_with(|| {
+                let info_buf = if d.use_small_info { &atlas.info_small } else { &atlas.info_full };
+                let src_view = match d.src {
+                    TexRef::Full(i) => &atlas.views[i],
+                    TexRef::Small(i) => &atlas.small_views[i],
+                };
+                let aux_view = match d.aux {
+                    TexRef::Full(i) => &atlas.views[i],
+                    TexRef::Small(i) => &atlas.small_views[i],
+                };
+                let dst_view = match d.dst {
+                    TexRef::Full(i) => &atlas.views[i],
+                    TexRef::Small(i) => &atlas.small_views[i],
+                };
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("nsh filter"),
+                    layout: &pipes.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src_view) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(aux_view) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&pipes.sampler) },
+                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(dst_view) },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &atlas.jobs_buf,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(atlas.jobs_window),
+                            }),
+                        },
+                        wgpu::BindGroupEntry { binding: 5, resource: atlas.taps_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 6, resource: atlas.mats_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 7, resource: info_buf.as_entire_binding() },
+                    ],
+                })
+            });
+            let pipeline = match d.kind {
+                PassKind::ColorMatrix => &pipes.color_matrix,
+                PassKind::DownBox => &pipes.down_box,
+                PassKind::BlurH => &pipes.blur_h,
+                PassKind::BlurV => &pipes.blur_v,
+                PassKind::UpRgba => &pipes.up_rgba,
+                PassKind::DsH => &pipes.ds_h,
+                PassKind::DsVAlpha => &pipes.ds_v_alpha,
+                PassKind::UpDsComposite => &pipes.up_ds_composite,
+                PassKind::DsVComposite => &pipes.ds_v_composite,
+                PassKind::Copy => &pipes.copy_tiles,
+            };
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &*group, &[d.job_start * job_stride]);
+            pass.dispatch_workgroups(d.max_w.div_ceil(WG_X), d.max_h.div_ceil(WG_Y), d.job_count);
+        }
     }
     // why: compute leaves the output in VK_IMAGE_LAYOUT_GENERAL, while Skia's Vulkan borrow expects COLOR_ATTACHMENT_OPTIMAL.
     if shared.backend() != wgpu::Backend::Metal {

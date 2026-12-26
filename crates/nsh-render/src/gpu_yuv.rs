@@ -56,10 +56,16 @@ pub(crate) fn fits(width: u32, height: u32) -> bool {
 fn converter(device: &wgpu::Device) -> &'static Converter {
     static CONVERTER: OnceLock<Converter> = OnceLock::new();
     CONVERTER.get_or_init(|| {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("nsh yuv"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("gpu_yuv.wgsl").into()),
-        });
+        // SAFETY: internal WGSL shader; fits() guarantees width % 8 == 0 and height % 2 == 0 so all loads/stores stay in bounds.
+        let module = unsafe {
+            device.create_shader_module_trusted(
+                wgpu::ShaderModuleDescriptor {
+                    label: Some("nsh yuv"),
+                    source: wgpu::ShaderSource::Wgsl(include_str!("gpu_yuv.wgsl").into()),
+                },
+                wgpu::ShaderRuntimeChecks::unchecked(),
+            )
+        };
         let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,

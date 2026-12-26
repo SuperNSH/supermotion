@@ -358,7 +358,6 @@ pub(crate) struct ShadowSpec {
 }
 
 impl ParagraphSpec {
-    /// Where `paragraph`, laid out from this spec, can leave ink, from its top left corner.
     pub(crate) fn ink(&self, paragraph: &Paragraph) -> Rect {
         let lines = paragraph.get_line_metrics();
         let left = lines.iter().map(|line| line.left as f32).fold(0.0, f32::min);
@@ -630,33 +629,38 @@ fn build_paragraph(fonts: &FontSet, spec: &ParagraphSpec) -> Paragraph {
             text_style.set_font_style(FontStyle::new(face, Width::NORMAL, slant));
         }
         builder.push_style(&text_style);
-        let emoji = resolved.emoji.as_ref().map(|families| run_text_style(&run.style, spec, families));
+        let emoji_families = resolved.emoji.as_deref();
+        let mut emoji_style = None;
+        let mut add = |builder: &mut ParagraphBuilder, text: &str| {
+            if text.is_ascii() {
+                builder.add_text(text);
+                return;
+            }
+            let Some(families) = emoji_families else {
+                builder.add_text(text);
+                return;
+            };
+            for (coloured, chunk) in emoji::runs(text) {
+                if coloured {
+                    let style = emoji_style.get_or_insert_with(|| run_text_style(&run.style, spec, families));
+                    builder.push_style(style);
+                    builder.add_text(chunk);
+                    builder.pop();
+                } else {
+                    builder.add_text(chunk);
+                }
+            }
+        };
         // why: nsh marks an inline attachment with a U+FFFC character, which Skia must not draw.
         let mut at = run.start;
         while let Some(placeholder) = placeholders.next_if(|p| p.index < run.end) {
-            add_text(&mut builder, utf16_slice(&spec.text, at, placeholder.index), emoji.as_ref());
+            add(&mut builder, utf16_slice(&spec.text, at, placeholder.index));
             builder.add_placeholder(&placeholder_style(placeholder));
             at = placeholder.index + 1;
         }
-        add_text(&mut builder, utf16_slice(&spec.text, at, run.end), emoji.as_ref());
+        add(&mut builder, utf16_slice(&spec.text, at, run.end));
     }
     builder.build()
-}
-
-fn add_text(builder: &mut ParagraphBuilder, text: &str, emoji: Option<&TextStyle>) {
-    let Some(emoji) = emoji else {
-        builder.add_text(text);
-        return;
-    };
-    for (coloured, run) in emoji::runs(text) {
-        if coloured {
-            builder.push_style(emoji);
-            builder.add_text(run);
-            builder.pop();
-        } else {
-            builder.add_text(run);
-        }
-    }
 }
 
 fn variation_coordinates(run: &RunStyle, variable_weight: bool) -> Vec<variation_position::Coordinate> {
