@@ -1,4 +1,4 @@
-import { Text, View, type JSX, type TextStyle, type ViewStyle } from "nsh";
+import { computed, Text, View, type JSX, type TextStyle, type ViewStyle } from "nsh";
 
 import { parseColor } from "./color-parse";
 import { ConfigContext, isAudioPass } from "./host";
@@ -1095,6 +1095,10 @@ export function GooeyMorph(props: GooeyMorphProps): JSX.Element | null {
   const finish = finishOf(who, props.finish ?? "jelly");
   const morphStyle = morphStyleOf(who, props.morphStyle ?? "gooey");
   const defaultBevel = finish === "luminous" ? 0.14 : 0.36;
+  const staticColorsA = typeof props.fromColors === "function" ? undefined : paletteOf(who, "fromColors", props.fromColors);
+  const staticColorsB = typeof props.toColors === "function" ? undefined : paletteOf(who, "toColors", props.toColors);
+  const staticSlotsA = typeof props.from === "function" ? undefined : slotsOf(who, props.from);
+  const staticSlotsB = typeof props.to === "function" ? undefined : slotsOf(who, props.to);
   const build = (): JellyUniformBlock => ({
     width,
     height,
@@ -1114,12 +1118,12 @@ export function GooeyMorph(props: GooeyMorphProps): JSX.Element | null {
     morphStyle,
     finish,
     colorAngle: finite(who, "colorAngle", read(props.colorAngle ?? 0)) * RADIANS,
-    colorsA: paletteOf(who, "fromColors", read(props.fromColors)),
+    colorsA: staticColorsA ?? paletteOf(who, "fromColors", read(props.fromColors)),
     modeA: modeOf(who, read(props.fromColorMode ?? "gradient")),
-    colorsB: paletteOf(who, "toColors", read(props.toColors)),
+    colorsB: staticColorsB ?? paletteOf(who, "toColors", read(props.toColors)),
     modeB: modeOf(who, read(props.toColorMode ?? "gradient")),
-    slotsA: slotsOf(who, read(props.from)),
-    slotsB: slotsOf(who, read(props.to)),
+    slotsA: staticSlotsA ?? slotsOf(who, read(props.from)),
+    slotsB: staticSlotsB ?? slotsOf(who, read(props.to)),
   });
   if (isAudioPass()) return null;
   return <JellyCanvas width={width} height={height} build={build} style={props.style} />;
@@ -1344,7 +1348,8 @@ export function BlurRevealText(props: BlurRevealTextProps): JSX.Element {
 
   const font = textFontOf(style);
   const measured = measureTextUnits(who, font, props.text, mode);
-  const inked = () => measured().units.filter((unit) => unit.text.trim() !== "");
+  const inked = computed(() => measured().units.filter((unit) => unit.text.trim() !== ""));
+  const progress = computed(() => fraction(who, "progress", read(props.progress)));
   const span = Math.max(1 - spread, 0.05);
   const stepOf = (count: number): number => (count > 1 ? spread / (count - 1) : 0);
   const containerStyle = (): ViewStyle => ({
@@ -1356,8 +1361,7 @@ export function BlurRevealText(props: BlurRevealTextProps): JSX.Element {
   const poseOf = (index: number): TextStyle => {
     const units = inked();
     const unit = units[index];
-    const progress = fraction(who, "progress", read(props.progress));
-    const local = Math.min(1, Math.max(0, (progress - index * stepOf(units.length)) / span));
+    const local = Math.min(1, Math.max(0, (progress() - index * stepOf(units.length)) / span));
     const eased = local * local * (3 - 2 * local);
     const pose: TextStyle = {
       ...style,

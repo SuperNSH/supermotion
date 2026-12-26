@@ -393,6 +393,22 @@ function checkCustom(label: string, shader: TransitionShader): void {
   }
 }
 
+const CUSTOM_PROGRAM_CAP = 64;
+const customProgramCache = new Map<string, string>();
+
+function customProgramSource(source: string): string {
+  const cached = customProgramCache.get(source);
+  if (cached !== undefined) return cached;
+  const body = source.replace(/\bsample_from\b/g, "sm_outgoing").replace(/\bsample_to\b/g, "sample_content");
+  const built = `${body}\n${OUTGOING}\n`;
+  if (customProgramCache.size >= CUSTOM_PROGRAM_CAP) {
+    const oldest = customProgramCache.keys().next().value;
+    if (oldest !== undefined) customProgramCache.delete(oldest);
+  }
+  customProgramCache.set(source, built);
+  return built;
+}
+
 function programOf(transition: Transition | undefined, leaving: boolean): Program | undefined {
   const type = transition?.type;
   if (type === "whip") return { source: SHADER_SOURCES.whip, uniforms: () => ({ direction: unitOf(transition as Transition) }) };
@@ -407,8 +423,7 @@ function programOf(transition: Transition | undefined, leaving: boolean): Progra
   }
   if (isShaderType(type)) return { source: SHADER_SOURCES[type], uniforms: shaderUniforms };
   if (leaving || !isCustom(type)) return undefined;
-  const body = type.source.replace(/\bsample_from\b/g, "sm_outgoing").replace(/\bsample_to\b/g, "sample_content");
-  return { source: `${body}\n${OUTGOING}\n`, uniforms: () => type.params ?? {} };
+  return { source: customProgramSource(type.source), uniforms: () => type.params ?? {} };
 }
 
 function MattePicture(props: { matte: NonNullable<Transition["matte"]> }) {

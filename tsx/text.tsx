@@ -827,9 +827,14 @@ export function LayeredText(props: LayeredTextProps): JSX.Element {
 }
 
 const LOOPED_AS_GIVEN = 3;
+const LOOP_STOPS_CAP = 64;
+const loopStopsCache = new Map<string, string[]>();
 
 function loopStops(colors: string[]): string[] {
   if (colors.length <= LOOPED_AS_GIVEN) return colors;
+  const key = colors.join("\0");
+  const cached = loopStopsCache.get(key);
+  if (cached !== undefined) return cached;
   let points: number[][];
   try {
     points = colors.map((color) => {
@@ -842,10 +847,21 @@ function loopStops(colors: string[]): string[] {
   const apart = (a: number[], b: number[]): number => Math.hypot(...a.map((value, index) => value - b[index]));
   const widest = Math.max(...points.slice(1).map((point, index) => apart(points[index], point)));
   const steps = widest === 0 ? 1 : Math.round(apart(points[points.length - 1], points[0]) / widest);
-  if (steps < LOOPED_AS_GIVEN) return colors;
-  const ends = [colors[colors.length - 1], colors[0]];
-  const back = Array.from({ length: steps - 1 }, (_, step) => interpolateColors((step + 1) / steps, [0, 1], ends, { space: "oklab" }));
-  return [...colors, ...back];
+  const result =
+    steps < LOOPED_AS_GIVEN
+      ? colors
+      : [
+          ...colors,
+          ...Array.from({ length: steps - 1 }, (_, step) =>
+            interpolateColors((step + 1) / steps, [0, 1], [colors[colors.length - 1], colors[0]], { space: "oklab" }),
+          ),
+        ];
+  if (loopStopsCache.size >= LOOP_STOPS_CAP) {
+    const oldest = loopStopsCache.keys().next().value;
+    if (oldest !== undefined) loopStopsCache.delete(oldest);
+  }
+  loopStopsCache.set(key, result);
+  return result;
 }
 
 export function GradientText(props: GradientTextProps): JSX.Element {

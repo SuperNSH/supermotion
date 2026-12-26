@@ -87,17 +87,28 @@ export function hatchPath(shape: PathInput, options: HatchOptions = {}): PathDat
   }
   const tooMany = () => new Error(`hatchPath: spacing ${spacing} makes more than ${MAX_LINES} lines on this shape`);
   if ((high - low) / spacing > MAX_LINES) throw tooMany();
+  const segments: Array<{ ax: number; ay: number; dx: number; dy: number; minY: number; maxY: number; turn: number }> = [];
+  for (let r = 0; r < rings.length; r++) {
+    const ring = rings[r];
+    const len = ring.length;
+    for (let index = 0; index < len; index++) {
+      const a = ring[index];
+      const b = ring[(index + 1) % len];
+      if (a.y === b.y) continue;
+      const minY = a.y < b.y ? a.y : b.y;
+      const maxY = a.y < b.y ? b.y : a.y;
+      segments.push({ ax: a.x, ay: a.y, dx: b.x - a.x, dy: b.y - a.y, minY, maxY, turn: b.y > a.y ? 1 : -1 });
+    }
+  }
   const out = [];
   for (let row = Math.floor(low / spacing) - 1; row * spacing < high; row++) {
     const shift = seed === undefined ? 0 : JITTER * noise2D(row * 0.7 + 0.31, 0.5, seed);
     const at = (row + 0.5 + shift) * spacing;
     const crossings: Crossing[] = [];
-    for (const ring of rings) {
-      ring.forEach((a, index) => {
-        const b = ring[(index + 1) % ring.length];
-        if (a.y <= at === b.y <= at) return;
-        crossings.push({ x: a.x + ((at - a.y) / (b.y - a.y)) * (b.x - a.x), turn: b.y > a.y ? 1 : -1 });
-      });
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (at < seg.minY || at >= seg.maxY) continue;
+      crossings.push({ x: seg.ax + ((at - seg.ay) / seg.dy) * seg.dx, turn: seg.turn });
     }
     crossings.sort((a, b) => a.x - b.x);
     let winding = 0;

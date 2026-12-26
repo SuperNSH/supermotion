@@ -154,9 +154,21 @@ export function RuntimeShader(props: RuntimeShaderProps): JSX.Element {
     positiveInt("width", props.width ?? config.width),
     positiveInt("height", props.height ?? config.height),
   ];
+  let lastW = -1;
+  let lastH = -1;
+  let lastRawStyle: StyleProp<ViewStyle> | undefined;
+  let lastMergedStyle: ViewStyle | undefined;
   const mergedStyle = (): ViewStyle => {
     const [w, h] = dimensions();
-    return { width: w, height: h, ...styleOf(props.style) };
+    const rawStyle = props.style;
+    if (lastMergedStyle !== undefined && w === lastW && h === lastH && rawStyle === lastRawStyle) {
+      return lastMergedStyle;
+    }
+    lastW = w;
+    lastH = h;
+    lastRawStyle = rawStyle;
+    lastMergedStyle = { width: w, height: h, ...styleOf(rawStyle) };
+    return lastMergedStyle;
   };
   if (isLive() || isAudioPass()) {
     return <View style={mergedStyle()} />;
@@ -167,6 +179,7 @@ export function RuntimeShader(props: RuntimeShaderProps): JSX.Element {
   let rev = 0;
   let lastKey = "";
 
+  cleanup(() => send("supermotion:runtime-shader-drop", { id: slotId }));
   const payload = computed(() => {
     const [w, h] = dimensions();
     const source = read(props.source);
@@ -194,7 +207,6 @@ export function RuntimeShader(props: RuntimeShaderProps): JSX.Element {
     return { w, h, json: JSON.stringify({ source, uniforms, images }) };
   });
 
-  cleanup(() => send("supermotion:runtime-shader-drop", { id: slotId }));
   effect(() => {
     const next = payload();
     const key = `${next.w}x${next.h}:${next.json}`;

@@ -484,9 +484,10 @@ function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
       const baseStyle = (): TextStyle => ({ ...resting(), ...(frame().upcoming ? props.upcomingStyle : {}) });
       const fill = (): TextStyle => {
         const current = frame();
+        const base = resting();
         const percent = current.progress * 100;
         return {
-          ...resting(),
+          ...base,
           color: preset.activeColor,
           ...props.activeStyle,
           ...(current.spoken ? props.spokenStyle : {}),
@@ -494,7 +495,7 @@ function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
           position: "absolute",
           left: 0,
           top: 0,
-          display: percent > 0 ? "flex" : "none",
+          opacity: percent > 0 ? ((current.spoken ? props.spokenStyle?.opacity : undefined) ?? props.activeStyle?.opacity ?? base.opacity ?? 1) : 0,
           maskImage: `linear-gradient(${direction}, #000 ${percent}%, rgba(0, 0, 0, 0) ${percent + MASK_EDGE_PERCENT}%)`,
         };
       };

@@ -1,4 +1,4 @@
-import { Canvas, Image, Path2D, Text, View, type CanvasRenderingContext2D, type CanvasSize, type JSX, type TextStyle, type ViewStyle } from "nsh";
+import { Canvas, computed, Image, Path2D, Text, View, type CanvasRenderingContext2D, type CanvasSize, type JSX, type TextStyle, type ViewStyle } from "nsh";
 
 import { graphemes } from "./graphemes";
 import { ConfigContext, FrameContext, rootFrame, type VideoConfig } from "./host";
@@ -2315,9 +2315,21 @@ export function Chat(props: ChatProps) {
   const typing = numberOf("Chat", "typing", props.typing ?? 22, 0, Infinity);
   const schedule = scheduleOf(messages, interval, typing);
   const duration = durationOf("Chat", props.durationInFrames);
-  const shown = (): ChatEntry[] => schedule.filter((entry) => entry.shownAt <= parent.frame());
-  const typingNow = (): ChatEntry | undefined =>
-    schedule.find((entry) => entry.from === "them" && entry.typingAt <= parent.frame() && parent.frame() < entry.shownAt);
+  const shownCount = computed(() => {
+    const frame = parent.frame();
+    let count = 0;
+    while (count < schedule.length && schedule[count].shownAt <= frame) count++;
+    return count;
+  });
+  const shown = computed<ChatEntry[]>(() => schedule.slice(0, shownCount()));
+  const typingIndex = computed(() => {
+    const frame = parent.frame();
+    return schedule.findIndex((entry) => entry.from === "them" && entry.typingAt <= frame && frame < entry.shownAt);
+  });
+  const typingNow = computed<ChatEntry | undefined>(() => {
+    const index = typingIndex();
+    return index < 0 ? undefined : schedule[index];
+  });
   return (
     <View
       style={{

@@ -189,7 +189,11 @@ export function Canvas(props: CanvasProps): JSX.Element {
         style={{ flex: 1 }}
         contextId={contextId}
         onLayout={(event: { bounds: { size: { width: number; height: number } } }) => {
-          size.set({ width: event.bounds.size.width, height: event.bounds.size.height });
+          const { width, height } = event.bounds.size;
+          const prev = untracked(size);
+          if (prev.width !== width || prev.height !== height) {
+            size.set({ width, height });
+          }
           if (!mounted) {
             mounted = true;
             assign(untracked(() => own.ref), canvasRef);

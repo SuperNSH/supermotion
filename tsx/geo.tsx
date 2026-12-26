@@ -3287,7 +3287,11 @@ export function VennDiagram(props: VennDiagramProps) {
     for (const item of set.items ?? []) membership.set(item, (membership.get(item) ?? 0) | (1 << index));
   });
   const regions = new Map<number, string[]>();
-  for (const [item, mask] of membership) regions.set(mask, [...(regions.get(mask) ?? []), item]);
+  for (const [item, mask] of membership) {
+    const bucket = regions.get(mask);
+    if (bucket !== undefined) bucket.push(item);
+    else regions.set(mask, [item]);
+  }
   const maskAt = (point: Point2): number =>
     centers.reduce((mask, center, index) => (Math.hypot(point.x - center.x, point.y - center.y) <= radius ? mask | (1 << index) : mask), 0);
   const clearanceAt = (point: Point2): number =>

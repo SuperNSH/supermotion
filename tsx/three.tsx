@@ -1757,7 +1757,7 @@ function materialJson(component: string, material: Material3D | null | undefined
     material.alphaCutoff === undefined || material.alphaCutoff === null
       ? null
       : unit(component, "material alphaCutoff", material.alphaCutoff);
-  return {
+  const raw: Record<string, unknown> = {
     color,
     metalness: optionalFinite(component, "material metalness", material.metalness),
     roughness: optionalFinite(component, "material roughness", material.roughness),
@@ -1811,6 +1811,12 @@ function materialJson(component: string, material: Material3D | null | undefined
     clipPlane: clipPlaneJson(component, material.clipPlane),
     shader: shaderJson(component, material.shader),
   };
+  const compact: Record<string, unknown> = {};
+  for (const key in raw) {
+    const value = raw[key];
+    if (value !== null && value !== undefined) compact[key] = value;
+  }
+  return compact;
 }
 
 function shadowFlags(component: string, props: ShadowFlags3D): { castShadow: boolean; receiveShadow: boolean } {
@@ -2535,7 +2541,8 @@ function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: 
     if (mb === null || mb.samples === 1 || mb.shutterAngle === 0) {
       return buildScene("");
     }
-    const blurred = (): string => buildScene(`"motionBlur":${JSON.stringify(mb)},`);
+    const mbField = `"motionBlur":${JSON.stringify(mb)},`;
+    const blurred = (): string => buildScene(mbField);
     const frame = rootFrame.frame();
     // why: an nsh memo first read inside a sub-frame would keep no dependency on the frame and never run again.
     const whole = blurred();
@@ -2548,11 +2555,24 @@ function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: 
     };
     const shutter = mb.shutterAngle / 360;
     const subframes: string[] = [];
+    let prevOffset: number | null = null;
+    let prevJson = "";
     sampledFrame = frame;
     try {
       for (let i = 0; i < mb.samples; i++) {
         const offset = ((i + 0.5) / mb.samples - 0.5) * shutter;
-        subframes.push(withSubframe(last > 0 ? Math.min(Math.max(offset, -frame), last - frame) : offset, wholeOnError));
+        const clamped = last > 0 ? Math.min(Math.max(offset, -frame), last - frame) : offset;
+        let json: string;
+        if (clamped === 0) {
+          json = whole;
+        } else if (clamped === prevOffset) {
+          json = prevJson;
+        } else {
+          json = withSubframe(clamped, wholeOnError);
+          prevOffset = clamped;
+          prevJson = json;
+        }
+        subframes.push(json);
       }
     } finally {
       sampledFrame = null;

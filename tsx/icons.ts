@@ -26,9 +26,16 @@ function unpacked(icon: PackedIcon): IconDrawing {
 export function useIcon(name: string): () => IconDrawing | null {
   if (!isLive()) {
     const answer = useKit<PackedIcon | null>("icon", { name }, null);
+    let last: PackedIcon | null = null;
+    let parsed: IconDrawing | null = null;
     return () => {
       const icon = answer();
-      return icon === null ? null : unpacked(icon);
+      if (icon === null) return null;
+      if (icon !== last) {
+        last = icon;
+        parsed = unpacked(icon);
+      }
+      return parsed;
     };
   }
   if (previewIcons === null) {

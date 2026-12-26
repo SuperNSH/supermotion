@@ -219,7 +219,7 @@ const SETTLE_STEP = 1 / 240;
 const settleCache = new Map<string, number>();
 
 function springSettleSeconds(omega: number, zeta: number, threshold: number, velocity: number): number {
-  const key = [omega, zeta, threshold, velocity].join(":");
+  const key = `${omega}:${zeta}:${threshold}:${velocity}`;
   const hit = settleCache.get(key);
   if (hit !== undefined) return hit;
   const step = SETTLE_STEP;

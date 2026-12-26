@@ -56,21 +56,27 @@ export function useAudioData(src: string, options: AudioDataOptions = {}): () =>
   };
 }
 
+const rawAnalysis = new WeakMap<AudioData, { analysis: Analysis; bands: number }>();
+
 function sampleAt(analysis: Analysis, bands: number): AudioData {
   const silent: AudioSample = { volume: 0, peak: 0, bands: new Array<number>(bands).fill(0) };
-  return {
+  const data: AudioData = {
     at(frame: number): AudioSample {
       rejectAccessor("useAudioData.at", "frame", frame);
       const index = Math.floor(frame);
       if (!(index >= 0 && index < analysis.frames)) return silent;
       const start = index * bands;
+      const values = new Array<number>(bands);
+      for (let band = 0; band < bands; band++) values[band] = analysis.spectrum[start + band] / BYTE;
       return {
         volume: analysis.volume[index] / BYTE,
         peak: analysis.peak[index] / BYTE,
-        bands: analysis.spectrum.slice(start, start + bands).map((level) => level / BYTE),
+        bands: values,
       };
     },
   };
+  rawAnalysis.set(data, { analysis, bands });
+  return data;
 }
 
 export type WaveformData = {
@@ -395,8 +401,27 @@ function meterLevel(volume: number): number {
 function releasedLevel(data: AudioData, frame: number, fps: number, release: number): number {
   let held = 0;
   const reach = Math.ceil(release * fps * RELEASE_SPAN);
+  const decay = Math.exp(-1 / (release * fps));
+  const raw = rawAnalysis.get(data);
+  let fade = 1;
+  if (raw !== undefined) {
+    const { analysis } = raw;
+    for (let ago = 0; ago <= reach && frame - ago >= 0; ago++) {
+      if (fade <= held) break;
+      const index = frame - ago;
+      if (index < analysis.frames) {
+        const value = meterLevel(analysis.volume[index] / BYTE) * fade;
+        if (value > held) held = value;
+      }
+      fade *= decay;
+    }
+    return held;
+  }
   for (let ago = 0; ago <= reach && frame - ago >= 0; ago++) {
-    held = Math.max(held, meterLevel(data.at(frame - ago).volume) * Math.exp(-ago / (release * fps)));
+    if (fade <= held) break;
+    const value = meterLevel(data.at(frame - ago).volume) * fade;
+    if (value > held) held = value;
+    fade *= decay;
   }
   return held;
 }
@@ -404,8 +429,23 @@ function releasedLevel(data: AudioData, frame: number, fps: number, release: num
 function heldPeak(data: AudioData, frame: number, fps: number, seconds: number): number {
   let held = 0;
   const reach = Math.ceil(seconds * fps);
+  const raw = rawAnalysis.get(data);
+  if (raw !== undefined) {
+    const { analysis } = raw;
+    for (let ago = 0; ago <= reach && frame - ago >= 0; ago++) {
+      const index = frame - ago;
+      if (index < analysis.frames) {
+        const value = analysis.peak[index] / BYTE;
+        if (value > held) held = value;
+        if (held >= 1) break;
+      }
+    }
+    return held;
+  }
   for (let ago = 0; ago <= reach && frame - ago >= 0; ago++) {
-    held = Math.max(held, data.at(frame - ago).peak);
+    const value = data.at(frame - ago).peak;
+    if (value > held) held = value;
+    if (held >= 1) break;
   }
   return held;
 }
@@ -556,10 +596,33 @@ function positive(value: number, who: string, name: string): number {
 function releasedBands(data: AudioData, frame: number, fps: number, release: number, bands: number): number[] {
   const held = new Array<number>(bands).fill(0);
   const reach = Math.ceil(release * fps * RELEASE_SPAN);
+  const decay = Math.exp(-1 / (release * fps));
+  const raw = rawAnalysis.get(data);
+  let fade = 1;
+  if (raw !== undefined && raw.bands === bands) {
+    const { analysis } = raw;
+    const scale = 1 / BYTE;
+    for (let ago = 0; ago <= reach && frame - ago >= 0; ago++) {
+      const index = frame - ago;
+      if (index < analysis.frames) {
+        const start = index * bands;
+        const factor = fade * scale;
+        for (let band = 0; band < bands; band++) {
+          const value = analysis.spectrum[start + band] * factor;
+          if (value > held[band]) held[band] = value;
+        }
+      }
+      fade *= decay;
+    }
+    return held;
+  }
   for (let ago = 0; ago <= reach && frame - ago >= 0; ago++) {
-    const fade = Math.exp(-ago / (release * fps));
     const levels = data.at(frame - ago).bands;
-    for (let band = 0; band < bands; band++) held[band] = Math.max(held[band], levels[band] * fade);
+    for (let band = 0; band < bands; band++) {
+      const value = levels[band] * fade;
+      if (value > held[band]) held[band] = value;
+    }
+    fade *= decay;
   }
   return held;
 }

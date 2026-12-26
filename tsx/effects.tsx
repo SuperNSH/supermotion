@@ -175,13 +175,19 @@ fn F.run(uv: vec2f) -> vec4f {
   }
   let taps = i32(clamp(ceil(r * 3.0), 1.0, ${MAX_BLUR_TAPS}.0));
   let reach = r * 3.0 / f32(taps);
-  var sum = vec4f(0.0);
-  var weight = 0.0;
-  for (var i = -taps; i <= taps; i++) {
-    let d = f32(i) * reach;
-    let w = exp(-d * d / (2.0 * r * r));
-    sum += fx_premul(sample_content(uv + ${axis} * d / nsh.size)) * w;
-    weight += w;
+  let step = ${axis} * reach / nsh.size;
+  let k = exp(-(reach * reach) / (2.0 * r * r));
+  let k2 = k * k;
+  var sum = fx_premul(sample_content(uv));
+  var weight = 1.0;
+  var w = k;
+  var dw = k2 * k;
+  for (var i = 1; i <= taps; i++) {
+    let off = step * f32(i);
+    sum += (fx_premul(sample_content(uv - off)) + fx_premul(sample_content(uv + off))) * w;
+    weight += 2.0 * w;
+    w *= dw;
+    dw *= k2;
   }
   return fx_unpremul(sum / weight);
 }
@@ -209,25 +215,50 @@ function cubeTriple(line: string, words: readonly string[]): number[] {
   return values;
 }
 
-function isDataLine(line: string): boolean {
-  const first = line.charCodeAt(0);
-  return (first >= 48 && first <= 57) || first === 45 || first === 43 || first === 46;
-}
-
 function parseCube(text: string): CubeTable {
   if (typeof text !== "string") throw new Error(`Fx.lut: cube must be the text of a .cube file, got ${String(text)}`);
   let size1 = 0;
   let size3 = 0;
   let low = [0, 0, 0];
   let high = [1, 1, 1];
-  const data: string[] = [];
-  for (const raw of text.split("\n")) {
-    const line = raw.trim();
-    if (line === "" || line.startsWith("#")) continue;
-    if (isDataLine(line)) {
-      data.push(line);
+  let rows: Float64Array | null = null;
+  let expected = 0;
+  let dataLines = 0;
+  let wordCount = 0;
+  const len = text.length;
+  let pos = 0;
+  while (pos <= len) {
+    let end = text.indexOf("\n", pos);
+    if (end < 0) end = len;
+    let start = pos;
+    let stop = end;
+    pos = end + 1;
+    while (start < stop && text.charCodeAt(start) <= 32) start++;
+    while (stop > start && text.charCodeAt(stop - 1) <= 32) stop--;
+    if (start >= stop || text.charCodeAt(start) === 35) continue;
+    const first = text.charCodeAt(start);
+    if ((first >= 48 && first <= 57) || first === 45 || first === 43 || first === 46) {
+      if (rows === null) {
+        if ((size1 > 0) === (size3 > 0)) throw new Error("Fx.lut: a .cube needs exactly one of LUT_1D_SIZE or LUT_3D_SIZE");
+        expected = size3 > 0 ? size3 ** 3 : size1;
+        rows = new Float64Array(expected * 3);
+      }
+      dataLines++;
+      let cursor = start;
+      while (cursor < stop) {
+        let next = cursor;
+        while (next < stop && text.charCodeAt(next) > 32) next++;
+        const token = text.slice(cursor, next);
+        const value = Number(token);
+        if (!Number.isFinite(value)) throw new Error(`Fx.lut: row ${dataLines} has ${token}, which is not a number`);
+        if (wordCount < rows.length) rows[wordCount] = value;
+        wordCount++;
+        cursor = next;
+        while (cursor < stop && text.charCodeAt(cursor) <= 32) cursor++;
+      }
       continue;
     }
+    const line = text.slice(start, stop);
     const words = line.split(/\s+/);
     const key = words[0].toUpperCase();
     if (key === "TITLE") continue;
@@ -243,38 +274,14 @@ function parseCube(text: string): CubeTable {
   }
   if ((size1 > 0) === (size3 > 0)) throw new Error("Fx.lut: a .cube needs exactly one of LUT_1D_SIZE or LUT_3D_SIZE");
   const size = size3 > 0 ? size3 : size1;
-  const expected = size3 > 0 ? size3 ** 3 : size1;
-  if (data.length !== expected) {
+  expected = size3 > 0 ? size3 ** 3 : size1;
+  if (dataLines !== expected) {
     const label = size3 > 0 ? "LUT_3D_SIZE" : "LUT_1D_SIZE";
-    throw new Error(`Fx.lut: ${label} ${size} needs ${expected} rows, got ${data.length}`);
+    throw new Error(`Fx.lut: ${label} ${size} needs ${expected} rows, got ${dataLines}`);
   }
-  const rows = new Float64Array(expected * 3);
-  let wordCount = 0;
-  for (let rowIndex = 0; rowIndex < expected; rowIndex++) {
-    const line = data[rowIndex];
-    const parts = line.split(" ");
-    if (parts.length === 3) {
-      const a = Number(parts[0]);
-      const b = Number(parts[1]);
-      const c = Number(parts[2]);
-      if (Number.isFinite(a) && Number.isFinite(b) && Number.isFinite(c) && parts[0] !== "" && parts[1] !== "" && parts[2] !== "") {
-        rows[wordCount] = a;
-        rows[wordCount + 1] = b;
-        rows[wordCount + 2] = c;
-        wordCount += 3;
-        continue;
-      }
-    }
-    const words = line.split(/\s+/);
-    for (let index = 0; index < words.length; index++) {
-      const token = words[index];
-      const value = Number(token);
-      if (!Number.isFinite(value)) throw new Error(`Fx.lut: row ${rowIndex + 1} has ${token}, which is not a number`);
-      if (wordCount < rows.length) rows[wordCount] = value;
-      wordCount++;
-    }
+  if (rows === null || wordCount !== expected * 3) {
+    throw new Error(`Fx.lut: every row needs three numbers, got ${wordCount} numbers for ${expected} rows`);
   }
-  if (wordCount !== expected * 3) throw new Error(`Fx.lut: every row needs three numbers, got ${wordCount} numbers for ${expected} rows`);
   if (low.some((value, channel) => !(high[channel] - value >= MIN_DOMAIN))) {
     throw new Error(`Fx.lut: DOMAIN_MAX ${high.join(" ")} must be at least ${MIN_DOMAIN} above DOMAIN_MIN ${low.join(" ")}`);
   }
@@ -432,17 +439,22 @@ fn lut_band(pixels: vec2f) -> f32 {
   return pixels.y * uniforms.band / nsh.size.y;
 }
 
-fn lut_at(i: vec3u) -> vec3f {
+fn lut_at(i: vec3u, pixels: vec2f, band: f32) -> vec3f {
   let index = i.x + i.y * ${n}u + i.z * ${n * n}u;
   let texel = vec2f(f32(index % ${columns}u), f32(index / ${columns}u)) + vec2f(0.5);
-  let pixels = round(nsh.size * nsh.scale);
-  let band = lut_band(pixels);
   let at = vec2f(0.0, pixels.y - band) + texel / vec2f(${columns}.0, ${rows}.0) * vec2f(pixels.x, band);
   return sample_content((floor(at) + vec2f(0.5)) / pixels).rgb;
 }
 
-fn lut_full(c: vec4f) -> vec3f {${TRILINEAR("lut_at", n).replace("DOMAIN", domain)}
-  return graded;
+fn lut_full(c: vec4f, pixels: vec2f, band: f32) -> vec3f {
+  let x = ${domain} * ${n - 1}.0;
+  let i = min(vec3u(floor(x)), vec3u(${n - 2}u));
+  let f = x - vec3f(i);
+  let c00 = mix(lut_at(i, pixels, band), lut_at(i + vec3u(1u, 0u, 0u), pixels, band), f.x);
+  let c10 = mix(lut_at(i + vec3u(0u, 1u, 0u), pixels, band), lut_at(i + vec3u(1u, 1u, 0u), pixels, band), f.x);
+  let c01 = mix(lut_at(i + vec3u(0u, 0u, 1u), pixels, band), lut_at(i + vec3u(1u, 0u, 1u), pixels, band), f.x);
+  let c11 = mix(lut_at(i + vec3u(0u, 1u, 1u), pixels, band), lut_at(i + vec3u(1u, 1u, 1u), pixels, band), f.x);
+  return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
 }
 
 fn lut_shrunk(c: vec4f) -> vec3f {${TRILINEAR("lut_small", small.n).replace("DOMAIN", domain)}
@@ -450,11 +462,19 @@ fn lut_shrunk(c: vec4f) -> vec3f {${TRILINEAR("lut_small", small.n).replace("DOM
 }
 
 fn shade(uv: vec2f) -> vec4f {
-  let c = sample_content(uv);
   let pixels = round(nsh.size * nsh.scale);
+  let band = lut_band(pixels);
+  let content = pixels.y - band;
+  let y = uv.y * pixels.y;
+  if (y > content + 2.0) {
+    return vec4f(0.0);
+  }
+  let last = (content - 0.5) / pixels.y;
+  let sample_uv = vec2f(uv.x, select(uv.y, last, y > content));
+  let c = sample_content(sample_uv);
   var graded: vec3f;
-  if (pixels.x >= ${columns}.0 && lut_band(pixels) >= ${height}.0 - 0.5) {
-    graded = lut_full(c);
+  if (pixels.x >= ${columns}.0 && band >= ${height}.0 - 0.5) {
+    graded = lut_full(c, pixels, band);
   } else {
     graded = lut_shrunk(c);
   }
@@ -804,12 +824,18 @@ fn F.run(uv: vec2f) -> vec4f {
   let step = U.axis / (nsh.size * nsh.scale);
   let sigma = r * 0.5;
   let n = i32(ceil(r));
-  var sum = vec4f(0.0);
-  var weight = 0.0;
-  for (var i = -n; i <= n; i++) {
-    let w = exp(-f32(i * i) / (2.0 * sigma * sigma));
-    sum += fx_premul(sample_content(uv + step * f32(i))) * w;
-    weight += w;
+  let k = exp(-1.0 / (2.0 * sigma * sigma));
+  let k2 = k * k;
+  var sum = fx_premul(c);
+  var weight = 1.0;
+  var w = k;
+  var dw = k2 * k;
+  for (var i = 1; i <= n; i++) {
+    let off = step * f32(i);
+    sum += (fx_premul(sample_content(uv - off)) + fx_premul(sample_content(uv + off))) * w;
+    weight += 2.0 * w;
+    w *= dw;
+    dw *= k2;
   }
   let alpha = sum.a / weight;
   if (c.a <= 0.0) {
@@ -1033,27 +1059,38 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
 const KUWAHARA_WGSL = `
 fn F.run(uv: vec2f) -> vec4f {
   let r = i32(U.radius);
-  let count = f32((r + 1) * (r + 1));
-  var best = vec4f(0.0);
-  var least = 1e9;
-  for (var q = 0; q < 4; q++) {
-    let corner = vec2i(select(-r, 0, q % 2 == 1), select(-r, 0, q >= 2));
-    var sum = vec4f(0.0);
-    var squares = vec4f(0.0);
-    for (var y = 0; y <= r; y++) {
-      for (var x = 0; x <= r; x++) {
-        let s = fx_premul(sample_content(uv + vec2f(corner + vec2i(x, y)) / nsh.size));
-        sum += s;
-        squares += s * s;
-      }
-    }
-    let mean = sum / count;
-    let spread = dot(max(squares / count - mean * mean, vec4f(0.0)), vec4f(1.0));
-    if (spread < least) {
-      least = spread;
-      best = mean;
+  let inv_count = 1.0 / f32((r + 1) * (r + 1));
+  let inv_size = 1.0 / nsh.size;
+  var s0 = vec4f(0.0); var q0 = vec4f(0.0);
+  var s1 = vec4f(0.0); var q1 = vec4f(0.0);
+  var s2 = vec4f(0.0); var q2 = vec4f(0.0);
+  var s3 = vec4f(0.0); var q3 = vec4f(0.0);
+  for (var y = -r; y <= r; y++) {
+    let top = y <= 0;
+    let bot = y >= 0;
+    let fy = f32(y) * inv_size.y;
+    for (var x = -r; x <= r; x++) {
+      let s = fx_premul(sample_content(uv + vec2f(f32(x) * inv_size.x, fy)));
+      let s2v = s * s;
+      let left = x <= 0;
+      let right = x >= 0;
+      if (top && left) { s0 += s; q0 += s2v; }
+      if (top && right) { s1 += s; q1 += s2v; }
+      if (bot && left) { s2 += s; q2 += s2v; }
+      if (bot && right) { s3 += s; q3 += s2v; }
     }
   }
+  var best = s0 * inv_count;
+  var least = dot(max(q0 * inv_count - best * best, vec4f(0.0)), vec4f(1.0));
+  let m1 = s1 * inv_count;
+  let v1 = dot(max(q1 * inv_count - m1 * m1, vec4f(0.0)), vec4f(1.0));
+  if (v1 < least) { least = v1; best = m1; }
+  let m2 = s2 * inv_count;
+  let v2 = dot(max(q2 * inv_count - m2 * m2, vec4f(0.0)), vec4f(1.0));
+  if (v2 < least) { least = v2; best = m2; }
+  let m3 = s3 * inv_count;
+  let v3 = dot(max(q3 * inv_count - m3 * m3, vec4f(0.0)), vec4f(1.0));
+  if (v3 < least) { best = m3; }
   return fx_unpremul(best);
 }
 `;
@@ -1076,17 +1113,18 @@ fn F.run(uv: vec2f) -> vec4f {
   var glyphs = array<u32, ${ASCII_GLYPHS.length}>(${ASCII_GLYPHS.map((bits) => `${bits}u`).join(", ")});
   let at = uv * nsh.size / U.cell;
   let corner = floor(at);
-  var sum = vec4f(0.0);
-  for (var y = 0; y < 4; y++) {
-    for (var x = 0; x < 4; x++) {
-      sum += fx_premul(sample_content((corner + (vec2f(f32(x), f32(y)) + vec2f(0.5)) * 0.25) * U.cell / nsh.size));
-    }
-  }
-  let mean = fx_unpremul(sum / 16.0);
   let dot5 = vec2u((at - corner) * 6.0);
   if (dot5.x > 4u || dot5.y > 4u) {
     return vec4f(0.0);
   }
+  let cell_uv = U.cell / nsh.size;
+  var sum = vec4f(0.0);
+  for (var y = 0; y < 4; y++) {
+    for (var x = 0; x < 4; x++) {
+      sum += fx_premul(sample_content((corner + (vec2f(f32(x), f32(y)) + vec2f(0.5)) * 0.25) * cell_uv));
+    }
+  }
+  let mean = fx_unpremul(sum / 16.0);
   let glyph = glyphs[min(u32(fx_luma(mean.rgb) * ${ASCII_GLYPHS.length}.0), ${ASCII_GLYPHS.length - 1}u)];
   return vec4f(mean.rgb, mean.a * f32((glyph >> (dot5.y * 5u + dot5.x)) & 1u));
 }
@@ -1179,13 +1217,34 @@ function morph(who: string, radius: number, keep: "<" | ">", result: string): Ef
 const NEAR_WGSL = `
 fn F.near(uv: vec2f) -> f32 {
   let reach = i32(ceil(U.width)) + 1;
-  var peak = 0.0;
-  for (var y = -reach; y <= reach; y++) {
-    for (var x = -reach; x <= reach; x++) {
-      let offset = vec2f(f32(x), f32(y));
-      let weight = F.weight(length(offset));
-      if (weight > peak) {
-        peak = max(peak, sample_content(uv + offset / nsh.size).a * weight);
+  let inv_size = 1.0 / nsh.size;
+  var peak = sample_content(uv).a * F.weight(0.0);
+  for (var r = 1; r <= reach; r++) {
+    if (F.weight(f32(r)) <= peak) {
+      break;
+    }
+    for (var i = -r; i <= r; i++) {
+      let off1 = vec2f(f32(i), f32(-r));
+      let w1 = F.weight(length(off1));
+      if (w1 > peak) {
+        peak = max(peak, sample_content(uv + off1 * inv_size).a * w1);
+      }
+      let off2 = vec2f(f32(i), f32(r));
+      let w2 = F.weight(length(off2));
+      if (w2 > peak) {
+        peak = max(peak, sample_content(uv + off2 * inv_size).a * w2);
+      }
+    }
+    for (var j = -r + 1; j < r; j++) {
+      let off3 = vec2f(f32(-r), f32(j));
+      let w3 = F.weight(length(off3));
+      if (w3 > peak) {
+        peak = max(peak, sample_content(uv + off3 * inv_size).a * w3);
+      }
+      let off4 = vec2f(f32(r), f32(j));
+      let w4 = F.weight(length(off4));
+      if (w4 > peak) {
+        peak = max(peak, sample_content(uv + off4 * inv_size).a * w4);
       }
     }
   }
@@ -1527,10 +1586,11 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
       "color",
       `
 fn F.bayer(p: vec2f) -> f32 {
-  var m = array<f32, 16>(0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
-  let x = u32(p.x) % 4u;
-  let y = u32(p.y) % 4u;
-  return (m[y * 4u + x] + 0.5) / 16.0 - 0.5;
+  let x = u32(p.x) & 3u;
+  let y = u32(p.y) & 3u;
+  let a = x ^ y;
+  let v = ((a & 1u) << 3u) | ((y & 1u) << 2u) | (a & 2u) | ((y & 2u) >> 1u);
+  return (f32(v) + 0.5) / 16.0 - 0.5;
 }
 
 fn F.run(c: vec4f, uv: vec2f) -> vec4f {
@@ -2048,12 +2108,16 @@ fn F.run(uv: vec2f) -> vec4f {
   let across = vec2f(-sin(U.angle), cos(U.angle));
   let d = abs(dot((uv - vec2f(0.5, U.focus)) * vec2f(aspect, 1.0), across));
   let radius = U.blur * smoothstep(U.range, U.range + max(U.range, 0.05), d);
+  if (radius <= 0.001) {
+    return sample_content(uv);
+  }
+  let step = radius / nsh.size;
   var sum = vec4f(0.0);
   for (var i = 0; i < 24; i++) {
     let fi = f32(i);
-    let r = sqrt((fi + 0.5) / 24.0) * radius;
+    let r = sqrt((fi + 0.5) / 24.0);
     let a = fi * 2.3999632;
-    sum += fx_premul(sample_content(uv + vec2f(cos(a), sin(a)) * r / nsh.size));
+    sum += fx_premul(sample_content(uv + vec2f(cos(a), sin(a)) * r * step));
   }
   return fx_unpremul(sum / 24.0);
 }

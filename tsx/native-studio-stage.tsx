@@ -130,7 +130,16 @@ function FullscreenPreview(props: { store: StudioStore; exact: ExactView }) {
   });
   return (
     <Overlay style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0 }}>
-      <View testID="stage-fullscreen" onLayout={({ bounds }) => room.set({ width: bounds.size.width, height: bounds.size.height })} onPress={(e) => (e.clickCount === 2 ? leave() : store.dispatch({ type: "TOGGLE_PLAY" }))} style={{ ...FILL, backgroundColor: "#000000" }}>
+      <View
+        testID="stage-fullscreen"
+        onLayout={({ bounds }) => {
+          const { width, height } = bounds.size;
+          const prev = untracked(room);
+          if (prev.width !== width || prev.height !== height) room.set({ width, height });
+        }}
+        onPress={(e) => (e.clickCount === 2 ? leave() : store.dispatch({ type: "TOGGLE_PLAY" }))}
+        style={{ ...FILL, backgroundColor: "#000000" }}
+      >
         <StagePicture store={store} exact={exact} placed={placed} />
       </View>
     </Overlay>
@@ -267,7 +276,11 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle; host
         testID="stage"
         focusable
         style={{ ...FILL, backgroundColor: pasteboard(), overflow: "hidden", cursor: cursor(), outlineWidth: 0 }}
-        onLayout={({ bounds }) => settings.box.set({ width: bounds.size.width, height: bounds.size.height })}
+        onLayout={({ bounds }) => {
+          const { width, height } = bounds.size;
+          const prev = untracked(settings.box);
+          if (prev.width !== width || prev.height !== height) settings.box.set({ width, height });
+        }}
         onKeyUp={(e) => {
           if (e.key === " " || e.key === "space") spaceUp();
         }}

@@ -16,7 +16,7 @@ type ParsedStops = { colors: Rgba[]; alphas: number[]; allOpaque: boolean };
 const parsedStops = new Map<string, ParsedStops>();
 const spacedStops = new Map<string, Triple[]>();
 
-function colorsKey(colors: string[]): string {
+function colorsKey(colors: readonly string[]): string {
   const len = colors.length;
   if (len === 2) return `${colors[0]}\0${colors[1]}`;
   if (len === 3) return `${colors[0]}\0${colors[1]}\0${colors[2]}`;
@@ -206,13 +206,23 @@ export function interpolateColors(
 }
 
 const OKLAB_STEPS = 8;
+const OKLAB_CACHE_LIMIT = 64;
+const oklabStopsCache = new Map<string, string[]>();
 
 export function oklabStops(colors: readonly string[]): string[] {
   if (colors.length < 2) fail(`oklabStops: colors needs 2 or more colours, got ${colors.length}`);
-  const inputs = colors.map((_, index) => index);
-  return Array.from({ length: (colors.length - 1) * OKLAB_STEPS + 1 }, (_, step) =>
-    interpolateColors(step / OKLAB_STEPS, inputs, [...colors], { space: "oklab" }),
+  const key = colorsKey(colors);
+  const cached = oklabStopsCache.get(key);
+  if (cached !== undefined) return cached;
+  const copy = [...colors];
+  const inputs = copy.map((_, index) => index);
+  const result = Array.from({ length: (copy.length - 1) * OKLAB_STEPS + 1 }, (_, step) =>
+    interpolateColors(step / OKLAB_STEPS, inputs, copy, { space: "oklab" }),
   );
+  Object.freeze(result);
+  if (oklabStopsCache.size >= OKLAB_CACHE_LIMIT) oklabStopsCache.clear();
+  oklabStopsCache.set(key, result);
+  return result;
 }
 
 export function blendColors(from: string, to: string, t: number, space: ColorSpace = "rgb"): string {

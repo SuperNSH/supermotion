@@ -1086,18 +1086,21 @@ export function TerminalReplay(props: TerminalReplayProps): JSX.Element {
   if (isAudioPass()) return null;
   const fps = positive("TerminalReplay", "fps", ConfigContext().fps);
   const frame = FrameContext();
+  const filmSource = computed(() => {
+    const src = textOf("TerminalReplay", "src", props.src);
+    const speed = props.speed ?? 1;
+    if (!(speed >= 0.1 && speed <= 20)) {
+      throw new Error(`TerminalReplay: speed must be from 0.1 to 20, not ${speed}`);
+    }
+    const idleLimit =
+      props.idleLimit === undefined ? undefined : positive("TerminalReplay", "idleLimit", props.idleLimit);
+    return useKit<CastFilm | null>("cast-frames", { src, fps, speed, idleLimit }, null);
+  });
   return (
     <View style={styleOf(props.style)}>
       {() => {
-        const src = textOf("TerminalReplay", "src", props.src);
-        const speed = props.speed ?? 1;
-        if (!(speed >= 0.1 && speed <= 20)) {
-          throw new Error(`TerminalReplay: speed must be from 0.1 to 20, not ${speed}`);
-        }
-        const idleLimit =
-          props.idleLimit === undefined ? undefined : positive("TerminalReplay", "idleLimit", props.idleLimit);
         const layout = layoutOf("TerminalReplay", props);
-        const film = useKit<CastFilm | null>("cast-frames", { src, fps, speed, idleLimit }, null)();
+        const film = filmSource()();
         if (film === null) return null;
         const screens = screensOf(film);
         const width = layout.pad * 2 + film.cols * layout.unit;
