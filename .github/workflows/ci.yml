@@ -168,7 +168,8 @@ jobs:
             status=0
             cargo test --workspace --exclude supermotion-3d --exclude nsh-render --no-fail-fast || status=$?
             # why: a Windows runner has no Vulkan, which the 2D graphics card tests of the other crates need.
-            NSH_REQUIRE_GPU=1 cargo test -p supermotion-3d -p nsh-render --no-fail-fast || status=$?
+            # why: DX12 WARP hits concurrent FXC ID3DBlob heap corruption (0xc0000374) when test threads compile shaders in parallel.
+            NSH_REQUIRE_GPU=1 cargo test -p supermotion-3d -p nsh-render --no-fail-fast -- --test-threads=1 || status=$?
             exit "$status"
           else
             cargo test --workspace --no-fail-fast

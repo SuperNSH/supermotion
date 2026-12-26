@@ -222,6 +222,7 @@ pub struct GpuRenderer {
     outputs: Mutex<Vec<(wgpu::Texture, wgpu::TextureView)>>,
     readbacks: Mutex<Vec<(wgpu::Buffer, u64)>>,
     direct_mappable_ring: bool,
+    bypass_staging_belt: bool,
     pipeline_cache: Option<wgpu::PipelineCache>,
     max_immediate_size: u32,
 }
@@ -399,6 +400,7 @@ struct Lane {
     post_buffer: Option<wgpu::Buffer>,
     post_groups: FxHashMap<PostGroupKey, PostGroupEntry>,
     staging_belt: Option<wgpu::util::StagingBelt>,
+    bypass_staging_belt: bool,
 }
 
 #[derive(Clone)]
@@ -668,6 +670,8 @@ impl GpuRenderer {
         let direct_mappable_ring = adapter_info.backend == wgpu::Backend::Metal
             && adapter_info.device_type == wgpu::DeviceType::IntegratedGpu
             && features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        // why: wgpu's encoder.map_buffer_on_submit triggers DX12/WARP heap corruption (0xc0000374/0xc0000005).
+        let bypass_staging_belt = adapter_info.backend == wgpu::Backend::Dx12;
         // why: wgpu::PipelineCache is only backed on Vulkan; other backends ignore or reject it.
         let pipeline_cache = (adapter_info.backend == wgpu::Backend::Vulkan
             && features.contains(wgpu::Features::PIPELINE_CACHE))
@@ -1328,6 +1332,7 @@ impl GpuRenderer {
             outputs: Mutex::new(Vec::new()),
             readbacks: Mutex::new(Vec::new()),
             direct_mappable_ring,
+            bypass_staging_belt,
             pipeline_cache,
             max_immediate_size,
             shadow_stride: SHADOW_LAYER_BYTES
@@ -1772,6 +1777,7 @@ impl GpuRenderer {
         // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
         let _encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
         let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_back().unwrap_or_default();
+        lane.bypass_staging_belt = self.bypass_staging_belt;
         let (image, commands) = self.encode_prepared(&prepared, output, (width, height), samples, factor, &mut lane);
         self.queue.submit([commands]);
         let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1829,6 +1835,7 @@ impl GpuRenderer {
         // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
         let _encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
         let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_back().unwrap_or_default();
+        lane.bypass_staging_belt = self.bypass_staging_belt;
         let accum_view = lane.accum_view(&self.device, (width, height));
         for (index, (scene, samples, factor, prepared)) in prepared_scenes.iter().enumerate() {
             let mut encoder =
@@ -2056,6 +2063,7 @@ impl GpuRenderer {
         // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
         let encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
         let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_back().unwrap_or_default();
+        lane.bypass_staging_belt = self.bypass_staging_belt;
         let mut encoder =
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("supermotion-3d") });
         let source = post.is_some().then(|| lane.post_source(&self.device, (width, height)));
@@ -5985,7 +5993,8 @@ impl Lane {
             return;
         }
         let len = bytes.len() as u64;
-        if let Some(size) = wgpu::BufferSize::new(len)
+        if !self.bypass_staging_belt
+            && let Some(size) = wgpu::BufferSize::new(len)
             && len.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
         {
             let align = const { wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).unwrap() };

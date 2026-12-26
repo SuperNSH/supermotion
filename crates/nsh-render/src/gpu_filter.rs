@@ -108,7 +108,11 @@ pub(crate) struct FilterTile {
     pub(crate) filters: Vec<LayerFilter>,
 }
 
-fn supports_immediates(device: &wgpu::Device) -> bool {
+fn supports_immediates(device: &wgpu::Device, backend: wgpu::Backend) -> bool {
+    // why: DX12 root 32-bit constants shift CBV bindings to space1 and fault on WARP.
+    if backend == wgpu::Backend::Dx12 {
+        return false;
+    }
     let info_size = std::mem::size_of::<DispatchInfo>() as u32;
     device.features().contains(wgpu::Features::IMMEDIATES) && device.limits().max_immediate_size >= info_size
 }
@@ -134,10 +138,10 @@ fn shader_source(use_immediates: bool, use_f16: bool) -> Cow<'static, str> {
     Cow::Owned(out)
 }
 
-fn pipelines(device: &wgpu::Device) -> &'static Pipelines {
+fn pipelines(device: &wgpu::Device, backend: wgpu::Backend) -> &'static Pipelines {
     static PIPELINES: OnceLock<Pipelines> = OnceLock::new();
     PIPELINES.get_or_init(|| {
-        let use_immediates = supports_immediates(device);
+        let use_immediates = supports_immediates(device, backend);
         let use_f16 = supports_f16(device);
         let source = shader_source(use_immediates, use_f16);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -342,7 +346,7 @@ pub(crate) fn prepare_atlas<'a>(
             inv_aux_w: 1.0 / size.0 as f32,
             inv_aux_h: 1.0 / size.1 as f32,
         };
-        let info_bufs = (!supports_immediates(device)).then(|| {
+        let info_bufs = (!supports_immediates(device, shared.backend())).then(|| {
             [make_info_buf(device, shared.queue(), info_full), make_info_buf(device, shared.queue(), info_small)]
         });
         *held = Some(FilterAtlas {
@@ -640,7 +644,7 @@ pub(crate) fn run_with_layout(
 ) -> (wgpu::Texture, crate::gpu_lane::ImageLayout) {
     let device = shared.device();
     let queue = shared.queue();
-    let pipes = pipelines(device);
+    let pipes = pipelines(device, shared.backend());
 
     let mut mats: Vec<[f32; 4]> = Vec::new();
     let tile_ops: Vec<Vec<Op>> = tiles.iter().map(|tile| compile_ops(&tile.filters, tile.scale, &mut mats)).collect();
