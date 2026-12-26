@@ -1577,6 +1577,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             fonts: fonts.clone(),
             gpu: gpu.clone(),
             images: images.clone(),
+            shared_caches: Some(Painter::new_shared_caches()),
             layout,
             pool: BufferPool::default(),
             cache: video.then(|| Arc::new(Mutex::new(FrameCache::default()))),
@@ -2217,12 +2218,26 @@ fn paint(
         let outcome = match task {
             Task::Paint { sink, index, key, list, on_gpu } => {
                 injected_failure(index)?;
-                let painter = painters.get(on_gpu, &shared.assets, &shared.fonts, &shared.gpu, &shared.images)?;
+                let painter = painters.get(
+                    on_gpu,
+                    &shared.assets,
+                    &shared.fonts,
+                    &shared.gpu,
+                    &shared.images,
+                    shared.shared_caches.as_ref(),
+                )?;
                 cached_frame(&output, key, || paint_list(painter, &list, &output, &mut scratch))
                     .and_then(|frame| sink.store(index, frame, &shared.events, Some(in_flight)))
             }
             Task::Blend { sink, index, key, parts, total, on_gpu } => {
-                let painter = painters.get(on_gpu, &shared.assets, &shared.fonts, &shared.gpu, &shared.images)?;
+                let painter = painters.get(
+                    on_gpu,
+                    &shared.assets,
+                    &shared.fonts,
+                    &shared.gpu,
+                    &shared.images,
+                    shared.shared_caches.as_ref(),
+                )?;
                 cached_frame(&output, key, || blend(painter, &mut blur, &parts, total, &output))
                     .and_then(|frame| sink.store(index, frame, &shared.events, Some(in_flight)))
             }
@@ -2346,17 +2361,65 @@ fn cached_frame(
 }
 
 #[cfg(target_os = "macos")]
+fn choose_zero_copy_pool(
+    segmented: bool,
+    flatten: bool,
+    hashes: bool,
+    layout: FrameLayout,
+    bgra: impl FnOnce() -> Option<nsh_media::ApplePixelPool>,
+    nv12: impl FnOnce() -> Option<nsh_media::ApplePixelPool>,
+) -> Option<nsh_media::ApplePixelPool> {
+    if segmented || flatten {
+        return None;
+    }
+    if !hashes
+        && matches!(layout, FrameLayout::Rgba | FrameLayout::Nv12)
+        && let Some(pool) = nv12()
+    {
+        return Some(pool);
+    }
+    (layout == FrameLayout::Rgba).then(bgra).flatten()
+}
+
+#[cfg(target_os = "macos")]
 fn paint_into_pixel_buffer(
     painter: &mut Painter,
     output: &FrameOutput,
-    paint: impl FnOnce(&mut Painter, &objc2_io_surface::IOSurfaceRef) -> Result<(), nsh_render::RenderError>,
+    paint_bgra: impl FnOnce(&mut Painter, &objc2_io_surface::IOSurfaceRef) -> Result<(), nsh_render::RenderError>,
+    paint_nv12: impl FnOnce(
+        &mut Painter,
+        &objc2_io_surface::IOSurfaceRef,
+        &objc2_io_surface::IOSurfaceRef,
+    ) -> Result<bool, nsh_render::RenderError>,
 ) -> Result<Option<Frame>, Error> {
-    let Some(pool) = output.apple_pool.get().filter(|_| painter.is_gpu() && output.layout == FrameLayout::Rgba) else {
+    let Some(pool) = output.apple_pool.get().filter(|_| painter.is_gpu()) else {
         return Ok(None);
     };
+    if pool.is_420v() {
+        if !matches!(output.layout, FrameLayout::Rgba | FrameLayout::Nv12) || !painter.supports_biplanar_io_surface() {
+            return Ok(None);
+        }
+        let buffer = pool.checkout()?;
+        let y = buffer
+            .plane_io_surface(0)
+            .ok_or_else(|| Error::engine("the encoder's 420v pixel buffer is missing its Y plane"))?;
+        let uv = buffer
+            .plane_io_surface(1)
+            .ok_or_else(|| Error::engine("the encoder's 420v pixel buffer is missing its UV plane"))?;
+        if !paint_nv12(painter, &y, &uv)? {
+            return Ok(None);
+        }
+        if let Some(profiler) = &output.profiler {
+            profiler.record_zero_copy();
+        }
+        return Ok(Some(Frame::from_apple_pixel_buffer(buffer)));
+    }
+    if output.layout != FrameLayout::Rgba {
+        return Ok(None);
+    }
     let buffer = pool.checkout()?;
     let surface = buffer.io_surface().ok_or_else(|| Error::engine("the encoder's pixel buffer has no IOSurface"))?;
-    paint(painter, &surface)?;
+    paint_bgra(painter, &surface)?;
     if let Some(profiler) = &output.profiler {
         profiler.record_zero_copy();
     }
@@ -2378,9 +2441,12 @@ fn paint_list(
     let height = list.size().height.round().max(1.0) as u32;
     let size = FrameSize::new(width, height);
     #[cfg(target_os = "macos")]
-    if let Some(frame) =
-        paint_into_pixel_buffer(painter, output, |painter, surface| painter.paint_into_io_surface(list, surface))?
-    {
+    if let Some(frame) = paint_into_pixel_buffer(
+        painter,
+        output,
+        |painter, surface| painter.paint_into_io_surface(list, surface),
+        |painter, y, uv| painter.paint_into_420v_io_surface(list, y, uv),
+    )? {
         return Ok(frame);
     }
     match output.layout {
@@ -2493,6 +2559,7 @@ struct LaneShared {
     fonts: Arc<FontRegistry>,
     gpu: Arc<nsh_render::Gpu>,
     images: ImageStore,
+    shared_caches: Option<Arc<dyn std::any::Any + Send + Sync>>,
     layout: FrameLayout,
     pool: BufferPool,
     cache: Option<Arc<Mutex<FrameCache>>>,
@@ -2679,11 +2746,14 @@ impl Lanes {
                                 encoder.validate().map_err(Error::Media)?;
                                 let spawned = Encoder::spawn(encoder)?;
                                 #[cfg(target_os = "macos")]
-                                if !segmented
-                                    && !flatten
-                                    && layout == FrameLayout::Rgba
-                                    && let Some(pool) = spawned.zero_copy_pool()
-                                {
+                                if let Some(pool) = choose_zero_copy_pool(
+                                    segmented,
+                                    flatten,
+                                    hashes,
+                                    layout,
+                                    || spawned.zero_copy_pool(),
+                                    || spawned.zero_copy_420v_pool(),
+                                ) {
                                     let _ = apple_pool.set(pool);
                                 }
                                 let _ = events.send(Event::Encoders(vec![spawned.cancel_handle()]));
@@ -2703,11 +2773,14 @@ impl Lanes {
                     encoder.validate().map_err(Error::Media)?;
                     let spawned = Encoder::spawn(encoder)?;
                     #[cfg(target_os = "macos")]
-                    if !segmented
-                        && !self.shared.flatten
-                        && self.shared.layout == FrameLayout::Rgba
-                        && let Some(pool) = spawned.zero_copy_pool()
-                    {
+                    if let Some(pool) = choose_zero_copy_pool(
+                        segmented,
+                        self.shared.flatten,
+                        hashes,
+                        self.shared.layout,
+                        || spawned.zero_copy_pool(),
+                        || spawned.zero_copy_420v_pool(),
+                    ) {
                         let _ = self.shared.apple_pool.set(pool);
                     }
                     let _ = self.shared.events.send(Event::Encoders(vec![spawned.cancel_handle()]));
@@ -2880,9 +2953,12 @@ fn blend(
         return Err(Error::engine("a blended frame has no sub-frames"));
     };
     #[cfg(target_os = "macos")]
-    if let Some(frame) = paint_into_pixel_buffer(painter, output, |painter, surface| {
-        painter.paint_blended_into_io_surface(parts, total, surface)
-    })? {
+    if let Some(frame) = paint_into_pixel_buffer(
+        painter,
+        output,
+        |painter, surface| painter.paint_blended_into_io_surface(parts, total, surface),
+        |painter, y, uv| painter.paint_blended_into_420v_io_surface(parts, total, y, uv),
+    )? {
         return Ok(frame);
     }
     let width = first.size().width.round().max(1.0) as u32;
@@ -3400,7 +3476,7 @@ impl FramePainter {
 
     pub(crate) fn paint(&mut self, stepped: &Stepped) -> Result<Frame, Error> {
         let on_gpu = should_use_gpu(self.renderer, &stepped.parts, stepped.total)?;
-        let painter = self.painters.get(on_gpu, &self.assets, &self.fonts, &self.gpu, &self.images)?;
+        let painter = self.painters.get(on_gpu, &self.assets, &self.fonts, &self.gpu, &self.images, None)?;
         match stepped.parts.as_slice() {
             [(list, _)] => paint_list(painter, list, &self.output, &mut Vec::new()),
             parts => blend(painter, &mut self.blur, parts, stepped.total, &self.output),
@@ -3475,10 +3551,11 @@ impl LanePainters {
         fonts: &Arc<FontRegistry>,
         gpu: &Arc<nsh_render::Gpu>,
         images: &ImageStore,
+        shared_caches: Option<&Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Result<&mut Painter, Error> {
         let slot = if on_gpu { &mut self.gpu } else { &mut self.cpu };
         if slot.is_none() {
-            *slot = Some(lane_painter(on_gpu, assets, fonts.clone(), gpu.clone(), images)?);
+            *slot = Some(lane_painter(on_gpu, assets, fonts.clone(), gpu.clone(), images, shared_caches)?);
         }
         Ok(slot.as_mut().expect("a painter"))
     }
@@ -3490,6 +3567,7 @@ fn lane_painter(
     fonts: Arc<FontRegistry>,
     gpu: Arc<nsh_render::Gpu>,
     images: &ImageStore,
+    shared_caches: Option<&Arc<dyn std::any::Any + Send + Sync>>,
 ) -> Result<Painter, Error> {
     let mut painter = if on_gpu { Painter::with_gpu()? } else { Painter::new() };
     configure(&mut painter, assets);
@@ -3498,6 +3576,9 @@ fn lane_painter(
     painter.set_image_store(images.clone());
     painter.set_texture_source(Arc::new(KitTextures));
     painter.set_skia_image_source(Arc::new(CompositeSkiaImages));
+    if let Some(caches) = shared_caches {
+        painter.attach_shared_caches(caches);
+    }
     Ok(painter)
 }
 
@@ -6199,6 +6280,7 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
             fonts: Arc::new(FontRegistry::new(false)),
             gpu: nsh_render::Gpu::lazy(),
             images: ImageStore::default(),
+            shared_caches: None,
             layout: FrameLayout::Rgba,
             pool: BufferPool::default(),
             cache: None,
@@ -6710,6 +6792,73 @@ mod plane_tests {
         assert_eq!(yuv_layout(Codec::H264, Hardware::Software), FrameLayout::Yuv420p);
         assert_eq!(yuv_layout(Codec::Vp9, Hardware::Auto), FrameLayout::Yuv420p);
         assert_eq!(yuv_layout(Codec::Hevc, Hardware::VideoToolbox), FrameLayout::Nv12);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn frame_hashes_never_selects_420v_zero_copy_pool() {
+        let size = FrameSize::new(64, 48);
+        let bgra = nsh_media::ApplePixelPool::new(size).expect("32BGRA pool");
+        let nv12 = nsh_media::ApplePixelPool::new_420v(size).expect("420v pool");
+
+        let with_hashes = choose_zero_copy_pool(
+            false,
+            false,
+            true,
+            FrameLayout::Rgba,
+            || Some(bgra.clone()),
+            || panic!("frame_hashes must never select the 420v pool"),
+        );
+        assert!(with_hashes.is_some_and(|pool| !pool.is_420v()));
+
+        let with_hashes_nv12 = choose_zero_copy_pool(
+            false,
+            false,
+            true,
+            FrameLayout::Nv12,
+            || Some(bgra.clone()),
+            || panic!("frame_hashes must never select the 420v pool"),
+        );
+        assert!(with_hashes_nv12.is_none());
+
+        let without_hashes_rgba = choose_zero_copy_pool(
+            false,
+            false,
+            false,
+            FrameLayout::Rgba,
+            || Some(bgra.clone()),
+            || Some(nv12.clone()),
+        );
+        assert!(without_hashes_rgba.is_some_and(|pool| pool.is_420v()));
+
+        let without_hashes_nv12 = choose_zero_copy_pool(
+            false,
+            false,
+            false,
+            FrameLayout::Nv12,
+            || Some(bgra.clone()),
+            || Some(nv12.clone()),
+        );
+        assert!(without_hashes_nv12.is_some_and(|pool| pool.is_420v()));
+
+        let fallback_bgra = choose_zero_copy_pool(
+            false,
+            false,
+            false,
+            FrameLayout::Rgba,
+            || Some(bgra.clone()),
+            || None,
+        );
+        assert!(fallback_bgra.is_some_and(|pool| !pool.is_420v()));
+
+        assert!(
+            choose_zero_copy_pool(true, false, false, FrameLayout::Rgba, || Some(bgra.clone()), || Some(nv12.clone()))
+                .is_none()
+        );
+        assert!(
+            choose_zero_copy_pool(false, true, false, FrameLayout::Rgba, || Some(bgra.clone()), || Some(nv12.clone()))
+                .is_none()
+        );
     }
 
     #[test]

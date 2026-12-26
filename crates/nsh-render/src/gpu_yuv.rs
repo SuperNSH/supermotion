@@ -12,6 +12,11 @@ struct Converter {
     layout: wgpu::BindGroupLayout,
 }
 
+struct BiplanarConverter {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+}
+
 pub(crate) struct YuvBuffers {
     size: (u32, u32),
     planar: Option<bool>,
@@ -54,11 +59,25 @@ pub(crate) fn fits(width: u32, height: u32) -> bool {
     width > 0 && height > 0 && width.is_multiple_of(BLOCK_WIDTH) && height.is_multiple_of(2)
 }
 
-fn converter(device: &wgpu::Device) -> &'static Converter {
-    static CONVERTER: OnceLock<Converter> = OnceLock::new();
-    CONVERTER.get_or_init(|| {
-        // SAFETY: internal WGSL shader; fits() guarantees width % 8 == 0 and height % 2 == 0 so all loads/stores stay in bounds.
-        let module = unsafe {
+pub(crate) fn fits_biplanar(width: u32, height: u32) -> bool {
+    width > 0 && height > 0 && width.is_multiple_of(2) && height.is_multiple_of(2)
+}
+
+pub(crate) fn biplanar_supported(adapter: &wgpu::Adapter) -> bool {
+    if !adapter.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) {
+        return false;
+    }
+    let y = adapter.get_texture_format_features(wgpu::TextureFormat::R8Unorm).flags;
+    let uv = adapter.get_texture_format_features(wgpu::TextureFormat::Rg8Unorm).flags;
+    y.contains(wgpu::TextureFormatFeatureFlags::STORAGE_WRITE_ONLY)
+        && uv.contains(wgpu::TextureFormatFeatureFlags::STORAGE_WRITE_ONLY)
+}
+
+fn shader_module(device: &wgpu::Device) -> &'static wgpu::ShaderModule {
+    static MODULE: OnceLock<wgpu::ShaderModule> = OnceLock::new();
+    MODULE.get_or_init(|| {
+        // SAFETY: internal WGSL shader; fits()/fits_biplanar() keep all loads and stores in bounds.
+        unsafe {
             device.create_shader_module_trusted(
                 wgpu::ShaderModuleDescriptor {
                     label: Some("nsh yuv"),
@@ -66,7 +85,14 @@ fn converter(device: &wgpu::Device) -> &'static Converter {
                 },
                 wgpu::ShaderRuntimeChecks::unchecked(),
             )
-        };
+        }
+    })
+}
+
+fn converter(device: &wgpu::Device) -> &'static Converter {
+    static CONVERTER: OnceLock<Converter> = OnceLock::new();
+    CONVERTER.get_or_init(|| {
+        let module = shader_module(device);
         let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -110,13 +136,105 @@ fn converter(device: &wgpu::Device) -> &'static Converter {
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("nsh yuv"),
             layout: Some(&pipeline_layout),
-            module: &module,
+            module,
             entry_point: Some("main"),
             compilation_options: Default::default(),
             cache: None,
         });
         Converter { pipeline, layout }
     })
+}
+
+fn biplanar_converter(device: &wgpu::Device) -> &'static BiplanarConverter {
+    static CONVERTER: OnceLock<BiplanarConverter> = OnceLock::new();
+    CONVERTER.get_or_init(|| {
+        let module = shader_module(device);
+        let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty,
+            count: None,
+        };
+        let storage = |format: wgpu::TextureFormat| wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nsh yuv biplanar"),
+            entries: &[
+                entry(
+                    0,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+                entry(3, storage(wgpu::TextureFormat::R8Unorm)),
+                entry(4, storage(wgpu::TextureFormat::Rg8Unorm)),
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nsh yuv biplanar"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("nsh yuv biplanar"),
+            layout: Some(&pipeline_layout),
+            module,
+            entry_point: Some("main_biplanar"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        BiplanarConverter { pipeline, layout }
+    })
+}
+
+pub(crate) fn encode_biplanar(
+    shared: &SharedGpuContext,
+    encoder: &mut wgpu::CommandEncoder,
+    src: &wgpu::Texture,
+    plane_y: &wgpu::Texture,
+    plane_uv: &wgpu::Texture,
+) -> Result<(), String> {
+    if !biplanar_supported(shared.adapter()) {
+        return Err("the GPU adapter does not support r8unorm/rg8unorm storage writes".into());
+    }
+    let (width, height) = (src.width(), src.height());
+    if !fits_biplanar(width, height) {
+        return Err(format!("a {width}x{height} frame needs even non-zero dimensions for biplanar 4:2:0"));
+    }
+    if plane_y.format() != wgpu::TextureFormat::R8Unorm || (plane_y.width(), plane_y.height()) != (width, height) {
+        return Err(format!("plane_y must be r8unorm {width}x{height}"));
+    }
+    let (uv_w, uv_h) = (width / 2, height / 2);
+    if plane_uv.format() != wgpu::TextureFormat::Rg8Unorm || (plane_uv.width(), plane_uv.height()) != (uv_w, uv_h) {
+        return Err(format!("plane_uv must be rg8unorm {uv_w}x{uv_h}"));
+    }
+    let device = shared.device();
+    let converter = biplanar_converter(device);
+    let src_view = src.create_view(&Default::default());
+    let y_view = plane_y.create_view(&Default::default());
+    let uv_view = plane_uv.create_view(&Default::default());
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("nsh yuv biplanar"),
+        layout: &converter.layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src_view) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&y_view) },
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&uv_view) },
+        ],
+    });
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("nsh yuv biplanar"),
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(&converter.pipeline);
+    pass.set_bind_group(0, &group, &[]);
+    pass.dispatch_workgroups(uv_w.div_ceil(WORKGROUP_X), uv_h.div_ceil(WORKGROUP_Y), 1);
+    Ok(())
 }
 
 fn buffers<'a>(device: &wgpu::Device, held: &'a mut Option<YuvBuffers>, size: (u32, u32)) -> &'a mut YuvBuffers {
@@ -246,6 +364,121 @@ mod tests {
                 let p = &rgba[(y * width as usize + x) * 4..];
                 assert_eq!(planar_a[y * width as usize + x], luma(p[0] as i32, p[1] as i32, p[2] as i32));
             }
+        }
+    }
+
+    #[test]
+    fn biplanar_output_matches_packed_nv12_bit_for_bit() {
+        let Ok(shared) = SharedGpuContext::get() else {
+            return;
+        };
+        if !biplanar_supported(shared.adapter()) {
+            return;
+        }
+        let _queue = shared.lock_queue();
+        let (width, height) = (16u32, 8u32);
+        let (uv_w, uv_h) = (width / 2, height / 2);
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                rgba.extend_from_slice(&[((x * 17) & 255) as u8, ((y * 31) & 255) as u8, ((x + y) * 9) as u8, 255]);
+            }
+        }
+        let device = shared.device();
+        let queue = shared.queue();
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("yuv biplanar src"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: SHARED_TEXTURE_USAGES,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            tex.as_image_copy(),
+            &rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        let mut held = None;
+        let mut packed = vec![0u8; (width * height * 3 / 2) as usize];
+        convert(shared, &mut held, &tex, false, &mut packed).expect("packed nv12");
+
+        let make_plane = |label, format, w, h| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        };
+        let plane_y = make_plane("plane y", wgpu::TextureFormat::R8Unorm, width, height);
+        let plane_uv = make_plane("plane uv", wgpu::TextureFormat::Rg8Unorm, uv_w, uv_h);
+
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let y_padded = width.div_ceil(align) * align;
+        let uv_padded = (uv_w * 2).div_ceil(align) * align;
+        let y_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("y readback"),
+            size: u64::from(y_padded * height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let uv_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("uv readback"),
+            size: u64::from(uv_padded * uv_h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("biplanar") });
+        encode_biplanar(shared, &mut encoder, &tex, &plane_y, &plane_uv).expect("encode biplanar");
+        encoder.copy_texture_to_buffer(
+            plane_y.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &y_buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(y_padded), rows_per_image: Some(height) },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        encoder.copy_texture_to_buffer(
+            plane_uv.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &uv_buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(uv_padded), rows_per_image: Some(uv_h) },
+            },
+            wgpu::Extent3d { width: uv_w, height: uv_h, depth_or_array_layers: 1 },
+        );
+        let submission = queue.submit([encoder.finish()]);
+        let (y_tx, y_rx) = mpsc::channel();
+        let (uv_tx, uv_rx) = mpsc::channel();
+        y_buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = y_tx.send(r);
+        });
+        uv_buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = uv_tx.send(r);
+        });
+        device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).expect("poll");
+        y_rx.recv().unwrap().unwrap();
+        uv_rx.recv().unwrap().unwrap();
+        let y_data = y_buf.slice(..).get_mapped_range().unwrap();
+        let uv_data = uv_buf.slice(..).get_mapped_range().unwrap();
+        let y_len = (width * height) as usize;
+        for row in 0..height as usize {
+            let expected = &packed[row * width as usize..(row + 1) * width as usize];
+            let actual = &y_data[row * y_padded as usize..row * y_padded as usize + width as usize];
+            assert_eq!(actual, expected, "Y mismatch at row {row}");
+        }
+        for row in 0..uv_h as usize {
+            let expected = &packed[y_len + row * width as usize..y_len + (row + 1) * width as usize];
+            let actual = &uv_data[row * uv_padded as usize..row * uv_padded as usize + width as usize];
+            assert_eq!(actual, expected, "UV mismatch at row {row}");
         }
     }
 }

@@ -69,6 +69,7 @@ pub(crate) struct GpuLane {
     borrowed: Vec<Borrowed>,
     pool: Vec<wgpu::Texture>,
     pooled: Vec<wgpu::Texture>,
+    deferred_drops: Vec<(u64, Arc<wgpu::Texture>)>,
     yuv: Option<YuvBuffers>,
     blend: Option<BlendBuffers>,
     filter_atlas: Option<FilterAtlas>,
@@ -134,6 +135,7 @@ struct Borrowed {
     backend: BackendTexture,
     images: [Option<Image>; 2],
     layout: ImageLayout,
+    readonly: bool,
 }
 
 struct Texture {
@@ -158,6 +160,7 @@ impl GpuLane {
             borrowed: Vec::new(),
             pool: Vec::new(),
             pooled: Vec::new(),
+            deferred_drops: Vec::new(),
             yuv: None,
             blend: None,
             filter_atlas: None,
@@ -246,6 +249,100 @@ impl GpuLane {
     #[cfg(target_os = "macos")]
     pub(crate) fn return_io_surface_target(&mut self, surface: Surface, key: IoSurfaceKey) {
         self.io_surface = Some(IoSurfaceCache { surface, key });
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn biplanar_supported(&self) -> bool {
+        gpu_yuv::biplanar_supported(self.shared.adapter())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn import_io_surface_plane(
+        &self,
+        io_surface: &objc2_io_surface::IOSurfaceRef,
+        plane: usize,
+        (width, height): (u32, u32),
+        format: wgpu::TextureFormat,
+    ) -> Option<wgpu::Texture> {
+        use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage};
+        let mtl_format = match format {
+            wgpu::TextureFormat::R8Unorm => MTLPixelFormat::R8Unorm,
+            wgpu::TextureFormat::Rg8Unorm => MTLPixelFormat::RG8Unorm,
+            _ => return None,
+        };
+        let device = self.shared.metal_device()?;
+        // SAFETY: a plain descriptor for a 2D single-mip plane texture of positive size.
+        let descriptor = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                mtl_format,
+                width as usize,
+                height as usize,
+                false,
+            )
+        };
+        descriptor.setUsage(MTLTextureUsage::ShaderWrite | MTLTextureUsage::ShaderRead);
+        let raw = device.newTextureWithDescriptor_iosurface_plane(&descriptor, io_surface, plane)?;
+        // SAFETY: raw is a live 2D single-mip Metal texture matching the descriptor and CopyExtent.
+        let hal_texture = unsafe {
+            wgpu::hal::metal::Device::texture_from_raw(
+                raw,
+                format,
+                MTLTextureType::Type2D,
+                1,
+                1,
+                wgpu::hal::CopyExtent { width, height, depth: 1 },
+                None,
+            )
+        };
+        let desc = wgpu::TextureDescriptor {
+            label: Some("nsh 420v plane"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        };
+        // SAFETY: hal_texture wraps a valid IOSurface-backed MTLTexture owned for this frame only.
+        Some(unsafe {
+            self.shared.device().create_texture_from_hal::<wgpu::hal::api::Metal>(
+                hal_texture,
+                &desc,
+                wgpu::TextureUses::STORAGE_WRITE_ONLY,
+            )
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn write_biplanar_io_surface(
+        &self,
+        src: &wgpu::Texture,
+        y_surface: &objc2_io_surface::IOSurfaceRef,
+        uv_surface: &objc2_io_surface::IOSurfaceRef,
+    ) -> Result<(), String> {
+        let (width, height) = (src.width(), src.height());
+        if !gpu_yuv::fits_biplanar(width, height) {
+            return Err(format!("a {width}x{height} frame needs even non-zero dimensions for 420v"));
+        }
+        if !gpu_yuv::biplanar_supported(self.shared.adapter()) {
+            return Err("the GPU adapter does not support r8unorm/rg8unorm storage writes".into());
+        }
+        let plane_y = self
+            .import_io_surface_plane(y_surface, 0, (width, height), wgpu::TextureFormat::R8Unorm)
+            .ok_or_else(|| "failed to wrap the 420v Y IOSurface plane".to_owned())?;
+        let plane_uv = self
+            .import_io_surface_plane(uv_surface, 1, (width / 2, height / 2), wgpu::TextureFormat::Rg8Unorm)
+            .ok_or_else(|| "failed to wrap the 420v UV IOSurface plane".to_owned())?;
+        let mut encoder =
+            self.shared.device().create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh 420v") });
+        gpu_yuv::encode_biplanar(self.shared, &mut encoder, src, &plane_y, &plane_uv)?;
+        let submission = self.shared.queue().submit([encoder.finish()]);
+        self.shared
+            .device()
+            .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
+            .map_err(|error| format!("waiting for the 420v IOSurface write: {error}"))?;
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
@@ -340,8 +437,17 @@ impl GpuLane {
         }) && self.context.submit(None)
     }
 
+    pub(crate) fn hand_back_readonly(&mut self, surface: &mut Surface) -> bool {
+        let state = readonly_handed_back_state(self.shared);
+        self.unflushed = self.unflushed.saturating_sub(1);
+        let _queue = self.shared.lock_queue();
+        self.context.flush_surface_with_texture_state(surface, &FlushInfo::default(), state.as_ref()).is_ok()
+            && self.context.submit(None)
+    }
+
     pub(crate) fn flush_unflushed(&mut self) {
         if self.unflushed > 0 {
+            let _queue = self.shared.lock_queue();
             let _ = self.context.flush_and_submit();
             self.unflushed = 0;
         }
@@ -366,13 +472,19 @@ impl GpuLane {
     }
 
     pub(crate) fn texture_image(&mut self, texture: &wgpu::Texture, premultiplied: bool) -> Option<Image> {
-        let index = match self.borrowed.iter().position(|borrowed| borrowed.texture == *texture) {
+        let index = match self.borrowed.iter().position(|borrowed| !borrowed.readonly && borrowed.texture == *texture) {
             Some(index) => index,
             None => {
                 let layout = self.texture_layout(texture);
                 let backend = backend_texture(self.shared, texture, layout)?;
                 self.held.push(texture.clone());
-                self.borrowed.push(Borrowed { texture: texture.clone(), backend, images: [None, None], layout });
+                self.borrowed.push(Borrowed {
+                    texture: texture.clone(),
+                    backend,
+                    images: [None, None],
+                    layout,
+                    readonly: false,
+                });
                 self.borrowed.len() - 1
             }
         };
@@ -393,6 +505,43 @@ impl GpuLane {
         Some(image)
     }
 
+    pub(crate) fn import_readonly_texture(&mut self, texture: &Arc<wgpu::Texture>) -> Option<Image> {
+        let index = match self.borrowed.iter().position(|borrowed| borrowed.readonly && borrowed.texture == **texture) {
+            Some(index) => index,
+            None => {
+                let backend = readonly_backend_texture(self.shared, texture)?;
+                self.held.push((**texture).clone());
+                self.borrowed.push(Borrowed {
+                    texture: (**texture).clone(),
+                    backend,
+                    images: [None, None],
+                    layout: ImageLayout::ShaderReadOnly,
+                    readonly: true,
+                });
+                self.borrowed.len() - 1
+            }
+        };
+        let borrowed = &mut self.borrowed[index];
+        if let Some(image) = &borrowed.images[1] {
+            return Some(image.clone());
+        }
+        let image = gpu::images::borrow_texture_from(
+            &mut self.context,
+            &borrowed.backend,
+            SurfaceOrigin::TopLeft,
+            ColorType::RGBA8888,
+            AlphaType::Premul,
+            None,
+        )?;
+        borrowed.images[1] = Some(image.clone());
+        Some(image)
+    }
+
+    pub(crate) fn defer_drop(&mut self, textures: impl IntoIterator<Item = Arc<wgpu::Texture>>) {
+        let frame = self.frame;
+        self.deferred_drops.extend(textures.into_iter().map(|texture| (frame, texture)));
+    }
+
     pub(crate) fn release_held(&mut self) {
         self.restore_borrowed();
         self.held.clear();
@@ -403,6 +552,8 @@ impl GpuLane {
             self.pool.push(texture);
         }
         let _ = self.shared.device().poll(wgpu::PollType::Poll);
+        let frame = self.frame;
+        self.deferred_drops.retain(|(retired_at, _)| frame.saturating_sub(*retired_at) == 0);
     }
 
     // why: Skia leaves a sampled Vulkan image in SHADER_READ_ONLY_OPTIMAL, while wgpu expects the tracked layout on next use.
@@ -413,9 +564,14 @@ impl GpuLane {
         }
         let _queue = self.shared.lock_queue();
         let _ = self.context.flush_and_submit();
-        for borrowed in &borrowed {
-            if let Some(state) = handed_back_state(self.shared, borrowed.layout) {
-                self.context.set_backend_texture_state(&borrowed.backend, &state);
+        for entry in &borrowed {
+            let state = if entry.readonly {
+                readonly_handed_back_state(self.shared)
+            } else {
+                handed_back_state(self.shared, entry.layout)
+            };
+            if let Some(state) = state {
+                self.context.set_backend_texture_state(&entry.backend, &state);
             }
         }
         self.context.submit(None);
@@ -504,7 +660,17 @@ fn backend_texture(
 }
 
 #[cfg(target_os = "macos")]
+fn readonly_backend_texture(shared: &SharedGpuContext, texture: &wgpu::Texture) -> Option<BackendTexture> {
+    backend_texture(shared, texture, ImageLayout::ShaderReadOnly)
+}
+
+#[cfg(target_os = "macos")]
 fn handed_back_state(_shared: &SharedGpuContext, _layout: ImageLayout) -> Option<gpu::MutableTextureState> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn readonly_handed_back_state(_shared: &SharedGpuContext) -> Option<gpu::MutableTextureState> {
     None
 }
 
@@ -535,6 +701,20 @@ fn texture_layout_key(_texture: &wgpu::Texture) -> Option<u64> {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn backend_texture(shared: &SharedGpuContext, texture: &wgpu::Texture, layout: ImageLayout) -> Option<BackendTexture> {
+    backend_texture_with_layout(shared, texture, layout.to_vk())
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn readonly_backend_texture(shared: &SharedGpuContext, texture: &wgpu::Texture) -> Option<BackendTexture> {
+    backend_texture_with_layout(shared, texture, skia_safe::gpu::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn backend_texture_with_layout(
+    shared: &SharedGpuContext,
+    texture: &wgpu::Texture,
+    layout: skia_safe::gpu::vk::ImageLayout,
+) -> Option<BackendTexture> {
     use ash::vk::{Handle, ImageUsageFlags};
     use skia_safe::gpu::{backend_textures, vk};
     let family = shared.queue_family()?;
@@ -548,7 +728,7 @@ fn backend_texture(shared: &SharedGpuContext, texture: &wgpu::Texture, layout: I
             image.as_raw() as _,
             vk::Alloc::default(),
             vk::ImageTiling::OPTIMAL,
-            layout.to_vk(),
+            layout,
             vk::Format::R8G8B8A8_UNORM,
             1,
             family,
@@ -574,6 +754,12 @@ fn handed_back_state(shared: &SharedGpuContext, layout: ImageLayout) -> Option<g
     Some(gpu::vk::mutable_texture_states::new_vulkan(layout.to_vk(), family))
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn readonly_handed_back_state(shared: &SharedGpuContext) -> Option<gpu::MutableTextureState> {
+    let family = shared.queue_family()?;
+    Some(gpu::vk::mutable_texture_states::new_vulkan(gpu::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, family))
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn backend_texture(
     _shared: &SharedGpuContext,
@@ -584,7 +770,17 @@ fn backend_texture(
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn readonly_backend_texture(_shared: &SharedGpuContext, _texture: &wgpu::Texture) -> Option<BackendTexture> {
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn handed_back_state(_shared: &SharedGpuContext, _layout: ImageLayout) -> Option<gpu::MutableTextureState> {
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn readonly_handed_back_state(_shared: &SharedGpuContext) -> Option<gpu::MutableTextureState> {
     None
 }
 
