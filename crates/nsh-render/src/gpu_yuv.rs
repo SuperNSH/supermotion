@@ -308,6 +308,8 @@ pub(crate) fn convert(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::*;
     use crate::gpu::SHARED_TEXTURE_USAGES;
 
