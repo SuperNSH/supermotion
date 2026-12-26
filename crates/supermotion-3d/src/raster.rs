@@ -57,14 +57,13 @@ impl Clipped {
 }
 
 pub(crate) struct ScreenTri {
+    rank: u64,
     pixels: [Vec2; 3],
-    edges: [Edge; 3],
     depth: [f32; 3],
     inv_w: [f32; 3],
     corners: [u32; 3],
     inv_area: f32,
     part: u32,
-    rank: u64,
     bounds: [u16; 4],
     back: bool,
 }
@@ -91,6 +90,12 @@ impl ScreenTri {
         let [p0, p1, p2] = self.pixels;
         let area = cross2(p1 - p0, p2 - p0).abs();
         [area / (p2 - p1).length(), area / (p0 - p2).length(), area / (p1 - p0).length()]
+    }
+
+    fn edges(&self) -> [Edge; 3] {
+        let [p0, p1, p2] = self.pixels;
+        let clockwise = self.inv_area > 0.0;
+        [Edge::new(p1, p2, clockwise), Edge::new(p2, p0, clockwise), Edge::new(p0, p1, clockwise)]
     }
 
     fn is_transparent(&self) -> bool {
@@ -339,16 +344,14 @@ impl Batch {
         let refractive = material.transmission > 0.0;
         self.transparent |= transparent;
         self.refractive |= transparent && refractive;
-        let edge = |from: usize, to: usize| Edge::new(pixels[from], pixels[to], area > 0.0);
         self.triangles.push(ScreenTri {
+            rank: rank(transparent, refractive, part.overlay, distance()),
             pixels,
-            edges: [edge(1, 2), edge(2, 0), edge(0, 1)],
             depth: [0, 1, 2].map(|k| clip[k].z * inv_w[k]),
             inv_w,
             corners,
             inv_area: 1.0 / area,
             part: part_index as u32,
-            rank: rank(transparent, refractive, part.overlay, distance()),
             bounds: [low.x as u16, low.y as u16, high.x as u16, high.y as u16],
             back,
         });
@@ -481,6 +484,7 @@ pub(crate) fn draw_tile(
         let lens = drawing.focus.filter(|_| tri.is_transparent() && !additive);
         let mut vertices = None;
         let [p0, p1, p2] = tri.pixels;
+        let edges = tri.edges();
         let (side0, side1) = (p2 - p1, p0 - p2);
         let [min_x, min_y, max_x, max_y] = tri.bounds.map(u32::from);
         let (x0, x1) = (min_x.max(tile.x), max_x.min(tile.x + tile.width));
@@ -494,13 +498,13 @@ pub(crate) fn draw_tile(
         for cy in y0 * cells..y1 * cells {
             let first_row = cy * per_cell;
             let ys = (Vec4::splat(first_row as f32) + lane_y) * scale;
-            let rows = tri.edges.map(|edge| (ys - edge.origin.y) * edge.step.x);
+            let rows = edges.map(|edge| (ys - edge.origin.y) * edge.step.x);
             let (row0, row1) = ((ys - p1.y) * side0.x, (ys - p2.y) * side1.x);
             for cx in x0 * cells..x1 * cells {
                 let first_column = cx * per_cell;
                 let xs = (Vec4::splat(first_column as f32) + lane_x) * scale;
                 let inside = |edge: usize| {
-                    let Edge { origin, step, closed } = tri.edges[edge];
+                    let Edge { origin, step, closed } = edges[edge];
                     let side = rows[edge] - (xs - origin.x) * step.y;
                     if closed { side.cmpge(Vec4::ZERO) } else { side.cmpgt(Vec4::ZERO) }
                 };
@@ -1097,5 +1101,10 @@ mod tests {
         let default_sample = sample_texture(&quad, Vec2::new(0.37, 0.61));
         let zero_xform = quad.with_offset(Vec2::ZERO).with_rotation(0.0);
         assert_eq!(sample_texture(&zero_xform, Vec2::new(0.37, 0.61)), default_sample);
+    }
+
+    #[test]
+    fn screen_tri_size_stays_compact() {
+        assert!(std::mem::size_of::<ScreenTri>() <= 96);
     }
 }
