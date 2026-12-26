@@ -1,3 +1,5 @@
+alias Texel = f32;
+
 struct DispatchInfo {
     inv_src_w: f32,
     inv_src_h: f32,
@@ -49,33 +51,33 @@ const BLUR_V_WG_Y: u32 = 32u;
 const BLUR_V_HALO: i32 = 40;
 const BLUR_V_TILE_H: u32 = 112u;
 
-var<workgroup> blur_h_tile: array<vec4<f32>, 144>;
-var<workgroup> ds_h_tile: array<f32, 144>;
-var<workgroup> blur_v_tile: array<vec4<f32>, 448>;
-var<workgroup> ds_v_tile: array<f32, 448>;
+var<workgroup> blur_h_tile: array<vec4<Texel>, 144>;
+var<workgroup> ds_h_tile: array<Texel, 144>;
+var<workgroup> blur_v_tile: array<vec4<Texel>, 448>;
+var<workgroup> ds_v_tile: array<Texel, 448>;
 
 fn sample_blur_h_tile(idx: f32) -> vec4<f32> {
     let f = floor(idx);
     let i = u32(f);
-    return mix(blur_h_tile[i], blur_h_tile[i + 1u], idx - f);
+    return vec4<f32>(mix(blur_h_tile[i], blur_h_tile[i + 1u], Texel(idx - f)));
 }
 
 fn sample_ds_h_tile(idx: f32) -> f32 {
     let f = floor(idx);
     let i = u32(f);
-    return mix(ds_h_tile[i], ds_h_tile[i + 1u], idx - f);
+    return f32(mix(ds_h_tile[i], ds_h_tile[i + 1u], Texel(idx - f)));
 }
 
 fn sample_blur_v_tile(col_base: u32, idx: f32) -> vec4<f32> {
     let f = floor(idx);
     let i = col_base + u32(f);
-    return mix(blur_v_tile[i], blur_v_tile[i + 1u], idx - f);
+    return vec4<f32>(mix(blur_v_tile[i], blur_v_tile[i + 1u], Texel(idx - f)));
 }
 
 fn sample_ds_v_tile(col_base: u32, idx: f32) -> f32 {
     let f = floor(idx);
     let i = col_base + u32(f);
-    return mix(ds_v_tile[i], ds_v_tile[i + 1u], idx - f);
+    return f32(mix(ds_v_tile[i], ds_v_tile[i + 1u], Texel(idx - f)));
 }
 
 fn sample_clamped_x(x: f32, y_uv: f32, py: i32, lo: f32, hi: f32, lo_i: i32, hi_i: i32) -> vec4<f32> {
@@ -224,7 +226,7 @@ fn blur_h(
             if (sx >= lo_i && sx <= hi_i) {
                 c = textureLoad(src_tex, vec2<i32>(sx, py), 0);
             }
-            blur_h_tile[i] = c;
+            blur_h_tile[i] = vec4<Texel>(c);
         }
     }
     workgroupBarrier();
@@ -234,7 +236,7 @@ fn blur_h(
     let groups = (job.tap_count + 1u) >> 1u;
     if (use_shared) {
         let c_idx = f32(i32(lid.x) + BLUR_H_HALO);
-        var acc = blur_h_tile[lid.x + u32(BLUR_H_HALO)] * job.center_weight;
+        var acc = vec4<f32>(blur_h_tile[lid.x + u32(BLUR_H_HALO)]) * job.center_weight;
         for (var g = 0u; g < groups; g++) {
             let pack = taps[job.tap_offset + g];
             acc += (sample_blur_h_tile(c_idx + pack.x) + sample_blur_h_tile(c_idx - pack.x)) * pack.y;
@@ -300,7 +302,7 @@ fn blur_v(
             if (sy >= lo_i && sy <= hi_i) {
                 c = textureLoad(src_tex, vec2<i32>(px, sy), 0);
             }
-            blur_v_tile[col_base + i] = c;
+            blur_v_tile[col_base + i] = vec4<Texel>(c);
         }
     }
     workgroupBarrier();
@@ -310,7 +312,7 @@ fn blur_v(
     let groups = (job.tap_count + 1u) >> 1u;
     if (use_shared) {
         let c_idx = f32(i32(lid.y) + BLUR_V_HALO);
-        var acc = blur_v_tile[col_base + lid.y + u32(BLUR_V_HALO)] * job.center_weight;
+        var acc = vec4<f32>(blur_v_tile[col_base + lid.y + u32(BLUR_V_HALO)]) * job.center_weight;
         for (var g = 0u; g < groups; g++) {
             let pack = taps[job.tap_offset + g];
             acc += (sample_blur_v_tile(col_base, c_idx + pack.x) + sample_blur_v_tile(col_base, c_idx - pack.x)) * pack.y;
@@ -395,7 +397,7 @@ fn ds_h(
             if (sx >= lo_i && sx <= hi_i) {
                 a = textureLoad(src_tex, vec2<i32>(sx, py), 0).a;
             }
-            ds_h_tile[i] = a;
+            ds_h_tile[i] = Texel(a);
         }
     }
     workgroupBarrier();
@@ -473,7 +475,7 @@ fn ds_v_alpha(
             if (sy >= lo_i && sy <= hi_i) {
                 a = textureLoad(src_tex, vec2<i32>(px, sy), 0).a;
             }
-            ds_v_tile[col_base + i] = a;
+            ds_v_tile[col_base + i] = Texel(a);
         }
     }
     workgroupBarrier();
@@ -484,7 +486,7 @@ fn ds_v_alpha(
     var acc = 0.0;
     if (use_shared) {
         let c_idx = f32(i32(lid.y) + BLUR_V_HALO);
-        acc = ds_v_tile[col_base + lid.y + u32(BLUR_V_HALO)] * job.center_weight;
+        acc = f32(ds_v_tile[col_base + lid.y + u32(BLUR_V_HALO)]) * job.center_weight;
         for (var g = 0u; g < groups; g++) {
             let pack = taps[job.tap_offset + g];
             acc += (sample_ds_v_tile(col_base, c_idx + pack.x) + sample_ds_v_tile(col_base, c_idx - pack.x)) * pack.y;
@@ -600,7 +602,7 @@ fn ds_v_composite(
             if (sy >= lo_i && sy <= hi_i) {
                 a = textureLoad(src_tex, vec2<i32>(sx_i, sy), 0).a;
             }
-            ds_v_tile[col_base + i] = a;
+            ds_v_tile[col_base + i] = Texel(a);
         }
     }
     workgroupBarrier();

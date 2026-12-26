@@ -55,6 +55,8 @@ struct TileJob {
 
 const INFO_IMMEDIATE_DECL: &str = "var<immediate> info: DispatchInfo;";
 const INFO_UNIFORM_DECL: &str = "@group(0) @binding(7) var<uniform> info: DispatchInfo;";
+const TEXEL_F32_DECL: &str = "alias Texel = f32;";
+const TEXEL_F16_DECL: &str = "enable f16;\nalias Texel = f16;";
 
 struct Pipelines {
     use_immediates: bool,
@@ -111,21 +113,33 @@ fn supports_immediates(device: &wgpu::Device) -> bool {
     device.features().contains(wgpu::Features::IMMEDIATES) && device.limits().max_immediate_size >= info_size
 }
 
-fn shader_source(use_immediates: bool) -> Cow<'static, str> {
+fn supports_f16(device: &wgpu::Device) -> bool {
+    device.features().contains(wgpu::Features::SHADER_F16)
+}
+
+fn shader_source(use_immediates: bool, use_f16: bool) -> Cow<'static, str> {
     let wgsl = include_str!("gpu_filter.wgsl");
-    if use_immediates {
-        Cow::Borrowed(wgsl)
-    } else {
-        debug_assert!(wgsl.contains(INFO_IMMEDIATE_DECL));
-        Cow::Owned(wgsl.replacen(INFO_IMMEDIATE_DECL, INFO_UNIFORM_DECL, 1))
+    if use_immediates && !use_f16 {
+        return Cow::Borrowed(wgsl);
     }
+    let mut out = wgsl.to_owned();
+    if !use_immediates {
+        debug_assert!(out.contains(INFO_IMMEDIATE_DECL));
+        out = out.replacen(INFO_IMMEDIATE_DECL, INFO_UNIFORM_DECL, 1);
+    }
+    if use_f16 {
+        debug_assert!(out.contains(TEXEL_F32_DECL));
+        out = out.replacen(TEXEL_F32_DECL, TEXEL_F16_DECL, 1);
+    }
+    Cow::Owned(out)
 }
 
 fn pipelines(device: &wgpu::Device) -> &'static Pipelines {
     static PIPELINES: OnceLock<Pipelines> = OnceLock::new();
     PIPELINES.get_or_init(|| {
         let use_immediates = supports_immediates(device);
-        let source = shader_source(use_immediates);
+        let use_f16 = supports_f16(device);
+        let source = shader_source(use_immediates, use_f16);
         // SAFETY: internal WGSL shader; every buffer/texture index and loop bound is validated on the host before dispatch.
         let module = unsafe {
             device.create_shader_module_trusted(
@@ -1625,13 +1639,38 @@ mod tests {
 
     #[test]
     fn shader_source_selects_immediate_or_uniform_fallback() {
-        let imm = shader_source(true);
+        let imm = shader_source(true, false);
         assert!(imm.contains(INFO_IMMEDIATE_DECL));
         assert!(!imm.contains(INFO_UNIFORM_DECL));
 
-        let fallback = shader_source(false);
+        let fallback = shader_source(false, false);
         assert!(!fallback.contains(INFO_IMMEDIATE_DECL));
         assert!(fallback.contains(INFO_UNIFORM_DECL));
+    }
+
+    #[test]
+    fn shader_source_enables_f16_only_when_requested() {
+        let f32_imm = shader_source(true, false);
+        assert!(f32_imm.contains(TEXEL_F32_DECL));
+        assert!(!f32_imm.contains("enable f16;"));
+        assert!(!f32_imm.contains(TEXEL_F16_DECL));
+
+        let f32_uni = shader_source(false, false);
+        assert!(f32_uni.contains(TEXEL_F32_DECL));
+        assert!(!f32_uni.contains("enable f16;"));
+        assert!(f32_uni.contains(INFO_UNIFORM_DECL));
+
+        let f16_imm = shader_source(true, true);
+        assert!(f16_imm.starts_with("enable f16;"));
+        assert!(f16_imm.contains(TEXEL_F16_DECL));
+        assert!(!f16_imm.contains(TEXEL_F32_DECL));
+        assert!(f16_imm.contains(INFO_IMMEDIATE_DECL));
+
+        let f16_uni = shader_source(false, true);
+        assert!(f16_uni.starts_with("enable f16;"));
+        assert!(f16_uni.contains(TEXEL_F16_DECL));
+        assert!(!f16_uni.contains(TEXEL_F32_DECL));
+        assert!(f16_uni.contains(INFO_UNIFORM_DECL));
     }
 
     #[test]
