@@ -76,7 +76,7 @@ rustc-hash = "2"
 unicode-properties = { version = "0.1.5", default-features = false, features = ["emoji"] }
 unicode-segmentation = "1.14"
 roxmltree = "0.21"
-mimalloc = { version = "0.1.52", default-features = false }
+mimalloc = { version = "0.1.52", default-features = false, features = ["override"] }
 bytemuck = "1"
 glam = "0.33"
 # why: exact, because a new version of the solver moves bodies differently.
