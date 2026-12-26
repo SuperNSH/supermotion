@@ -159,8 +159,7 @@ fn fx_encode(c: vec3f) -> vec3f {
 }
 
 fn fx_light(p: vec2f) -> vec4f {
-  let c = fx_sample(p);
-  return vec4f(fx_decode(c.rgb), c.a);
+  return fx_sample(p);
 }
 `;
 
@@ -2326,9 +2325,12 @@ function shaderPass(steps: readonly EffectStep[], indices: readonly number[], ha
   const first = indices[0];
   const lines: string[] = [];
   if (hasSplit) {
+    const passThrough = lit
+      ? "  if (!fx_active) { let orig = sample_content(uv); return vec4f(fx_encode(orig.rgb), orig.a); }"
+      : "  if (!fx_active) { return sample_content(uv); }";
     lines.push(
       "  let fx_active = select(uv.x >= uniforms.fx_split, uv.x < uniforms.fx_split, uniforms.fx_split_side < 0.5);",
-      "  if (!fx_active) { return sample_content(uv); }",
+      passThrough,
     );
   }
   if (lit) {

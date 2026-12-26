@@ -40,12 +40,39 @@ pub struct Gpu {
     pipelines: RwLock<FxHashMap<u64, Arc<wgpu::RenderPipeline>>>,
 }
 
+// why: nsh_content is premultiplied Rgba8Unorm with view_formats: &[], so an Rgba8UnormSrgb view fails validation and darkens translucent pixels.
+const LINEAR_PREPASS_WGSL: &str = r#"
+@vertex
+fn prepass_vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let p = vec2f(f32((i << 1u) & 2u) * 2.0 - 1.0, 1.0 - f32(i & 2u) * 2.0);
+    return vec4f(p, 0.0, 1.0);
+}
+
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+
+fn srgb_to_linear(c: vec3f) -> vec3f {
+    return select(pow((c + vec3f(0.055)) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
+}
+
+@fragment
+fn prepass_fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let c = textureLoad(src_tex, vec2i(pos.xy), 0);
+    if (c.a <= 0.0) {
+        return vec4f(0.0, 0.0, 0.0, 0.0);
+    }
+    let straight = clamp(c.rgb / c.a, vec3f(0.0), vec3f(1.0));
+    return vec4f(srgb_to_linear(straight) * c.a, c.a);
+}
+"#;
+
 struct Device {
     shared: &'static SharedGpuContext,
     device: wgpu::Device,
     queue: wgpu::Queue,
     layouts: [wgpu::BindGroupLayout; 4],
     pipeline_layouts: [wgpu::PipelineLayout; 4],
+    prepass_layout: wgpu::BindGroupLayout,
+    prepass_pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     empty: wgpu::TextureView,
     compile: Mutex<()>,
@@ -109,9 +136,17 @@ impl Gpu {
         let uniform_buffer = (item.shader.uniform_size() > 0)
             .then(|| make_uniform_buffer(device, "nsh shader uniforms", bytemuck::cast_slice(&item.words)));
 
+        let mut encoder = device.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let linear_prepass = needs_linear_prepass(item.shader.wgsl());
         let mut uploaded: [Option<wgpu::TextureView>; 4] = [None, None, None, None];
         for (input, frame) in inputs {
-            uploaded[input.index()] = Some(input_view(device, frame)?);
+            let view = input_view(device, frame)?;
+            let view = if linear_prepass && matches!(input, ShaderInput::Content | ShaderInput::To) {
+                record_linear_prepass(device, &mut encoder, &view, frame_dimensions(frame))
+            } else {
+                view
+            };
+            uploaded[input.index()] = Some(view);
         }
         let views: [&wgpu::TextureView; 4] = std::array::from_fn(|i| uploaded[i].as_ref().unwrap_or(&device.empty));
         let group = make_bind_group(device, index, &builtins_buffer, uniform_buffer.as_ref(), views);
@@ -119,7 +154,6 @@ impl Gpu {
         let target = make_target(device, width, height);
         let target_view = target.create_view(&Default::default());
 
-        let mut encoder = device.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         record_pass(&mut encoder, &target_view, &pipeline, &group);
         finish_frame(device, encoder, target, (width, height), resident)
     }
@@ -138,6 +172,7 @@ impl Gpu {
                 "a shader frame of {width}x{height} is larger than the device's {limit} pixels a side"
             ));
         }
+        let initial_size = frame_dimensions(initial);
         let initial_view = input_view(device, initial)?;
         let mut targets: Vec<wgpu::Texture> =
             (0..ping_pong_count(items.len())).map(|_| make_target(device, width, height)).collect();
@@ -152,7 +187,14 @@ impl Gpu {
             let uniform_buffer = (item.shader.uniform_size() > 0)
                 .then(|| make_uniform_buffer(device, "nsh shader uniforms", bytemuck::cast_slice(&item.words)));
 
-            let src_view = if pass_index == 0 { &initial_view } else { &target_views[ping_pong_slot(pass_index - 1)] };
+            let raw_src = if pass_index == 0 { &initial_view } else { &target_views[ping_pong_slot(pass_index - 1)] };
+            let linear_src = if needs_linear_prepass(item.shader.wgsl()) {
+                let src_size = if pass_index == 0 { initial_size } else { (width, height) };
+                Some(record_linear_prepass(device, &mut encoder, raw_src, src_size))
+            } else {
+                None
+            };
+            let src_view = linear_src.as_ref().unwrap_or(raw_src);
             let mut views = [&device.empty; 4];
             for input in item.shader.inputs().iter() {
                 if matches!(input, ShaderInput::Content | ShaderInput::To) {
@@ -409,8 +451,66 @@ fn open_shader_device() -> Result<Device, String> {
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
         wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
     );
+    let prepass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("nsh shader linear prepass"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }],
+    });
+    let prepass_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("nsh shader linear prepass"),
+        bind_group_layouts: &[Some(&prepass_layout)],
+        immediate_size: 0,
+    });
+    let prepass_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("nsh shader linear prepass"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(LINEAR_PREPASS_WGSL)),
+    });
+    let prepass_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("nsh shader linear prepass"),
+        layout: Some(&prepass_pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &prepass_module,
+            entry_point: Some("prepass_vertex"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &prepass_module,
+            entry_point: Some("prepass_fragment"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
     let empty = empty_texture.create_view(&Default::default());
-    Ok(Device { shared, device, queue, layouts, pipeline_layouts, sampler, empty, compile: Mutex::new(()) })
+    Ok(Device {
+        shared,
+        device,
+        queue,
+        layouts,
+        pipeline_layouts,
+        prepass_layout,
+        prepass_pipeline,
+        sampler,
+        empty,
+        compile: Mutex::new(()),
+    })
 }
 
 fn validate_uniforms(item: &ShaderItem) -> Result<(), String> {
@@ -462,6 +562,60 @@ fn input_view(device: &Device, frame: &RenderedFrame) -> Result<wgpu::TextureVie
         RenderedFrame::Pixels(picture) => upload(device, picture),
         RenderedFrame::GpuTexture { texture, .. } => Ok(texture.create_view(&Default::default())),
     }
+}
+
+fn needs_linear_prepass(wgsl: &str) -> bool {
+    wgsl.contains("fn fx_light(")
+}
+
+#[cfg(test)]
+fn premul_srgb_to_premul_linear(c: [f32; 4]) -> [f32; 4] {
+    let a = c[3];
+    if a <= 0.0 {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    let decode = |v: f32| {
+        let s = (v / a).clamp(0.0, 1.0);
+        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    [decode(c[0]) * a, decode(c[1]) * a, decode(c[2]) * a, a]
+}
+
+fn frame_dimensions(frame: &RenderedFrame) -> (u32, u32) {
+    match frame {
+        RenderedFrame::Pixels(picture) => (picture.width, picture.height),
+        RenderedFrame::GpuTexture { width, height, .. } => (*width, *height),
+    }
+}
+
+fn make_linear_target(device: &Device, width: u32, height: u32) -> wgpu::Texture {
+    device.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("nsh shader linear frame"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    })
+}
+
+fn record_linear_prepass(
+    device: &Device,
+    encoder: &mut wgpu::CommandEncoder,
+    src_view: &wgpu::TextureView,
+    (width, height): (u32, u32),
+) -> wgpu::TextureView {
+    let linear_tex = make_linear_target(device, width, height);
+    let linear_view = linear_tex.create_view(&Default::default());
+    let group = device.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("nsh shader linear prepass"),
+        layout: &device.prepass_layout,
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src_view) }],
+    });
+    record_pass(encoder, &linear_view, &device.prepass_pipeline, &group);
+    linear_view
 }
 
 fn make_target(device: &Device, width: u32, height: u32) -> wgpu::Texture {
@@ -659,5 +813,25 @@ mod tests {
     #[test]
     fn render_chain_rejects_empty_pass_list() {
         assert!(validate_chain(&[]).is_err());
+    }
+
+    #[test]
+    fn linear_prepass_converts_premul_srgb_at_half_and_zero_alpha() {
+        let half_grey_premul = [0.25, 0.25, 0.25, 0.5];
+        let out = premul_srgb_to_premul_linear(half_grey_premul);
+        let expected_straight = ((0.5_f32 + 0.055) / 1.055).powf(2.4);
+        let expected_premul = expected_straight * 0.5;
+        let wrong_hardware_srgb = ((0.25_f32 + 0.055) / 1.055).powf(2.4);
+        assert!((out[0] - expected_premul).abs() < 1e-6);
+        assert!((out[1] - expected_premul).abs() < 1e-6);
+        assert!((out[2] - expected_premul).abs() < 1e-6);
+        assert_eq!(out[3], 0.5);
+        assert!(out[0] > wrong_hardware_srgb * 2.0);
+
+        assert_eq!(premul_srgb_to_premul_linear([0.0, 0.0, 0.0, 0.0]), [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(premul_srgb_to_premul_linear([0.5, 0.5, 0.5, 0.0]), [0.0, 0.0, 0.0, 0.0]);
+
+        assert!(needs_linear_prepass("fn fx_light(p: vec2f) -> vec4f { return fx_sample(p); }"));
+        assert!(!needs_linear_prepass("fn shade(uv: vec2f) -> vec4f { return sample_content(uv); }"));
     }
 }
