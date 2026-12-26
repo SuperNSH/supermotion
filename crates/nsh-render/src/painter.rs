@@ -61,6 +61,7 @@ const SOFT_DEVICE_SIGMA: f32 = 4.0;
 const MAX_MASK_PIXELS: f32 = 8192.0 * 8192.0;
 const UPRIGHT: f32 = 1e-3;
 const OUTGOING_SCENE: &str = "fn sm_outgoing(";
+const LEAVING_TRANSITION: &str = "leaving: f32";
 static CACHE_LIMITS: Once = Once::new();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2827,7 +2828,10 @@ fn at_device_scale<'a>(canvas: &Canvas, item: &'a scene::ShaderItem) -> Fitted<'
         place: Place { x: reach, y: reach, zoom: (1.0, 1.0) },
         area: SkRect::from_xywh(-reach, -reach, grown.0 * item.scale, grown.1 * item.scale),
     };
-    if matrix.is_translate() || matrix.has_perspective() || !item.shader.inputs().contains(ShaderInput::Backdrop) {
+    if matrix.is_translate()
+        || matrix.has_perspective()
+        || !(item.shader.inputs().contains(ShaderInput::Backdrop) || item.shader.source().contains(LEAVING_TRANSITION))
+    {
         return plain;
     }
     let growth = (matrix.scale_x() * matrix.scale_y() - matrix.skew_x() * matrix.skew_y()).abs().sqrt();
