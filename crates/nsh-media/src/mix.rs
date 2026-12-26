@@ -67,7 +67,7 @@ impl Mixer {
         Ok(mixer)
     }
 
-    fn measure(mut self) -> Result<Option<LoudnessMeasure>, MediaError> {
+    pub(crate) fn measure(mut self) -> Result<Option<LoudnessMeasure>, MediaError> {
         let mut meter = Meter::new();
         let mut block = Vec::new();
         while self.next_block(&mut block)? > 0 {
