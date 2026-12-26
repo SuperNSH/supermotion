@@ -227,10 +227,8 @@ pub(crate) fn encode_biplanar(
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&uv_view) },
         ],
     });
-    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some("nsh yuv biplanar"),
-        timestamp_writes: None,
-    });
+    let mut pass = encoder
+        .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("nsh yuv biplanar"), timestamp_writes: None });
     pass.set_pipeline(&converter.pipeline);
     pass.set_bind_group(0, &group, &[]);
     pass.dispatch_workgroups(uv_w.div_ceil(WORKGROUP_X), uv_h.div_ceil(WORKGROUP_Y), 1);
@@ -443,7 +441,11 @@ mod tests {
             plane_y.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &y_buf,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(y_padded), rows_per_image: Some(height) },
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(y_padded),
+                    rows_per_image: Some(height),
+                },
             },
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
@@ -451,7 +453,11 @@ mod tests {
             plane_uv.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &uv_buf,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(uv_padded), rows_per_image: Some(uv_h) },
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(uv_padded),
+                    rows_per_image: Some(uv_h),
+                },
             },
             wgpu::Extent3d { width: uv_w, height: uv_h, depth_or_array_layers: 1 },
         );

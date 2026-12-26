@@ -1977,9 +1977,7 @@ fn steal_for_worker_matching<T>(
             return Some((lane, task));
         }
         let split_pos = state.mailboxes[victim].iter().rposition(|chunk| {
-            chunk.tasks.len() >= 2
-                && state.in_flight[chunk.lane] < state.max_in_flight
-                && chunk.tasks.iter().any(allow)
+            chunk.tasks.len() >= 2 && state.in_flight[chunk.lane] < state.max_in_flight && chunk.tasks.iter().any(allow)
         });
         if let Some(pos) = split_pos {
             let (lane, old_id, mut tail) = {
@@ -2090,16 +2088,17 @@ impl<T> ChunkScheduler<T> {
         self.pop_matching(worker_id, |_| true)
     }
 
-    fn pop_matching(
-        self: &Arc<Self>,
-        worker_id: usize,
-        allow: impl Fn(&T) -> bool,
-    ) -> Option<(T, SchedulerGuard<T>)> {
+    fn pop_matching(self: &Arc<Self>, worker_id: usize, allow: impl Fn(&T) -> bool) -> Option<(T, SchedulerGuard<T>)> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
             let picked = {
                 let state = &mut *state;
-                take_from_mailbox_matching(&mut state.mailboxes[worker_id], &state.in_flight, state.max_in_flight, &allow)
+                take_from_mailbox_matching(
+                    &mut state.mailboxes[worker_id],
+                    &state.in_flight,
+                    state.max_in_flight,
+                    &allow,
+                )
             }
             .or_else(|| steal_for_worker_matching(&mut state, worker_id, &allow));
             if let Some((lane, task)) = picked {
@@ -2125,8 +2124,10 @@ impl<T> ChunkScheduler<T> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let state = &mut *state;
         let picked =
-            take_from_mailbox_matching(&mut state.mailboxes[worker_id], &state.in_flight, state.max_in_flight, &|_| true)
-                .or_else(|| steal_for_worker_matching(state, worker_id, &|_| true));
+            take_from_mailbox_matching(&mut state.mailboxes[worker_id], &state.in_flight, state.max_in_flight, &|_| {
+                true
+            })
+            .or_else(|| steal_for_worker_matching(state, worker_id, &|_| true));
         let (lane, task) = picked?;
         state.total_queued -= 1;
         state.in_flight[lane] += 1;
@@ -6810,34 +6811,16 @@ mod plane_tests {
         );
         assert!(with_hashes_nv12.is_none());
 
-        let without_hashes_rgba = choose_zero_copy_pool(
-            false,
-            false,
-            false,
-            FrameLayout::Rgba,
-            || Some(bgra.clone()),
-            || Some(nv12.clone()),
-        );
+        let without_hashes_rgba =
+            choose_zero_copy_pool(false, false, false, FrameLayout::Rgba, || Some(bgra.clone()), || Some(nv12.clone()));
         assert!(without_hashes_rgba.is_some_and(|pool| pool.is_420v()));
 
-        let without_hashes_nv12 = choose_zero_copy_pool(
-            false,
-            false,
-            false,
-            FrameLayout::Nv12,
-            || Some(bgra.clone()),
-            || Some(nv12.clone()),
-        );
+        let without_hashes_nv12 =
+            choose_zero_copy_pool(false, false, false, FrameLayout::Nv12, || Some(bgra.clone()), || Some(nv12.clone()));
         assert!(without_hashes_nv12.is_some_and(|pool| pool.is_420v()));
 
-        let fallback_bgra = choose_zero_copy_pool(
-            false,
-            false,
-            false,
-            FrameLayout::Rgba,
-            || Some(bgra.clone()),
-            || None,
-        );
+        let fallback_bgra =
+            choose_zero_copy_pool(false, false, false, FrameLayout::Rgba, || Some(bgra.clone()), || None);
         assert!(fallback_bgra.is_some_and(|pool| !pool.is_420v()));
 
         assert!(

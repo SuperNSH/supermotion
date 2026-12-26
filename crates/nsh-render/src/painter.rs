@@ -390,10 +390,7 @@ impl Painter {
     }
 
     pub fn new_shared_caches() -> Arc<dyn Any + Send + Sync> {
-        Arc::new(SharedCaches {
-            layers: SharedLayerCache::default(),
-            prefix: SharedPrefixCache::default(),
-        })
+        Arc::new(SharedCaches { layers: SharedLayerCache::default(), prefix: SharedPrefixCache::default() })
     }
 
     pub fn attach_shared_caches(&mut self, caches: &Arc<dyn Any + Send + Sync>) {
@@ -596,8 +593,7 @@ impl Painter {
         };
         self.blend_parts(parts, total, (width, height), Resolve::Target, |lane, _| {
             let target = lane.blend_target().ok_or_else(|| RenderError::readback(width, height))?;
-            lane.write_biplanar_io_surface(&target, y_surface, uv_surface)
-                .map_err(RenderError::gpu_renderer)
+            lane.write_biplanar_io_surface(&target, y_surface, uv_surface).map_err(RenderError::gpu_renderer)
         })?;
         Ok(true)
     }
@@ -756,8 +752,7 @@ impl Painter {
                 return Err(RenderError::readback(width, height));
             }
             drop(surface);
-            lane.write_biplanar_io_surface(&texture, y_surface, uv_surface)
-                .map_err(RenderError::gpu_renderer)
+            lane.write_biplanar_io_surface(&texture, y_surface, uv_surface).map_err(RenderError::gpu_renderer)
         });
         self.end_lane_frame();
         if written.is_err() {
@@ -955,7 +950,9 @@ impl Painter {
             self.prefix_cache = None;
             self.shared_prefix
                 .as_ref()
-                .and_then(|shared| shared.get(width, height, alpha_premul, background, pixel_ratio_bits, version, items))
+                .and_then(|shared| {
+                    shared.get(width, height, alpha_premul, background, pixel_ratio_bits, version, items)
+                })
                 .and_then(|snapshot| {
                     let image = self.materialize_shared_pixels(&snapshot.pixels)?;
                     Some(PrefixSnapshot {
@@ -1063,14 +1060,8 @@ impl Painter {
                     state_indices: state_indices.clone(),
                 }));
             }
-            self.prefix_cache = Some(PrefixSnapshot {
-                key,
-                items: prefix_items,
-                image,
-                skipped,
-                open_saves,
-                state_indices,
-            });
+            self.prefix_cache =
+                Some(PrefixSnapshot { key, items: prefix_items, image, skipped, open_saves, state_indices });
             self.prefix_snapshots += 1;
         } else if let Some(cached) = cached {
             self.prefix_cache = Some(cached);

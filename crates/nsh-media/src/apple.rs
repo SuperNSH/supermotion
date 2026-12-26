@@ -39,8 +39,8 @@ use objc2_core_video::{
     CVAttachmentMode, CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane,
     CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
     CVPixelBufferGetHeightOfPlane, CVPixelBufferGetIOSurface, CVPixelBufferGetPixelFormatType,
-    CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane,
-    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool, CVPixelBufferUnlockBaseAddress,
+    CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress,
+    CVPixelBufferLockFlags, CVPixelBufferPool, CVPixelBufferUnlockBaseAddress,
     kCVImageBufferAlphaChannelMode_PremultipliedAlpha, kCVImageBufferAlphaChannelMode_StraightAlpha,
     kCVImageBufferAlphaChannelModeKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferColorPrimariesKey,
     kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferTransferFunctionKey,
@@ -378,7 +378,9 @@ impl AppleEncoder {
         let buffer = match frame.apple_pixel_buffer() {
             Some(painted) => {
                 if self.alpha == Alpha::Straight && painted.is_420v() {
-                    return Err(MediaError::invalid_frame("cannot append a 420v pixel buffer to a straight-alpha codec"));
+                    return Err(MediaError::invalid_frame(
+                        "cannot append a 420v pixel buffer to a straight-alpha codec",
+                    ));
                 }
                 painted.0.clone()
             }
@@ -552,11 +554,7 @@ impl<'a> BitReader<'a> {
     fn read_se(&mut self) -> Option<i32> {
         let code = self.read_ue()?;
         let magnitude = (code + 1) >> 1;
-        if code & 1 == 1 {
-            i32::try_from(magnitude).ok()
-        } else {
-            i32::try_from(magnitude).ok().map(|v| -v)
-        }
+        if code & 1 == 1 { i32::try_from(magnitude).ok() } else { i32::try_from(magnitude).ok().map(|v| -v) }
     }
 }
 
@@ -833,11 +831,7 @@ fn parse_avcc_slice_header(avcc_bytes: &[u8], params: &H264SliceParams) -> Optio
         } else {
             0
         };
-        let next_frame_num = if nal_ref_idc != 0 {
-            (frame_num + 1) % max_frame_num
-        } else {
-            frame_num
-        };
+        let next_frame_num = if nal_ref_idc != 0 { (frame_num + 1) % max_frame_num } else { frame_num };
         return Some(H264PskipState { next_frame_num, next_poc_lsb });
     }
     None
@@ -852,9 +846,7 @@ fn read_sample_buffer_bytes(sample: &CMSampleBuffer) -> Option<Vec<u8>> {
     }
     let mut bytes = vec![0u8; len];
     // SAFETY: `bytes` is writable for `len` bytes and matches `block.data_length()`.
-    let status = unsafe {
-        block.copy_data_bytes(0, len, NonNull::new_unchecked(bytes.as_mut_ptr().cast::<c_void>()))
-    };
+    let status = unsafe { block.copy_data_bytes(0, len, NonNull::new_unchecked(bytes.as_mut_ptr().cast::<c_void>())) };
     (status == kCMBlockBufferNoErr).then_some(bytes)
 }
 
@@ -891,8 +883,8 @@ fn build_avcc_sample_buffer(
     pts: CMTime,
     duration: CMTime,
 ) -> Result<CFRetained<CMSampleBuffer>, MediaError> {
-    let nalu_len = u32::try_from(nalu.len())
-        .map_err(|_| MediaError::native("synthesized P_SKIP NALU exceeds u32 length"))?;
+    let nalu_len =
+        u32::try_from(nalu.len()).map_err(|_| MediaError::native("synthesized P_SKIP NALU exceeds u32 length"))?;
     let mut avcc = Vec::with_capacity(4 + nalu.len());
     avcc.extend_from_slice(&nalu_len.to_be_bytes());
     avcc.extend_from_slice(nalu);
@@ -931,11 +923,7 @@ fn build_avcc_sample_buffer(
         return Err(MediaError::native(format!("CMBlockBufferReplaceDataBytes returned OSStatus {copy_status}")));
     }
 
-    let timing = CMSampleTimingInfo {
-        duration,
-        presentationTimeStamp: pts,
-        decodeTimeStamp: pts,
-    };
+    let timing = CMSampleTimingInfo { duration, presentationTimeStamp: pts, decodeTimeStamp: pts };
     let sample_size = total_len;
     let mut raw_sample: *mut CMSampleBuffer = std::ptr::null_mut();
     // SAFETY: block, format_description, timing, and sample_size stay live for CMSampleBufferCreateReady.
@@ -1033,7 +1021,8 @@ unsafe extern "C-unwind" fn vt_output_callback(
     let mut state = lock(&sink.queue);
     if status != 0 {
         if state.error.is_none() {
-            state.error = Some(MediaError::native(format!("VTCompressionSession encode failed with OSStatus {status}")));
+            state.error =
+                Some(MediaError::native(format!("VTCompressionSession encode failed with OSStatus {status}")));
         }
     } else if info_flags.contains(VTEncodeInfoFlags::FrameDropped) || sample_buffer.is_null() {
         state.dropped += 1;
@@ -1092,11 +1081,7 @@ impl VtSession {
             return Err(MediaError::native(format!("VTCompressionSessionCreate returned OSStatus {status}")));
         };
         // SAFETY: VTCompressionSessionCreate returned a +1 reference, which CFRetained releases on drop.
-        let mut vt = Self {
-            session: unsafe { CFRetained::from_raw(session_ptr) },
-            sink,
-            invalidated: false,
-        };
+        let mut vt = Self { session: unsafe { CFRetained::from_raw(session_ptr) }, sink, invalidated: false };
         vt.configure(config, allow_frame_reordering, max_keyframe_interval, h264_profile)?;
         Ok(vt)
     }
@@ -1155,7 +1140,9 @@ impl VtSession {
                             "AverageBitRate",
                         )?;
                     } else if status != 0 {
-                        return Err(MediaError::native(format!("VTSessionSetProperty(Quality) returned OSStatus {status}")));
+                        return Err(MediaError::native(format!(
+                            "VTSessionSetProperty(Quality) returned OSStatus {status}"
+                        )));
                     }
                 }
                 (None, None) => {
@@ -1214,7 +1201,9 @@ impl VtSession {
             }
             let status = session.prepare_to_encode_frames();
             if status != 0 {
-                return Err(MediaError::native(format!("VTCompressionSessionPrepareToEncodeFrames returned OSStatus {status}")));
+                return Err(MediaError::native(format!(
+                    "VTCompressionSessionPrepareToEncodeFrames returned OSStatus {status}"
+                )));
             }
         }
         Ok(())
@@ -1402,8 +1391,9 @@ impl VtPassthroughEncoder {
             .map_err(|_| MediaError::invalid_config(format!("height {} exceeds i32", config.size.height)))?;
         let mut raw_hint: *const CMVideoFormatDescription = std::ptr::null();
         // SAFETY: raw_hint is writable; CMVideoFormatDescriptionCreate writes a +1 retained object on status 0.
-        let hint_status =
-            unsafe { CMVideoFormatDescriptionCreate(None, codec_type, width, height, None, NonNull::from(&mut raw_hint)) };
+        let hint_status = unsafe {
+            CMVideoFormatDescriptionCreate(None, codec_type, width, height, None, NonNull::from(&mut raw_hint))
+        };
         let Some(hint_ptr) = NonNull::new(raw_hint.cast_mut()).filter(|_| hint_status == 0) else {
             return Err(MediaError::native(format!("CMVideoFormatDescriptionCreate returned OSStatus {hint_status}")));
         };
@@ -1617,8 +1607,7 @@ impl VtPassthroughEncoder {
                         .as_ref()
                         .and_then(|p| extract_h264_slice_params(&p.format_description))
                         .and_then(|sp| {
-                            read_sample_buffer_bytes(sample)
-                                .and_then(|bytes| parse_avcc_slice_header(&bytes, &sp))
+                            read_sample_buffer_bytes(sample).and_then(|bytes| parse_avcc_slice_header(&bytes, &sp))
                         });
                 }
                 self.samples_appended += 1;
@@ -1732,11 +1721,7 @@ impl VtPassthroughEncoder {
                 self.frames_submitted, self.config.frames
             )));
         }
-        let target_chunks = if self.sessions.len() > 1 {
-            self.next_chunk_to_open
-        } else {
-            self.active_chunk + 1
-        };
+        let target_chunks = if self.sessions.len() > 1 { self.next_chunk_to_open } else { self.active_chunk + 1 };
         while self.active_chunk < target_chunks {
             self.flush_active_chunk()?;
         }
@@ -2154,11 +2139,7 @@ impl ApplePixelBuffer {
 
     pub fn plane_io_surface(&self, plane: usize) -> Option<CFRetained<IOSurfaceRef>> {
         let count = self.plane_count();
-        if (count == 0 && plane == 0) || plane < count {
-            self.io_surface()
-        } else {
-            None
-        }
+        if (count == 0 && plane == 0) || plane < count { self.io_surface() } else { None }
     }
 
     pub fn pixel_format(&self) -> u32 {
@@ -2956,9 +2937,10 @@ mod tests {
         let config = EncoderConfig::new(&output, size, Fps::new(30, 1), 3, Codec::H264);
         // SAFETY: kVTProfileLevel_H264_Baseline_AutoLevel is a live static CFString on macOS.
         let baseline = unsafe { objc2_video_toolbox::kVTProfileLevel_H264_Baseline_AutoLevel };
-        let mut encoder =
-            guarded("opening baseline passthrough encoder", || VtPassthroughEncoder::open(config, 1, None, Some(baseline)))
-                .unwrap();
+        let mut encoder = guarded("opening baseline passthrough encoder", || {
+            VtPassthroughEncoder::open(config, 1, None, Some(baseline))
+        })
+        .unwrap();
         let pool = encoder.zero_copy_420v_pool().unwrap();
         let frame = Frame::from_apple_pixel_buffer(fill_nv12_solid(&pool, size, 90, 110, 150));
         encoder.write_frame(&frame).unwrap();

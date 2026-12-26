@@ -825,8 +825,8 @@ impl MetalTextureCache {
         let pixel_format = CVPixelBufferGetPixelFormatType(buffer);
         if pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
             return Err(MediaError::native(format!(
-                    "expected 420v pixel buffer ({kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:#x}), got {pixel_format:#x}"
-                )));
+                "expected 420v pixel buffer ({kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:#x}), got {pixel_format:#x}"
+            )));
         }
         let planes = CVPixelBufferGetPlaneCount(buffer);
         if planes != 2 {
@@ -835,7 +835,9 @@ impl MetalTextureCache {
         let (luma_w, luma_h) = (CVPixelBufferGetWidthOfPlane(buffer, 0), CVPixelBufferGetHeightOfPlane(buffer, 0));
         let (chroma_w, chroma_h) = (CVPixelBufferGetWidthOfPlane(buffer, 1), CVPixelBufferGetHeightOfPlane(buffer, 1));
         if luma_w == 0 || luma_h == 0 || chroma_w == 0 || chroma_h == 0 {
-            return Err(MediaError::native(format!("invalid 420v plane dimensions: luma {luma_w}x{luma_h}, chroma {chroma_w}x{chroma_h}")));
+            return Err(MediaError::native(format!(
+                "invalid 420v plane dimensions: luma {luma_w}x{luma_h}, chroma {chroma_w}x{chroma_h}"
+            )));
         }
         // why: retaining per-frame CVMetalTexture instead of caching MTLTexture avoids pinning IOSurface memory across frames.
         let luma = self.create_plane_texture(buffer, MTLPixelFormat::R8Unorm, luma_w, luma_h, 0)?;
@@ -867,7 +869,9 @@ impl MetalTextureCache {
             )
         };
         let Some(texture) = NonNull::new(created).filter(|_| status == kCVReturnSuccess) else {
-            return Err(MediaError::native(format!("CVMetalTextureCacheCreateTextureFromImage failed for plane {plane} with {status}")));
+            return Err(MediaError::native(format!(
+                "CVMetalTextureCacheCreateTextureFromImage failed for plane {plane} with {status}"
+            )));
         };
         // SAFETY: `create_texture_from_image` returns a +1 CoreFoundation reference owned by `CFRetained`.
         Ok(unsafe { CFRetained::from_raw(texture) })
@@ -953,7 +957,8 @@ mod tests {
             unsafe { &*core::ptr::from_ref(name).cast::<NSString>() }
         };
         // SAFETY: reading immutable CoreVideo framework key constants.
-        let (surfaces_key, metal_key) = unsafe { (kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey) };
+        let (surfaces_key, metal_key) =
+            unsafe { (kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey) };
         let empty = NSDictionary::<NSString, objc2::runtime::AnyObject>::from_retained_objects::<NSString>(&[], &[]);
         let attrs = dictionary(vec![
             (key(surfaces_key), super::super::object(&*empty)),
@@ -963,7 +968,8 @@ mod tests {
         let attrs_cf = unsafe { &*core::ptr::from_ref(&*attrs).cast::<CFDictionary>() };
         let mut created: *mut CVPixelBuffer = std::ptr::null_mut();
         // SAFETY: `attrs_cf` holds valid CoreVideo attributes and `created` is valid for one write.
-        let status = unsafe { CVPixelBufferCreate(None, width, height, format, Some(attrs_cf), NonNull::from(&mut created)) };
+        let status =
+            unsafe { CVPixelBufferCreate(None, width, height, format, Some(attrs_cf), NonNull::from(&mut created)) };
         assert_eq!(status, kCVReturnSuccess);
         let ptr = NonNull::new(created).expect("CVPixelBufferCreate returned null");
         // SAFETY: `CVPixelBufferCreate` returns a +1 CoreFoundation reference owned by `CFRetained`.
