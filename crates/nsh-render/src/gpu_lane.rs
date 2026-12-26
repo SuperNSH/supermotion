@@ -21,6 +21,7 @@ use crate::{
 
 const RESOURCE_CACHE_BYTES: usize = 512 << 20;
 const POOLED_TEXTURES: usize = 16;
+const DEFERRED_DROP_FRAMES: u64 = 2;
 pub(crate) const MAP_PENDING: u8 = 0;
 const MAP_READY: u8 = 1;
 const MAP_FAILED: u8 = 2;
@@ -363,7 +364,7 @@ impl GpuLane {
         texture
     }
 
-    pub(crate) fn new_texture(&self, (width, height): (u32, u32)) -> wgpu::Texture {
+    pub(crate) fn new_texture(&mut self, (width, height): (u32, u32)) -> wgpu::Texture {
         let texture = self.shared.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("nsh shader picture"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -375,6 +376,7 @@ impl GpuLane {
             view_formats: &[],
         });
         self.clear(&texture);
+        self.set_texture_layout(&texture, ImageLayout::ColorAttachment);
         texture
     }
 
@@ -537,6 +539,17 @@ impl GpuLane {
         Some(image)
     }
 
+    pub(crate) fn copy_readonly_texture(&mut self, texture: &Arc<wgpu::Texture>, size: (i32, i32)) -> Option<Image> {
+        let borrowed = self.import_readonly_texture(texture)?;
+        let mut target = self.surface(size)?;
+        let mut paint = skia_safe::Paint::default();
+        paint.set_blend_mode(skia_safe::BlendMode::Src);
+        target.canvas().draw_image(&borrowed, (0, 0), Some(&paint));
+        let owned = target.image_snapshot();
+        self.unflushed += 1;
+        Some(owned)
+    }
+
     pub(crate) fn defer_drop(&mut self, textures: impl IntoIterator<Item = Arc<wgpu::Texture>>) {
         let frame = self.frame;
         self.deferred_drops.extend(textures.into_iter().map(|texture| (frame, texture)));
@@ -553,7 +566,7 @@ impl GpuLane {
         }
         let _ = self.shared.device().poll(wgpu::PollType::Poll);
         let frame = self.frame;
-        self.deferred_drops.retain(|(retired_at, _)| frame.saturating_sub(*retired_at) == 0);
+        self.deferred_drops.retain(|(retired_at, _)| frame.saturating_sub(*retired_at) < DEFERRED_DROP_FRAMES);
     }
 
     // why: Skia leaves a sampled Vulkan image in SHADER_READ_ONLY_OPTIMAL, while wgpu expects the tracked layout on next use.
@@ -847,6 +860,27 @@ mod tests {
         assert_eq!(lane.held.len(), 1);
         lane.release_held();
         assert!(lane.borrowed.is_empty());
+    }
+
+    #[test]
+    fn defer_drop_retains_textures_across_release_held_and_end_frame() {
+        let Ok(mut lane) = GpuLane::open() else {
+            return;
+        };
+        let texture = std::sync::Arc::new(lane.new_texture((4, 4)));
+        let weak = std::sync::Arc::downgrade(&texture);
+        lane.defer_drop([texture]);
+        lane.release_held();
+        assert_eq!(lane.deferred_drops.len(), 1);
+        assert!(weak.upgrade().is_some());
+        lane.end_frame();
+        lane.release_held();
+        assert_eq!(lane.deferred_drops.len(), 1);
+        assert!(weak.upgrade().is_some());
+        lane.end_frame();
+        lane.release_held();
+        assert!(lane.deferred_drops.is_empty());
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

@@ -132,7 +132,6 @@ impl SharedPrefixCache {
     fn set(&self, snapshot: Arc<SharedPrefixSnapshot>) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(previous) = inner.snapshot.replace(snapshot)
-            && Arc::strong_count(&previous) == 1
             && let SharedPixels::Gpu { texture, .. } = &previous.pixels
         {
             inner.retired.push(Arc::clone(texture));
@@ -867,8 +866,8 @@ impl Painter {
                 lane.defer_drop(shared.take_retired());
             }
             lane.flush_unflushed();
-            lane.end_frame();
             lane.release_held();
+            lane.end_frame();
         }
     }
 
@@ -1707,7 +1706,9 @@ impl Painter {
     fn materialize_shared_pixels(&mut self, pixels: &SharedPixels) -> Option<Image> {
         match pixels {
             SharedPixels::Cpu { .. } => pixels.cpu_image(),
-            SharedPixels::Gpu { texture, .. } => self.lane.as_mut()?.import_readonly_texture(texture),
+            SharedPixels::Gpu { width, height, texture } => {
+                self.lane.as_mut()?.copy_readonly_texture(texture, (*width, *height))
+            }
         }
     }
 
@@ -6815,5 +6816,59 @@ mod tests {
         let (len, _, hits, _) = shared.layers.stats();
         assert!(len > 0);
         assert!(hits > 0);
+    }
+
+    #[test]
+    fn shared_prefix_cache_set_retires_previous_gpu_texture_even_when_cloned() {
+        let Ok(shared) = SharedGpuContext::get() else {
+            return;
+        };
+        let make_tex = || {
+            Arc::new(shared.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("nsh prefix retire test"),
+                size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: crate::gpu::SHARED_TEXTURE_USAGES,
+                view_formats: &[],
+            }))
+        };
+        let key = PrefixKey {
+            width: 4,
+            height: 4,
+            alpha_premul: true,
+            background: Rgba::TRANSPARENT,
+            pixel_ratio_bits: 1.0f32.to_bits(),
+            font_version: 0,
+            prefix_len: 0,
+        };
+        let cache = SharedPrefixCache::default();
+        let first_tex = make_tex();
+        let first = Arc::new(SharedPrefixSnapshot {
+            key,
+            items: Arc::new(Vec::new()),
+            pixels: SharedPixels::Gpu { width: 4, height: 4, texture: Arc::clone(&first_tex) },
+            skipped: 0,
+            open_saves: 0,
+            state_indices: Vec::new(),
+        });
+        cache.set(Arc::clone(&first));
+        let held_clone = cache.get(4, 4, true, Rgba::TRANSPARENT, 1.0f32.to_bits(), 0, &[]).expect("cached snapshot");
+        assert!(Arc::strong_count(&held_clone) > 1);
+
+        let second = Arc::new(SharedPrefixSnapshot {
+            key,
+            items: Arc::new(Vec::new()),
+            pixels: SharedPixels::Gpu { width: 4, height: 4, texture: make_tex() },
+            skipped: 0,
+            open_saves: 0,
+            state_indices: Vec::new(),
+        });
+        cache.set(second);
+        let retired = cache.take_retired();
+        assert_eq!(retired.len(), 1);
+        assert!(Arc::ptr_eq(&retired[0], &first_tex));
     }
 }
