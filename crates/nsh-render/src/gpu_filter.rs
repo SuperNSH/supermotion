@@ -631,7 +631,16 @@ fn zero_job() -> TileJob {
     bytemuck::Zeroable::zeroed()
 }
 
+#[cfg(test)]
 pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[FilterTile]) -> wgpu::Texture {
+    run_with_layout(shared, atlas, tiles).0
+}
+
+pub(crate) fn run_with_layout(
+    shared: &SharedGpuContext,
+    atlas: &mut FilterAtlas,
+    tiles: &[FilterTile],
+) -> (wgpu::Texture, crate::gpu_lane::ImageLayout) {
     let device = shared.device();
     let queue = shared.queue();
     let pipes = pipelines(device);
@@ -640,7 +649,7 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
     let tile_ops: Vec<Vec<Op>> = tiles.iter().map(|tile| compile_ops(&tile.filters, tile.scale, &mut mats)).collect();
     let max_steps = tile_ops.iter().map(Vec::len).max().unwrap_or(0);
     if max_steps == 0 {
-        return atlas.textures[0].clone();
+        return (atlas.textures[0].clone(), crate::gpu_lane::ImageLayout::ColorAttachment);
     }
 
     let mut slot = vec![0usize; tiles.len()];
@@ -1380,24 +1389,9 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
             pass.dispatch_workgroups(wg_x, wg_y, d.job_count);
         }
     }
-    // why: compute leaves the output in VK_IMAGE_LAYOUT_GENERAL, while Skia's Vulkan borrow expects COLOR_ATTACHMENT_OPTIMAL.
-    if shared.backend() != wgpu::Backend::Metal {
-        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("nsh filter layout"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &atlas.views[final_slot],
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-    }
     queue.submit([encoder.finish()]);
-    atlas.textures[final_slot].clone()
+    // why: wgpu leaves storage-written compute outputs in VK_IMAGE_LAYOUT_GENERAL; Skia must borrow and restore that layout.
+    (atlas.textures[final_slot].clone(), crate::gpu_lane::ImageLayout::General)
 }
 
 #[cfg(test)]
