@@ -393,6 +393,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures",
+ "rayon-core",
 ]
 
 [[package]]
@@ -3114,7 +3115,7 @@ name = "nsh-render"
 version = "0.1.0"
 dependencies = [
  "ash",
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake3",
  "bytemuck",
  "flate2",
@@ -3165,9 +3166,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-skia-safe"
-version = "0.158.0"
+version = "0.158.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84db6b5112f2baf3d00d7dd15cb53e461e4d0d5537d6f27f3d8175851df95329"
+checksum = "6a72c339359b3a30fabfd2f963d9dc84252d4f936c8cb3077b6c6218d41a3a4c"
 dependencies = [
  "base64 0.23.1",
  "bitflags 2.13.2",
@@ -6082,7 +6083,7 @@ dependencies = [
 name = "supermotion"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake3",
  "clap",
  "ctrlc",
@@ -6134,7 +6135,7 @@ dependencies = [
 name = "supermotion-3d"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "basisu",
  "blake3",
  "bytemuck",
