@@ -100,7 +100,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            clang llvm libclang-dev pkg-config \
+            clang lld llvm libclang-dev pkg-config \
             libfontconfig1-dev libfreetype-dev \
             libgl-dev libegl-dev libgles-dev \
             libwayland-dev libx11-dev libvulkan-dev \
@@ -131,7 +131,7 @@ jobs:
       - name: Configure Linux linker
         if: runner.os == 'Linux'
         shell: bash
-        run: echo "RUSTFLAGS=-C linker-features=+lld -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,-O2 -C link-arg=-Wl,--gc-sections" >> "$GITHUB_ENV"
+        run: echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,-O2 -C link-arg=-Wl,--gc-sections" >> "$GITHUB_ENV"
       - run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
       # why: the WARP in the runner's Windows draws textured 3D wrong and crashes; Windows loads this one from beside the program.
       - name: Install WARP (Windows)
