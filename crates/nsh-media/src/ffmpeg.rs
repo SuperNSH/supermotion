@@ -962,7 +962,7 @@ impl EncoderConfig {
             Codec::H264 => {
                 pair(args, "-c:v", "libx264");
                 pair(args, "-preset", self.preset_or(Preset::VeryFast).name());
-                self.push_threads(args);
+                pair(args, "-threads", self.threads.unwrap_or_else(x264_default_threads).to_string());
                 self.push_tune(args);
                 self.push_gop(args);
                 self.push_rate_args(args);
@@ -1139,6 +1139,54 @@ fn requested_hardware(codec: Codec, hardware: Hardware) -> Result<Hardware, Medi
             }
         }
     }
+}
+
+fn clamp_x264_threads(p_cores: Option<u32>, fallback_cores: usize) -> u32 {
+    let fallback = u32::try_from(fallback_cores).unwrap_or(u32::MAX).max(1);
+    match p_cores {
+        Some(cores) if cores > 0 => cores.min(fallback),
+        _ => fallback,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn perflevel0_physicalcpu() -> Option<u32> {
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *mut std::ffi::c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+
+    let mut value: i32 = 0;
+    let mut len = std::mem::size_of::<i32>();
+    // SAFETY: name is a valid NUL-terminated C string, and oldp/oldlenp point to live stack storage of size len.
+    let status = unsafe {
+        sysctlbyname(
+            c"hw.perflevel0.physicalcpu".as_ptr(),
+            (&raw mut value).cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status == 0 && len == std::mem::size_of::<i32>() && value > 0 { u32::try_from(value).ok() } else { None }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn perflevel0_physicalcpu() -> Option<u32> {
+    None
+}
+
+fn x264_default_threads() -> u32 {
+    static THREADS: OnceLock<u32> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let fallback = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        clamp_x264_threads(perflevel0_physicalcpu(), fallback)
+    })
 }
 
 const X264_OUTRUNS_HARDWARE_CORES: usize = 8;
@@ -2449,6 +2497,24 @@ mod tests {
         assert!(args.contains(&"-an".to_string()));
         assert!(has_pair(&args, "-pix_fmt", "rgba"));
         assert_eq!(args.last().unwrap(), "out.mp4");
+    }
+
+    #[test]
+    fn x264_thread_cap_clamps_to_p_cores_and_emits_threads() {
+        assert_eq!(clamp_x264_threads(Some(8), 14), 8);
+        assert_eq!(clamp_x264_threads(Some(16), 8), 8);
+        assert_eq!(clamp_x264_threads(Some(0), 6), 6);
+        assert_eq!(clamp_x264_threads(None, 6), 6);
+        assert_eq!(clamp_x264_threads(None, 0), 1);
+
+        let default_args = args(&config(Codec::H264, "out.mp4"));
+        assert!(has_pair(&default_args, "-c:v", "libx264"));
+        assert!(has_pair(&default_args, "-threads", &x264_default_threads().to_string()));
+
+        let mut explicit = config(Codec::H264, "out.mp4");
+        explicit.threads = Some(3);
+        let explicit_args = args(&explicit);
+        assert!(has_pair(&explicit_args, "-threads", "3"));
     }
 
     #[test]
