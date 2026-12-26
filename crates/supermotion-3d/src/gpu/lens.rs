@@ -10,11 +10,7 @@ pub(super) struct LensPass {
 
 impl LensPass {
     pub(super) fn new(device: &wgpu::Device) -> Self {
-        // SAFETY: lens.wgsl has no arrays or buffers, clamps picture coords, and guards division by alpha.
-        let module = unsafe {
-            device
-                .create_shader_module_trusted(wgpu::include_wgsl!("lens.wgsl"), wgpu::ShaderRuntimeChecks::unchecked())
-        };
+        let module = device.create_shader_module(wgpu::include_wgsl!("lens.wgsl"));
         let entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,

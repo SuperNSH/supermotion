@@ -932,26 +932,14 @@ impl GpuRenderer {
         } else {
             GLOW
         };
-        // SAFETY: host caps lights (32), shadow layers (24), gobos (4 < 12); surface_maps uses constants 0..=11; quad clipping fits in poly[6].
-        let scene_module = unsafe {
-            device.create_shader_module_trusted(
-                wgpu::ShaderModuleDescriptor {
-                    label: Some("supermotion-3d scene"),
-                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("scene.wgsl"))),
-                },
-                wgpu::ShaderRuntimeChecks::unchecked(),
-            )
-        };
-        // SAFETY: shadow.wgsl contains no dynamic array indexing, divisions, or unbounded loops.
-        let shadow_module = unsafe {
-            device.create_shader_module_trusted(
-                wgpu::ShaderModuleDescriptor {
-                    label: Some("supermotion-3d shadow"),
-                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shadow.wgsl"))),
-                },
-                wgpu::ShaderRuntimeChecks::unchecked(),
-            )
-        };
+        let scene_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("supermotion-3d scene"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("scene.wgsl"))),
+        });
+        let shadow_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("supermotion-3d shadow"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shadow.wgsl"))),
+        });
         let tone_source = if tone_immediates {
             Cow::Owned(immediate_wgsl(
                 include_str!("tone.wgsl"),
@@ -961,16 +949,10 @@ impl GpuRenderer {
         } else {
             Cow::Borrowed(include_str!("tone.wgsl"))
         };
-        // SAFETY: tone.wgsl has no arrays or buffers, guards all divisions, and matches texture dims on textureLoad.
-        let tone_module = unsafe {
-            device.create_shader_module_trusted(
-                wgpu::ShaderModuleDescriptor {
-                    label: Some("supermotion-3d tone"),
-                    source: wgpu::ShaderSource::Wgsl(tone_source),
-                },
-                wgpu::ShaderRuntimeChecks::unchecked(),
-            )
-        };
+        let tone_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("supermotion-3d tone"),
+            source: wgpu::ShaderSource::Wgsl(tone_source),
+        });
         let layout = |groups: &[&wgpu::BindGroupLayout]| {
             let groups: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().copied().map(Some).collect();
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1456,16 +1438,10 @@ impl GpuRenderer {
                     } else {
                         Cow::Borrowed(include_str!("down_bright.wgsl"))
                     };
-                    // SAFETY: down_bright.wgsl guards gid bounds, guards all divisions, and has no arrays or buffers.
-                    let module = unsafe {
-                        self.device.create_shader_module_trusted(
-                            wgpu::ShaderModuleDescriptor {
-                                label: Some("supermotion-3d down bright"),
-                                source: wgpu::ShaderSource::Wgsl(source),
-                            },
-                            wgpu::ShaderRuntimeChecks::unchecked(),
-                        )
-                    };
+                    let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("supermotion-3d down bright"),
+                        source: wgpu::ShaderSource::Wgsl(source),
+                    });
                     let pipeline_layout =
                         self.immediate_pipeline_layout(&[&layout], if use_imm { DOWN_BRIGHT_BYTES as u32 } else { 0 });
                     let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -1490,16 +1466,10 @@ impl GpuRenderer {
 
     fn bloom_pipelines(&self) -> &[wgpu::RenderPipeline; 2] {
         self.bloom_pipelines.get_or_init(|| {
-            // SAFETY: bloom.wgsl bounds tap_count <= BLOOM_TAPS (16) so g < 8 for array<vec4f, 8>, and guards divisions.
-            let module = unsafe {
-                self.device.create_shader_module_trusted(
-                    wgpu::ShaderModuleDescriptor {
-                        label: Some("supermotion-3d bloom"),
-                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("bloom.wgsl"))),
-                    },
-                    wgpu::ShaderRuntimeChecks::unchecked(),
-                )
-            };
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("supermotion-3d bloom"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("bloom.wgsl"))),
+            });
             let pipeline_layout = self.pipeline_layout(&[&self.bloom_layout]);
             [
                 self.fullscreen_pipeline(&module, "fs_bright", &pipeline_layout, self.glow_format),
@@ -1514,16 +1484,10 @@ impl GpuRenderer {
             // why: Metal quadSwapX/quadSwapY in fs_ssao drops GPU/CPU parity to 5.96 dB when SUBGROUP is enabled.
             let use_subgroups = false;
             let source = ssao_wgsl(use_imm, use_subgroups);
-            // SAFETY: ssao.wgsl indexes KERNEL[16] with i < 16u, clamps all textureLoad coords, and guards divisions.
-            let module = unsafe {
-                self.device.create_shader_module_trusted(
-                    wgpu::ShaderModuleDescriptor {
-                        label: Some("supermotion-3d ssao"),
-                        source: wgpu::ShaderSource::Wgsl(source),
-                    },
-                    wgpu::ShaderRuntimeChecks::unchecked(),
-                )
-            };
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("supermotion-3d ssao"),
+                source: wgpu::ShaderSource::Wgsl(source),
+            });
             let imm_size = if use_imm { SSAO_BYTES as u32 } else { 0 };
             let depth_layout = self.pipeline_layout(&[&self.ssao_depth_layout]);
             let occ_layout = self.immediate_pipeline_layout(&[&self.ssao_occ_layout], imm_size);
@@ -1598,16 +1562,10 @@ impl GpuRenderer {
 
     fn dof_pipelines(&self) -> &[wgpu::RenderPipeline; 3] {
         self.dof_pipelines.get_or_init(|| {
-            // SAFETY: dof.wgsl indexes DOF_DISK/dof.taps with i < 32u and clamps all textureLoad coords.
-            let module = unsafe {
-                self.device.create_shader_module_trusted(
-                    wgpu::ShaderModuleDescriptor {
-                        label: Some("supermotion-3d dof"),
-                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("dof.wgsl"))),
-                    },
-                    wgpu::ShaderRuntimeChecks::unchecked(),
-                )
-            };
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("supermotion-3d dof"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("dof.wgsl"))),
+            });
             let single_layout = self.pipeline_layout(&[&self.dof_single_layout]);
             let layered_layout = self.pipeline_layout(&[&self.dof_layered_layout]);
             [
@@ -1630,16 +1588,10 @@ impl GpuRenderer {
             } else {
                 Cow::Borrowed(include_str!("contact.wgsl"))
             };
-            // SAFETY: contact.wgsl has no arrays or buffers, bounds all textureLoad coords, and guarantees total >= 1.0.
-            let module = unsafe {
-                self.device.create_shader_module_trusted(
-                    wgpu::ShaderModuleDescriptor {
-                        label: Some("supermotion-3d contact"),
-                        source: wgpu::ShaderSource::Wgsl(source),
-                    },
-                    wgpu::ShaderRuntimeChecks::unchecked(),
-                )
-            };
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("supermotion-3d contact"),
+                source: wgpu::ShaderSource::Wgsl(source),
+            });
             let imm_size = if use_imm { CONTACT_BLUR_BYTES as u32 } else { 0 };
             let [across_layout, along_layout] =
                 [0, 1].map(|index| self.immediate_pipeline_layout(&[&self.contact_layouts[index]], imm_size));
@@ -1662,16 +1614,10 @@ impl GpuRenderer {
             } else {
                 Cow::Borrowed(include_str!("post.wgsl"))
             };
-            // SAFETY: post.wgsl indexes taps[8] with i < 8u and clamps all src and lut_tex textureLoad coords.
-            let module = unsafe {
-                self.device.create_shader_module_trusted(
-                    wgpu::ShaderModuleDescriptor {
-                        label: Some("supermotion-3d post"),
-                        source: wgpu::ShaderSource::Wgsl(source),
-                    },
-                    wgpu::ShaderRuntimeChecks::unchecked(),
-                )
-            };
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("supermotion-3d post"),
+                source: wgpu::ShaderSource::Wgsl(source),
+            });
             let pipeline_layout =
                 self.immediate_pipeline_layout(&[&self.post_layout], if use_imm { POST_BYTES as u32 } else { 0 });
             self.fullscreen_pipeline(&module, "fs_main", &pipeline_layout, OUTPUT)
@@ -1680,16 +1626,10 @@ impl GpuRenderer {
 
     fn mip_pipeline(&self) -> &wgpu::RenderPipeline {
         self.mip_pipeline.get_or_init(|| {
-            // SAFETY: refraction.wgsl has no arrays, buffers, or divisions and clamps textureLoad coords to dims - 1.
-            let module = unsafe {
-                self.device.create_shader_module_trusted(
-                    wgpu::ShaderModuleDescriptor {
-                        label: Some("supermotion-3d transmission mip"),
-                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("refraction.wgsl"))),
-                    },
-                    wgpu::ShaderRuntimeChecks::unchecked(),
-                )
-            };
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("supermotion-3d transmission mip"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("refraction.wgsl"))),
+            });
             let pipeline_layout = self.pipeline_layout(&[&self.mip_layout]);
             self.fullscreen_pipeline(&module, "fs_mip", &pipeline_layout, RADIANCE)
         })

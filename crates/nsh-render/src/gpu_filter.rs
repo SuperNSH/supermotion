@@ -140,13 +140,10 @@ fn pipelines(device: &wgpu::Device) -> &'static Pipelines {
         let use_immediates = supports_immediates(device);
         let use_f16 = supports_f16(device);
         let source = shader_source(use_immediates, use_f16);
-        // SAFETY: internal WGSL shader; every buffer/texture index and loop bound is validated on the host before dispatch.
-        let module = unsafe {
-            device.create_shader_module_trusted(
-                wgpu::ShaderModuleDescriptor { label: Some("nsh filter"), source: wgpu::ShaderSource::Wgsl(source) },
-                wgpu::ShaderRuntimeChecks::unchecked(),
-            )
-        };
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nsh filter"),
+            source: wgpu::ShaderSource::Wgsl(source),
+        });
         let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,

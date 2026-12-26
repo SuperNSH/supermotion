@@ -79,16 +79,10 @@ pub(crate) fn biplanar_supported(adapter: &wgpu::Adapter) -> bool {
 fn shader_module(device: &wgpu::Device) -> &'static wgpu::ShaderModule {
     static MODULE: OnceLock<wgpu::ShaderModule> = OnceLock::new();
     MODULE.get_or_init(|| {
-        // SAFETY: internal WGSL shader; fits()/fits_biplanar() keep all loads and stores in bounds.
-        unsafe {
-            device.create_shader_module_trusted(
-                wgpu::ShaderModuleDescriptor {
-                    label: Some("nsh yuv"),
-                    source: wgpu::ShaderSource::Wgsl(include_str!("gpu_yuv.wgsl").into()),
-                },
-                wgpu::ShaderRuntimeChecks::unchecked(),
-            )
-        }
+        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nsh yuv"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("gpu_yuv.wgsl").into()),
+        })
     })
 }
 

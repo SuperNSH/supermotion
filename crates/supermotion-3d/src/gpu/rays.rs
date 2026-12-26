@@ -42,16 +42,10 @@ impl RayPasses {
         } else {
             std::borrow::Cow::Borrowed(concat!(include_str!("tone.wgsl"), include_str!("rays.wgsl")))
         };
-        // SAFETY: tone.wgsl + rays.wgsl have no dynamic array indexing, clamp all textureLoad coords, and guard divisions.
-        let module = unsafe {
-            device.create_shader_module_trusted(
-                wgpu::ShaderModuleDescriptor {
-                    label: Some("supermotion-3d god rays"),
-                    source: wgpu::ShaderSource::Wgsl(source),
-                },
-                wgpu::ShaderRuntimeChecks::unchecked(),
-            )
-        };
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("supermotion-3d god rays"),
+            source: wgpu::ShaderSource::Wgsl(source),
+        });
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
