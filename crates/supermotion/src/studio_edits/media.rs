@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     time::UNIX_EPOCH,
 };
 
@@ -63,13 +63,64 @@ pub struct CachedImage {
     pub stamp: String,
 }
 
-#[derive(Default)]
-struct ImageFiles {
-    root: Option<PathBuf>,
-    files: BTreeMap<String, Arc<CachedImage>>,
+type FlightKey = (String, String);
+
+struct ImageFlight {
+    outcome: Mutex<Option<Result<Arc<CachedImage>, String>>>,
+    done: Condvar,
 }
 
-pub struct ImageCache(Mutex<ImageFiles>);
+impl Default for ImageFlight {
+    fn default() -> Self {
+        Self { outcome: Mutex::new(None), done: Condvar::new() }
+    }
+}
+
+#[derive(Default)]
+struct ImageFiles {
+    files: BTreeMap<String, Arc<CachedImage>>,
+    flights: BTreeMap<FlightKey, Arc<ImageFlight>>,
+}
+
+struct ImageFlightGuard<'a> {
+    state: &'a Mutex<ImageFiles>,
+    src: String,
+    key: FlightKey,
+    flight: Arc<ImageFlight>,
+    finished: bool,
+}
+
+impl ImageFlightGuard<'_> {
+    fn finish(mut self, outcome: Result<Arc<CachedImage>, String>) -> Result<Arc<CachedImage>, String> {
+        {
+            let mut state = lock(self.state);
+            state.flights.remove(&self.key);
+            if let Ok(image) = &outcome {
+                state.files.insert(self.src.clone(), image.clone());
+            }
+        }
+        *lock(&self.flight.outcome) = Some(outcome.clone());
+        self.flight.done.notify_all();
+        self.finished = true;
+        outcome
+    }
+}
+
+impl Drop for ImageFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        lock(self.state).flights.remove(&self.key);
+        *lock(&self.flight.outcome) = Some(Err(format!("{}: load panicked", self.src)));
+        self.flight.done.notify_all();
+    }
+}
+
+pub struct ImageCache {
+    root: Option<PathBuf>,
+    state: Mutex<ImageFiles>,
+}
 
 impl Default for ImageCache {
     fn default() -> Self {
@@ -80,20 +131,50 @@ impl Default for ImageCache {
 impl ImageCache {
     pub fn new(root: impl AsRef<Path>) -> Self {
         let root = std::fs::canonicalize(root.as_ref()).unwrap_or_else(|_| root.as_ref().to_path_buf());
-        Self(Mutex::new(ImageFiles { root: Some(root), files: BTreeMap::new() }))
+        Self { root: Some(root), state: Mutex::new(ImageFiles::default()) }
     }
 
     pub fn load(&self, src: &str) -> Result<Arc<CachedImage>, String> {
-        let mut files = lock(&self.0);
-        let (path, stamp) = locate(&files.root, src, MediaKind::Image)?;
-        if let Some(cached) = files.files.get(src).filter(|cached| cached.stamp == stamp) {
-            return Ok(cached.clone());
+        self.load_with(src, |path| {
+            let bytes = std::fs::read(path).map_err(|error| format!("{src}: {error}"))?;
+            let size = image_size(&bytes).map(|size| (size.width.0.max(0) as u32, size.height.0.max(0) as u32));
+            Ok((bytes.into(), size))
+        })
+    }
+
+    fn load_with(
+        &self,
+        src: &str,
+        decode: impl FnOnce(&Path) -> Result<(Arc<[u8]>, Option<(u32, u32)>), String>,
+    ) -> Result<Arc<CachedImage>, String> {
+        let (path, stamp) = locate(&self.root, src, MediaKind::Image)?;
+        let key = (src.to_owned(), stamp.clone());
+        let (flight, leader) = {
+            let mut state = lock(&self.state);
+            if let Some(cached) = state.files.get(src).filter(|cached| cached.stamp == stamp) {
+                return Ok(cached.clone());
+            }
+            match state.flights.get(&key) {
+                Some(flight) => (flight.clone(), false),
+                None => {
+                    let flight = Arc::new(ImageFlight::default());
+                    state.flights.insert(key.clone(), flight.clone());
+                    (flight, true)
+                }
+            }
+        };
+        if !leader {
+            let mut outcome = lock(&flight.outcome);
+            loop {
+                if let Some(found) = outcome.as_ref() {
+                    return found.clone();
+                }
+                outcome = flight.done.wait(outcome).unwrap_or_else(PoisonError::into_inner);
+            }
         }
-        let bytes = std::fs::read(&path).map_err(|error| format!("{src}: {error}"))?;
-        let size = image_size(&bytes).map(|size| (size.width.0.max(0) as u32, size.height.0.max(0) as u32));
-        let image = Arc::new(CachedImage { bytes: bytes.into(), size, stamp });
-        files.files.insert(src.to_owned(), image.clone());
-        Ok(image)
+        let guard = ImageFlightGuard { state: &self.state, src: src.to_owned(), key, flight, finished: false };
+        let outcome = decode(&path).map(|(bytes, size)| Arc::new(CachedImage { bytes, size, stamp }));
+        guard.finish(outcome)
     }
 
     pub fn exists(&self, src: &str) -> Result<(), String> {
@@ -101,7 +182,7 @@ impl ImageCache {
     }
 
     fn holds(&self, src: &str, kind: MediaKind) -> Result<(), String> {
-        locate(&lock(&self.0).root, src, kind).map(|_| ())
+        locate(&self.root, src, kind).map(|_| ())
     }
 }
 
@@ -157,4 +238,184 @@ pub fn check_images(document: &EditDocument, root: &Path) -> Result<(), String> 
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    fn wait_for_flight(cache: &ImageCache, src: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if lock(&cache.state).flights.keys().any(|(name, _)| name == src) {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!("leader never registered flight for {src}");
+    }
+
+    fn wait_for_waiter(cache: &ImageCache, src: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let count = lock(&cache.state)
+                .flights
+                .iter()
+                .find(|((name, _), _)| name == src)
+                .map(|(_, flight)| Arc::strong_count(flight))
+                .unwrap_or(0);
+            if count >= 3 {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!("waiter never joined flight for {src}");
+    }
+
+    #[test]
+    fn singleflight_deduplicates_same_image_and_shares_arc() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.png"), b"img-a").unwrap();
+        let cache = ImageCache::new(temp.path());
+        let calls = AtomicUsize::new(0);
+
+        let (first, second) = std::thread::scope(|scope| {
+            let leader = scope.spawn(|| {
+                cache.load_with("a.png", |path| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    wait_for_waiter(&cache, "a.png");
+                    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+                    Ok((bytes.into(), Some((4, 2))))
+                })
+            });
+            wait_for_flight(&cache, "a.png");
+            let waiter = scope.spawn(|| {
+                cache.load_with("a.png", |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err("waiter should not decode".to_owned())
+                })
+            });
+            (leader.join().unwrap().unwrap(), waiter.join().unwrap().unwrap())
+        });
+
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(first.bytes.as_ref(), b"img-a");
+        assert_eq!(first.size, Some((4, 2)));
+        let cached = cache
+            .load_with("a.png", |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err("cached entry should not decode".to_owned())
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &cached));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn singleflight_loads_distinct_images_concurrently() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.png"), b"img-a").unwrap();
+        std::fs::write(temp.path().join("b.png"), b"img-b").unwrap();
+        let cache = ImageCache::new(temp.path());
+        let barrier = Barrier::new(2);
+
+        let (first, second) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                cache.load_with("a.png", |path| {
+                    barrier.wait();
+                    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+                    Ok((bytes.into(), None))
+                })
+            });
+            let b = scope.spawn(|| {
+                cache.load_with("b.png", |path| {
+                    barrier.wait();
+                    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+                    Ok((bytes.into(), None))
+                })
+            });
+            (a.join().unwrap().unwrap(), b.join().unwrap().unwrap())
+        });
+
+        assert_eq!(first.bytes.as_ref(), b"img-a");
+        assert_eq!(second.bytes.as_ref(), b"img-b");
+    }
+
+    #[test]
+    fn singleflight_propagates_errors_and_allows_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.png"), b"img-a").unwrap();
+        let cache = ImageCache::new(temp.path());
+        let calls = AtomicUsize::new(0);
+
+        let (first, second) = std::thread::scope(|scope| {
+            let leader = scope.spawn(|| {
+                cache.load_with("a.png", |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    wait_for_waiter(&cache, "a.png");
+                    Err("decode failed".to_owned())
+                })
+            });
+            wait_for_flight(&cache, "a.png");
+            let waiter = scope.spawn(|| {
+                cache.load_with("a.png", |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err("waiter should not decode".to_owned())
+                })
+            });
+            (leader.join().unwrap(), waiter.join().unwrap())
+        });
+
+        assert!(first.is_err());
+        assert_eq!(first.err(), second.err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let recovered = cache
+            .load_with("a.png", |path| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+                Ok((bytes.into(), None))
+            })
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(recovered.bytes.as_ref(), b"img-a");
+    }
+
+    #[test]
+    fn singleflight_releases_waiters_when_leader_panics() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.png"), b"img-a").unwrap();
+        let cache = ImageCache::new(temp.path());
+
+        let (leader, waiter) = std::thread::scope(|scope| {
+            let leader = scope.spawn(|| {
+                cache.load_with("a.png", |_| {
+                    wait_for_waiter(&cache, "a.png");
+                    panic!("decode panicked");
+                })
+            });
+            wait_for_flight(&cache, "a.png");
+            let waiter = scope.spawn(|| cache.load_with("a.png", |_| Err("waiter should not decode".to_owned())));
+            (leader.join(), waiter.join().unwrap())
+        });
+
+        assert!(leader.is_err());
+        assert!(waiter.is_err());
+        assert!(lock(&cache.state).flights.is_empty());
+
+        let recovered = cache
+            .load_with("a.png", |path| {
+                let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+                Ok((bytes.into(), None))
+            })
+            .unwrap();
+        assert_eq!(recovered.bytes.as_ref(), b"img-a");
+    }
 }

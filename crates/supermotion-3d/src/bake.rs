@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fs::File, io::Read, ops::Deref, path::Path};
 
 use glam::{Mat4, Quat, Vec3};
 use serde_json::{Map, Value, json};
@@ -18,6 +18,8 @@ const HEADER_AT: usize = 48;
 const ALIGN: usize = 16;
 const EVENT_BYTES: usize = 36;
 const NONE: u32 = u32::MAX;
+const MMAP_THRESHOLD: u64 = 1 << 20;
+const PARALLEL_HASH_THRESHOLD: usize = 128 << 10;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BakeData {
@@ -91,8 +93,25 @@ pub struct Pose {
 }
 
 #[derive(Debug)]
+enum BakeBytes {
+    Owned(Vec<u8>),
+    Mmap(memmap2::Mmap),
+}
+
+impl Deref for BakeBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Mmap(mmap) => mmap,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Bake {
-    bytes: Vec<u8>,
+    bytes: BakeBytes,
     data: usize,
     kind: String,
     frames: u32,
@@ -394,9 +413,19 @@ pub fn encode(data: &BakeData) -> Result<Vec<u8>> {
     bytes.extend_from_slice(header.as_bytes());
     bytes.resize(data_at, 0);
     bytes.append(&mut blocks);
-    let hash = *blake3::hash(&bytes[HEADER_AT..]).as_bytes();
+    let hash = digest(&bytes[HEADER_AT..]);
     bytes[16..HEADER_AT].copy_from_slice(&hash);
     Ok(bytes)
+}
+
+fn digest(bytes: &[u8]) -> [u8; 32] {
+    if bytes.len() >= PARALLEL_HASH_THRESHOLD {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_rayon(bytes);
+        *hasher.finalize().as_bytes()
+    } else {
+        *blake3::hash(bytes).as_bytes()
+    }
 }
 
 fn word(bytes: &[u8], at: usize) -> [u8; 4] {
@@ -480,6 +509,28 @@ fn read_event(bytes: &[u8]) -> Event {
 
 impl Bake {
     pub fn decode(bytes: Vec<u8>) -> Result<Self> {
+        Self::decode_bytes(BakeBytes::Owned(bytes))
+    }
+
+    pub fn decode_mmap(file: &File) -> Result<Self> {
+        // SAFETY: `.smbake` files are content-addressed and atomically persisted before decoding, so they are never mutated or truncated while mapped.
+        let mmap = unsafe { memmap2::Mmap::map(file) }.map_err(|error| Error::new(error.to_string()))?;
+        Self::decode_bytes(BakeBytes::Mmap(mmap))
+    }
+
+    pub fn decode_file(path: &Path) -> Result<Self> {
+        let mut file = File::open(path).map_err(|error| Error::new(error.to_string()))?;
+        let len = file.metadata().map_err(|error| Error::new(error.to_string()))?.len();
+        if len >= MMAP_THRESHOLD {
+            Self::decode_mmap(&file)
+        } else {
+            let mut bytes = Vec::with_capacity(len as usize);
+            file.read_to_end(&mut bytes).map_err(|error| Error::new(error.to_string()))?;
+            Self::decode(bytes)
+        }
+    }
+
+    fn decode_bytes(bytes: BakeBytes) -> Result<Self> {
         if bytes.len() < HEADER_AT {
             return Err(Error::new("not a bake file: it is too short"));
         }
@@ -490,7 +541,7 @@ impl Bake {
         if version != VERSION {
             return Err(Error::new(format!("the bake file is version {version}; this build reads version {VERSION}")));
         }
-        if bytes.len() > MAX_BYTES || blake3::hash(&bytes[HEADER_AT..]).as_bytes() != &bytes[16..HEADER_AT] {
+        if bytes.len() > MAX_BYTES || digest(&bytes[HEADER_AT..]) != bytes[16..HEADER_AT] {
             return Err(Error::new("the bake file is damaged: its hash does not match"));
         }
         let header_len = u32::from_le_bytes(word(&bytes, 8)) as usize;
@@ -816,5 +867,59 @@ mod tests {
             }),
             "41199 MiB of tracks is over the 512 MiB limit: lower the count or the duration"
         );
+    }
+
+    #[test]
+    fn decode_file_and_decode_mmap_match_decode_and_reject_corruption() {
+        let dir = std::env::temp_dir().join(format!("supermotion-bake-mmap-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("creates temp dir");
+
+        let large_values = vec![42u8; (MMAP_THRESHOLD as usize) + 4096];
+        let data = BakeData {
+            kind: "lines".to_owned(),
+            frames: 1,
+            fps: 30.0,
+            tracks: vec![track(
+                "big",
+                1,
+                Values::Grid { width: large_values.len() as u32, height: 1, channels: 1, values: large_values },
+            )],
+            events: Vec::new(),
+            event_kinds: Vec::new(),
+            event_names: Vec::new(),
+        };
+        let bytes = encode(&data).expect("encodes large bake");
+        assert!(bytes.len() as u64 >= MMAP_THRESHOLD);
+        let path = dir.join("large.smbake");
+        std::fs::write(&path, &bytes).expect("writes large bake");
+
+        let from_vec = Bake::decode(bytes.clone()).expect("decodes vec");
+        let from_file = Bake::decode_file(&path).expect("decodes file");
+        let from_mmap = Bake::decode_mmap(&File::open(&path).expect("opens file")).expect("decodes mmap");
+        assert_eq!(from_file.size(), from_vec.size());
+        assert_eq!(from_mmap.size(), from_vec.size());
+        assert_eq!(from_file.kind(), from_vec.kind());
+        assert_eq!(from_file.frames(), from_vec.frames());
+        assert_eq!(
+            from_file.grid(from_file.track("big").expect("track"), 0, 0),
+            from_vec.grid(from_vec.track("big").expect("track"), 0, 0)
+        );
+        assert_eq!(
+            from_mmap.grid(from_mmap.track("big").expect("track"), 0, 0),
+            from_vec.grid(from_vec.track("big").expect("track"), 0, 0)
+        );
+
+        let mut bad = bytes;
+        *bad.last_mut().expect("bytes") ^= 1;
+        let bad_path = dir.join("corrupt.smbake");
+        std::fs::write(&bad_path, &bad).expect("writes corrupt bake");
+        let err_vec = Bake::decode(bad).expect_err("refuses vec").to_string();
+        let err_file = Bake::decode_file(&bad_path).expect_err("refuses file").to_string();
+        let err_mmap =
+            Bake::decode_mmap(&File::open(&bad_path).expect("opens corrupt")).expect_err("refuses mmap").to_string();
+        assert_eq!(err_file, err_vec);
+        assert_eq!(err_mmap, err_vec);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 
 use nsh_scene::display::Pixels;
 use rustc_hash::FxHashMap;
@@ -18,6 +21,44 @@ use crate::{
 
 const RESOURCE_CACHE_BYTES: usize = 512 << 20;
 const POOLED_TEXTURES: usize = 16;
+pub(crate) const MAP_PENDING: u8 = 0;
+const MAP_READY: u8 = 1;
+const MAP_FAILED: u8 = 2;
+
+pub(crate) fn read_mapped(
+    device: &wgpu::Device,
+    readback: &wgpu::Buffer,
+    map_state: &Arc<AtomicU8>,
+    submission: wgpu::SubmissionIndex,
+    label: &str,
+    out: &mut [u8],
+) -> Result<(), String> {
+    let state = Arc::clone(map_state);
+    state.store(MAP_PENDING, Ordering::Release);
+    readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+        state.store(if result.is_ok() { MAP_READY } else { MAP_FAILED }, Ordering::Release);
+    });
+    device
+        .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
+        .map_err(|error| format!("waiting for {label}: {error}"))?;
+    let mut status = map_state.load(Ordering::Acquire);
+    if status == MAP_PENDING {
+        device.poll(wgpu::PollType::Poll).map_err(|error| format!("waiting for {label}: {error}"))?;
+        status = map_state.load(Ordering::Acquire);
+    }
+    if status == MAP_PENDING {
+        device.poll(wgpu::PollType::wait_indefinitely()).map_err(|error| format!("waiting for {label}: {error}"))?;
+        status = map_state.load(Ordering::Acquire);
+    }
+    match status {
+        MAP_READY => {}
+        MAP_FAILED => return Err(format!("mapping {label} failed")),
+        _ => return Err(format!("{label} was never mapped")),
+    }
+    let data = readback.slice(..).get_mapped_range().map_err(|error| format!("reading {label}: {error}"))?;
+    out.copy_from_slice(&data);
+    Ok(())
+}
 
 pub(crate) struct GpuLane {
     shared: &'static SharedGpuContext,
@@ -413,6 +454,10 @@ impl GpuLane {
 
     pub(crate) fn read_blend(&mut self, submission: wgpu::SubmissionIndex, out: &mut [u8]) -> Result<(), String> {
         gpu_blend::read_pixels(self.shared, &mut self.blend, submission, out)
+    }
+
+    pub(crate) fn read_blend_yuv(&mut self, submission: wgpu::SubmissionIndex, out: &mut [u8]) -> Result<(), String> {
+        gpu_blend::read_yuv(self.shared, &mut self.blend, submission, out)
     }
 
     pub(crate) fn blend_target(&self) -> Option<wgpu::Texture> {

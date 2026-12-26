@@ -14,6 +14,7 @@ export type FrameInfo = {
   loop?: LoopSpan;
   depth?: number;
   visibleFrom?: number;
+  nonAffine?: boolean;
 };
 
 export type LoopSpan = {

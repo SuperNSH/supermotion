@@ -57,6 +57,16 @@ const PUMP_STOPPED: &str = "the frame pump stopped";
 
 pub(crate) const ENGINE_STACK_BYTES: usize = 16 << 20;
 
+static FAST_EXIT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn enable_fast_exit() {
+    FAST_EXIT.store(true, Ordering::Release);
+}
+
+fn fast_exit_enabled() -> bool {
+    FAST_EXIT.load(Ordering::Acquire)
+}
+
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 const CANCEL_POLL: Duration = Duration::from_millis(20);
@@ -1708,7 +1718,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
         })?;
     }
     drop(segment_dir);
-    Ok(RunOutcome {
+    let outcome = RunOutcome {
         output,
         frames: total_to_paint,
         width,
@@ -1716,7 +1726,15 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
         segments,
         left_out: left_out(|kind| stepper.views_left_out(kind)),
         audio_left_out,
-    })
+    };
+    if fast_exit_enabled() && !config.cancel.is_cancelled() && decoders_killer.running() == 0 {
+        drop(bundle);
+        std::mem::forget(stepper);
+        std::mem::forget(images);
+        std::mem::forget(shared_fonts);
+        std::mem::forget(config.extensions);
+    }
+    Ok(outcome)
 }
 
 fn configure(painter: &mut Painter, assets: &AssetResolver) {
@@ -1931,6 +1949,11 @@ fn paint(work: Arc<SegmentQueue>, shared: LaneShared, can_paint_gpu: bool) -> Re
         if let Err(error) = outcome {
             return if writer_stopped(&error, PUMP_STOPPED) { Ok(()) } else { Err(error) };
         }
+    }
+    if fast_exit_enabled() && !shared.cancel.is_cancelled() && !shared.failures.failed.load(Ordering::Acquire) {
+        std::mem::forget(painters);
+        std::mem::forget(blur);
+        std::mem::forget(scratch);
     }
     Ok(())
 }
@@ -2467,13 +2490,13 @@ impl Lanes {
         if let Some(queue) = self.queue.take() {
             queue.close();
         }
+        for opened in self.open.iter_mut().flatten() {
+            opened.sink = None;
+        }
         for handle in self.painters.drain(..) {
             if handle.join().is_err() {
                 record_failure(failures, Error::engine("a paint thread panicked"));
             }
-        }
-        for opened in self.open.iter_mut().flatten() {
-            opened.sink = None;
         }
         for opened in self.open.iter_mut().flatten() {
             if let Some(pump) = opened.pump.take()
@@ -5943,7 +5966,7 @@ mod plane_tests {
     }
 
     fn shadow(blur: f32) -> DisplayItem {
-        DisplayItem::BoxShadow(nsh_scene::display::Shadow {
+        DisplayItem::BoxShadow(Box::new(nsh_scene::display::Shadow {
             rect: nsh_scene::display::Rect::new(10.0, 10.0, 40.0, 40.0),
             radii: nsh_scene::display::Radii::uniform(4.0),
             offset_x: 0.0,
@@ -5952,7 +5975,7 @@ mod plane_tests {
             spread: 0.0,
             color: nsh_scene::display::Rgba::BLACK,
             inset: false,
-        })
+        }))
     }
 
     #[test]

@@ -33,25 +33,43 @@ export type AudioDataOptions = {
 type Analysis = {
   frames: number;
   bands: number;
-  volume: number[];
-  peak: number[];
-  spectrum: number[];
+  volume: Uint8Array;
+  peak: Uint8Array;
+  spectrum: Uint8Array;
 };
 
-const SILENT_ANALYSIS: Analysis = { frames: 0, bands: 0, volume: [], peak: [], spectrum: [] };
+type AnalysisWire = {
+  frames: number;
+  bands: number;
+  volume: string;
+  peak: string;
+  spectrum: string;
+};
+
+const SILENT_WIRE: AnalysisWire = { frames: 0, bands: 0, volume: "", peak: "", spectrum: "" };
+
+function decodeAnalysis(wire: AnalysisWire): Analysis {
+  return {
+    frames: wire.frames,
+    bands: wire.bands,
+    volume: Buffer.from(wire.volume, "base64"),
+    peak: Buffer.from(wire.peak, "base64"),
+    spectrum: Buffer.from(wire.spectrum, "base64"),
+  };
+}
 
 export function useAudioData(src: string, options: AudioDataOptions = {}): () => AudioData {
   const bands = wholeCount(options.bands ?? DEFAULT_BANDS, "useAudioData", "bands");
   const config = ConfigContext();
-  const answer = useKit<Analysis>(
+  const answer = useKit<AnalysisWire>(
     "audio-data",
     { src, fps: config.fps, bands, covers: config.durationInFrames },
-    SILENT_ANALYSIS,
+    SILENT_WIRE,
   );
-  let view: { analysis: Analysis; data: AudioData } | undefined;
+  let view: { wire: AnalysisWire; data: AudioData } | undefined;
   return () => {
-    const analysis = answer();
-    if (view?.analysis !== analysis) view = { analysis, data: sampleAt(analysis, bands) };
+    const wire = answer();
+    if (view?.wire !== wire) view = { wire, data: sampleAt(decodeAnalysis(wire), bands) };
     return view.data;
   };
 }
@@ -96,7 +114,9 @@ export function useWaveform(src: string, options: WaveformOptions = {}): () => W
   return () => {
     const raw = answer();
     if (view?.answer !== raw) {
-      const peaks = raw.peaks.map((level) => (level / BYTE) * 2 - 1);
+      const bytes = Buffer.from(raw.peaks, "base64");
+      const peaks = new Array<number>(bytes.length);
+      for (let i = 0; i < bytes.length; i++) peaks[i] = (bytes[i] / BYTE) * 2 - 1;
       view = { answer: raw, data: { points: raw.points, seconds: raw.seconds, peaks } };
     }
     return view.data;
@@ -493,20 +513,23 @@ export type WaveformProps = {
   style?: ViewStyle;
 };
 
-type WaveformAnswer = { points: number; seconds: number; peaks: number[] };
+type WaveformAnswer = { points: number; seconds: number; peaks: string };
 
-const NO_WAVEFORM: WaveformAnswer = { points: 0, seconds: 0, peaks: [] };
+const NO_WAVEFORM: WaveformAnswer = { points: 0, seconds: 0, peaks: "" };
 
 export function Waveform(props: WaveformProps): JSX.Element {
   if (isAudioPass()) return null;
   const points = wholeCount(props.points ?? 160, "Waveform", "points", 4096);
   const answer = useKit<WaveformAnswer>("audio-waveform", { src: props.src, points }, NO_WAVEFORM);
+  let decoded: { raw: WaveformAnswer; peaks: Uint8Array } | undefined;
   return (
     <Canvas
       style={{ width: 960, height: 160, ...props.style }}
       draw={(cx, size) => {
+        const raw = answer();
+        if (decoded?.raw !== raw) decoded = { raw, peaks: Buffer.from(raw.peaks, "base64") };
         const played = props.progress ? Math.min(1, Math.max(0, props.progress())) : 1;
-        drawWaveform(cx, size, answer().peaks, played, props.color ?? "#38bdf8");
+        drawWaveform(cx, size, decoded.peaks, played, props.color ?? "#38bdf8");
       }}
     />
   );
@@ -515,7 +538,7 @@ export function Waveform(props: WaveformProps): JSX.Element {
 function drawWaveform(
   cx: CanvasRenderingContext2D,
   size: { width: number; height: number },
-  peaks: number[],
+  peaks: Uint8Array,
   played: number,
   color: string,
 ): void {

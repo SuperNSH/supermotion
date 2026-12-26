@@ -45,6 +45,7 @@ struct DofParams {
 @group(0) @binding(2) var linear_sampler: sampler;
 @group(0) @binding(3) var depth_single: texture_depth_2d;
 @group(0) @binding(4) var layers: texture_2d<f32>;
+@group(0) @binding(5) var focus_map: texture_2d<f32>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
@@ -137,13 +138,20 @@ fn fs_single(@builtin(position) position: vec4f) -> @location(0) vec4f {
 }
 
 @fragment
+fn fs_focus_map(@builtin(position) position: vec4f) -> @location(0) vec2f {
+    let max_coord = vec2i(textureDimensions(depth_single)) - vec2i(1);
+    let coord = clamp(vec2i(floor(position.xy)), vec2i(0), max_coord);
+    return clamp(focus_at_layered(coord), vec2f(0.0), vec2f(65504.0));
+}
+
+@fragment
 fn fs_single_layered(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let size_i = vec2i(textureDimensions(radiance));
     let max_coord = size_i - vec2i(1);
     let inv_size = vec2f(1.0) / vec2f(size_i);
     let center_coord = clamp(vec2i(floor(position.xy)), vec2i(0), max_coord);
     let center_col = textureLoad(radiance, center_coord, 0);
-    let center = focus_at_layered(center_coord);
+    let center = textureLoad(focus_map, center_coord, 0).xy;
     let center_z = center.x;
     let center_coc = center.y;
     if center_coc <= 1e-4 {
@@ -162,8 +170,14 @@ fn fs_single_layered(@builtin(position) position: vec4f) -> @location(0) vec4f {
         let sample_col = max(textureSampleLevel(radiance, linear_sampler, sample_px * inv_size, 0.0), vec4f(0.0));
         let p0 = clamp(vec2i(floor(sample_px - vec2f(0.5))), vec2i(0), max_coord);
         let p1 = clamp(p0 + vec2i(1, 1), vec2i(0), max_coord);
-        let top = nearer(focus_at_layered(p0), focus_at_layered(vec2i(p1.x, p0.y)));
-        let bottom = nearer(focus_at_layered(vec2i(p0.x, p1.y)), focus_at_layered(p1));
+        let top = nearer(
+            textureLoad(focus_map, p0, 0).xy,
+            textureLoad(focus_map, vec2i(p1.x, p0.y), 0).xy,
+        );
+        let bottom = nearer(
+            textureLoad(focus_map, vec2i(p0.x, p1.y), 0).xy,
+            textureLoad(focus_map, p1, 0).xy,
+        );
         let near_tap = nearer(top, bottom);
         let w = tap_weight(center_z, center_coc, r, near_tap.x, near_tap.y);
         acc += sample_col * w;

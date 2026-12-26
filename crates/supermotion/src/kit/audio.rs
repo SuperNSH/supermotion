@@ -3,6 +3,7 @@ mod fft;
 
 use std::sync::Arc;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nsh_media::{Pcm, decode_mono};
 use serde_json::{Value, json};
 
@@ -47,9 +48,9 @@ fn audio_data(args: &Value, kit: &Kit) -> Result<Value, String> {
     Ok(json!({
         "frames": to,
         "bands": bands,
-        "volume": frames.volume,
-        "peak": frames.peak,
-        "spectrum": frames.spectrum,
+        "volume": STANDARD.encode(&frames.volume),
+        "peak": STANDARD.encode(&frames.peak),
+        "spectrum": STANDARD.encode(&frames.spectrum),
     }))
 }
 
@@ -57,7 +58,7 @@ fn audio_waveform(args: &Value, kit: &Kit) -> Result<Value, String> {
     const NAME: &str = "audio-waveform";
     let pcm = source(args, NAME, kit)?;
     let points = count(args, "points", NAME, 1, POINTS_MAX)?;
-    Ok(json!({ "points": points, "seconds": pcm.seconds(), "peaks": waveform(&pcm.samples, points) }))
+    Ok(json!({ "points": points, "seconds": pcm.seconds(), "peaks": STANDARD.encode(waveform(&pcm.samples, points)) }))
 }
 
 fn waveform(samples: &[f32], points: usize) -> Vec<u8> {

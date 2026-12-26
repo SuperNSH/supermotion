@@ -32,7 +32,7 @@ fn pixel(image: &Image, x: u32, y: u32) -> [u8; 4] {
 
 fn mat_with(shader: ShaderMaterial) -> Material {
     let mut m = Material::default();
-    m.shader = Some(shader);
+    m.shader = Some(Box::new(shader));
     m
 }
 

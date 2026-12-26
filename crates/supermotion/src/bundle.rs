@@ -10,93 +10,8 @@ use serde_json::{Map, Value, json};
 
 use crate::{error::Error, tsx_scan};
 
-pub(crate) const TSX_FILES: &[(&str, &str)] = &[
-    ("index.tsx", include_str!("../../../tsx/index.tsx")),
-    ("captions.tsx", include_str!("../../../tsx/captions.tsx")),
-    ("kit.ts", include_str!("../../../tsx/kit.ts")),
-    ("path-tools.tsx", include_str!("../../../tsx/path-tools.tsx")),
-    ("text-outline.ts", include_str!("../../../tsx/text-outline.ts")),
-    ("bake.ts", include_str!("../../../tsx/bake.ts")),
-    ("physics.ts", include_str!("../../../tsx/physics.ts")),
-    ("sim.ts", include_str!("../../../tsx/sim.ts")),
-    ("rope.ts", include_str!("../../../tsx/rope.ts")),
-    ("shatter.ts", include_str!("../../../tsx/shatter.ts")),
-    ("timing.ts", include_str!("../../../tsx/timing.ts")),
-    ("easing.ts", include_str!("../../../tsx/easing.ts")),
-    ("color.ts", include_str!("../../../tsx/color.ts")),
-    ("color-parse.ts", include_str!("../../../tsx/color-parse.ts")),
-    ("style.ts", include_str!("../../../tsx/style.ts")),
-    ("noise.ts", include_str!("../../../tsx/noise.ts")),
-    ("keyframes.ts", include_str!("../../../tsx/keyframes.ts")),
-    ("motion.ts", include_str!("../../../tsx/motion.ts")),
-    ("animate.tsx", include_str!("../../../tsx/animate.tsx")),
-    ("timeline.ts", include_str!("../../../tsx/timeline.ts")),
-    ("camera.tsx", include_str!("../../../tsx/camera.tsx")),
-    ("caption-io.ts", include_str!("../../../tsx/caption-io.ts")),
-    ("graphemes.ts", include_str!("../../../tsx/graphemes.ts")),
-    ("text-layout.ts", include_str!("../../../tsx/text-layout.ts")),
-    ("text.tsx", include_str!("../../../tsx/text.tsx")),
-    ("text-animator.tsx", include_str!("../../../tsx/text-animator.tsx")),
-    ("text-motion.ts", include_str!("../../../tsx/text-motion.ts")),
-    ("motion-text.tsx", include_str!("../../../tsx/motion-text.tsx")),
-    ("path.ts", include_str!("../../../tsx/path.ts")),
-    ("path-grammar.ts", include_str!("../../../tsx/path-grammar.ts")),
-    ("affine.ts", include_str!("../../../tsx/affine.ts")),
-    ("svg-paint.ts", include_str!("../../../tsx/svg-paint.ts")),
-    ("svg.ts", include_str!("../../../tsx/svg.ts")),
-    ("svg-vertices.ts", include_str!("../../../tsx/svg-vertices.ts")),
-    ("svg-css.ts", include_str!("../../../tsx/svg-css.ts")),
-    ("svg-xml.ts", include_str!("../../../tsx/svg-xml.ts")),
-    ("hatch.ts", include_str!("../../../tsx/hatch.ts")),
-    ("stroke.ts", include_str!("../../../tsx/stroke.ts")),
-    ("shapes.tsx", include_str!("../../../tsx/shapes.tsx")),
-    ("beam.tsx", include_str!("../../../tsx/beam.tsx")),
-    ("rig.tsx", include_str!("../../../tsx/rig.tsx")),
-    ("audio-data.tsx", include_str!("../../../tsx/audio-data.tsx")),
-    ("audio-mix.ts", include_str!("../../../tsx/audio-mix.ts")),
-    ("sfx.ts", include_str!("../../../tsx/sfx.ts")),
-    ("lipsync.ts", include_str!("../../../tsx/lipsync.ts")),
-    ("layer.tsx", include_str!("../../../tsx/layer.tsx")),
-    ("effects.tsx", include_str!("../../../tsx/effects.tsx")),
-    ("charts.tsx", include_str!("../../../tsx/charts.tsx")),
-    ("code.tsx", include_str!("../../../tsx/code.tsx")),
-    ("blocks.tsx", include_str!("../../../tsx/blocks.tsx")),
-    ("icons.ts", include_str!("../../../tsx/icons.ts")),
-    ("schema.ts", include_str!("../../../tsx/schema.ts")),
-    ("host.ts", include_str!("../../../tsx/host.ts")),
-    ("math.ts", include_str!("../../../tsx/math.ts")),
-    ("wgsl.ts", include_str!("../../../tsx/wgsl.ts")),
-    ("stack.tsx", include_str!("../../../tsx/stack.tsx")),
-    ("transitions.tsx", include_str!("../../../tsx/transitions.tsx")),
-    ("gl-transition.ts", include_str!("../../../tsx/gl-transition.ts")),
-    ("gl-transitions.ts", include_str!("../../../tsx/gl-transitions.ts")),
-    ("video.tsx", include_str!("../../../tsx/video.tsx")),
-    ("gain.ts", include_str!("../../../tsx/gain.ts")),
-    ("lottie.tsx", include_str!("../../../tsx/lottie.tsx")),
-    ("three.tsx", include_str!("../../../tsx/three.tsx")),
-    ("runtime-shader.tsx", include_str!("../../../tsx/runtime-shader.tsx")),
-    ("glossy.tsx", include_str!("../../../tsx/glossy.tsx")),
-    ("morph.tsx", include_str!("../../../tsx/morph.tsx")),
-    ("tex.tsx", include_str!("../../../tsx/tex.tsx")),
-    ("geo.tsx", include_str!("../../../tsx/geo.tsx")),
-    ("geo-data.ts", include_str!("../../../tsx/geo-data.ts")),
-    ("fonts.ts", include_str!("../../../tsx/fonts.ts")),
-    ("narration.tsx", include_str!("../../../tsx/narration.tsx")),
-    ("styles.ts", include_str!("../../../tsx/styles.ts")),
-    ("theme.tsx", include_str!("../../../tsx/theme.tsx")),
-];
-
-pub(crate) const PLAYER_FILES: &[(&str, &str)] = &[
-    ("player.tsx", include_str!("../../../tsx/player.tsx")),
-    ("playback.ts", include_str!("../../../tsx/playback.ts")),
-];
-
-const WEBGPU_SHIM: &[(&str, &str)] = &[("webgpu.tsx", include_str!("../../../tsx/webgpu.tsx"))];
-
-const PACKAGE_META: &[(&str, &str)] =
-    &[("package.json", r#"{"sideEffects":["./host.ts","./webgpu.tsx","./preview.ts"]}"#)];
-
 include!(concat!(env!("OUT_DIR"), "/webgpu_tsx.rs"));
+include!(concat!(env!("OUT_DIR"), "/sdk_catalog.rs"));
 
 pub const DEFAULT_SEED: u64 = 0x2545_f491;
 
@@ -154,6 +69,39 @@ impl Default for CompileOptions {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct LazySourceMap {
+    raw: Arc<str>,
+    prelude_lines: usize,
+    scratch_dir: PathBuf,
+    app: PathBuf,
+    rewritten: Arc<OnceLock<Option<Arc<str>>>>,
+}
+
+impl LazySourceMap {
+    fn new(raw: String, prelude_lines: usize, scratch_dir: PathBuf, app: PathBuf) -> Self {
+        Self { raw: Arc::from(raw), prelude_lines, scratch_dir, app, rewritten: Arc::new(OnceLock::new()) }
+    }
+
+    pub(crate) fn rewritten(&self) -> Option<&str> {
+        self.rewritten
+            .get_or_init(|| {
+                rewrite_source_map(&self.raw, self.prelude_lines, |name| {
+                    project_name(&self.scratch_dir, &self.app, name)
+                })
+                .map(Arc::<str>::from)
+            })
+            .as_deref()
+    }
+
+    pub(crate) fn symbolicate(&self, text: &str) -> String {
+        match self.rewritten() {
+            Some(map) => nsh_engine::symbolicate(map, text),
+            None => text.to_owned(),
+        }
+    }
+}
+
 pub struct Bundle {
     pub(crate) engine: nsh_engine::Bundle,
     pub(crate) scratch: tempfile::TempDir,
@@ -161,6 +109,7 @@ pub struct Bundle {
     pub(crate) asset_root: PathBuf,
     pub(crate) seed: u64,
     pub(crate) code: String,
+    pub(crate) source_map: Option<LazySourceMap>,
     pub(crate) extensions: Extensions,
     pub(crate) studio: bool,
     pub(crate) user_files: Vec<PathBuf>,
@@ -286,25 +235,20 @@ fn link(
         prelude.push_str(&format!("\nglobalThis.__superMotionFps = {fps:?};"));
     }
     let code = format!("{prelude}\n{}", bundled.code);
-    let source_map = bundled
-        .source_map
-        .as_deref()
-        .and_then(|map| rewrite_source_map(map, prelude.lines().count(), |name| project_name(&scratch_dir, app, name)));
+    let source_map =
+        bundled.source_map.map(|map| LazySourceMap::new(map, prelude.lines().count(), scratch_dir, app.to_path_buf()));
     let used_ui_sets: Vec<SetDescription> =
         ui_sets.into_iter().filter(|set| bundled.natives.iter().any(|native| native == &set.specifier)).collect();
     let bytecode = nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &used_ui_sets)
         .map_err(|e| Error::bundle(&entry, e))?;
     let capabilities = bundled.capabilities.as_ref().map(|c| c.to_json().to_string());
     // SAFETY: the bytecode was compiled by this build from the app's sources.
-    let mut engine = unsafe { nsh_engine::Bundle::bytecode(bytecode) }
+    let engine = unsafe { nsh_engine::Bundle::bytecode(bytecode) }
         .with_capabilities_json(capabilities.as_deref())
         .map_err(|e| Error::bundle(&entry, e))?
         .with_links(bundled.links)
         .with_main_window(bundled.main_window.as_deref())
         .with_application(bundled.application.as_deref());
-    if let Some(map) = source_map {
-        engine = engine.with_source_map(Arc::<str>::from(map));
-    }
     let asset_root = bundled.asset_root.clone();
     Ok(Bundle {
         engine,
@@ -313,6 +257,7 @@ fn link(
         asset_root,
         seed: options.seed,
         code,
+        source_map,
         // why: nsh_base supplies theme token rules even when the entry imports no nsh/base component.
         extensions: options.extensions.clone(),
         studio: options.studio,
@@ -452,9 +397,12 @@ pub(crate) fn merged_config(app: &Path, entry: &Path) -> Result<Map<String, Valu
 
 fn write_scratch(scratch: &Path, app: &Path, config: &Map<String, Value>, entry: &Path) -> Result<(), Error> {
     write_config(scratch, config, entry)?;
-    let with_gl = app_uses_gl_transitions(app, entry, config);
-    let cache = if with_gl { module_cache(&scratch_root())? } else { module_cache_no_gl(&scratch_root())? };
-    link_modules(&cache, scratch, with_gl)?;
+    let (cache, with_gl, gl_override) = match gl_transition_use(app, entry, config) {
+        GlTransitionUse::None => (module_cache_no_gl(&scratch_root())?, false, None),
+        GlTransitionUse::Subset(text) => (module_cache(&scratch_root())?, true, Some(text)),
+        GlTransitionUse::All => (module_cache(&scratch_root())?, true, None),
+    };
+    link_modules(&cache, scratch, with_gl, gl_override.as_deref())?;
     let wrapper = format!("import {};\n", import_literal(scratch, entry));
     std::fs::write(scratch.join("wrapper.tsx"), wrapper).map_err(|e| Error::io("writing the build's entry", e))?;
     copy_locales(app, scratch)?;
@@ -500,19 +448,7 @@ pub(crate) fn is_internal_module_path(region: &str) -> bool {
 }
 
 fn module_cache_name() -> &'static str {
-    static NAME: OnceLock<String> = OnceLock::new();
-    NAME.get_or_init(|| {
-        let mut hasher = blake3::Hasher::new();
-        for (dir, groups) in MODULE_DIRS {
-            for (name, source) in groups.iter().copied().flatten() {
-                for part in [dir, name, source] {
-                    hasher.update(&(part.len() as u64).to_le_bytes());
-                    hasher.update(part.as_bytes());
-                }
-            }
-        }
-        format!("supermotion-modules-{}", &hasher.finalize().to_hex()[..16])
-    })
+    MODULE_CACHE_NAME
 }
 
 const GL_TRANSITIONS_FILE: &str = "gl-transitions.ts";
@@ -520,8 +456,7 @@ const GL_TRANSITIONS_STUB: &str = "export const GL_TRANSITIONS = {};\n";
 const MAX_GL_SCAN_FILES: usize = 512;
 
 fn module_cache_name_no_gl() -> &'static str {
-    static NAME: OnceLock<String> = OnceLock::new();
-    NAME.get_or_init(|| format!("{}-nogl", module_cache_name()))
+    MODULE_CACHE_NAME_NO_GL
 }
 
 fn is_module_cache_part(part: &std::ffi::OsStr) -> bool {
@@ -574,45 +509,151 @@ fn has_user_alias(config: &Map<String, Value>) -> bool {
         })
 }
 
-fn app_uses_gl_transitions(app: &Path, entry: &Path, config: &Map<String, Value>) -> bool {
+enum GlTransitionUse {
+    None,
+    Subset(String),
+    All,
+}
+
+fn gl_transitions_source() -> &'static str {
+    TSX_FILES.iter().find(|(name, _)| *name == GL_TRANSITIONS_FILE).map(|(_, src)| *src).unwrap_or(GL_TRANSITIONS_STUB)
+}
+
+fn slice_gl_transitions(names: &FxHashSet<String>) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let source = gl_transitions_source();
+    let header = "export const GL_TRANSITIONS = {\n";
+    let footer = "} as const;\n";
+    let body = source.strip_prefix(header)?.strip_suffix(footer)?;
+    let mut found = FxHashSet::default();
+    let mut total = 0usize;
+    let mut out = String::from(header);
+    let mut rest = body;
+    while !rest.is_empty() {
+        let end = rest.find("\n  },\n")? + "\n  },\n".len();
+        let entry = &rest[..end];
+        rest = &rest[end..];
+        let name = entry.strip_prefix("  ")?.split_once(": {\n")?.0;
+        total += 1;
+        if names.contains(name) {
+            found.insert(name);
+            out.push_str(entry);
+        }
+    }
+    if found.len() != names.len() || found.len() == total {
+        return None;
+    }
+    out.push_str(footer);
+    Some(out)
+}
+
+fn gl_transition_use(app: &Path, entry: &Path, config: &Map<String, Value>) -> GlTransitionUse {
     if has_user_alias(config) {
-        return true;
+        return GlTransitionUse::All;
     }
     let mut visited = FxHashSet::default();
     let mut queue = VecDeque::new();
     queue.push_back(entry.to_path_buf());
     if !collect_app_scripts(app, &mut queue, MAX_GL_SCAN_FILES) {
-        return true;
+        return GlTransitionUse::All;
     }
+    let mut used = FxHashSet::default();
     while let Some(file) = queue.pop_front() {
         let key = canonical(&file).unwrap_or(file);
         if !visited.insert(key.clone()) {
             continue;
         }
         if visited.len() > MAX_GL_SCAN_FILES {
-            return true;
+            return GlTransitionUse::All;
         }
         let Ok(meta) = std::fs::metadata(&key) else {
-            return true;
+            return GlTransitionUse::All;
         };
         if meta.len() as usize > MAX_SCAN_FILE_BYTES {
-            return true;
+            return GlTransitionUse::All;
         }
         let Ok(source) = std::fs::read_to_string(&key) else {
-            return true;
+            return GlTransitionUse::All;
         };
-        if source.contains("glTransition") || source.contains("GL_TRANSITIONS") {
-            return true;
+        if source.contains("GL_TRANSITIONS") {
+            return GlTransitionUse::All;
         }
         let Some(tokens) = lex_code(&source) else {
-            return true;
+            return GlTransitionUse::All;
         };
         let parent = key.parent().unwrap_or(Path::new("."));
         if !scan_gl_specifiers(&tokens, parent, &mut queue) {
-            return true;
+            return GlTransitionUse::All;
+        }
+        if source.contains("glTransition") && !collect_gl_transition_names(&tokens, &mut used) {
+            return GlTransitionUse::All;
         }
     }
-    false
+    if used.is_empty() {
+        return GlTransitionUse::None;
+    }
+    match slice_gl_transitions(&used) {
+        Some(sliced) => GlTransitionUse::Subset(sliced),
+        None => GlTransitionUse::All,
+    }
+}
+
+fn collect_gl_transition_names(tokens: &[Token], used: &mut FxHashSet<String>) -> bool {
+    let mut i = 0;
+    while i < tokens.len() {
+        if matches!(&tokens[i], Token::Ident(s) if s == "import")
+            && matches!(tokens.get(i + 1), Some(Token::Punct('{')))
+        {
+            let mut j = i + 2;
+            let mut saw_gl = false;
+            while j < tokens.len() && !matches!(tokens[j], Token::Punct('}')) {
+                if matches!(&tokens[j], Token::Ident(s) if s == "glTransition") {
+                    if matches!(tokens.get(j + 1), Some(Token::Ident(s)) if s == "as") {
+                        return false;
+                    }
+                    saw_gl = true;
+                }
+                j += 1;
+            }
+            if j >= tokens.len() {
+                return false;
+            }
+            if saw_gl
+                && !(matches!(tokens.get(j + 1), Some(Token::Ident(s)) if s == "from")
+                    && matches!(tokens.get(j + 2), Some(Token::Str(spec)) if spec == "supermotion"))
+            {
+                return false;
+            }
+            i = j + 1;
+            continue;
+        }
+        if matches!(&tokens[i], Token::Ident(s) if s == "glTransition") {
+            if i > 0 && matches!(tokens.get(i - 1), Some(Token::Punct('.'))) {
+                return false;
+            }
+            let Some(Token::Punct('(')) = tokens.get(i + 1) else {
+                return false;
+            };
+            let Some(Token::Str(name)) = tokens.get(i + 2) else {
+                return false;
+            };
+            let Some(Token::Punct(',' | ')')) = tokens.get(i + 3) else {
+                return false;
+            };
+            used.insert(name.clone());
+            i += 4;
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(test)]
+fn app_uses_gl_transitions(app: &Path, entry: &Path, config: &Map<String, Value>) -> bool {
+    !matches!(gl_transition_use(app, entry, config), GlTransitionUse::None)
 }
 
 fn scan_gl_specifiers(tokens: &[Token], dir: &Path, queue: &mut VecDeque<PathBuf>) -> bool {
@@ -741,16 +782,24 @@ fn link_module_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-fn link_modules(cache: &Path, scratch: &Path, with_gl: bool) -> Result<(), Error> {
+fn link_modules(cache: &Path, scratch: &Path, with_gl: bool, gl_override: Option<&str>) -> Result<(), Error> {
     for (dir, groups) in MODULE_DIRS {
         let target_dir = scratch.join(dir);
-        if link_module_dir(&cache.join(dir), &target_dir).is_ok() {
+        let override_here = if dir == "supermotion" { gl_override } else { None };
+        if override_here.is_none() && link_module_dir(&cache.join(dir), &target_dir).is_ok() {
             continue;
         }
         for (name, source) in groups.iter().copied().flatten() {
             let to = target_dir.join(name);
             if let Some(parent) = to.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| Error::io("creating the build directory", e))?;
+            }
+            if *name == GL_TRANSITIONS_FILE
+                && let Some(text) = override_here
+            {
+                std::fs::write(&to, text)
+                    .map_err(|e| Error::io(format!("writing the authoring module ({name})"), e))?;
+                continue;
             }
             if std::fs::hard_link(cache.join(dir).join(name), &to).is_err() {
                 let text = if !with_gl && dir == "supermotion" && *name == GL_TRANSITIONS_FILE {
@@ -1080,149 +1129,6 @@ fn rename_sources(map: &str, rename: impl Fn(&str) -> String) -> Option<String> 
     Some(format!("{}{renamed}{}", &map[..start], &map[end..]))
 }
 
-struct ReexportClause {
-    statement: String,
-    exports: FxHashSet<String>,
-}
-
-struct IndexCatalog {
-    core_body: String,
-    reexports: Vec<ReexportClause>,
-    all_exports: FxHashSet<String>,
-}
-
-fn index_catalog() -> &'static IndexCatalog {
-    static CATALOG: OnceLock<IndexCatalog> = OnceLock::new();
-    CATALOG.get_or_init(build_index_catalog)
-}
-
-fn build_index_catalog() -> IndexCatalog {
-    let source = TSX_FILES[0].1;
-    let mut core_lines = Vec::new();
-    let mut reexports = Vec::new();
-    let mut lines = source.lines();
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("export * from \"./")
-            && let Some(module) = rest.strip_suffix("\";")
-        {
-            let mut exports = FxHashSet::default();
-            let mut visited = FxHashSet::default();
-            collect_module_exports(module, &mut exports, &mut visited);
-            reexports
-                .push(ReexportClause { statement: format!("export * from \"../../supermotion/{module}\";"), exports });
-            continue;
-        }
-        if trimmed.starts_with("export {") || trimmed.starts_with("export type {") {
-            let mut block = String::from(line);
-            if !trimmed.contains('}') {
-                for next in lines.by_ref() {
-                    block.push('\n');
-                    block.push_str(next);
-                    if next.contains('}') {
-                        break;
-                    }
-                }
-            }
-            if let Some(from_idx) = block.find("} from \"./") {
-                let brace_start = block.find('{').unwrap_or(0) + 1;
-                let inner = &block[brace_start..from_idx];
-                let mut exports = FxHashSet::default();
-                collect_braced_exports(inner, &mut exports);
-                reexports.push(ReexportClause {
-                    statement: block.replace("from \"./", "from \"../../supermotion/"),
-                    exports,
-                });
-                continue;
-            }
-            core_lines.push(block.replace("from \"./", "from \"../../supermotion/"));
-            continue;
-        }
-        core_lines.push(line.replace("from \"./", "from \"../../supermotion/"));
-    }
-    let core_body = core_lines.join("\n");
-    let mut all_exports = FxHashSet::default();
-    collect_source_exports(&core_body, &mut all_exports);
-    for clause in &reexports {
-        all_exports.extend(clause.exports.iter().cloned());
-    }
-    IndexCatalog { core_body, reexports, all_exports }
-}
-
-fn find_tsx_module(module: &str) -> Option<&'static str> {
-    let ts = format!("{module}.ts");
-    let tsx = format!("{module}.tsx");
-    TSX_FILES.iter().find(|(name, _)| *name == ts || *name == tsx).map(|(_, src)| *src)
-}
-
-fn collect_module_exports(module: &str, out: &mut FxHashSet<String>, visited: &mut FxHashSet<String>) {
-    if !visited.insert(module.to_owned()) {
-        return;
-    }
-    let Some(source) = find_tsx_module(module) else {
-        return;
-    };
-    collect_source_exports(source, out);
-    for line in source.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("export * from \"./")
-            && let Some(sub) = rest.strip_suffix("\";")
-        {
-            collect_module_exports(sub, out, visited);
-        }
-    }
-}
-
-fn collect_source_exports(source: &str, out: &mut FxHashSet<String>) {
-    let mut lines = source.lines();
-    while let Some(line) = lines.next() {
-        let Some(rest) = line.strip_prefix("export ") else {
-            continue;
-        };
-        let rest = rest.strip_prefix("declare ").unwrap_or(rest);
-        let rest = rest.strip_prefix("async ").unwrap_or(rest);
-        for keyword in ["function ", "const ", "let ", "var ", "class ", "type ", "interface ", "enum "] {
-            if let Some(after) = rest.strip_prefix(keyword) {
-                let name: String =
-                    after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect();
-                if !name.is_empty() {
-                    out.insert(name);
-                }
-                break;
-            }
-        }
-        if rest.starts_with('{') || rest.starts_with("type {") {
-            let mut block = String::from(rest);
-            if !block.contains('}') {
-                for next in lines.by_ref() {
-                    block.push(' ');
-                    block.push_str(next);
-                    if next.contains('}') {
-                        break;
-                    }
-                }
-            }
-            if let (Some(start), Some(end)) = (block.find('{'), block.find('}')) {
-                collect_braced_exports(&block[start + 1..end], out);
-            }
-        }
-    }
-}
-
-fn collect_braced_exports(inner: &str, out: &mut FxHashSet<String>) {
-    for part in inner.split(',') {
-        let item = part.trim();
-        let item = item.strip_prefix("type ").map_or(item, str::trim);
-        if item.is_empty() {
-            continue;
-        }
-        let exported = item.split_once(" as ").map_or(item, |(_, alias)| alias).trim();
-        if !exported.is_empty() {
-            out.insert(exported.to_owned());
-        }
-    }
-}
-
 fn collect_braced_imports(inner: &str, out: &mut FxHashSet<String>) -> bool {
     for part in inner.split(',') {
         let item = part.trim();
@@ -1242,7 +1148,6 @@ fn collect_braced_imports(inner: &str, out: &mut FxHashSet<String>) -> bool {
 const MAX_SCAN_FILE_BYTES: usize = 2 << 20;
 
 fn tailored_index(entry: &Path) -> Option<String> {
-    let catalog = index_catalog();
     let mut needed = FxHashSet::default();
     let mut visited = FxHashSet::default();
     let mut queue = VecDeque::new();
@@ -1259,17 +1164,17 @@ fn tailored_index(entry: &Path) -> Option<String> {
         }
         let source = std::fs::read_to_string(&key).ok()?;
         let parent = key.parent().unwrap_or(Path::new("."));
-        if !scan_module_imports(&source, parent, catalog, &mut needed, &mut queue) {
+        if !scan_module_imports(&source, parent, &mut needed, &mut queue) {
             return None;
         }
     }
 
-    let mut out = String::with_capacity(catalog.core_body.len() + 512);
-    out.push_str(&catalog.core_body);
+    let mut out = String::with_capacity(INDEX_CORE_BODY.len() + 512);
+    out.push_str(INDEX_CORE_BODY);
     out.push('\n');
-    for clause in &catalog.reexports {
-        if needed.iter().any(|name| clause.exports.contains(name)) {
-            out.push_str(&clause.statement);
+    for clause in INDEX_REEXPORTS {
+        if needed.iter().any(|name| clause.exports.binary_search(&name.as_str()).is_ok()) {
+            out.push_str(clause.statement);
             out.push('\n');
         }
     }
@@ -1447,7 +1352,6 @@ fn regex_allowed(prev: Option<&Token>) -> bool {
 fn scan_module_imports(
     source: &str,
     dir: &Path,
-    catalog: &IndexCatalog,
     needed: &mut FxHashSet<String>,
     queue: &mut VecDeque<PathBuf>,
 ) -> bool {
@@ -1550,7 +1454,7 @@ fn scan_module_imports(
                 return false;
             }
             for name in imported {
-                if !catalog.all_exports.contains(&name) {
+                if INDEX_ALL_EXPORTS.binary_search(&name.as_str()).is_err() {
                     return false;
                 }
                 needed.insert(name);
@@ -1702,7 +1606,7 @@ mount(() => <Composition id="main" width={32} height={18} fps={30} durationInFra
 
         std::fs::write(&index, super::TSX_FILES[0].1).unwrap();
         let scratch = tempfile::tempdir().unwrap();
-        super::link_modules(&cache, scratch.path(), true).unwrap();
+        super::link_modules(&cache, scratch.path(), true, None).unwrap();
         for (dir, groups) in super::MODULE_DIRS {
             for (name, source) in groups.iter().copied().flatten() {
                 assert_eq!(
@@ -1726,6 +1630,25 @@ mount(() => <Composition id="main" width={32} height={18} fps={30} durationInFra
         let shifted2: Value = serde_json::from_str(&shift_source_map(with_content, 3).expect("a map")).expect("JSON");
         assert_eq!(shifted2["mappings"], json!(";;;AAAA"));
         assert_eq!(shifted2["sourcesContent"], json!(["const s = '\"mappings\":\"fake\"';"]));
+    }
+
+    #[test]
+    fn lazy_source_map_symbolication_matches_eager_rewrite_byte_for_byte() {
+        let scratch = Path::new("/tmp/build");
+        let app = Path::new("/work/app");
+        let raw = r#"{"version":3,"sources":["../../work/app/ui/card.tsx"],"mappings":"AAAA,KAAK"}"#;
+        let prelude_lines = 8;
+        let stack = "TypeError: boom\n    at render (bundle.js:9:6)";
+
+        let eager_map = rewrite_source_map(raw, prelude_lines, |name| project_name(scratch, app, name)).unwrap();
+        let eager = nsh_engine::symbolicate(&eager_map, stack);
+
+        let lazy = LazySourceMap::new(raw.to_owned(), prelude_lines, scratch.to_path_buf(), app.to_path_buf());
+        assert!(lazy.rewritten.get().is_none(), "source map rewrite is deferred until first error");
+        let lazy_out = lazy.symbolicate(stack);
+        assert!(lazy.rewritten.get().is_some(), "source map rewrite is cached after first error");
+        assert_eq!(lazy_out, eager);
+        assert_eq!(lazy_out, "TypeError: boom\n    at render (ui/card.tsx:1:6)");
     }
 
     #[test]
@@ -1766,6 +1689,79 @@ mount(() => null);
         let bare = dir.path().join("bare.tsx");
         std::fs::write(&bare, r#"import { transition } from "some-pkg"; export default transition;"#).unwrap();
         assert!(app_uses_gl_transitions(dir.path(), &bare, &empty));
+    }
+
+    #[test]
+    fn gl_transition_use_slices_static_literal_calls_and_falls_back_conservatively() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("helper.ts");
+        std::fs::write(&helper, "export const label = 'ok';\n").unwrap();
+        let single = dir.path().join("single.tsx");
+        std::fs::write(
+            &single,
+            r#"import { mount } from "nsh";
+import { Composition, glTransition } from "supermotion";
+import { label } from "./helper";
+export const t = glTransition("Shatter", { shards: 4 });
+export const u = glTransition("HeartWipe");
+export { Composition, label };
+mount(() => null);
+"#,
+        )
+        .unwrap();
+        let empty = Map::new();
+        match gl_transition_use(dir.path(), &single, &empty) {
+            GlTransitionUse::Subset(sliced) => {
+                assert!(sliced.contains("  Shatter: {\n"));
+                assert!(sliced.contains("  HeartWipe: {\n"));
+                assert!(!sliced.contains("  Accordion: {\n"));
+                assert!(sliced.len() < gl_transitions_source().len() / 5);
+            }
+            _ => panic!("expected static subset"),
+        }
+
+        let dir_dyn = tempfile::tempdir().unwrap();
+        let dynamic = dir_dyn.path().join("dynamic.tsx");
+        std::fs::write(
+            &dynamic,
+            r#"import { glTransition } from "supermotion";
+export const make = (name: any) => glTransition(name);
+"#,
+        )
+        .unwrap();
+        assert!(matches!(gl_transition_use(dir_dyn.path(), &dynamic, &empty), GlTransitionUse::All));
+
+        let dir_typo = tempfile::tempdir().unwrap();
+        let typo = dir_typo.path().join("typo.tsx");
+        std::fs::write(
+            &typo,
+            r#"import { glTransition } from "supermotion";
+export const bad = glTransition("PageCurl");
+"#,
+        )
+        .unwrap();
+        assert!(matches!(gl_transition_use(dir_typo.path(), &typo, &empty), GlTransitionUse::All));
+
+        let dir_alias = tempfile::tempdir().unwrap();
+        let aliased = dir_alias.path().join("aliased.tsx");
+        std::fs::write(
+            &aliased,
+            r#"import { glTransition as gt } from "supermotion";
+export const bad = gt("Shatter");
+"#,
+        )
+        .unwrap();
+        assert!(matches!(gl_transition_use(dir_alias.path(), &aliased, &empty), GlTransitionUse::All));
+
+        let scratch = tempfile::tempdir().unwrap();
+        let cache = super::module_cache(scratch.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let mut only_shatter = FxHashSet::default();
+        only_shatter.insert("Shatter".to_owned());
+        let sliced = slice_gl_transitions(&only_shatter).unwrap();
+        super::link_modules(&cache, out.path(), true, Some(&sliced)).unwrap();
+        assert_eq!(std::fs::read_to_string(out.path().join("supermotion/gl-transitions.ts")).unwrap(), sliced);
+        assert!(out.path().join("supermotion/index.tsx").is_file());
     }
 
     #[test]
@@ -1929,5 +1925,28 @@ mount(() => <Composition id=\"c\" width={10} height={10} fps={30} durationInFram
             super::tailored_index(&jsx_apostrophes).is_none(),
             "multiline unclosed quotes from JSX apostrophes fall back safely instead of swallowing lines"
         );
+    }
+
+    #[test]
+    fn static_sdk_hash_and_catalog_match_module_sources() {
+        let mut hasher = blake3::Hasher::new();
+        for (dir, groups) in MODULE_DIRS {
+            for (name, source) in groups.iter().copied().flatten() {
+                for part in [dir, name, source] {
+                    hasher.update(&(part.len() as u64).to_le_bytes());
+                    hasher.update(part.as_bytes());
+                }
+            }
+        }
+        let expected = format!("supermotion-modules-{}", &hasher.finalize().to_hex()[..16]);
+        assert_eq!(MODULE_CACHE_NAME, expected);
+        assert_eq!(MODULE_CACHE_NAME_NO_GL, format!("{expected}-nogl"));
+        assert!(INDEX_ALL_EXPORTS.windows(2).all(|w| w[0] < w[1]));
+        for clause in INDEX_REEXPORTS {
+            assert!(clause.exports.windows(2).all(|w| w[0] < w[1]));
+            for name in clause.exports {
+                assert!(INDEX_ALL_EXPORTS.binary_search(name).is_ok(), "{name} missing from INDEX_ALL_EXPORTS");
+            }
+        }
     }
 }

@@ -241,6 +241,7 @@ function shiftedFrame(parent: FrameInfo, shift: number): FrameInfo {
     animated: parent.animated?.sub(shift),
     looped: parent.looped,
     visibleFrom: (parent.visibleFrom ?? 0) + Math.min(0, shift / parent.rate),
+    nonAffine: true,
   };
 }
 

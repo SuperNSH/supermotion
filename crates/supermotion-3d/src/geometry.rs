@@ -798,6 +798,136 @@ pub(crate) fn topology(shape: &Mesh, same: impl Fn(usize, usize) -> bool) -> Top
     held
 }
 
+pub(crate) struct SubdivisionPlan {
+    copies: Vec<u32>,
+    first: Vec<u32>,
+    levels: Vec<SplitPlan>,
+    midpoints: Vec<[u32; 2]>,
+    at: Vec<u32>,
+    corners: Vec<u32>,
+    indices: Vec<u32>,
+}
+
+struct SplitPlan {
+    vertex_rules: Vec<VertexRule>,
+    neighbors: Vec<u32>,
+    edge_rules: Vec<EdgeRule>,
+}
+
+enum VertexRule {
+    Keep,
+    Crease([u32; 2]),
+    Smooth { self_weight: f32, beta: f32, start: u32, len: u32 },
+}
+
+struct EdgeRule {
+    ends: [u32; 2],
+    across: Option<[u32; 2]>,
+}
+
+impl SubdivisionPlan {
+    pub(crate) fn build(shape: &Topology, levels: u32) -> Self {
+        let mut indices = shape.indices.clone();
+        let mut at = shape.at.clone();
+        let mut point_count = shape.first.len();
+        let mut plans = Vec::with_capacity(levels as usize);
+        let mut midpoints = Vec::new();
+        for _ in 0..levels {
+            let (plan, next_indices, next_at) = build_split_plan(&indices, point_count, &at, &mut midpoints);
+            point_count += plan.edge_rules.len();
+            plans.push(plan);
+            indices = next_indices;
+            at = next_at;
+        }
+        let corners = indices.iter().map(|&corner| at[corner as usize]).collect();
+        Self {
+            copies: shape.copies.clone(),
+            first: shape.first.clone(),
+            levels: plans,
+            midpoints,
+            at,
+            corners,
+            indices,
+        }
+    }
+
+    pub(crate) fn apply(&self, mesh: &Mesh) -> Mesh {
+        let base = mesh.positions.len();
+        let mut points: Vec<Vec3> = self
+            .first
+            .iter()
+            .map(|&vertex| {
+                let index = vertex as usize;
+                if index < base { mesh.positions[index] } else { mesh.positions[self.copies[index - base] as usize] }
+            })
+            .collect();
+        for level in &self.levels {
+            let mut moved: Vec<Vec3> = Vec::with_capacity(points.len() + level.edge_rules.len());
+            moved.extend(points.iter().zip(&level.vertex_rules).map(|(&point, rule)| match *rule {
+                VertexRule::Keep => point,
+                VertexRule::Crease([a, b]) => {
+                    point * 0.75 + (Vec3::ZERO + points[a as usize] + points[b as usize]) * 0.125
+                }
+                VertexRule::Smooth { self_weight, beta, start, len } => {
+                    let mut all = Vec3::ZERO;
+                    for &neighbor in &level.neighbors[start as usize..(start + len) as usize] {
+                        all += points[neighbor as usize];
+                    }
+                    point * self_weight + all * beta
+                }
+            }));
+            moved.extend(level.edge_rules.iter().map(|rule| {
+                let ends = points[rule.ends[0] as usize] + points[rule.ends[1] as usize];
+                match rule.across {
+                    Some([a, b]) => ends * 0.375 + (Vec3::ZERO + points[a as usize] + points[b as usize]) * 0.125,
+                    None => ends * 0.5,
+                }
+            }));
+            points = moved;
+        }
+        let normals = smooth_normals(&points, &self.corners);
+        Mesh {
+            positions: self.at.iter().map(|&point| points[point as usize]).collect(),
+            normals: self.at.iter().map(|&point| normals[point as usize]).collect(),
+            uvs: interpolate_vec2(&mesh.uvs, &self.copies, &self.midpoints),
+            uvs1: interpolate_vec2(&mesh.uvs1, &self.copies, &self.midpoints),
+            colors: interpolate_vec4(&mesh.colors, &self.copies, &self.midpoints),
+            indices: self.indices.clone(),
+            laid_on: mesh.laid_on.clone(),
+        }
+    }
+}
+
+fn interpolate_vec2(source: &[Vec2], copies: &[u32], midpoints: &[[u32; 2]]) -> Vec<Vec2> {
+    if source.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(source.len() + copies.len() + midpoints.len());
+    out.extend_from_slice(source);
+    for &from in copies {
+        out.push(out[from as usize]);
+    }
+    for &[i, j] in midpoints {
+        out.push((out[i as usize] + out[j as usize]) * 0.5);
+    }
+    out
+}
+
+fn interpolate_vec4(source: &[Vec4], copies: &[u32], midpoints: &[[u32; 2]]) -> Vec<Vec4> {
+    if source.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(source.len() + copies.len() + midpoints.len());
+    out.extend_from_slice(source);
+    for &from in copies {
+        out.push(out[from as usize]);
+    }
+    for &[i, j] in midpoints {
+        out.push((out[i as usize] + out[j as usize]) * 0.5);
+    }
+    out
+}
+
 pub(crate) fn subdivide(mesh: &Mesh, shape: Option<&Topology>, levels: u32) -> Mesh {
     let own;
     let shape = match shape {
@@ -807,30 +937,7 @@ pub(crate) fn subdivide(mesh: &Mesh, shape: Option<&Topology>, levels: u32) -> M
             &own
         }
     };
-    let mut out = mesh.clone();
-    out.indices.clone_from(&shape.indices);
-    for &from in &shape.copies {
-        let from = from as usize;
-        out.positions.push(mesh.positions[from]);
-        for uvs in [&mut out.uvs, &mut out.uvs1] {
-            if !uvs.is_empty() {
-                uvs.push(uvs[from]);
-            }
-        }
-        if !out.colors.is_empty() {
-            out.colors.push(out.colors[from]);
-        }
-    }
-    let mut points: Vec<Vec3> = shape.first.iter().map(|&vertex| out.positions[vertex as usize]).collect();
-    let mut at = shape.at.clone();
-    for _ in 0..levels {
-        (points, at) = split(&mut out, &points, &at);
-    }
-    let corners: Vec<u32> = out.indices.iter().map(|&corner| at[corner as usize]).collect();
-    let normals = smooth_normals(&points, &corners);
-    out.positions = at.iter().map(|&point| points[point as usize]).collect();
-    out.normals = at.iter().map(|&point| normals[point as usize]).collect();
-    out
+    SubdivisionPlan::build(shape, levels).apply(mesh)
 }
 
 fn weld(positions: &[Vec3], same: impl Fn(usize, usize) -> bool) -> (Vec<u32>, Vec<u32>) {
@@ -1030,93 +1137,90 @@ fn unfold(positions: &[Vec3], shape: &mut Topology) {
     }
 }
 
-struct Edge {
-    ends: [u32; 2],
-    across: Vec3,
-    faces: u32,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Around {
-    all: Vec3,
-    valence: u32,
-    rim: Vec3,
-    rims: u32,
-}
-
-fn split(mesh: &mut Mesh, points: &[Vec3], at: &[u32]) -> (Vec<Vec3>, Vec<u32>) {
+fn build_split_plan(
+    indices: &[u32],
+    point_count: usize,
+    at: &[u32],
+    midpoints: &mut Vec<[u32; 2]>,
+) -> (SplitPlan, Vec<u32>, Vec<u32>) {
     let edge_key = |a: u32, b: u32| {
         let (lo, hi) = if a < b { (a, b) } else { (b, a) };
         ((lo as u64) << 32) | hi as u64
     };
-    let est_edges = mesh.indices.len() / 2;
+    let est_edges = indices.len() / 2;
     let mut known: FxHashMap<u64, usize> = FxHashMap::with_capacity_and_hasher(est_edges, Default::default());
-    let mut edges: Vec<Edge> = Vec::with_capacity(est_edges);
-    for triangle in mesh.indices.as_chunks::<3>().0 {
+    struct EdgeBuild {
+        ends: [u32; 2],
+        across: [u32; 2],
+        faces: u32,
+    }
+    let mut edges: Vec<EdgeBuild> = Vec::with_capacity(est_edges);
+    for triangle in indices.as_chunks::<3>().0 {
         let held = triangle.map(|corner| at[corner as usize]);
         let flat = held[0] == held[1] || held[1] == held[2] || held[2] == held[0];
         for side in 0..3 {
             let ends = [held[side], held[(side + 1) % 3]];
             let index = *known.entry(edge_key(ends[0], ends[1])).or_insert_with(|| {
-                edges.push(Edge { ends, across: Vec3::ZERO, faces: 0 });
+                edges.push(EdgeBuild { ends, across: [0, 0], faces: 0 });
                 edges.len() - 1
             });
             if !flat {
-                edges[index].across += points[held[(side + 2) % 3] as usize];
-                edges[index].faces += 1;
+                let edge = &mut edges[index];
+                if edge.faces < 2 {
+                    edge.across[edge.faces as usize] = held[(side + 2) % 3];
+                }
+                edge.faces += 1;
             }
         }
     }
-    let mut around = vec![Around::default(); points.len()];
-    for &Edge { ends: [a, b], faces, .. } in edges.iter().filter(|edge| edge.faces > 0) {
+    let mut all_neighbors: Vec<Vec<u32>> = vec![Vec::new(); point_count];
+    let mut rim_neighbors: Vec<Vec<u32>> = vec![Vec::new(); point_count];
+    for edge in edges.iter().filter(|edge| edge.faces > 0) {
+        let [a, b] = edge.ends;
         for (from, to) in [(a, b), (b, a)] {
-            let held = &mut around[from as usize];
-            held.all += points[to as usize];
-            held.valence += 1;
-            if faces != 2 {
-                held.rim += points[to as usize];
-                held.rims += 1;
+            all_neighbors[from as usize].push(to);
+            if edge.faces != 2 {
+                rim_neighbors[from as usize].push(to);
             }
         }
     }
-    let mut moved: Vec<Vec3> = Vec::with_capacity(points.len() + edges.len());
-    moved.extend(points.iter().zip(&around).map(|(&point, held)| match (held.rims, held.valence) {
-        (2, _) => point * 0.75 + held.rim * 0.125,
-        (0, valence @ 1..) => {
-            let beta = if valence == 3 { 3.0 / 16.0 } else { 3.0 / (8.0 * valence as f32) };
-            point * (1.0 - valence as f32 * beta) + held.all * beta
-        }
-        _ => point,
-    }));
-    moved.extend(edges.iter().map(|edge| {
-        let ends = points[edge.ends[0] as usize] + points[edge.ends[1] as usize];
-        if edge.faces == 2 { ends * 0.375 + edge.across * 0.125 } else { ends * 0.5 }
-    }));
+    let mut neighbors = Vec::new();
+    let mut vertex_rules = Vec::with_capacity(point_count);
+    for (all, rim) in all_neighbors.into_iter().zip(rim_neighbors) {
+        let valence = all.len() as u32;
+        let rule = match (rim.len(), valence) {
+            (2, _) => VertexRule::Crease([rim[0], rim[1]]),
+            (0, valence @ 1..) => {
+                let beta = if valence == 3 { 3.0 / 16.0 } else { 3.0 / (8.0 * valence as f32) };
+                let start = neighbors.len() as u32;
+                neighbors.extend_from_slice(&all);
+                VertexRule::Smooth { self_weight: 1.0 - valence as f32 * beta, beta, start, len: valence }
+            }
+            _ => VertexRule::Keep,
+        };
+        vertex_rules.push(rule);
+    }
+    let edge_rules: Vec<EdgeRule> = edges
+        .into_iter()
+        .map(|edge| EdgeRule { ends: edge.ends, across: (edge.faces == 2).then_some(edge.across) })
+        .collect();
     let mut held = at.to_vec();
     let mut middles: FxHashMap<u64, u32> = FxHashMap::with_capacity_and_hasher(est_edges, Default::default());
-    let mut indices = Vec::with_capacity(mesh.indices.len() * 4);
-    for triangle in std::mem::take(&mut mesh.indices).as_chunks::<3>().0 {
+    let mut next_indices = Vec::with_capacity(indices.len() * 4);
+    for triangle in indices.as_chunks::<3>().0 {
         let [a, b, c] = *triangle;
         let [ab, bc, ca] = [(a, b), (b, c), (c, a)].map(|(from, to)| {
             *middles.entry(edge_key(from, to)).or_insert_with(|| {
                 let (i, j) = (from as usize, to as usize);
                 let (p, q) = (held[i], held[j]);
-                held.push(if p == q { p } else { (points.len() + known[&edge_key(p, q)]) as u32 });
-                for uvs in [&mut mesh.uvs, &mut mesh.uvs1] {
-                    if !uvs.is_empty() {
-                        uvs.push((uvs[i] + uvs[j]) * 0.5);
-                    }
-                }
-                if !mesh.colors.is_empty() {
-                    mesh.colors.push((mesh.colors[i] + mesh.colors[j]) * 0.5);
-                }
+                held.push(if p == q { p } else { (point_count + known[&edge_key(p, q)]) as u32 });
+                midpoints.push([from, to]);
                 (held.len() - 1) as u32
             })
         });
-        indices.extend_from_slice(&[a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca]);
+        next_indices.extend_from_slice(&[a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca]);
     }
-    mesh.indices = indices;
-    (moved, held)
+    (SplitPlan { vertex_rules, neighbors, edge_rules }, next_indices, held)
 }
 
 pub(crate) fn push_quad(mesh: &mut Mesh, a: u32, b: u32, c: u32, d: u32) {
@@ -1652,9 +1756,9 @@ fn seam_free(mut uvs: [Vec2; 3]) -> [Vec2; 3] {
 
 #[cfg(test)]
 mod tests {
-    use glam::{Vec3, Vec3Swizzles};
+    use glam::{Vec2, Vec3, Vec3Swizzles, Vec4};
 
-    use super::{RING, TUBE_RINGS, TUBE_SIDES, edges, primitive};
+    use super::{Mesh, RING, SubdivisionPlan, TUBE_RINGS, TUBE_SIDES, edges, primitive, subdivide, topology};
 
     #[test]
     fn lathe_shapes_carry_a_vertical_texture_coordinate() {
@@ -1964,6 +2068,49 @@ mod tests {
         for bad in [-1.0, 181.0, f32::NAN, f32::INFINITY] {
             let err = edges(&cube, bad).expect_err("invalid threshold").to_string();
             assert!(err.contains("Edges3D"), "expected Edges3D in error for {bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn subdivision_plan_matches_fresh_subdivide_bit_for_bit_on_morphed_frames() {
+        let assert_bit_eq = |actual: &Mesh, expected: &Mesh, label: &str| {
+            let vec3_bits = |values: &[Vec3]| values.iter().map(|v| v.to_array().map(f32::to_bits)).collect::<Vec<_>>();
+            let vec2_bits = |values: &[Vec2]| values.iter().map(|v| v.to_array().map(f32::to_bits)).collect::<Vec<_>>();
+            let vec4_bits = |values: &[Vec4]| values.iter().map(|v| v.to_array().map(f32::to_bits)).collect::<Vec<_>>();
+            assert_eq!(vec3_bits(&actual.positions), vec3_bits(&expected.positions), "{label} positions");
+            assert_eq!(vec3_bits(&actual.normals), vec3_bits(&expected.normals), "{label} normals");
+            assert_eq!(vec2_bits(&actual.uvs), vec2_bits(&expected.uvs), "{label} uvs");
+            assert_eq!(vec2_bits(&actual.uvs1), vec2_bits(&expected.uvs1), "{label} uvs1");
+            assert_eq!(vec4_bits(&actual.colors), vec4_bits(&expected.colors), "{label} colors");
+            assert_eq!(actual.indices, expected.indices, "{label} indices");
+        };
+
+        for kind in ["box", "plane"] {
+            let mut base = primitive(kind, &[1.0, 1.0, 1.0]).expect("primitive");
+            base.uvs1 = base.uvs.iter().map(|uv| Vec2::new(1.0 - uv.x, uv.y * 0.5)).collect();
+            base.colors = base
+                .positions
+                .iter()
+                .enumerate()
+                .map(|(i, p)| Vec4::new(p.x + 0.5, p.y + 0.5, (i % 3) as f32 * 0.25, 1.0))
+                .collect();
+            let shape = topology(&base, |_, _| true);
+            for levels in 0..=2 {
+                let plan = SubdivisionPlan::build(&shape, levels);
+                for frame in 0..3 {
+                    let t = (frame as f32 + 1.0) * 0.25;
+                    let mut morphed = base.clone();
+                    for (i, pos) in morphed.positions.iter_mut().enumerate() {
+                        let scale = 1.0 + t * (0.2 + (i % 5) as f32 * 0.05);
+                        pos.x *= scale;
+                        pos.y += t * 0.15 * pos.x;
+                        pos.z -= t * 0.1 * ((i % 2) as f32 - 0.5);
+                    }
+                    let via_plan = plan.apply(&morphed);
+                    let fresh = subdivide(&morphed, Some(&shape), levels);
+                    assert_bit_eq(&via_plan, &fresh, &format!("{kind} level {levels} frame {frame}"));
+                }
+            }
         }
     }
 }

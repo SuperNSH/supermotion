@@ -1372,9 +1372,9 @@ fn not_finite(list: &DisplayList) -> Option<&'static str> {
         DisplayItem::Translate { x, y } => (!(x.is_finite() && y.is_finite())).then_some("a translate"),
         DisplayItem::Concat(matrix) => (!matrix.0.iter().all(|value| value.is_finite())).then_some("a transform"),
         DisplayItem::ClipRect(bounds) | DisplayItem::ClipRRect { rect: bounds, .. } => rect(bounds).then_some("a clip"),
-        DisplayItem::FillRect { rect: bounds, .. }
-        | DisplayItem::FillRRect { rect: bounds, .. }
-        | DisplayItem::StrokeRRect { rect: bounds, .. } => rect(bounds).then_some("a box"),
+        DisplayItem::FillRect { rect: bounds, .. } => rect(bounds).then_some("a box"),
+        DisplayItem::FillRRect(fill) => rect(&fill.rect).then_some("a box"),
+        DisplayItem::StrokeRRect(item) => rect(&item.rect).then_some("a box"),
         DisplayItem::BoxShadow(shadow) => rect(&shadow.rect).then_some("a shadow"),
         DisplayItem::Image(image) => rect(&image.rect).then_some("an image"),
         DisplayItem::Text(text) => {
@@ -1806,7 +1806,8 @@ impl Pose {
         }
         let rects = match item {
             DisplayItem::FillRect { rect, paint } if is_opaque(paint) => vec![*rect],
-            DisplayItem::FillRRect { rect, radii, paint } if is_opaque(paint) => {
+            DisplayItem::FillRRect(fill) if is_opaque(&fill.paint) => {
+                let (rect, radii) = (&fill.rect, &fill.radii);
                 let corner = [radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left];
                 let corner = corner.into_iter().fold(0.0, f32::max);
                 vec![

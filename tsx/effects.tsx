@@ -159,8 +159,7 @@ fn fx_encode(c: vec3f) -> vec3f {
 }
 
 fn fx_light(p: vec2f) -> vec4f {
-  let c = fx_sample(p);
-  return vec4f(fx_decode(c.rgb), c.a);
+  return fx_sample(p);
 }
 `;
 
@@ -744,10 +743,14 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
 `;
 
 const BLEED_WGSL = `
-fn F.solid(at: vec2f, reach: i32) -> bool {
-  for (var y = -reach; y <= reach; y += reach) {
-    for (var x = -reach; x <= reach; x += reach) {
-      if (sample_content(at + vec2f(f32(x), f32(y)) / nsh.size).a < 0.999) {
+fn F.solid(at: vec2f, reach: f32, inv_size: vec2f) -> bool {
+  let step = inv_size * reach;
+  for (var y = -1; y <= 1; y++) {
+    for (var x = -1; x <= 1; x++) {
+      if (x == 0 && y == 0) {
+        continue;
+      }
+      if (sample_content(at + vec2f(f32(x), f32(y)) * step).a < 0.999) {
         return false;
       }
     }
@@ -757,20 +760,32 @@ fn F.solid(at: vec2f, reach: i32) -> bool {
 
 fn F.run(uv: vec2f) -> vec4f {
   let c = sample_content(uv);
-  if (U.shrink >= 0.0 || c.a <= 0.0 || F.solid(uv, 2)) {
+  if (U.shrink >= 0.0 || c.a <= 0.0) {
+    return c;
+  }
+  let inv_size = 1.0 / nsh.size;
+  if (c.a >= 0.999 && F.solid(uv, 2.0, inv_size)) {
     return c;
   }
   var color = c.rgb;
   var best = 200;
   for (var y = -4; y <= 4; y++) {
+    let oy = f32(y) * inv_size.y;
     for (var x = -4; x <= 4; x++) {
-      let at = uv + vec2f(f32(x), f32(y)) / nsh.size;
       let away = x * x + y * y;
-      if (away < best && F.solid(at, 2)) {
-        color = sample_content(at).rgb;
+      if (away >= best) {
+        continue;
+      }
+      let at = uv + vec2f(f32(x) * inv_size.x, oy);
+      let s = sample_content(at);
+      if (s.a < 0.999) {
+        continue;
+      }
+      if (F.solid(at, 2.0, inv_size)) {
+        color = s.rgb;
         best = away;
-      } else if (away + 100 < best && F.solid(at, 1)) {
-        color = sample_content(at).rgb;
+      } else if (away + 100 < best && F.solid(at, 1.0, inv_size)) {
+        color = s.rgb;
         best = away + 100;
       }
     }
@@ -1215,37 +1230,49 @@ function morph(who: string, radius: number, keep: "<" | ">", result: string): Ef
 }
 
 const NEAR_WGSL = `
-fn F.near(uv: vec2f) -> f32 {
+fn F.near(uv: vec2f, center_alpha: f32) -> f32 {
   let reach = i32(ceil(U.width)) + 1;
   let inv_size = 1.0 / nsh.size;
-  var peak = sample_content(uv).a * F.weight(0.0);
+  var peak = center_alpha * F.weight(0.0);
   for (var r = 1; r <= reach; r++) {
-    if (F.weight(f32(r)) <= peak) {
+    let w0 = F.weight(f32(r));
+    if (w0 <= peak) {
       break;
     }
-    for (var i = -r; i <= r; i++) {
-      let off1 = vec2f(f32(i), f32(-r));
-      let w1 = F.weight(length(off1));
-      if (w1 > peak) {
-        peak = max(peak, sample_content(uv + off1 * inv_size).a * w1);
-      }
-      let off2 = vec2f(f32(i), f32(r));
-      let w2 = F.weight(length(off2));
-      if (w2 > peak) {
-        peak = max(peak, sample_content(uv + off2 * inv_size).a * w2);
-      }
+    let rx = f32(r) * inv_size.x;
+    let ry = f32(r) * inv_size.y;
+    peak = max(
+      peak,
+      max(
+        max(sample_content(uv + vec2f(0.0, -ry)).a, sample_content(uv + vec2f(0.0, ry)).a),
+        max(sample_content(uv + vec2f(-rx, 0.0)).a, sample_content(uv + vec2f(rx, 0.0)).a),
+      ) * w0,
+    );
+    if (w0 <= peak) {
+      break;
     }
-    for (var j = -r + 1; j < r; j++) {
-      let off3 = vec2f(f32(-r), f32(j));
-      let w3 = F.weight(length(off3));
-      if (w3 > peak) {
-        peak = max(peak, sample_content(uv + off3 * inv_size).a * w3);
+    let r2 = r * r;
+    for (var i = 1; i <= r; i++) {
+      let w = F.weight(sqrt(f32(r2 + i * i)));
+      if (w <= peak) {
+        break;
       }
-      let off4 = vec2f(f32(r), f32(j));
-      let w4 = F.weight(length(off4));
-      if (w4 > peak) {
-        peak = max(peak, sample_content(uv + off4 * inv_size).a * w4);
+      let ix = f32(i) * inv_size.x;
+      let iy = f32(i) * inv_size.y;
+      var a = max(
+        max(sample_content(uv + vec2f(ix, -ry)).a, sample_content(uv + vec2f(-ix, -ry)).a),
+        max(sample_content(uv + vec2f(ix, ry)).a, sample_content(uv + vec2f(-ix, ry)).a),
+      );
+      if (i < r) {
+        a = max(
+          a,
+          max(
+            max(sample_content(uv + vec2f(-rx, iy)).a, sample_content(uv + vec2f(-rx, -iy)).a),
+            max(sample_content(uv + vec2f(rx, iy)).a, sample_content(uv + vec2f(rx, -iy)).a),
+          ),
+        );
       }
+      peak = max(peak, a * w);
     }
   }
   return peak;
@@ -1264,10 +1291,10 @@ fn F.weight(distance: f32) -> f32 {
 
 fn F.run(uv: vec2f) -> vec4f {
   let c = sample_content(uv);
-  if (c.a >= 1.0 || U.width <= 0.0) {
+  if (c.a >= 1.0 || U.width <= 0.0 || U.color.a <= 0.0) {
     return c;
   }
-  return F.under(c, F.near(uv));
+  return F.under(c, F.near(uv, c.a));
 }
 `;
 
@@ -1279,10 +1306,10 @@ fn F.weight(distance: f32) -> f32 {
 
 fn F.run(uv: vec2f) -> vec4f {
   let c = sample_content(uv);
-  if (c.a >= 1.0 || U.width <= 0.0) {
+  if (c.a >= 1.0 || U.width <= 0.0 || U.color.a <= 0.0) {
     return c;
   }
-  return F.under(c, F.near(uv));
+  return F.under(c, F.near(uv, c.a));
 }
 `;
 
@@ -2326,9 +2353,12 @@ function shaderPass(steps: readonly EffectStep[], indices: readonly number[], ha
   const first = indices[0];
   const lines: string[] = [];
   if (hasSplit) {
+    const passThrough = lit
+      ? "  if (!fx_active) { let orig = sample_content(uv); return vec4f(fx_encode(orig.rgb), orig.a); }"
+      : "  if (!fx_active) { return sample_content(uv); }";
     lines.push(
       "  let fx_active = select(uv.x >= uniforms.fx_split, uv.x < uniforms.fx_split, uniforms.fx_split_side < 0.5);",
-      "  if (!fx_active) { return sample_content(uv); }",
+      passThrough,
     );
   }
   if (lit) {
@@ -2902,9 +2932,26 @@ function packCorners(points: readonly number[]): number[][] {
   return corners;
 }
 
-const clipSource = (points: number, fields: string, following: string): string => String.raw`
+function bboxOf(points: readonly number[]): [number, number, number, number] {
+  let minX = points[0];
+  let minY = points[1];
+  let maxX = points[0];
+  let maxY = points[1];
+  for (let i = 2; i < points.length; i += 2) {
+    const x = points[i];
+    const y = points[i + 1];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  return [minX, minY, maxX, maxY];
+}
+
+const clipSource = (points: number, fields: string, following: string, reuse = false): string => String.raw`
 struct Uniforms {
   points: array<vec4f, ${points}>,${fields}
+  bbox: vec4f,
   box: vec2f,
   count: u32,
 }
@@ -2920,30 +2967,38 @@ fn corner(j: u32) -> vec2f {
 fn shade(uv: vec2f) -> vec4f {
   let p = uv * uniforms.box;
   let scale = nsh.size.x / uniforms.box.x * nsh.scale;
+  let pad = 1.0 / max(scale, 1.0e-6);
+  if (p.x < uniforms.bbox.x - pad || p.x > uniforms.bbox.z + pad || p.y < uniforms.bbox.y - pad || p.y > uniforms.bbox.w + pad) {
+    return vec4f(0.0);
+  }
   var inside = false;
-  var nearest = 1.0e9;
-  for (var j = 0u; j < uniforms.count; j++) {
-    let a = corner(j);
+  var nearest_sq = 1.0e18;${reuse ? "\n  var a = corner(0u);" : ""}
+  for (var j = 0u; j < uniforms.count; j++) {${reuse ? "" : "\n    let a = corner(j);"}
     let b = corner(${following});
     let e = b - a;
     let w = p - a;
     let t = clamp(dot(w, e) / max(dot(e, e), 1.0e-12), 0.0, 1.0);
-    nearest = min(nearest, length(w - e * t));
+    let d = w - e * t;
+    nearest_sq = min(nearest_sq, dot(d, d));
     if ((a.y > p.y) != (b.y > p.y)) {
       let crossing = a.x + (p.y - a.y) * e.x / e.y;
       if (p.x < crossing) {
         inside = !inside;
       }
-    }
+    }${reuse ? "\n    a = b;" : ""}
   }
+  let nearest = sqrt(nearest_sq);
   let sd = select(-nearest, nearest, inside);
   let coverage = clamp(0.5 + sd * scale, 0.0, 1.0);
+  if (coverage <= 0.0) {
+    return vec4f(0.0);
+  }
   let c = sample_content(uv);
   return vec4f(c.rgb, c.a * coverage);
 }
 `;
 
-const CLIP_RING = clipSource(RING_CLIP_POINTS / 2, "", "(j + 1u) % uniforms.count");
+const CLIP_RING = clipSource(RING_CLIP_POINTS / 2, "", "(j + 1u) % uniforms.count", true);
 
 const CLIP_RINGS = clipSource(
   MAX_CLIP_POINTS / 2,
@@ -2998,7 +3053,12 @@ export function ClipTo(props: ClipToProps) {
   const isOneRing = (): boolean => rings().length === 1 && rings()[0].length <= 2 * RING_CLIP_POINTS;
   const shape = (): Uniforms => {
     const outline = rings().flat();
-    const uniforms = { points: packCorners(outline), box: boxOf(props.box), count: outline.length / 2 };
+    const uniforms = {
+      points: packCorners(outline),
+      bbox: bboxOf(outline),
+      box: boxOf(props.box),
+      count: outline.length / 2,
+    };
     return isOneRing() ? uniforms : { ...uniforms, following: packCorners(followingCorners(rings())) };
   };
   return (

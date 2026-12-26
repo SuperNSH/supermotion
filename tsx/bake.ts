@@ -17,8 +17,19 @@ type TrackNumbers = {
   channels: number;
   pose: boolean;
   start: number[] | null;
-  values: number[];
+  values: Float32Array;
 };
+
+type TrackWire = Omit<TrackNumbers, "values"> & { values: string };
+
+function decodeTrack(wire: TrackWire): TrackNumbers {
+  const bytes = Buffer.from(wire.values, "base64");
+  const values =
+    bytes.byteOffset % 4 === 0
+      ? new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 2)
+      : new Float32Array(bytes.slice().buffer);
+  return { ...wire, values };
+}
 
 export type BakeHandle = {
   ready: boolean;
@@ -64,7 +75,7 @@ function rowsAt(data: TrackNumbers, at: number): (number[] | null)[] {
       continue;
     }
     const from = (frame * items + item) * channels;
-    const row = values.slice(from, from + channels);
+    const row = Array.from(values.subarray(from, from + channels));
     if (t !== 0) {
       const to = (next * items + item) * channels;
       let turned = false;
@@ -148,10 +159,13 @@ export function useBake(name: string): BakeHandle {
       return `asset:/.supermotion-bake/${bake.key}/${at}/${found.name}`;
     },
     useTrack: (wanted) => {
-      const answer = useKit<TrackNumbers | null>("bake-track", { key: bake.key, track: track(wanted).name }, null);
+      const answer = useKit<TrackWire | null>("bake-track", { key: bake.key, track: track(wanted).name }, null);
+      let decoded: { wire: TrackWire; data: TrackNumbers } | undefined;
       return (at) => {
-        const data = answer();
-        return data === null ? [] : rowsAt(data, at);
+        const wire = answer();
+        if (wire === null) return [];
+        if (decoded?.wire !== wire) decoded = { wire, data: decodeTrack(wire) };
+        return rowsAt(decoded.data, at);
       };
     },
     points: (wanted, at) => ({ baked: { key: bake.key, track: track(wanted).name, at } }),

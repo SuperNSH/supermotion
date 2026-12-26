@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    collections::VecDeque,
     sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, mpsc},
 };
 
@@ -36,9 +37,76 @@ pub enum RenderedFrame {
     GpuTexture { texture: wgpu::Texture, width: u32, height: u32, premultiplied: bool },
 }
 
-pub struct Gpu {
-    pipelines: RwLock<FxHashMap<u64, Arc<wgpu::RenderPipeline>>>,
+const MAX_PIPELINES: usize = 64;
+
+struct PipelineCache<T> {
+    map: FxHashMap<u64, T>,
+    order: VecDeque<u64>,
+    cap: usize,
 }
+
+impl<T> PipelineCache<T> {
+    fn new(cap: usize) -> Self {
+        Self { map: FxHashMap::default(), order: VecDeque::new(), cap }
+    }
+
+    fn get(&self, key: &u64) -> Option<&T> {
+        self.map.get(key)
+    }
+
+    fn insert(&mut self, key: u64, value: T) {
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = value;
+            return;
+        }
+        if self.cap == 0 {
+            return;
+        }
+        while self.map.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key);
+        self.map.insert(key, value);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+pub struct Gpu {
+    pipelines: RwLock<PipelineCache<Arc<wgpu::RenderPipeline>>>,
+}
+
+// why: nsh_content is premultiplied Rgba8Unorm with view_formats: &[], so an Rgba8UnormSrgb view fails validation and darkens translucent pixels.
+const LINEAR_PREPASS_WGSL: &str = r#"
+@vertex
+fn prepass_vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let p = vec2f(f32((i << 1u) & 2u) * 2.0 - 1.0, 1.0 - f32(i & 2u) * 2.0);
+    return vec4f(p, 0.0, 1.0);
+}
+
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+
+fn srgb_to_linear(c: vec3f) -> vec3f {
+    return select(pow((c + vec3f(0.055)) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
+}
+
+@fragment
+fn prepass_fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let c = textureLoad(src_tex, vec2i(pos.xy), 0);
+    if (c.a <= 0.0) {
+        return vec4f(0.0, 0.0, 0.0, 0.0);
+    }
+    let straight = clamp(c.rgb / c.a, vec3f(0.0), vec3f(1.0));
+    return vec4f(srgb_to_linear(straight) * c.a, c.a);
+}
+"#;
 
 struct Device {
     shared: &'static SharedGpuContext,
@@ -46,6 +114,8 @@ struct Device {
     queue: wgpu::Queue,
     layouts: [wgpu::BindGroupLayout; 4],
     pipeline_layouts: [wgpu::PipelineLayout; 4],
+    prepass_layout: wgpu::BindGroupLayout,
+    prepass_pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     empty: wgpu::TextureView,
     compile: Mutex<()>,
@@ -53,7 +123,7 @@ struct Device {
 
 impl Gpu {
     pub fn lazy() -> Arc<Gpu> {
-        Arc::new(Gpu { pipelines: RwLock::new(FxHashMap::default()) })
+        Arc::new(Gpu { pipelines: RwLock::new(PipelineCache::new(MAX_PIPELINES)) })
     }
 
     pub fn available(&self) -> bool {
@@ -71,12 +141,20 @@ impl Gpu {
         inputs: &[(ShaderInput, &RenderedFrame)],
         resident: bool,
     ) -> Result<RenderedFrame, String> {
-        let words = item.shader.uniform_size() / 4;
-        if item.words.len() as u32 != words {
-            return Err(format!("the shader's uniforms take {words} words, the layer holds {}", item.words.len()));
-        }
+        validate_uniforms(item)?;
         let device = self.open()?;
         self.render_on(device, item, inputs, resident)
+    }
+
+    pub fn render_chain(
+        &self,
+        items: &[&ShaderItem],
+        initial: &RenderedFrame,
+        resident: bool,
+    ) -> Result<RenderedFrame, String> {
+        let (width, height) = validate_chain(items)?;
+        let device = self.open()?;
+        self.render_chain_on(device, items, initial, (width, height), resident)
     }
 
     fn render_on(
@@ -97,96 +175,82 @@ impl Gpu {
         let pipeline = self.pipeline(device, &item.shader)?;
 
         let builtins_bytes = builtins_bytes(item);
-        let builtins_buffer = device.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("nsh shader builtins"),
-            size: builtins_bytes.len() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        device.queue.write_buffer(&builtins_buffer, 0, &builtins_bytes);
-        let uniform_buffer = (item.shader.uniform_size() > 0).then(|| {
-            let bytes: &[u8] = bytemuck::cast_slice(&item.words);
-            let buffer = device.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("nsh shader uniforms"),
-                size: bytes.len() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            device.queue.write_buffer(&buffer, 0, bytes);
-            buffer
-        });
-
-        let mut uploaded: [Option<wgpu::TextureView>; 4] = [None, None, None, None];
-        for (input, frame) in inputs {
-            uploaded[input.index()] = Some(match frame {
-                RenderedFrame::Pixels(picture) => upload(device, picture)?,
-                RenderedFrame::GpuTexture { texture, .. } => texture.create_view(&Default::default()),
-            });
-        }
-        let views: [&wgpu::TextureView; 4] = std::array::from_fn(|i| uploaded[i].as_ref().unwrap_or(&device.empty));
-
-        let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: builtins_buffer.as_entire_binding() }];
-        if let Some(buffer) = &uniform_buffer {
-            entries.push(wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() });
-        }
-        if index >= 2 {
-            entries
-                .push(wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&device.sampler) });
-            for (i, view) in views.iter().enumerate() {
-                entries.push(wgpu::BindGroupEntry {
-                    binding: 3 + i as u32,
-                    resource: wgpu::BindingResource::TextureView(view),
-                });
-            }
-        }
-        let group = device.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nsh shader"),
-            layout: &device.layouts[index],
-            entries: &entries,
-        });
-
-        let target = device.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("nsh shader frame"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: SHARED_TEXTURE_USAGES,
-            view_formats: &[],
-        });
-        let target_view = target.create_view(&Default::default());
+        let builtins_buffer = make_uniform_buffer(device, "nsh shader builtins", &builtins_bytes);
+        let uniform_buffer = (item.shader.uniform_size() > 0)
+            .then(|| make_uniform_buffer(device, "nsh shader uniforms", bytemuck::cast_slice(&item.words)));
 
         let mut encoder = device.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("nsh shader"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            pass.draw(0..3, 0..1);
+        let linear_prepass = needs_linear_prepass(item.shader.wgsl());
+        let mut uploaded: [Option<wgpu::TextureView>; 4] = [None, None, None, None];
+        for (input, frame) in inputs {
+            let view = input_view(device, frame)?;
+            let view = if linear_prepass && matches!(input, ShaderInput::Content | ShaderInput::To) {
+                record_linear_prepass(device, &mut encoder, &view, frame_dimensions(frame))
+            } else {
+                view
+            };
+            uploaded[input.index()] = Some(view);
         }
-        if resident {
-            let queue = device.shared.lock_queue();
-            device.queue.submit([encoder.finish()]);
-            drop(queue);
-            return Ok(RenderedFrame::GpuTexture { texture: target, width, height, premultiplied: true });
+        let views: [&wgpu::TextureView; 4] = std::array::from_fn(|i| uploaded[i].as_ref().unwrap_or(&device.empty));
+        let group = make_bind_group(device, index, &builtins_buffer, uniform_buffer.as_ref(), views);
+
+        let target = make_target(device, width, height);
+        let target_view = target.create_view(&Default::default());
+
+        record_pass(&mut encoder, &target_view, &pipeline, &group);
+        finish_frame(device, encoder, target, (width, height), resident)
+    }
+
+    fn render_chain_on(
+        &self,
+        device: &Device,
+        items: &[&ShaderItem],
+        initial: &RenderedFrame,
+        (width, height): (u32, u32),
+        resident: bool,
+    ) -> Result<RenderedFrame, String> {
+        let limit = device.device.limits().max_texture_dimension_2d;
+        if width > limit || height > limit {
+            return Err(format!(
+                "a shader frame of {width}x{height} is larger than the device's {limit} pixels a side"
+            ));
         }
-        let pixels = read_back(device, encoder, &target, (width, height))?;
-        Ok(RenderedFrame::Pixels(Picture { width, height, pixels }))
+        let initial_size = frame_dimensions(initial);
+        let initial_view = input_view(device, initial)?;
+        let mut targets: Vec<wgpu::Texture> =
+            (0..ping_pong_count(items.len())).map(|_| make_target(device, width, height)).collect();
+        let target_views: Vec<wgpu::TextureView> = targets.iter().map(|t| t.create_view(&Default::default())).collect();
+
+        let mut encoder = device.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        for (pass_index, item) in items.iter().enumerate() {
+            let pipeline = self.pipeline(device, &item.shader)?;
+            let index = layout_index(&item.shader);
+            let builtins_bytes = builtins_bytes(item);
+            let builtins_buffer = make_uniform_buffer(device, "nsh shader builtins", &builtins_bytes);
+            let uniform_buffer = (item.shader.uniform_size() > 0)
+                .then(|| make_uniform_buffer(device, "nsh shader uniforms", bytemuck::cast_slice(&item.words)));
+
+            let raw_src = if pass_index == 0 { &initial_view } else { &target_views[ping_pong_slot(pass_index - 1)] };
+            let linear_src = if needs_linear_prepass(item.shader.wgsl()) {
+                let src_size = if pass_index == 0 { initial_size } else { (width, height) };
+                Some(record_linear_prepass(device, &mut encoder, raw_src, src_size))
+            } else {
+                None
+            };
+            let src_view = linear_src.as_ref().unwrap_or(raw_src);
+            let mut views = [&device.empty; 4];
+            for input in item.shader.inputs().iter() {
+                if matches!(input, ShaderInput::Content | ShaderInput::To) {
+                    views[input.index()] = src_view;
+                }
+            }
+            let group = make_bind_group(device, index, &builtins_buffer, uniform_buffer.as_ref(), views);
+            let dst_view = &target_views[ping_pong_slot(pass_index)];
+            record_pass(&mut encoder, dst_view, &pipeline, &group);
+        }
+
+        let target = targets.swap_remove(ping_pong_slot(items.len() - 1));
+        finish_frame(device, encoder, target, (width, height), resident)
     }
 
     fn open(&self) -> Result<&Device, String> {
@@ -430,8 +494,252 @@ fn open_shader_device() -> Result<Device, String> {
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
         wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
     );
+    let prepass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("nsh shader linear prepass"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }],
+    });
+    let prepass_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("nsh shader linear prepass"),
+        bind_group_layouts: &[Some(&prepass_layout)],
+        immediate_size: 0,
+    });
+    let prepass_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("nsh shader linear prepass"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(LINEAR_PREPASS_WGSL)),
+    });
+    let prepass_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("nsh shader linear prepass"),
+        layout: Some(&prepass_pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &prepass_module,
+            entry_point: Some("prepass_vertex"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &prepass_module,
+            entry_point: Some("prepass_fragment"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
     let empty = empty_texture.create_view(&Default::default());
-    Ok(Device { shared, device, queue, layouts, pipeline_layouts, sampler, empty, compile: Mutex::new(()) })
+    Ok(Device {
+        shared,
+        device,
+        queue,
+        layouts,
+        pipeline_layouts,
+        prepass_layout,
+        prepass_pipeline,
+        sampler,
+        empty,
+        compile: Mutex::new(()),
+    })
+}
+
+fn validate_uniforms(item: &ShaderItem) -> Result<(), String> {
+    let words = item.shader.uniform_size() / 4;
+    if item.words.len() as u32 != words {
+        return Err(format!("the shader's uniforms take {words} words, the layer holds {}", item.words.len()));
+    }
+    Ok(())
+}
+
+fn validate_chain(items: &[&ShaderItem]) -> Result<(u32, u32), String> {
+    let first = items.first().ok_or_else(|| "a shader chain needs at least one pass".to_string())?;
+    let size = frame_size(first);
+    for item in items {
+        validate_uniforms(item)?;
+        if frame_size(item) != size {
+            return Err("a shader chain's passes must share one frame size".to_string());
+        }
+        for input in item.shader.inputs().iter() {
+            if !matches!(input, ShaderInput::Content | ShaderInput::To) {
+                return Err("a chained shader pass can only read content".to_string());
+            }
+        }
+    }
+    Ok(size)
+}
+
+fn ping_pong_count(pass_count: usize) -> usize {
+    pass_count.min(2)
+}
+
+fn ping_pong_slot(pass_index: usize) -> usize {
+    pass_index % 2
+}
+
+fn make_uniform_buffer(device: &Device, label: &str, bytes: &[u8]) -> wgpu::Buffer {
+    let buffer = device.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: bytes.len() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    device.queue.write_buffer(&buffer, 0, bytes);
+    buffer
+}
+
+fn input_view(device: &Device, frame: &RenderedFrame) -> Result<wgpu::TextureView, String> {
+    match frame {
+        RenderedFrame::Pixels(picture) => upload(device, picture),
+        RenderedFrame::GpuTexture { texture, .. } => Ok(texture.create_view(&Default::default())),
+    }
+}
+
+fn needs_linear_prepass(wgsl: &str) -> bool {
+    wgsl.contains("fn fx_light(")
+}
+
+#[cfg(test)]
+fn premul_srgb_to_premul_linear(c: [f32; 4]) -> [f32; 4] {
+    let a = c[3];
+    if a <= 0.0 {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    let decode = |v: f32| {
+        let s = (v / a).clamp(0.0, 1.0);
+        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    [decode(c[0]) * a, decode(c[1]) * a, decode(c[2]) * a, a]
+}
+
+fn frame_dimensions(frame: &RenderedFrame) -> (u32, u32) {
+    match frame {
+        RenderedFrame::Pixels(picture) => (picture.width, picture.height),
+        RenderedFrame::GpuTexture { width, height, .. } => (*width, *height),
+    }
+}
+
+fn make_linear_target(device: &Device, width: u32, height: u32) -> wgpu::Texture {
+    device.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("nsh shader linear frame"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    })
+}
+
+fn record_linear_prepass(
+    device: &Device,
+    encoder: &mut wgpu::CommandEncoder,
+    src_view: &wgpu::TextureView,
+    (width, height): (u32, u32),
+) -> wgpu::TextureView {
+    let linear_tex = make_linear_target(device, width, height);
+    let linear_view = linear_tex.create_view(&Default::default());
+    let group = device.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("nsh shader linear prepass"),
+        layout: &device.prepass_layout,
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src_view) }],
+    });
+    record_pass(encoder, &linear_view, &device.prepass_pipeline, &group);
+    linear_view
+}
+
+fn make_target(device: &Device, width: u32, height: u32) -> wgpu::Texture {
+    device.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("nsh shader frame"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: SHARED_TEXTURE_USAGES,
+        view_formats: &[],
+    })
+}
+
+fn make_bind_group(
+    device: &Device,
+    index: usize,
+    builtins_buffer: &wgpu::Buffer,
+    uniform_buffer: Option<&wgpu::Buffer>,
+    views: [&wgpu::TextureView; 4],
+) -> wgpu::BindGroup {
+    let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: builtins_buffer.as_entire_binding() }];
+    if let Some(buffer) = uniform_buffer {
+        entries.push(wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() });
+    }
+    if index >= 2 {
+        entries.push(wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&device.sampler) });
+        for (i, view) in views.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 3 + i as u32,
+                resource: wgpu::BindingResource::TextureView(view),
+            });
+        }
+    }
+    device.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("nsh shader"),
+        layout: &device.layouts[index],
+        entries: &entries,
+    })
+}
+
+fn record_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    target_view: &wgpu::TextureView,
+    pipeline: &wgpu::RenderPipeline,
+    group: &wgpu::BindGroup,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("nsh shader"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group, &[]);
+    pass.draw(0..3, 0..1);
+}
+
+fn finish_frame(
+    device: &Device,
+    encoder: wgpu::CommandEncoder,
+    target: wgpu::Texture,
+    (width, height): (u32, u32),
+    resident: bool,
+) -> Result<RenderedFrame, String> {
+    if resident {
+        let queue = device.shared.lock_queue();
+        device.queue.submit([encoder.finish()]);
+        drop(queue);
+        return Ok(RenderedFrame::GpuTexture { texture: target, width, height, premultiplied: true });
+    }
+    let pixels = read_back(device, encoder, &target, (width, height))?;
+    Ok(RenderedFrame::Pixels(Picture { width, height, pixels }))
 }
 
 fn upload(device: &Device, picture: &Picture) -> Result<wgpu::TextureView, String> {
@@ -529,5 +837,76 @@ mod tests {
         assert_eq!(limits.max_texture_dimension_2d, 16_384, "the adapter's resolution");
         let small = wgpu::Limits { max_non_sampler_bindings: 1_000, ..wgpu::Limits::downlevel_webgl2_defaults() };
         assert_eq!(device_limits(small.clone()), small, "a GL adapter's own limits are kept");
+    }
+
+    #[test]
+    fn ping_pong_uses_at_most_two_targets_without_aliasing() {
+        assert_eq!(ping_pong_count(1), 1);
+        assert_eq!(ping_pong_count(2), 2);
+        assert_eq!(ping_pong_count(5), 2);
+        for pass_index in 1..6 {
+            assert_ne!(ping_pong_slot(pass_index - 1), ping_pong_slot(pass_index));
+        }
+        assert_eq!(ping_pong_slot(0), 0);
+        assert_eq!(ping_pong_slot(1), 1);
+        assert_eq!(ping_pong_slot(2), 0);
+        assert_eq!(ping_pong_slot(4), 0);
+    }
+
+    #[test]
+    fn render_chain_rejects_empty_pass_list() {
+        assert!(validate_chain(&[]).is_err());
+    }
+
+    #[test]
+    fn linear_prepass_converts_premul_srgb_at_half_and_zero_alpha() {
+        let half_grey_premul = [0.25, 0.25, 0.25, 0.5];
+        let out = premul_srgb_to_premul_linear(half_grey_premul);
+        let expected_straight = ((0.5_f32 + 0.055) / 1.055).powf(2.4);
+        let expected_premul = expected_straight * 0.5;
+        let wrong_hardware_srgb = ((0.25_f32 + 0.055) / 1.055).powf(2.4);
+        assert!((out[0] - expected_premul).abs() < 1e-6);
+        assert!((out[1] - expected_premul).abs() < 1e-6);
+        assert!((out[2] - expected_premul).abs() < 1e-6);
+        assert_eq!(out[3], 0.5);
+        assert!(out[0] > wrong_hardware_srgb * 2.0);
+
+        assert_eq!(premul_srgb_to_premul_linear([0.0, 0.0, 0.0, 0.0]), [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(premul_srgb_to_premul_linear([0.5, 0.5, 0.5, 0.0]), [0.0, 0.0, 0.0, 0.0]);
+
+        assert!(needs_linear_prepass("fn fx_light(p: vec2f) -> vec4f { return fx_sample(p); }"));
+        assert!(!needs_linear_prepass("fn shade(uv: vec2f) -> vec4f { return sample_content(uv); }"));
+    }
+
+    #[test]
+    fn pipeline_cache_evicts_oldest_past_cap_without_growing() {
+        let mut cache = PipelineCache::new(3);
+        cache.insert(1, "p1");
+        cache.insert(2, "p2");
+        cache.insert(3, "p3");
+        assert_eq!(cache.len(), 3);
+
+        cache.insert(2, "p2-updated");
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get(&2), Some(&"p2-updated"));
+
+        cache.insert(4, "p4");
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get(&1), None);
+        assert_eq!(cache.get(&2), Some(&"p2-updated"));
+        assert_eq!(cache.get(&3), Some(&"p3"));
+        assert_eq!(cache.get(&4), Some(&"p4"));
+
+        let mut bounded = PipelineCache::new(MAX_PIPELINES);
+        for key in 0..(MAX_PIPELINES as u64 + 16) {
+            bounded.insert(key, key);
+        }
+        assert_eq!(bounded.len(), MAX_PIPELINES);
+        for evicted in 0..16u64 {
+            assert_eq!(bounded.get(&evicted), None);
+        }
+        for retained in 16..(MAX_PIPELINES as u64 + 16) {
+            assert_eq!(bounded.get(&retained), Some(&retained));
+        }
     }
 }

@@ -26,18 +26,28 @@ pub(super) struct RayPasses {
     add_layout: wgpu::BindGroupLayout,
     march: wgpu::RenderPipeline,
     add: wgpu::RenderPipeline,
+    use_immediates: bool,
 }
 
 impl RayPasses {
-    pub(super) fn new(device: &wgpu::Device, env_layout: &wgpu::BindGroupLayout) -> Self {
+    pub(super) fn new(device: &wgpu::Device, env_layout: &wgpu::BindGroupLayout, max_immediate_size: u32) -> Self {
+        let use_immediates = max_immediate_size >= RAYS_BYTES as u32;
+        let source = if use_immediates {
+            let rays_src = include_str!("rays.wgsl").replacen(
+                "@group(0) @binding(4) var<uniform> rays: Rays;",
+                "var<immediate> rays: Rays;",
+                1,
+            );
+            std::borrow::Cow::Owned(format!("{}{rays_src}", include_str!("tone.wgsl")))
+        } else {
+            std::borrow::Cow::Borrowed(concat!(include_str!("tone.wgsl"), include_str!("rays.wgsl")))
+        };
         // SAFETY: tone.wgsl + rays.wgsl have no dynamic array indexing, clamp all textureLoad coords, and guard divisions.
         let module = unsafe {
             device.create_shader_module_trusted(
                 wgpu::ShaderModuleDescriptor {
                     label: Some("supermotion-3d god rays"),
-                    source: wgpu::ShaderSource::Wgsl(
-                        concat!(include_str!("tone.wgsl"), include_str!("rays.wgsl")).into(),
-                    ),
+                    source: wgpu::ShaderSource::Wgsl(source),
                 },
                 wgpu::ShaderRuntimeChecks::unchecked(),
             )
@@ -64,13 +74,17 @@ impl RayPasses {
                 entries,
             })
         };
-        let layout = group_layout(&[entry(0, buffer), entry(1, texture), entry(4, buffer)]);
+        let layout = if use_immediates {
+            group_layout(&[entry(0, buffer), entry(1, texture)])
+        } else {
+            group_layout(&[entry(0, buffer), entry(1, texture), entry(4, buffer)])
+        };
         let add_layout = group_layout(&[entry(5, texture)]);
-        let pipeline = |groups: &[Option<&wgpu::BindGroupLayout>], entry_point, blend| {
+        let pipeline = |groups: &[Option<&wgpu::BindGroupLayout>], entry_point, blend, immediate_size| {
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("supermotion-3d god rays"),
                 bind_group_layouts: groups,
-                immediate_size: 0,
+                immediate_size,
             });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("supermotion-3d god rays"),
@@ -106,9 +120,14 @@ impl RayPasses {
             },
             alpha: wgpu::BlendComponent::OVER,
         };
-        let march = pipeline(&[Some(&layout), Some(env_layout)], "fs_rays", None);
-        let add = pipeline(&[Some(&add_layout)], "fs_rays_add", Some(over));
-        Self { layout, add_layout, march, add }
+        let march = pipeline(
+            &[Some(&layout), Some(env_layout)],
+            "fs_rays",
+            None,
+            if use_immediates { RAYS_BYTES as u32 } else { 0 },
+        );
+        let add = pipeline(&[Some(&add_layout)], "fs_rays_add", Some(over), 0);
+        Self { layout, add_layout, march, add, use_immediates }
     }
 
     pub(super) fn encode(
@@ -130,7 +149,8 @@ impl RayPasses {
                 },
             )
         };
-        let (tone, rays) = (buffer(tone), buffer(rays));
+        let tone_buffer = buffer(tone);
+        let rays_buffer = (!self.use_immediates).then(|| buffer(rays));
         let group = |layout, entries: &[wgpu::BindGroupEntry<'_>]| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("supermotion-3d god rays"),
@@ -138,23 +158,33 @@ impl RayPasses {
                 entries,
             })
         };
-        let march = group(
-            &self.layout,
-            &[
-                wgpu::BindGroupEntry { binding: 0, resource: tone.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
-                wgpu::BindGroupEntry { binding: 4, resource: rays.as_entire_binding() },
-            ],
-        );
+        let march = if let Some(rays_buffer) = &rays_buffer {
+            group(
+                &self.layout,
+                &[
+                    wgpu::BindGroupEntry { binding: 0, resource: tone_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
+                    wgpu::BindGroupEntry { binding: 4, resource: rays_buffer.as_entire_binding() },
+                ],
+            )
+        } else {
+            group(
+                &self.layout,
+                &[
+                    wgpu::BindGroupEntry { binding: 0, resource: tone_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
+                ],
+            )
+        };
         let add = group(
             &self.add_layout,
             &[wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(beams) }],
         );
         let passes = [
-            (beams, &self.march, &march, Some(env), wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
-            (radiance, &self.add, &add, None, wgpu::LoadOp::Load),
+            (beams, &self.march, &march, Some(env), wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), true),
+            (radiance, &self.add, &add, None, wgpu::LoadOp::Load, false),
         ];
-        for (view, pipeline, group, env, load) in passes {
+        for (view, pipeline, group, env, load, is_march) in passes {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("supermotion-3d god rays"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -169,6 +199,9 @@ impl RayPasses {
                 multiview_mask: None,
             });
             pass.set_pipeline(pipeline);
+            if is_march && self.use_immediates {
+                pass.set_immediates(0, rays);
+            }
             pass.set_bind_group(0, group, &[]);
             if let Some(env) = env {
                 pass.set_bind_group(1, env, &[]);

@@ -1495,20 +1495,36 @@ pub fn command() -> clap::Command {
 }
 
 pub fn run(extensions: Extensions) -> ExitCode {
+    run_inner(extensions, false).0
+}
+
+pub fn run_for_main(extensions: Extensions) -> (ExitCode, bool) {
+    run_inner(extensions, true)
+}
+
+fn run_inner(extensions: Extensions, allow_fast_exit: bool) -> (ExitCode, bool) {
     let command = std::thread::Builder::new()
         .name("supermotion-command".into())
         .stack_size(crate::render::ENGINE_STACK_BYTES)
-        .spawn(move || run_command(extensions));
+        .spawn(move || run_command(extensions, allow_fast_exit));
     match command {
         Ok(thread) => thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
         Err(error) => {
             say!("supermotion: {}", Error::io("starting the command", error));
-            ExitCode::FAILURE
+            (ExitCode::FAILURE, false)
         }
     }
 }
 
-fn run_command(extensions: Extensions) -> ExitCode {
+fn is_fast_exit_command(command: &Cmd) -> bool {
+    matches!(command, Cmd::Render(_) | Cmd::Still(_) | Cmd::Frames(_))
+}
+
+fn can_fast_exit(command_eligible: bool, status: ExitCode) -> bool {
+    command_eligible && status == ExitCode::SUCCESS
+}
+
+fn run_command(extensions: Extensions, allow_fast_exit: bool) -> (ExitCode, bool) {
     let cli = Cli::parse();
     let json = command_json(&cli.command);
     let delegated = match &cli.command {
@@ -1518,9 +1534,13 @@ fn run_command(extensions: Extensions) -> ExitCode {
         command => entry_of(command).map_or(Ok(None), runner::delegate),
     };
     match delegated {
-        Ok(Some(code)) => return ExitCode::from(code),
+        Ok(Some(code)) => return (ExitCode::from(code), false),
         Ok(None) => {}
-        Err(error) => return failed(error, json),
+        Err(error) => return (failed(error, json), false),
+    }
+    let command_eligible = allow_fast_exit && is_fast_exit_command(&cli.command);
+    if command_eligible && matches!(cli.command, Cmd::Render(_) | Cmd::Frames(_)) {
+        render::enable_fast_exit();
     }
     crate::app_log::print_to_stderr();
     crate::bake::progress::show(true);
@@ -1540,11 +1560,11 @@ fn run_command(extensions: Extensions) -> ExitCode {
     );
     if interruptible && let Err(error) = install_interrupt(cancel.clone()) {
         say!("supermotion: {error}");
-        return ExitCode::FAILURE;
+        return (ExitCode::FAILURE, false);
     }
     let result = match cli.command {
         Cmd::Preview(args) if !args.video && !args.exact => match run_player(args, &cancel, &extensions) {
-            Ok(code) => return ExitCode::from(code),
+            Ok(code) => return (ExitCode::from(code), false),
             Err(error) => Err(error),
         },
         command => dispatch(command, &cancel, &extensions),
@@ -1554,7 +1574,7 @@ fn run_command(extensions: Extensions) -> ExitCode {
         Err(error) => failed(error, json),
     };
     crate::app_log::print_unreported();
-    status
+    (status, can_fast_exit(command_eligible, status))
 }
 
 fn command_json(command: &Cmd) -> bool {
@@ -4120,5 +4140,37 @@ mod timeout_tests {
         assert!(parse_timeout("-3").is_err());
         assert!(parse_timeout("soon").is_err());
         assert!(parse_timeout("1e18").is_err());
+    }
+}
+
+#[cfg(test)]
+mod fast_exit_tests {
+    use super::{Cli, INTERRUPTED, can_fast_exit, is_fast_exit_command};
+    use clap::Parser;
+    use std::process::ExitCode;
+
+    #[test]
+    fn only_oneshot_render_commands_are_eligible_for_fast_exit() {
+        let render = Cli::try_parse_from(["supermotion", "render", "video.tsx", "-o", "out.mp4"]).expect("parses");
+        let still = Cli::try_parse_from(["supermotion", "still", "video.tsx", "-o", "out.png"]).expect("parses");
+        let frames = Cli::try_parse_from(["supermotion", "frames", "video.tsx", "-o", "out"]).expect("parses");
+        let bench = Cli::try_parse_from(["supermotion", "bench", "video.tsx"]).expect("parses");
+        let doctor = Cli::try_parse_from(["supermotion", "doctor"]).expect("parses");
+        let mcp = Cli::try_parse_from(["supermotion", "mcp"]).expect("parses");
+
+        assert!(is_fast_exit_command(&render.command));
+        assert!(is_fast_exit_command(&still.command));
+        assert!(is_fast_exit_command(&frames.command));
+        assert!(!is_fast_exit_command(&bench.command));
+        assert!(!is_fast_exit_command(&doctor.command));
+        assert!(!is_fast_exit_command(&mcp.command));
+    }
+
+    #[test]
+    fn fast_exit_requires_eligible_command_and_zero_status() {
+        assert!(can_fast_exit(true, ExitCode::SUCCESS));
+        assert!(!can_fast_exit(false, ExitCode::SUCCESS));
+        assert!(!can_fast_exit(true, ExitCode::FAILURE));
+        assert!(!can_fast_exit(true, ExitCode::from(INTERRUPTED)));
     }
 }

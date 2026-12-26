@@ -431,7 +431,12 @@ fn subdivided(mesh: &Mesh, bind: Option<&Bind>, levels: u32, assets: &mut dyn As
         }
     }
     let key = MeshKey::hashed("subdivide", *hasher.finalize().as_bytes());
-    assets.mesh(key, &mut || Ok(geometry::subdivide(mesh, shape, levels)))
+    assets.mesh(key, &mut || {
+        Ok(match bind.and_then(|bind| bind.subdivision_plan(levels)) {
+            Some(plan) => plan.apply(mesh),
+            None => geometry::subdivide(mesh, shape, levels),
+        })
+    })
 }
 
 fn subdivided_parts(parts: &[ModelPart], levels: u32, assets: &mut dyn Assets) -> Result<Arc<Vec<ModelPart>>> {
@@ -1761,7 +1766,7 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
         }
     }
     if let Some(shader) = shader_field(fields.get("shader"))? {
-        material.shader = Some(shader);
+        material.shader = Some(Box::new(shader));
     }
     Ok(material)
 }

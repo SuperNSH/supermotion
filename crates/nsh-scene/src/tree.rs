@@ -18,9 +18,9 @@ use nsh_core::{
 
 use crate::display::{
     AxisOffset, AxisPosition, BorderStroke, BorderStyle as DisplayBorderStyle, CanvasItem, CanvasValue, ClipShape,
-    ConicGradient, DisplayItem, DisplayList, GradientStop, ImageFit, ImageItem, LayerBlend, LayerFilter,
-    LinearGradient, Matrix, Paint, Point as DPoint, RadialGradient, Radii, Rect, Rgba, ShaderItem, Shadow,
-    Size as DSize, TextFill, TextItem,
+    ConicGradient, DisplayItem, DisplayList, FillPathItem, FillRRectItem, GradientStop, ImageFit, ImageItem,
+    LayerBlend, LayerFilter, LinearGradient, Matrix, Paint, Point as DPoint, RadialGradient, Radii, Rect, Rgba,
+    ShaderItem, Shadow, Size as DSize, StrokeRRectItem, TextFill, TextItem,
 };
 use crate::material::Material;
 use crate::shader::{MAX_FROM_LEVELS, ShaderNode};
@@ -124,9 +124,9 @@ struct Node {
     children: Vec<u32>,
     frame: Bounds<Points>,
     style: Box<ViewStyle>,
-    live: Option<Live>,
-    text: Option<TextRecord>,
-    image: Option<ImageRecord>,
+    live: Option<Box<Live>>,
+    text: Option<Box<TextRecord>>,
+    image: Option<Box<ImageRecord>>,
     canvas: Option<Arc<Drawing>>,
     shader: Option<Box<ShaderNode>>,
     kind: ViewKind,
@@ -389,7 +389,7 @@ impl Scene {
                     let Some(node) = nodes.get_mut(&id) else {
                         return false;
                     };
-                    let Some(live) = node.live.as_mut() else {
+                    let Some(live) = node.live.as_deref_mut() else {
                         return false;
                     };
                     if live.step(now, &mut node.frame, &mut node.style).removed {
@@ -431,7 +431,7 @@ impl Scene {
             || self
                 .live_ids
                 .iter()
-                .any(|id| self.nodes.get(id).and_then(|node| node.live.as_ref()).is_some_and(|live| !live.idle()))
+                .any(|id| self.nodes.get(id).and_then(|node| node.live.as_deref()).is_some_and(|live| !live.idle()))
             || self.scroll_ids.iter().any(|id| {
                 self.nodes.get(id).and_then(|node| node.scroll.as_deref()).is_some_and(|scroll| scroll.moving.is_some())
             })
@@ -805,17 +805,17 @@ impl Scene {
                     self.drop_item(item);
                     return;
                 };
-                if node.live.as_ref().and_then(Live::frame_target) == Some(*frame) {
+                if node.live.as_deref().and_then(Live::frame_target) == Some(*frame) {
                     return;
                 }
                 match update {
                     Some(transition) if node.frame != Bounds::default() => {
-                        node.live.get_or_insert_with(Live::default).move_frame(node.frame, *frame, transition);
+                        node.live.get_or_insert_with(Box::default).move_frame(node.frame, *frame, transition);
                         self.live_ids.insert(*id);
                     }
                     _ => {
                         node.frame = *frame;
-                        if let Some(live) = node.live.as_mut() {
+                        if let Some(live) = node.live.as_deref_mut() {
                             live.stop_frame();
                         }
                     }
@@ -827,7 +827,7 @@ impl Scene {
                     return;
                 };
                 if style.transition.is_none() && style.animation == node.style.animation {
-                    if let Some(live) = node.live.as_mut() {
+                    if let Some(live) = node.live.as_deref_mut() {
                         live.stop_style();
                     }
                     node.style.clone_from(style);
@@ -836,11 +836,11 @@ impl Scene {
                 let mut next = style.clone();
                 match transition::restyle(&node.style, &mut next, false) {
                     Some(restyle) => {
-                        node.live.get_or_insert_with(Live::default).restyle(restyle);
+                        node.live.get_or_insert_with(Box::default).restyle(restyle);
                         self.live_ids.insert(*id);
                     }
                     None => {
-                        if let Some(live) = node.live.as_mut() {
+                        if let Some(live) = node.live.as_deref_mut() {
                             live.stop_style();
                         }
                     }
@@ -852,16 +852,17 @@ impl Scene {
                     self.drop_item(item);
                     return;
                 };
-                if let Some(old) = &node.text {
+                if let Some(old) = node.text.as_deref() {
                     let recolor = transition::recolor(&old.text, text, &node.style, false);
                     if recolor.starts() {
-                        node.live.get_or_insert_with(Live::default).recolor(recolor);
+                        node.live.get_or_insert_with(Box::default).recolor(recolor);
                         self.live_ids.insert(*id);
-                    } else if let Some(live) = node.live.as_mut() {
+                    } else if let Some(live) = node.live.as_deref_mut() {
                         live.recolor(recolor);
                     }
                 }
-                node.text = Some(TextRecord { text: Arc::clone(text), layout: layout.clone(), content: *content });
+                node.text =
+                    Some(Box::new(TextRecord { text: Arc::clone(text), layout: layout.clone(), content: *content }));
             }
             MountItem::Image { id, source, resize_mode, options } => {
                 let Some(node) = self.nodes.get_mut(id) else {
@@ -870,7 +871,8 @@ impl Scene {
                 };
                 let data = source.as_ref().and_then(|s| s.data.as_ref()).map(|d| Arc::from(d.bytes()));
                 let source = source.as_ref().map(|source| ImageSource { data: None, ..source.clone() });
-                node.image = Some(ImageRecord { source, resize_mode: *resize_mode, options: options.clone(), data });
+                node.image =
+                    Some(Box::new(ImageRecord { source, resize_mode: *resize_mode, options: options.clone(), data }));
             }
             MountItem::LayoutDirection { rtl } => self.rtl = *rtl,
             MountItem::Canvas { id, drawing } => {
@@ -1079,12 +1081,12 @@ impl Scene {
             .and_then(|layout| layout.create)
             .filter(|_| !self.created.contains(&parent) && !self.is_navigated(child));
         if let Some(node) = self.nodes.get_mut(&child) {
-            if let Some(live) = node.live.as_mut().filter(|live| live.dying()) {
+            if let Some(live) = node.live.as_deref_mut().filter(|live| live.dying()) {
                 live.revive();
             }
             let first = !std::mem::replace(&mut node.placed, true);
             if let Some(transition) = appear.filter(|_| first) {
-                node.live.get_or_insert_with(Live::default).appear(transition);
+                node.live.get_or_insert_with(Box::default).appear(transition);
                 self.live_ids.insert(child);
             }
         }
@@ -1143,7 +1145,7 @@ impl Scene {
         let Some(node) = self.nodes.get(&id) else {
             return;
         };
-        if node.live.as_ref().is_some_and(Live::dying) {
+        if node.live.as_deref().is_some_and(Live::dying) {
             return;
         }
         match self.layout.and_then(|layout| layout.delete) {
@@ -1153,7 +1155,7 @@ impl Scene {
     }
 
     fn delete_node(&mut self, id: u32) {
-        let mut leaving = self.nodes.get(&id).is_some_and(|node| node.live.as_ref().is_some_and(Live::dying));
+        let mut leaving = self.nodes.get(&id).is_some_and(|node| node.live.as_deref().is_some_and(Live::dying));
         if !leaving
             && let Some(transition) = self.layout.and_then(|layout| layout.delete)
             && self.attached(id)
@@ -1171,7 +1173,7 @@ impl Scene {
 
     fn disappear(&mut self, id: u32, transition: LayoutTransition) {
         if let Some(node) = self.nodes.get_mut(&id) {
-            node.live.get_or_insert_with(Live::default).disappear(transition);
+            node.live.get_or_insert_with(Box::default).disappear(transition);
             self.live_ids.insert(id);
         }
     }
@@ -1228,7 +1230,7 @@ impl Scene {
         }
         node.children = kept;
         if ancestor_leaves
-            && let Some(live) = node.live.as_mut()
+            && let Some(live) = node.live.as_deref_mut()
             && live.leaving()
         {
             live.leave_with_ancestor();
@@ -1270,7 +1272,7 @@ impl Scene {
         let webgpu =
             node.webgpu.and_then(|canvas| canvas.context).filter(|_| width.round() >= 1.0 && height.round() >= 1.0);
         let anim = self.anim(id);
-        let live = node.live.as_ref();
+        let live = node.live.as_deref();
         let opacity = (anim.and_then(|a| a.opacity).unwrap_or(node.style.opacity) * live.map_or(1.0, Live::opacity))
             .clamp(0.0, 1.0);
         if opacity <= 0.0 {
@@ -1316,7 +1318,7 @@ impl Scene {
                 list.push(DisplayItem::Translate { x, y });
             }
         } else {
-            list.push(DisplayItem::Concat(local));
+            list.push(DisplayItem::Concat(Box::new(local)));
         }
         if let Some(clip) = effects.and_then(|e| e.clip_path.as_ref()) {
             list.push(DisplayItem::ClipPath { shape: clip_shape(clip, width, height, pr) });
@@ -1403,9 +1405,9 @@ impl Scene {
             // why: CSS clips an element's content, not its own background, border or shadow.
             push_clip(list, rect, radii);
         }
-        if let Some(text) = &node.text {
+        if let Some(text) = node.text.as_deref() {
             let color = anim.and_then(|a| a.color).or_else(|| live.and_then(Live::text_color)).map(Rgba::from_color);
-            list.push(DisplayItem::Text(TextItem {
+            list.push(DisplayItem::Text(Box::new(TextItem {
                 origin: DPoint::new(text.content.origin.x.0 * pr, text.content.origin.y.0 * pr),
                 size: DSize::new(text.content.size.width.0 * pr, text.content.size.height.0 * pr),
                 scale: pr,
@@ -1423,17 +1425,17 @@ impl Scene {
                         paints: background_paints(node, anim, rect, pr),
                     })
                 }),
-            }));
+            })));
         }
         if let Some(input) = node.input.as_deref()
             && let Some((clip, item)) = input_text(input, frame.size, pr, anim.and_then(|a| a.color))
         {
             list.push(DisplayItem::Save);
             list.push(DisplayItem::ClipRect(clip));
-            list.push(DisplayItem::Text(item));
+            list.push(DisplayItem::Text(Box::new(item)));
             list.push(DisplayItem::Restore);
         }
-        if let Some(image) = &node.image
+        if let Some(image) = node.image.as_deref()
             && let Some(source) = &image.source
         {
             let natural = source.size.map(|s| DSize::new(s.width.0 * pr, s.height.0 * pr));
@@ -1566,7 +1568,7 @@ impl Scene {
     }
 
     fn leaving(&self, id: u32) -> bool {
-        self.nodes.get(&id).and_then(|node| node.live.as_ref()).is_some_and(Live::dying)
+        self.nodes.get(&id).and_then(|node| node.live.as_deref()).is_some_and(Live::dying)
     }
 
     fn paint_box(
@@ -1585,7 +1587,7 @@ impl Scene {
         if let Some(effects) = effects {
             for shadow in effects.box_shadows.iter().rev().filter(|s| !s.inset) {
                 if shadow.is_visible() {
-                    list.push(DisplayItem::BoxShadow(shadow_item(shadow, rect, radii, pr)));
+                    list.push(DisplayItem::BoxShadow(Box::new(shadow_item(shadow, rect, radii, pr))));
                 }
             }
         }
@@ -1595,7 +1597,11 @@ impl Scene {
                 push_fill(list, rect, radii, Paint::solid(material.tint));
             }
             if let Some(color) = material.rim {
-                list.push(DisplayItem::StrokeRRect { rect, radii, stroke: BorderStroke::uniform(pr, color) });
+                list.push(DisplayItem::StrokeRRect(Box::new(StrokeRRectItem {
+                    rect,
+                    radii,
+                    stroke: BorderStroke::uniform(pr, color),
+                })));
             }
         }
 
@@ -1615,7 +1621,7 @@ impl Scene {
         if let Some(effects) = effects {
             for shadow in effects.box_shadows.iter().rev().filter(|s| s.inset) {
                 if shadow.is_visible() {
-                    list.push(DisplayItem::BoxShadow(shadow_item(shadow, rect, radii, pr)));
+                    list.push(DisplayItem::BoxShadow(Box::new(shadow_item(shadow, rect, radii, pr))));
                 }
             }
         }
@@ -1628,11 +1634,11 @@ impl Scene {
                 borders.widths.left.0 * pr,
             ];
             let colors = borders.colors.map(Rgba::from_color);
-            list.push(DisplayItem::StrokeRRect {
+            list.push(DisplayItem::StrokeRRect(Box::new(StrokeRRectItem {
                 rect,
                 radii,
                 stroke: BorderStroke { widths, colors, style: border_style(borders.style) },
-            });
+            })));
         }
     }
 }
@@ -1662,9 +1668,9 @@ fn push_fill(list: &mut DisplayList, rect: Rect, radii: Radii, paint: Paint) {
     if radii.is_zero() {
         list.push(DisplayItem::FillRect { rect, paint });
     } else if radii.continuous {
-        list.push(DisplayItem::FillPath { shape: ClipShape::rounded(rect, radii), paint });
+        list.push(DisplayItem::FillPath(Box::new(FillPathItem { shape: ClipShape::rounded(rect, radii), paint })));
     } else {
-        list.push(DisplayItem::FillRRect { rect, radii, paint });
+        list.push(DisplayItem::FillRRect(Box::new(FillRRectItem { rect, radii, paint })));
     }
 }
 
@@ -1739,7 +1745,7 @@ fn outline_item(style: &ViewStyle, rect: Rect, radii: Radii, pr: f32) -> Option<
     let width = outline.width.0 * pr;
     let reach = (outline.offset.0 + outline.width.0) * pr;
     let grow = |radius: f32| if radius > 0.0 { (radius + reach).max(0.0) } else { 0.0 };
-    Some(DisplayItem::StrokeRRect {
+    Some(DisplayItem::StrokeRRect(Box::new(StrokeRRectItem {
         rect: rect.inset(-reach),
         radii: radii.map(grow),
         stroke: BorderStroke {
@@ -1747,7 +1753,7 @@ fn outline_item(style: &ViewStyle, rect: Rect, radii: Radii, pr: f32) -> Option<
             colors: [Rgba::from_color(outline.color); 4],
             style: border_style(outline.style),
         },
-    })
+    })))
 }
 
 fn values_are_default(values: &AnimValues) -> bool {
@@ -1961,7 +1967,7 @@ fn gradient_paint(gradient: &Gradient, rect: Rect, pr: f32) -> Option<Paint> {
                 Ok(repeat) => repeat,
                 Err(color) => return Some(Paint::solid(color)),
             };
-            Some(Paint::Linear(LinearGradient { start, end, stops, repeat }))
+            Some(Paint::Linear(Box::new(LinearGradient { start, end, stops, repeat })))
         }
         GradientKind::Radial { circle, size, x, y } => {
             let (cx, cy) = (x.0 * width, y.0 * height);
@@ -1973,7 +1979,13 @@ fn gradient_paint(gradient: &Gradient, rect: Rect, pr: f32) -> Option<Paint> {
                 Ok(repeat) => repeat,
                 Err(color) => return Some(Paint::solid(color)),
             };
-            Some(Paint::Radial(RadialGradient { center: DPoint::new(cx, cy), radius_x, radius_y, stops, repeat }))
+            Some(Paint::Radial(Box::new(RadialGradient {
+                center: DPoint::new(cx, cy),
+                radius_x,
+                radius_y,
+                stops,
+                repeat,
+            })))
         }
         GradientKind::Conic { from, x, y } => {
             let stops = resolve_stops(&gradient.stops, 1.0, pr);
@@ -1981,12 +1993,12 @@ fn gradient_paint(gradient: &Gradient, rect: Rect, pr: f32) -> Option<Paint> {
                 Ok(repeat) => repeat,
                 Err(color) => return Some(Paint::solid(color)),
             };
-            Some(Paint::Conic(ConicGradient {
+            Some(Paint::Conic(Box::new(ConicGradient {
                 center: DPoint::new(x.0 * width, y.0 * height),
                 start_angle: from.0,
                 stops,
                 repeat,
-            }))
+            })))
         }
     }
 }
@@ -2680,14 +2692,15 @@ mod tests {
             MountItem::AnimationBindings { id: 2, bindings: vec![(AnimationProp::BorderColor, 101)] },
         ]));
         scene.tick(0.0);
-        assert!(!scene.display_list().items().iter().any(|item| matches!(item, DisplayItem::StrokeRRect { .. })));
+        assert!(!scene.display_list().items().iter().any(|item| matches!(item, DisplayItem::StrokeRRect(_))));
         scene.tick(1.0);
         let list = scene.display_list();
-        let Some(DisplayItem::StrokeRRect { stroke, .. }) =
-            list.items().iter().find(|item| matches!(item, DisplayItem::StrokeRRect { .. }))
+        let Some(DisplayItem::StrokeRRect(stroke_item)) =
+            list.items().iter().find(|item| matches!(item, DisplayItem::StrokeRRect(_)))
         else {
             panic!("expected a border once its animated color is visible");
         };
+        let stroke = &stroke_item.stroke;
         assert_eq!(stroke.widths, [2.0; 4]);
         assert_eq!(stroke.colors[0], Rgba::new(255, 0, 0, 255));
     }
@@ -3030,7 +3043,7 @@ mod tests {
         let outline =
             nsh_core::Outline { width: px(2.0), color: Color::rgba(255, 255, 255, 255), ..Default::default() };
         let list = styled_list(ViewStyle { outline, ..Default::default() }, 1.0);
-        assert!(list.items().iter().any(|i| matches!(i, DisplayItem::StrokeRRect { .. })));
+        assert!(list.items().iter().any(|i| matches!(i, DisplayItem::StrokeRRect(_))));
     }
 
     #[test]
@@ -3202,11 +3215,12 @@ mod tests {
             ..Default::default()
         };
         let list = styled_list(ViewStyle { outline, border_radius: px(10.0), ..Default::default() }, 1.0);
-        let Some(DisplayItem::StrokeRRect { rect, radii, stroke }) =
-            list.items().iter().find(|i| matches!(i, DisplayItem::StrokeRRect { .. }))
+        let Some(DisplayItem::StrokeRRect(stroke_item)) =
+            list.items().iter().find(|i| matches!(i, DisplayItem::StrokeRRect(_)))
         else {
             panic!("expected an outline stroke");
         };
+        let (rect, radii, stroke) = (&stroke_item.rect, &stroke_item.radii, &stroke_item.stroke);
         assert_eq!(*rect, Rect::new(-6.0, -6.0, 52.0, 32.0));
         assert_eq!(*radii, Radii::uniform(16.0));
         assert_eq!(stroke.widths, [4.0; 4]);
@@ -3223,7 +3237,7 @@ mod tests {
         };
         let list = styled_list(ViewStyle { outline, ..Default::default() }, 1.0);
         let radii = list.items().iter().find_map(|item| match item {
-            DisplayItem::StrokeRRect { radii, .. } => Some(*radii),
+            DisplayItem::StrokeRRect(stroke) => Some(stroke.radii),
             _ => None,
         });
         assert_eq!(radii, Some(Radii::default()));
@@ -3260,13 +3274,11 @@ mod tests {
             ..Default::default()
         };
         let smooth = styled_list(style(true), 1.0);
-        assert!(smooth.items().iter().any(|i| matches!(i, DisplayItem::FillPath { .. })));
+        assert!(smooth.items().iter().any(|i| matches!(i, DisplayItem::FillPath(_))));
         assert!(smooth.items().iter().any(|i| matches!(i, DisplayItem::ClipPath { .. })));
-        assert!(
-            !smooth.items().iter().any(|i| matches!(i, DisplayItem::FillRRect { .. } | DisplayItem::ClipRRect { .. }))
-        );
+        assert!(!smooth.items().iter().any(|i| matches!(i, DisplayItem::FillRRect(_) | DisplayItem::ClipRRect { .. })));
         let circular = styled_list(style(false), 1.0);
-        assert!(circular.items().iter().any(|i| matches!(i, DisplayItem::FillRRect { .. })));
+        assert!(circular.items().iter().any(|i| matches!(i, DisplayItem::FillRRect(_))));
         assert!(circular.items().iter().any(|i| matches!(i, DisplayItem::ClipRRect { .. })));
     }
 
@@ -3387,11 +3399,12 @@ mod tests {
             MountItem::ViewStyle { id: 2, style: Box::new(ViewStyle { borders, ..Default::default() }) },
         ]));
         let list = scene.display_list();
-        let Some(DisplayItem::StrokeRRect { stroke, .. }) =
-            list.items().iter().find(|item| matches!(item, DisplayItem::StrokeRRect { .. }))
+        let Some(DisplayItem::StrokeRRect(stroke_item)) =
+            list.items().iter().find(|item| matches!(item, DisplayItem::StrokeRRect(_)))
         else {
             panic!("expected a border stroke");
         };
+        let stroke = &stroke_item.stroke;
         assert_eq!(stroke.widths, [2.0, 4.0, 6.0, 8.0]);
         assert!(!stroke.is_uniform());
         assert_eq!(
@@ -3512,7 +3525,7 @@ mod tests {
             },
         ]));
         assert!(scene.display_list().items().iter().any(|item| matches!(item, DisplayItem::Image(_))));
-        let record = scene.nodes.get(&3).and_then(|node| node.image.as_ref()).expect("image record");
+        let record = scene.nodes.get(&3).and_then(|node| node.image.as_deref()).expect("image record");
         assert_eq!(record.data.as_deref(), Some(b"encoded".as_slice()));
         assert!(record.source.as_ref().is_some_and(|source| source.data.is_none()));
     }

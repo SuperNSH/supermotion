@@ -29,6 +29,7 @@ use crate::{
     Backend, Duck, Fps, Frame, FrameLayout, FrameSize, LoopCurve, MediaError, USER_LOG_TARGET,
     duck::{MIN_RAMP_S, ducker_for, voice_spans},
     loudness::{LOUDNESS_TRUE_PEAK_DBTP, LoudnessMeasure, silent_mix},
+    mix::Mixer,
     probe::{StreamShape, audio_stream},
     util::{env_binary, stderr_tail},
 };
@@ -2297,19 +2298,32 @@ fn loudness_apply_filter(target: f64, measured: LoudnessMeasure) -> String {
 fn measure_loudness(audio: &[AudioInput], duration_s: f64, loudness: &Loudness) -> Result<LoudnessMeasure, MediaError> {
     let target = loudness.target;
     let (audio, duration_s) = loudness.measured_mix(audio, duration_s);
-    let measured = match run_loudness_measure(audio, duration_s, &loudness_measure_filter(target, 0.0))? {
-        Some(measured) => measured,
-        None => run_loudness_measure(
-            audio,
-            duration_s.max(SHORT_MIX_PAD_S),
-            &loudness_measure_filter(target, SHORT_MIX_PAD_S),
-        )?
-        .ok_or_else(silent_mix)?,
+    let measured = match measure_loudness_in_process(audio, duration_s) {
+        Ok(Some(measured)) => measured,
+        Ok(None) => return Err(silent_mix()),
+        Err(error) if error.code() == crate::error::code::AUDIO => measure_loudness_ffmpeg(audio, duration_s, target)?,
+        Err(error) => return Err(error),
     };
     if let Some(message) = measured.shortfall(target) {
         log::warn!(target: USER_LOG_TARGET, "{message}");
     }
     Ok(measured)
+}
+
+fn measure_loudness_in_process(audio: &[AudioInput], duration_s: f64) -> Result<Option<LoudnessMeasure>, MediaError> {
+    Mixer::new(audio, duration_s)?.measure()
+}
+
+fn measure_loudness_ffmpeg(audio: &[AudioInput], duration_s: f64, target: f64) -> Result<LoudnessMeasure, MediaError> {
+    match run_loudness_measure(audio, duration_s, &loudness_measure_filter(target, 0.0))? {
+        Some(measured) => Ok(measured),
+        None => run_loudness_measure(
+            audio,
+            duration_s.max(SHORT_MIX_PAD_S),
+            &loudness_measure_filter(target, SHORT_MIX_PAD_S),
+        )?
+        .ok_or_else(silent_mix),
+    }
 }
 
 fn run_loudness_measure(
@@ -3026,6 +3040,45 @@ mod tests {
     fn a_short_mix_is_measured_with_silence_after_it() {
         assert_eq!(loudness_measure_filter(-14.0, 0.0), "loudnorm=I=-14.00:TP=-1.50:LRA=11.00:print_format=json");
         assert!(loudness_measure_filter(-14.0, SHORT_MIX_PAD_S).starts_with("apad=pad_dur=1.00,loudnorm=I=-14.00"));
+    }
+
+    #[test]
+    fn in_process_loudness_matches_ebu_r128_and_caps_at_true_peak() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        let amplitude = 10f64.powf(-23.0 / 20.0);
+        let frames = 48_000 * 2;
+        let samples: Vec<i16> = (0..frames)
+            .flat_map(|index| {
+                let value =
+                    (amplitude * (2.0 * std::f64::consts::PI * 1_000.0 * index as f64 / 48_000.0).sin() * 32_767.0)
+                        .round() as i16;
+                [value, value]
+            })
+            .collect();
+        crate::mix::tests::write_wav(&path, 48_000, 2, &samples);
+        let clips = [AudioInput::new(&path)];
+
+        let measured = measure_loudness(&clips, 2.0, &(-14.0).into()).unwrap();
+        assert!((measured.integrated_lufs + 23.0).abs() < 0.1, "{measured:?}");
+        assert!((measured.true_peak_dbtp + 23.0).abs() < 0.1, "{measured:?}");
+        assert!((measured.gain_db(-14.0) - 9.0).abs() < 0.1, "{measured:?}");
+
+        let capped = measure_loudness(&clips, 2.0, &(-1.0).into()).unwrap();
+        assert!((capped.gain_db(-1.0) - 21.5).abs() < 0.1, "{capped:?}");
+    }
+
+    #[test]
+    fn in_process_loudness_refuses_silence_and_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let silence = dir.path().join("silence.wav");
+        crate::mix::tests::write_wav(&silence, 48_000, 2, &vec![0; 48_000 * 2]);
+        let error = measure_loudness(&[AudioInput::new(&silence)], 1.0, &(-14.0).into()).unwrap_err();
+        assert!(error.to_string().contains("the mix is silent"), "{error}");
+
+        let missing = AudioInput::new("/nonexistent/nsh-media/missing-loudness.wav");
+        let error = measure_loudness(&[missing], 1.0, &(-14.0).into()).unwrap_err();
+        assert_eq!(error.code(), crate::code::IO, "{error}");
     }
 
     #[test]
