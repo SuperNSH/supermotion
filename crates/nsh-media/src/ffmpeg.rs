@@ -1130,6 +1130,10 @@ fn push_prores(args: &mut Vec<OsString>, profile: &str, hardware: Hardware) {
     let encoder = if hardware == Hardware::VideoToolbox { "prores_videotoolbox" } else { "prores_ks" };
     pair(args, "-c:v", encoder);
     pair(args, "-profile:v", profile);
+    if hardware == Hardware::VideoToolbox {
+        // why: virtualized macOS runners lack hardware ProRes encoders and fail with -12908 without -allow_sw 1.
+        pair(args, "-allow_sw", "1");
+    }
 }
 
 fn av1_encoder() -> Option<&'static str> {
@@ -2631,6 +2635,7 @@ mod tests {
             let args = args(&config);
             assert!(has_pair(&args, "-c:v", "prores_videotoolbox"), "{codec}: {args:?}");
             assert!(has_pair(&args, "-profile:v", profile), "{codec}: {args:?}");
+            assert!(has_pair(&args, "-allow_sw", "1"), "{codec}: {args:?}");
             assert!(has_pair(&args, "-pix_fmt", "p210le"), "{codec}: {args:?}");
             assert!(has_pair(&args, "-color_range", "tv"), "{codec}: {args:?}");
             assert!(value_of(&args, "-vf").contains("format=p210le"), "{codec}: {args:?}");
@@ -2643,6 +2648,7 @@ mod tests {
         let args = args(&prores_4444);
         assert!(has_pair(&args, "-c:v", "prores_videotoolbox"), "{args:?}");
         assert!(has_pair(&args, "-profile:v", "4"), "{args:?}");
+        assert!(has_pair(&args, "-allow_sw", "1"), "{args:?}");
         assert!(has_pair(&args, "-pix_fmt", "bgra"), "{args:?}");
         assert!(has_pair(&args, "-color_range", "pc"), "{args:?}");
         assert!(value_of(&args, "-vf").contains("format=bgra"), "{args:?}");
