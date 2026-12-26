@@ -365,32 +365,81 @@ function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
     ...(style === null && preset.letterSpacing > 0 ? { letterSpacing: points(preset.letterSpacing) } : {}),
     ...(style !== null && style.tracking !== 0 ? { letterSpacing: Math.round(style.tracking * fontSize * 100) / 100 } : {}),
   };
-  const resting = (): TextStyle => ({
-    color: mode === "karaoke" ? preset.upcomingColor : preset.color,
-    fontSize,
-    fontWeight: preset.fontWeight,
-    ...(style === null ? {} : { fontFamily: style.fontFamily }),
-    maxWidth: "100%",
-    textShadow: preset.shadow,
-    ...caseStyle,
-    ...props.wordStyle,
-  });
-  const activeWord = (): TextStyle => ({
-    ...resting(),
-    color: boxed ? preset.accentText : preset.activeColor,
-    ...(boxed ? { textShadow: "none" } : {}),
-    ...(style !== null && !boxed && style.activeUnderlineColor !== ""
-      ? { textDecorationLine: "underline" as const, textDecorationColor: style.activeUnderlineColor }
-      : {}),
-    ...props.activeStyle,
-  });
-  const spokenWord = (): TextStyle => ({ ...resting(), ...props.spokenStyle });
-  const upcomingWord = (): TextStyle => ({
-    ...resting(),
-    ...(style !== null && mode !== "karaoke" ? { color: style.upcomingColor } : {}),
-    ...(style === null && preset.tintUpcoming && mode !== "karaoke" ? { color: preset.upcomingColor } : {}),
-    ...props.upcomingStyle,
-  });
+  let hasResting = false;
+  let lastWordStyle: TextStyle | undefined;
+  let lastResting: TextStyle | undefined;
+  const resting = (): TextStyle => {
+    const wordStyle = props.wordStyle;
+    if (hasResting && wordStyle === lastWordStyle) return lastResting!;
+    hasResting = true;
+    lastWordStyle = wordStyle;
+    lastResting = {
+      color: mode === "karaoke" ? preset.upcomingColor : preset.color,
+      fontSize,
+      fontWeight: preset.fontWeight,
+      ...(style === null ? {} : { fontFamily: style.fontFamily }),
+      maxWidth: "100%",
+      textShadow: preset.shadow,
+      ...caseStyle,
+      ...wordStyle,
+    };
+    return lastResting;
+  };
+  let hasActive = false;
+  let lastActiveBase: TextStyle | undefined;
+  let lastActiveProp: TextStyle | undefined;
+  let lastActive: TextStyle | undefined;
+  const activeWord = (): TextStyle => {
+    const base = resting();
+    const activeStyle = props.activeStyle;
+    if (hasActive && base === lastActiveBase && activeStyle === lastActiveProp) return lastActive!;
+    hasActive = true;
+    lastActiveBase = base;
+    lastActiveProp = activeStyle;
+    lastActive = {
+      ...base,
+      color: boxed ? preset.accentText : preset.activeColor,
+      ...(boxed ? { textShadow: "none" } : {}),
+      ...(style !== null && !boxed && style.activeUnderlineColor !== ""
+        ? { textDecorationLine: "underline" as const, textDecorationColor: style.activeUnderlineColor }
+        : {}),
+      ...activeStyle,
+    };
+    return lastActive;
+  };
+  let hasSpoken = false;
+  let lastSpokenBase: TextStyle | undefined;
+  let lastSpokenProp: TextStyle | undefined;
+  let lastSpoken: TextStyle | undefined;
+  const spokenWord = (): TextStyle => {
+    const base = resting();
+    const spokenStyle = props.spokenStyle;
+    if (hasSpoken && base === lastSpokenBase && spokenStyle === lastSpokenProp) return lastSpoken!;
+    hasSpoken = true;
+    lastSpokenBase = base;
+    lastSpokenProp = spokenStyle;
+    lastSpoken = { ...base, ...spokenStyle };
+    return lastSpoken;
+  };
+  let hasUpcoming = false;
+  let lastUpcomingBase: TextStyle | undefined;
+  let lastUpcomingProp: TextStyle | undefined;
+  let lastUpcoming: TextStyle | undefined;
+  const upcomingWord = (): TextStyle => {
+    const base = resting();
+    const upcomingStyle = props.upcomingStyle;
+    if (hasUpcoming && base === lastUpcomingBase && upcomingStyle === lastUpcomingProp) return lastUpcoming!;
+    hasUpcoming = true;
+    lastUpcomingBase = base;
+    lastUpcomingProp = upcomingStyle;
+    lastUpcoming = {
+      ...base,
+      ...(style !== null && mode !== "karaoke" ? { color: style.upcomingColor } : {}),
+      ...(style === null && preset.tintUpcoming && mode !== "karaoke" ? { color: preset.upcomingColor } : {}),
+      ...upcomingStyle,
+    };
+    return lastUpcoming;
+  };
   const hasCard = style !== null || preset.cardBg !== undefined;
   const radius = points(style !== null ? Math.min(style.cardRadius, 60) : (preset.cardRadius ?? 16));
   const cardEdge: ViewStyle =
@@ -416,15 +465,24 @@ function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
     borderCurve: "continuous",
   };
   const chip: ViewStyle = mode === "pill" ? (hasCard ? cardEdge : { backgroundColor: preset.chip }) : {};
-  const card = (): ViewStyle => ({
-    ...cardEdge,
-    display: shownIndex() < 0 ? "none" : "flex",
-    maxWidth: "100%",
-    borderRadius: radius,
-    borderCurve: "continuous",
-    paddingHorizontal: points(28),
-    paddingVertical: points(16),
-  });
+  const plainBox: ViewStyle = { ...box, ...chip };
+  let lastHidden: boolean | undefined;
+  let lastCard: ViewStyle | undefined;
+  const card = (): ViewStyle => {
+    const hidden = shownIndex() < 0;
+    if (lastCard !== undefined && lastHidden === hidden) return lastCard;
+    lastHidden = hidden;
+    lastCard = {
+      ...cardEdge,
+      display: hidden ? "none" : "flex",
+      maxWidth: "100%",
+      borderRadius: radius,
+      borderCurve: "continuous",
+      paddingHorizontal: points(28),
+      paddingVertical: points(16),
+    };
+    return lastCard;
+  };
   const joinedBox: ViewStyle = { ...box, paddingHorizontal: 0 };
   const clusterBox: ViewStyle = { ...CLUSTER, ...box, ...chip };
   const accentFill = (opacity: number): ViewStyle => ({
@@ -442,24 +500,6 @@ function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
   const leftToRightRow: ViewStyle = { ...row, direction: "ltr" };
   const rightToLeftRow: ViewStyle = { ...row, direction: "rtl" };
 
-  const modeStyle = (current: WordFrame): ViewStyle => {
-    if (mode === "word") {
-      return {
-        display: current.active ? "flex" : "none",
-        scale: 0.9 + 0.1 * easeOut(current.elapsedMs, WORD_POP_MS),
-      };
-    }
-    if (mode === "reveal") {
-      const shown = easeOut(current.elapsedMs, REVEAL_MS);
-      return { opacity: shown, translate: [0, (1 - shown) * REVEAL_RISE_EM * fontSize] };
-    }
-    if (mode === "pop") {
-      const progress = Math.min(1, Math.max(0, current.elapsedMs / POP_MS));
-      return { scale: 1 + (POP_PEAK - 1) * Math.sin(Math.PI * progress) };
-    }
-    return {};
-  };
-
   const wordNode = (slot: WordSlot, joined: boolean): JSX.Element => {
     const frame = (): WordFrame => wordFrame(slot.page, slot.index, clockMs());
     if (props.renderWord !== undefined) {
@@ -474,30 +514,120 @@ function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
         metadata: slot.word.metadata,
       });
     }
+    let lastEmphasis: TextStyle | undefined;
+    let lastDisplay: ViewStyle["display"] | undefined;
+    let lastScale = NaN;
+    let lastOpacity: number | undefined;
+    let lastTranslateY = NaN;
+    let lastTextStyle: TextStyle | undefined;
     const textStyle = (): TextStyle => {
       const current = frame();
       const emphasis = (boxed ? current.accent >= 0.5 : current.active) ? activeWord() : current.spoken ? spokenWord() : upcomingWord();
-      return { ...emphasis, ...modeStyle(current) };
+      let display: ViewStyle["display"] | undefined;
+      let scale = NaN;
+      let opacity: number | undefined;
+      let translateY = NaN;
+      if (mode === "word") {
+        display = current.active ? "flex" : "none";
+        scale = 0.9 + 0.1 * easeOut(current.elapsedMs, WORD_POP_MS);
+      } else if (mode === "reveal") {
+        const shown = easeOut(current.elapsedMs, REVEAL_MS);
+        opacity = shown;
+        translateY = (1 - shown) * REVEAL_RISE_EM * fontSize;
+      } else if (mode === "pop") {
+        const progress = Math.min(1, Math.max(0, current.elapsedMs / POP_MS));
+        scale = 1 + (POP_PEAK - 1) * Math.sin(Math.PI * progress);
+      }
+      if (
+        lastTextStyle !== undefined &&
+        lastEmphasis === emphasis &&
+        lastDisplay === display &&
+        (Number.isNaN(scale) ? Number.isNaN(lastScale) : lastScale === scale) &&
+        lastOpacity === opacity &&
+        (Number.isNaN(translateY) ? Number.isNaN(lastTranslateY) : lastTranslateY === translateY)
+      ) {
+        return lastTextStyle;
+      }
+      lastEmphasis = emphasis;
+      lastDisplay = display;
+      lastScale = scale;
+      lastOpacity = opacity;
+      lastTranslateY = translateY;
+      const extra: ViewStyle =
+        mode === "word"
+          ? { display, scale }
+          : mode === "reveal"
+            ? { opacity, translate: [0, translateY] }
+            : mode === "pop"
+              ? { scale }
+              : {};
+      lastTextStyle = { ...emphasis, ...extra };
+      return lastTextStyle;
     };
     if (mode === "karaoke") {
       const direction = startsRightToLeft(slot.page.words) ? "270deg" : "90deg";
-      const baseStyle = (): TextStyle => ({ ...resting(), ...(frame().upcoming ? props.upcomingStyle : {}) });
+      let lastBase: TextStyle | undefined;
+      let lastBaseUpcoming: boolean | undefined;
+      let lastBaseProp: TextStyle | undefined;
+      let lastBaseStyle: TextStyle | undefined;
+      const baseStyle = (): TextStyle => {
+        const base = resting();
+        const isUpcoming = frame().upcoming;
+        const upcomingStyle = props.upcomingStyle;
+        if (
+          lastBaseStyle !== undefined &&
+          lastBase === base &&
+          lastBaseUpcoming === isUpcoming &&
+          lastBaseProp === upcomingStyle
+        ) {
+          return lastBaseStyle;
+        }
+        lastBase = base;
+        lastBaseUpcoming = isUpcoming;
+        lastBaseProp = upcomingStyle;
+        lastBaseStyle = { ...base, ...(isUpcoming ? upcomingStyle : {}) };
+        return lastBaseStyle;
+      };
+      let lastFillBase: TextStyle | undefined;
+      let lastFillSpoken: boolean | undefined;
+      let lastFillProgress = NaN;
+      let lastFillActiveProp: TextStyle | undefined;
+      let lastFillSpokenProp: TextStyle | undefined;
+      let lastFillStyle: TextStyle | undefined;
       const fill = (): TextStyle => {
         const current = frame();
         const base = resting();
+        const activeStyle = props.activeStyle;
+        const spokenStyle = props.spokenStyle;
+        if (
+          lastFillStyle !== undefined &&
+          lastFillBase === base &&
+          lastFillSpoken === current.spoken &&
+          lastFillProgress === current.progress &&
+          lastFillActiveProp === activeStyle &&
+          lastFillSpokenProp === spokenStyle
+        ) {
+          return lastFillStyle;
+        }
+        lastFillBase = base;
+        lastFillSpoken = current.spoken;
+        lastFillProgress = current.progress;
+        lastFillActiveProp = activeStyle;
+        lastFillSpokenProp = spokenStyle;
         const percent = current.progress * 100;
-        return {
+        lastFillStyle = {
           ...base,
           color: preset.activeColor,
-          ...props.activeStyle,
-          ...(current.spoken ? props.spokenStyle : {}),
+          ...activeStyle,
+          ...(current.spoken ? spokenStyle : {}),
           textShadow: "none",
           position: "absolute",
           left: 0,
           top: 0,
-          opacity: percent > 0 ? ((current.spoken ? props.spokenStyle?.opacity : undefined) ?? props.activeStyle?.opacity ?? base.opacity ?? 1) : 0,
+          opacity: percent > 0 ? ((current.spoken ? spokenStyle?.opacity : undefined) ?? activeStyle?.opacity ?? base.opacity ?? 1) : 0,
           maskImage: `linear-gradient(${direction}, #000 ${percent}%, rgba(0, 0, 0, 0) ${percent + MASK_EDGE_PERCENT}%)`,
         };
+        return lastFillStyle;
       };
       return (
         <View>
@@ -507,9 +637,18 @@ function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
       );
     }
     if (boxed) {
+      let lastAccentOpacity = NaN;
+      let lastAccentStyle: ViewStyle | undefined;
+      const accentStyle = (): ViewStyle => {
+        const opacity = accentAlpha(slot.page, slot.index, clockMs());
+        if (lastAccentStyle !== undefined && lastAccentOpacity === opacity) return lastAccentStyle;
+        lastAccentOpacity = opacity;
+        lastAccentStyle = accentFill(opacity);
+        return lastAccentStyle;
+      };
       return (
-        <View style={joined ? joinedBox : { ...box, ...chip }}>
-          <View style={accentFill(accentAlpha(slot.page, slot.index, clockMs()))} />
+        <View style={joined ? joinedBox : plainBox}>
+          <View style={accentStyle()} />
           <Text style={textStyle()}>{slot.word.text}</Text>
         </View>
       );

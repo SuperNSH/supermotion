@@ -620,6 +620,16 @@ export function transitionSeries(items: TransitionItem[]): JSX.Element[] {
   });
 }
 
+function samePhase(a: Phase | undefined, b: Phase | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return (
+    a.transition === b.transition &&
+    a.progress === b.progress &&
+    a.entering === b.entering &&
+    a.frame === b.frame
+  );
+}
+
 type WindowProps = Placed & { series: number; index: number; item: () => JSX.Element };
 
 function Window(props: WindowProps) {
@@ -657,6 +667,29 @@ function Window(props: WindowProps) {
   const overlay = props.enter?.transition.overlay;
   const width = config.width;
   const height = config.height;
+  const fill = boxOf(width, height);
+  let hasOuter = false;
+  let lastOuterPhase: Phase | undefined;
+  let lastOuter: ViewStyle | undefined;
+  const cachedOuter = (): ViewStyle => {
+    const phase = phaseAt(props, local());
+    if (hasOuter && samePhase(lastOuterPhase, phase)) return lastOuter!;
+    hasOuter = true;
+    lastOuterPhase = phase;
+    lastOuter = phase === undefined ? fill : outerStyle(phase, width, height);
+    return lastOuter;
+  };
+  let hasInner = false;
+  let lastInnerPhase: Phase | undefined;
+  let lastInner: ViewStyle | undefined;
+  const cachedInner = (): ViewStyle => {
+    const phase = phaseAt(props, local());
+    if (hasInner && samePhase(lastInnerPhase, phase)) return lastInner!;
+    hasInner = true;
+    lastInnerPhase = phase;
+    lastInner = phase === undefined ? fill : innerStyle(phase, width, height);
+    return lastInner;
+  };
   const shaded = (program: Program, leaving: boolean) => {
     const Picture = program.picture;
     if (Picture !== undefined) {
@@ -665,7 +698,7 @@ function Window(props: WindowProps) {
           source={program.source}
           progress={clamp01(phaseAt(props, local())?.progress ?? 1)}
           uniforms={program.uniforms(phaseAt(props, local()), leaving)}
-          style={boxOf(width, height)}
+          style={fill}
           content={<Copy item={Item} />}
           picture={<Picture />}
         />
@@ -676,7 +709,7 @@ function Window(props: WindowProps) {
         source={program.source}
         progress={clamp01(phaseAt(props, local())?.progress ?? 1)}
         uniforms={program.uniforms(phaseAt(props, local()), leaving)}
-        style={boxOf(width, height)}
+        style={fill}
       >
         <Copy item={Item} />
       </ShaderEffect>
@@ -692,8 +725,8 @@ function Window(props: WindowProps) {
         ) : null}
         <If when={shown()}>
           {() => (
-            <View nativeID={`supermotion:scene:${props.series}`} style={outerStyle(phaseAt(props, local()), width, height)}>
-              <View style={innerStyle(phaseAt(props, local()), width, height)}>
+            <View nativeID={`supermotion:scene:${props.series}`} style={cachedOuter()}>
+              <View style={cachedInner()}>
                 <If when={running() === "idle"}>{() => <Copy item={Item} />}</If>
                 {enterShader !== undefined ? (
                   <If when={running() === "enter"}>{() => shaded(enterShader, false)}</If>
@@ -725,11 +758,19 @@ function Copy(props: { item: () => JSX.Element }) {
 }
 
 function TransitionOverlay(props: { render: () => JSX.Element; width: number; height: number }) {
-  return (
-    <View style={{ position: "absolute", left: 0, top: 0, width: props.width, height: props.height }}>
-      {props.render()}
-    </View>
-  );
+  let lastWidth = NaN;
+  let lastHeight = NaN;
+  let lastStyle: ViewStyle | undefined;
+  const style = (): ViewStyle => {
+    const width = props.width;
+    const height = props.height;
+    if (lastStyle !== undefined && lastWidth === width && lastHeight === height) return lastStyle;
+    lastWidth = width;
+    lastHeight = height;
+    lastStyle = boxOf(width, height);
+    return lastStyle;
+  };
+  return <View style={style()}>{props.render()}</View>;
 }
 
 function plateColor(transition: Transition): string {
