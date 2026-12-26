@@ -28,8 +28,13 @@ pub(crate) fn sweep(output: &Path) {
             })
         };
         let path = entry.path();
-        let Some(pid) = owner.filter(|&pid| !running(pid) && untouched(&path)) else { continue };
-        let removed = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+        let Some(pid) = owner.filter(|&pid| !running(pid)) else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        let is_dir = meta.is_dir();
+        if !untouched(&path, &meta, is_dir) {
+            continue;
+        }
+        let removed = if is_dir { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
         match removed {
             Ok(()) => log::info!(
                 target: nsh_media::USER_LOG_TARGET,
@@ -45,13 +50,20 @@ fn number(text: &str) -> Option<u32> {
     text.bytes().all(|byte| byte.is_ascii_digit()).then(|| text.parse().ok()).flatten()
 }
 
-fn untouched(path: &Path) -> bool {
+fn untouched(path: &Path, meta: &std::fs::Metadata, is_dir: bool) -> bool {
     let modified = |path: &Path| std::fs::symlink_metadata(path).and_then(|found| found.modified()).ok();
-    let inside = std::fs::read_dir(path).into_iter().flatten().flatten().map(|entry| entry.path());
-    let newest = inside
-        .map(|path| modified(&path))
-        .chain([modified(path)])
-        .try_fold(SystemTime::UNIX_EPOCH, |newest, found| found.map(|found| newest.max(found)));
+    let newest = if is_dir {
+        std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .try_fold(meta.modified().ok().unwrap_or(SystemTime::UNIX_EPOCH), |newest, child| {
+                modified(&child).map(|found| newest.max(found))
+            })
+    } else {
+        meta.modified().ok()
+    };
     newest.and_then(|newest| newest.elapsed().ok()).is_some_and(|age| age >= UNTOUCHED)
 }
 

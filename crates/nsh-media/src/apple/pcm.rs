@@ -45,12 +45,11 @@ impl PcmReader {
         let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&url, None) };
         // SAFETY: a read of the asset's tracks for this media type.
         let tracks = unsafe { asset.tracksWithMediaType(media_type) };
-        let track = tracks.to_vec().into_iter().nth(stream).ok_or_else(|| MediaError::Native {
-            message: format!("AVFoundation finds no audio stream {stream} in {}", path.display()),
+        let track = tracks.to_vec().into_iter().nth(stream).ok_or_else(|| {
+            MediaError::native(format!("AVFoundation finds no audio stream {stream} in {}", path.display()))
         })?;
-        let (rate, channels) = shape(&track).ok_or_else(|| MediaError::Native {
-            message: format!("AVFoundation gives no audio format for {}", path.display()),
-        })?;
+        let (rate, channels) = shape(&track)
+            .ok_or_else(|| MediaError::native(format!("AVFoundation gives no audio format for {}", path.display())))?;
         // SAFETY: a read of the asset's duration.
         let start_s = Starts::read(path).file_s;
         let length = seconds(unsafe { asset.duration() }) - start_s;
@@ -64,7 +63,7 @@ impl PcmReader {
         };
         // SAFETY: a read of whether the reader accepts the output; it has not started.
         if !unsafe { reader.canAddOutput(&output) } {
-            return Err(MediaError::Native { message: "AVAssetReader refuses the audio output".into() });
+            return Err(MediaError::native("AVAssetReader refuses the audio output"));
         }
         // SAFETY: canAddOutput was checked above, and the reader has not started.
         unsafe { reader.addOutput(&output) };
@@ -119,14 +118,14 @@ impl PcmReader {
             return Ok(());
         }
         // SAFETY: a read of the sample's data buffer, retained by the binding.
-        let block = unsafe { sample.data_buffer() }.ok_or_else(|| MediaError::Native {
-            message: format!("a sample of {} has no data", self.path.display()),
-        })?;
+        let block = unsafe { sample.data_buffer() }
+            .ok_or_else(|| MediaError::native(format!("a sample of {} has no data", self.path.display())))?;
         // SAFETY: a read of the buffer's length.
         if unsafe { block.data_length() } != count * FRAME_BYTES {
-            return Err(MediaError::Native {
-                message: format!("a sample of {} is not {count} stereo float frames", self.path.display()),
-            });
+            return Err(MediaError::native(format!(
+                "a sample of {} is not {count} stereo float frames",
+                self.path.display()
+            )));
         }
         self.scratch.clear();
         self.scratch.resize(count * 2, 0.0);
@@ -134,7 +133,7 @@ impl PcmReader {
         let status =
             unsafe { block.copy_data_bytes(0, count * FRAME_BYTES, NonNull::from(&mut self.scratch[..]).cast()) };
         if status != 0 {
-            return Err(MediaError::Native { message: format!("reading {} failed ({status})", self.path.display()) });
+            return Err(MediaError::native(format!("reading {} failed ({status})", self.path.display())));
         }
         let end = self.at as i64 + self.window.len() as i64;
         let first = Some(seconds(first) - self.start_s).filter(|at| at.is_finite()).map_or(end, frames);
@@ -172,6 +171,6 @@ fn failure(reader: &AVAssetReader, path: &Path) -> MediaError {
     // SAFETY: a read of the reader's error.
     match unsafe { reader.error() } {
         Some(error) => native_error(&context, &error),
-        None => MediaError::Native { message: format!("{context} failed") },
+        None => MediaError::native(format!("{context} failed")),
     }
 }

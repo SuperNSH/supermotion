@@ -1,6 +1,5 @@
 use std::fmt;
 
-/// Stable error codes, one per [`RenderError`] variant.
 pub mod code {
     pub const IMAGE_DECODE: &str = "ERR_RENDER_IMAGE_DECODE";
     pub const FRAME_SIZE: &str = "ERR_RENDER_FRAME_SIZE";
@@ -13,115 +12,97 @@ pub mod code {
     pub const GPU_RENDERER: &str = "ERR_RENDER_GPU_RENDERER";
 }
 
-/// What painting can refuse: a frame buffer of the wrong length, an unusable surface, or an image
-/// that does not decode.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RenderError {
-    /// The image behind `key` could not be read or decoded.
-    ImageDecode {
-        /// The image's cache key (its URI).
-        key: String,
-        /// What went wrong.
-        message: String,
-    },
-    /// The caller's buffer does not match the display list's size.
-    FrameSize {
-        /// Bytes the list's size requires.
-        expected: usize,
-        /// Bytes the buffer holds.
-        actual: usize,
-    },
-    /// The display list's frame does not fit in a buffer of this machine's address space.
-    FrameTooLarge {
-        /// Width in pixels.
-        width: u32,
-        /// Height in pixels.
-        height: u32,
-    },
-    /// Skia could not create a raster surface of this size.
-    Surface {
-        /// Width in pixels.
-        width: u32,
-        /// Height in pixels.
-        height: u32,
-    },
-    /// Skia painted the surface but could not copy it into the caller's buffer.
-    Readback {
-        /// Width in pixels.
-        width: u32,
-        /// Height in pixels.
-        height: u32,
-    },
-    /// The display list was built with more registered fonts than the painter's registry holds.
-    Fonts {
-        /// The registry version the list was built with.
-        version: u32,
-        /// The fonts the registry holds.
-        registered: u32,
-    },
-    /// A shader could not draw: the GPU refused its program, or it failed on the device.
-    Shader {
-        /// What went wrong, in the program's terms where the GPU gave them.
-        message: String,
-    },
-    /// A GPU view could not draw its frame: its renderer or the device refused it.
-    GpuView {
-        /// The view's id (its node id).
-        id: u32,
-        /// What went wrong, in wgpu's words where it gave them.
-        message: String,
-    },
-    GpuRenderer {
-        message: String,
-    },
+pub struct RenderError(Box<RenderErrorKind>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RenderErrorKind {
+    ImageDecode { key: String, message: String },
+    FrameSize { expected: usize, actual: usize },
+    FrameTooLarge { width: u32, height: u32 },
+    Surface { width: u32, height: u32 },
+    Readback { width: u32, height: u32 },
+    Fonts { version: u32, registered: u32 },
+    Shader { message: String },
+    GpuView { id: u32, message: String },
+    GpuRenderer { message: String },
 }
 
 impl RenderError {
-    /// The stable `ERR_RENDER_*` code for this error.
     pub fn code(&self) -> &'static str {
-        match self {
-            Self::ImageDecode { .. } => code::IMAGE_DECODE,
-            Self::FrameSize { .. } => code::FRAME_SIZE,
-            Self::FrameTooLarge { .. } => code::FRAME_TOO_LARGE,
-            Self::Surface { .. } => code::SURFACE,
-            Self::Readback { .. } => code::READBACK,
-            Self::Fonts { .. } => code::FONTS,
-            Self::Shader { .. } => code::SHADER,
-            Self::GpuView { .. } => code::GPU_VIEW,
-            Self::GpuRenderer { .. } => code::GPU_RENDERER,
+        match self.0.as_ref() {
+            RenderErrorKind::ImageDecode { .. } => code::IMAGE_DECODE,
+            RenderErrorKind::FrameSize { .. } => code::FRAME_SIZE,
+            RenderErrorKind::FrameTooLarge { .. } => code::FRAME_TOO_LARGE,
+            RenderErrorKind::Surface { .. } => code::SURFACE,
+            RenderErrorKind::Readback { .. } => code::READBACK,
+            RenderErrorKind::Fonts { .. } => code::FONTS,
+            RenderErrorKind::Shader { .. } => code::SHADER,
+            RenderErrorKind::GpuView { .. } => code::GPU_VIEW,
+            RenderErrorKind::GpuRenderer { .. } => code::GPU_RENDERER,
         }
     }
 
-    pub(crate) fn image_decode(key: &str, message: impl Into<String>) -> Self {
-        Self::ImageDecode { key: key.to_string(), message: message.into() }
+    pub fn shader(message: impl Into<String>) -> Self {
+        Self(Box::new(RenderErrorKind::Shader { message: message.into() }))
     }
 
-    pub(crate) fn shader(message: impl Into<String>) -> Self {
-        Self::Shader { message: message.into() }
+    pub fn gpu_renderer(message: impl Into<String>) -> Self {
+        Self(Box::new(RenderErrorKind::GpuRenderer { message: message.into() }))
+    }
+
+    pub fn frame_size(expected: usize, actual: usize) -> Self {
+        Self(Box::new(RenderErrorKind::FrameSize { expected, actual }))
+    }
+
+    pub fn fonts(version: u32, registered: u32) -> Self {
+        Self(Box::new(RenderErrorKind::Fonts { version, registered }))
+    }
+
+    pub(crate) fn image_decode(key: &str, message: impl Into<String>) -> Self {
+        Self(Box::new(RenderErrorKind::ImageDecode { key: key.to_string(), message: message.into() }))
+    }
+
+    pub(crate) fn frame_too_large(width: u32, height: u32) -> Self {
+        Self(Box::new(RenderErrorKind::FrameTooLarge { width, height }))
+    }
+
+    pub(crate) fn surface(width: u32, height: u32) -> Self {
+        Self(Box::new(RenderErrorKind::Surface { width, height }))
+    }
+
+    pub(crate) fn readback(width: u32, height: u32) -> Self {
+        Self(Box::new(RenderErrorKind::Readback { width, height }))
+    }
+
+    pub(crate) fn gpu_view(id: u32, message: impl Into<String>) -> Self {
+        Self(Box::new(RenderErrorKind::GpuView { id, message: message.into() }))
     }
 }
 
 impl fmt::Display for RenderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let code = self.code();
-        match self {
-            Self::ImageDecode { key, message } => write!(f, "{code}: image {key:?}: {message}"),
-            Self::FrameSize { expected, actual } => {
+        match self.0.as_ref() {
+            RenderErrorKind::ImageDecode { key, message } => write!(f, "{code}: image {key:?}: {message}"),
+            RenderErrorKind::FrameSize { expected, actual } => {
                 write!(f, "{code}: the frame buffer is {actual} bytes, expected {expected}")
             }
-            Self::FrameTooLarge { width, height } => {
+            RenderErrorKind::FrameTooLarge { width, height } => {
                 write!(f, "{code}: a {width}x{height} frame is too large for this machine")
             }
-            Self::Surface { width, height } => write!(f, "{code}: cannot create a {width}x{height} raster surface"),
-            Self::Readback { width, height } => {
+            RenderErrorKind::Surface { width, height } => {
+                write!(f, "{code}: cannot create a {width}x{height} raster surface")
+            }
+            RenderErrorKind::Readback { width, height } => {
                 write!(f, "{code}: cannot read a {width}x{height} raster surface into the frame buffer")
             }
-            Self::Fonts { version, registered } => {
+            RenderErrorKind::Fonts { version, registered } => {
                 write!(f, "{code}: the list uses {version} registered fonts, the registry holds {registered}")
             }
-            Self::Shader { message } => write!(f, "{code}: {message}"),
-            Self::GpuView { id, message } => write!(f, "{code}: GPU view {id}: {message}"),
-            Self::GpuRenderer { message } => write!(f, "{code}: {message}"),
+            RenderErrorKind::Shader { message } => write!(f, "{code}: {message}"),
+            RenderErrorKind::GpuView { id, message } => write!(f, "{code}: GPU view {id}: {message}"),
+            RenderErrorKind::GpuRenderer { message } => write!(f, "{code}: {message}"),
         }
     }
 }
@@ -134,17 +115,22 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn error_is_pointer_sized() {
+        assert_eq!(std::mem::size_of::<RenderError>(), 8);
+    }
+
+    #[test]
     fn every_variant_has_its_own_code() {
         let errors = [
             RenderError::image_decode("k", "m"),
-            RenderError::FrameSize { expected: 4, actual: 0 },
-            RenderError::FrameTooLarge { width: 1, height: 1 },
-            RenderError::Surface { width: 1, height: 1 },
-            RenderError::Readback { width: 1, height: 1 },
-            RenderError::Fonts { version: 1, registered: 0 },
+            RenderError::frame_size(4, 0),
+            RenderError::frame_too_large(1, 1),
+            RenderError::surface(1, 1),
+            RenderError::readback(1, 1),
+            RenderError::fonts(1, 0),
             RenderError::shader("m"),
-            RenderError::GpuView { id: 1, message: "m".to_owned() },
-            RenderError::GpuRenderer { message: "m".to_owned() },
+            RenderError::gpu_view(1, "m"),
+            RenderError::gpu_renderer("m"),
         ];
         let codes: HashSet<&str> = errors.iter().map(RenderError::code).collect();
         assert_eq!(codes.len(), errors.len());

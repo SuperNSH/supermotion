@@ -19,7 +19,7 @@ pub struct FrameSender {
 
 impl FrameSender {
     pub fn send(&self, index: u64, frame: Frame) -> Result<(), MediaError> {
-        self.tx.send((index, frame)).map_err(|_| MediaError::Writer(WRITER_STOPPED.into()))
+        self.tx.send((index, frame)).map_err(|_| MediaError::writer(WRITER_STOPPED))
     }
 }
 
@@ -67,7 +67,7 @@ impl OrderedWriter {
 fn join(thread: JoinHandle<Result<EncodeSummary, MediaError>>) -> Result<EncodeSummary, MediaError> {
     match thread.join() {
         Ok(result) => result,
-        Err(_) => Err(MediaError::Writer("the encoder writer thread panicked".into())),
+        Err(_) => Err(MediaError::writer("the encoder writer thread panicked")),
     }
 }
 
@@ -77,10 +77,10 @@ fn write_in_order(mut encoder: Encoder, rx: Receiver<(u64, Frame)>) -> Result<En
     let mut next = 0u64;
     for (index, frame) in rx {
         if index >= expected {
-            return Err(MediaError::Writer(format!("frame index {index} is outside 0..{expected}")));
+            return Err(MediaError::writer(format!("frame index {index} is outside 0..{expected}")));
         }
         if index < next {
-            return Err(MediaError::Writer(format!("frame index {index} was sent twice")));
+            return Err(MediaError::writer(format!("frame index {index} was sent twice")));
         }
         if index == next && pending.is_empty() {
             encoder.write_frame(&frame)?;
@@ -88,7 +88,7 @@ fn write_in_order(mut encoder: Encoder, rx: Receiver<(u64, Frame)>) -> Result<En
             continue;
         }
         if pending.insert(index, frame).is_some() {
-            return Err(MediaError::Writer(format!("frame index {index} was sent twice")));
+            return Err(MediaError::writer(format!("frame index {index} was sent twice")));
         }
         while let Some(frame) = pending.remove(&next) {
             encoder.write_frame(&frame)?;

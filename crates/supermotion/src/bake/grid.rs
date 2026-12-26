@@ -251,9 +251,14 @@ fn over_disc(scene: &Scene, [x, y]: [f32; 2], reach: f32, mut see: impl FnMut(us
         let first = (at - reach).floor().max(0.0) as usize;
         first..((at + reach).ceil().max(0.0) as usize).min(side)
     };
-    for row in span(y, scene.height) {
-        for column in span(x, scene.width) {
-            see(row * scene.width + column, column as f32 + 0.5 - x, row as f32 + 0.5 - y);
+    let rows = span(y, scene.height);
+    let columns = span(x, scene.width);
+    let width = scene.width;
+    for row in rows {
+        let row_offset = row * width;
+        let dy = row as f32 + 0.5 - y;
+        for column in columns.clone() {
+            see(row_offset + column, column as f32 + 0.5 - x, dy);
         }
     }
 }
@@ -269,25 +274,42 @@ fn brightness([width, height]: [usize; 2], source: &str, job: &Job) -> Result<Ve
     let picture = decode_image_pixels(&bytes, None, Some(size)).map_err(|_| unreadable())?;
     let rgba = picture.rgba.load().map_err(|_| unreadable())?;
     let (across, down) = (picture.width as usize, picture.height as usize);
-    Ok((0..width * height)
-        .map(|at| {
-            let x = (at % width) * across / width;
-            let y = (at / width) * down / height;
-            let pixel = &rgba[(y * across + x) * 4..][..3];
+    let mut out = Vec::with_capacity(width * height);
+    for row in 0..height {
+        let y = row * down / height;
+        let row_rgba = &rgba[y * across * 4..];
+        for column in 0..width {
+            let x = column * across / width;
+            let pixel = &row_rgba[x * 4..][..3];
             let light = 0.2126 * f32::from(pixel[0]) + 0.7152 * f32::from(pixel[1]) + 0.0722 * f32::from(pixel[2]);
-            light / 255.0
-        })
-        .collect())
+            out.push(light / 255.0);
+        }
+    }
+    Ok(out)
 }
 
 fn record(scene: &Scene, rule: &dyn Rule, out: &mut Vec<u8>) {
     let byte = |value: f32| (value * 255.0).round() as u8;
-    for cell in 0..scene.width * scene.height {
-        let level = rule.level(cell).clamp(0.0, 1.0);
-        match scene.colors {
-            None => out.push(byte(level)),
-            Some([low, high]) => {
-                out.extend(low.iter().zip(high).map(|(low, high)| byte(low + (high - low) * level)));
+    let cells = scene.width * scene.height;
+    let start = out.len();
+    match scene.colors {
+        None => {
+            out.resize(start + cells, 0);
+            let dst = &mut out[start..start + cells];
+            for (cell, slot) in dst.iter_mut().enumerate() {
+                *slot = byte(rule.level(cell).clamp(0.0, 1.0));
+            }
+        }
+        Some([low, high]) => {
+            out.resize(start + cells * 4, 0);
+            let dst = &mut out[start..start + cells * 4];
+            let diff = [high[0] - low[0], high[1] - low[1], high[2] - low[2], high[3] - low[3]];
+            for (cell, pixel) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let level = rule.level(cell).clamp(0.0, 1.0);
+                pixel[0] = byte(low[0] + diff[0] * level);
+                pixel[1] = byte(low[1] + diff[1] * level);
+                pixel[2] = byte(low[2] + diff[2] * level);
+                pixel[3] = byte(low[3] + diff[3] * level);
             }
         }
     }

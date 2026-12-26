@@ -893,7 +893,7 @@ fn a_canvas_inside_a_scale_scales_its_shadow() {
     let mut scale = Matrix::IDENTITY.0;
     scale[0] = 2.0;
     scale[5] = 2.0;
-    list.push(DisplayItem::Concat(Matrix(scale)));
+    list.push(DisplayItem::Concat(Box::new(Matrix(scale))));
     list.push(DisplayItem::Canvas(Box::new(item(
         50.0,
         1.0,

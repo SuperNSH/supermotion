@@ -281,7 +281,7 @@ fn a_displaced_mesh_leaves_the_contact_shadow_of_its_displaced_shape() -> Result
         shader.vertex_wgsl = vertex.map(Into::into);
         let mut block = mesh("box", &[0.8, 0.8, 0.8], Vec3::new(x, 0.4, 0.0))?;
         if let Object::Mesh { material, .. } = &mut block {
-            material.shader = Some(shader);
+            material.shader = Some(Box::new(shader));
         }
         floor_scene(vec![block, contact(0.2)])
     };

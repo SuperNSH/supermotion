@@ -347,7 +347,7 @@ function OverlayFrame(props: { scene: LayerScene; tree: () => Tree; layer: () =>
   const kind = untracked(layer).kind;
   const shadowless = computed(() => (shown().shadows.every(({ inset }) => inset) ? shown() : { ...shown(), shadows: shown().shadows.filter(({ inset }) => inset) }));
   const video = kind === "video" || kind === "group" ? computed(() => hasVideo(props.tree(), layer())) : () => false;
-  const info: FrameInfo = { frame: props.local, start: 0, end: Infinity, rate: 1, trimBefore: 0, toAbsolute: (frame) => frame, looped: false };
+  const info: FrameInfo = { frame: props.local, start: 0, end: Infinity, rate: 1, trimBefore: 0, toAbsolute: (frame) => frame, looped: false, nonAffine: true };
   const badge = kind === "badge";
   const align = () => (badge ? "center" : VERTICAL[layer().text?.verticalAlign ?? "middle"]);
   const blur = () => shown().blur + p().blur;

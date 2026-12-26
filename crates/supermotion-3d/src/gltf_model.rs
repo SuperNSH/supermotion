@@ -169,7 +169,7 @@ fn typed_document(root: Value) -> Result<gltf::Document> {
     gltf::Document::from_json(root).map_err(unreadable)
 }
 
-fn parse_root(bytes: &[u8]) -> Result<(Value, Option<Vec<u8>>)> {
+fn parse_root(bytes: &[u8]) -> Result<(Value, Option<Cow<'_, [u8]>>)> {
     let (json, blob) = if bytes.starts_with(b"glTF") {
         // why: the gltf crate subtracts the 12 bytes of the header from the length in it without a check
         let length = bytes.as_chunks::<4>().0.get(2).map_or(0, |length| u32::from_le_bytes(*length));
@@ -177,7 +177,7 @@ fn parse_root(bytes: &[u8]) -> Result<(Value, Option<Vec<u8>>)> {
             return Err(unreadable("its header is cut short"));
         }
         let glb = gltf::Glb::from_slice(bytes).map_err(unreadable)?;
-        (glb.json, glb.bin.map(Cow::into_owned))
+        (glb.json, glb.bin)
     } else {
         (Cow::Borrowed(bytes), None)
     };
@@ -243,15 +243,19 @@ fn check_links(root: &Value) -> Result<()> {
     Ok(())
 }
 
-fn read_buffers(root: &Value, mut blob: Option<Vec<u8>>, read: &mut ReadFile<'_>) -> Result<Vec<Vec<u8>>> {
+fn read_buffers<'a>(
+    root: &Value,
+    mut blob: Option<Cow<'a, [u8]>>,
+    read: &mut ReadFile<'_>,
+) -> Result<Vec<Cow<'a, [u8]>>> {
     list(root, "buffers")
         .iter()
         .map(|buffer| {
             if is_fallback_buffer(buffer) {
-                return Ok(Vec::new());
+                return Ok(Cow::Borrowed(&[][..]));
             }
             let bytes = match buffer.get("uri").and_then(Value::as_str) {
-                Some(uri) => read_uri(uri, read),
+                Some(uri) => read_uri(uri, read).map(Cow::Owned),
                 None => blob.take().ok_or_else(|| Error::new("the file has no binary chunk")),
             }
             .map_err(|error| Error::new(format!("a model buffer could not be read: {}", error.message())))?;
@@ -299,9 +303,9 @@ fn rest_trs(node: &gltf::Node) -> Trs {
     }
 }
 
-fn skeleton(skin: gltf::Skin, buffers: &[Vec<u8>]) -> Result<Skeleton> {
+fn skeleton(skin: gltf::Skin, buffers: &[Cow<'_, [u8]>]) -> Result<Skeleton> {
     let joints: Vec<usize> = skin.joints().map(|joint| joint.index()).collect();
-    let get_buffer_data = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(Vec::as_slice);
+    let get_buffer_data = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(Cow::as_ref);
     if let Some(accessor) = skin.inverse_bind_matrices()
         && (accessor.data_type() != DataType::F32 || accessor.dimensions() != Dimensions::Mat4)
     {
@@ -323,7 +327,7 @@ fn skeleton(skin: gltf::Skin, buffers: &[Vec<u8>]) -> Result<Skeleton> {
     Ok(Skeleton { joints, inverse_bind })
 }
 
-fn parse_motion(animation: gltf::Animation, buffers: &[Vec<u8>], morph_targets: &[usize]) -> Result<Motion> {
+fn parse_motion(animation: gltf::Animation, buffers: &[Cow<'_, [u8]>], morph_targets: &[usize]) -> Result<Motion> {
     let label = || animation.name().map_or_else(|| format!("#{}", animation.index()), str::to_owned);
     let mut channels = Vec::new();
     let mut duration: f32 = 0.0;
@@ -359,7 +363,7 @@ fn trs_keys(
     property: Property,
     sampler: gltf::animation::Sampler,
     keys: usize,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     label: &str,
 ) -> Result<Keys> {
     let output = sampler.output();
@@ -395,7 +399,7 @@ fn weight_keys(
     sampler: gltf::animation::Sampler,
     times: &[f32],
     targets: usize,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     label: &str,
 ) -> Result<Keys> {
     if targets == 0 {
@@ -434,7 +438,7 @@ fn weight_keys(
 
 fn values<const N: usize>(
     accessor: &gltf::Accessor,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     expected: usize,
     label: &str,
     what: &str,
@@ -447,31 +451,80 @@ fn values<const N: usize>(
         .ok_or_else(|| Error::new(format!("a model animation {label} has a sampler without values")))
 }
 
-fn vectors<const N: usize>(accessor: &gltf::Accessor, buffers: &[Vec<u8>]) -> Option<Vec<[f32; N]>> {
+fn vectors<const N: usize>(accessor: &gltf::Accessor, buffers: &[Cow<'_, [u8]>]) -> Option<Vec<[f32; N]>> {
     scaled_vectors(accessor, buffers, accessor.normalized())
 }
 
 fn scaled_vectors<const N: usize>(
     accessor: &gltf::Accessor,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     normalized: bool,
 ) -> Option<Vec<[f32; N]>> {
     if accessor.count() == 0 || accessor.dimensions().multiplicity() != N {
         return None;
     }
     let scaled = |value: f32, max: f32| if normalized { (value / max).max(-1.0) } else { value };
-    let flat = match accessor.data_type() {
-        DataType::I8 => components(accessor, buffers, |value: i8| scaled(f32::from(value), 127.0)),
-        DataType::U8 => components(accessor, buffers, |value: u8| scaled(f32::from(value), 255.0)),
-        DataType::I16 => components(accessor, buffers, |value: i16| scaled(f32::from(value), 32767.0)),
-        DataType::U16 => components(accessor, buffers, |value: u16| scaled(f32::from(value), 65535.0)),
-        DataType::U32 => components(accessor, buffers, |value: u32| value as f32),
-        DataType::F32 => components(accessor, buffers, |value: f32| value),
-    }?;
-    Some(flat.as_chunks::<N>().0.to_vec())
+    match accessor.data_type() {
+        DataType::I8 => fixed_vectors(accessor, buffers, |value: i8| scaled(f32::from(value), 127.0)),
+        DataType::U8 => fixed_vectors(accessor, buffers, |value: u8| scaled(f32::from(value), 255.0)),
+        DataType::I16 => fixed_vectors(accessor, buffers, |value: i16| scaled(f32::from(value), 32767.0)),
+        DataType::U16 => fixed_vectors(accessor, buffers, |value: u16| scaled(f32::from(value), 65535.0)),
+        DataType::U32 => fixed_vectors(accessor, buffers, |value: u32| value as f32),
+        DataType::F32 => fixed_vectors(accessor, buffers, |value: f32| value),
+    }
 }
 
-fn integers(accessor: &gltf::Accessor, buffers: &[Vec<u8>]) -> Option<Vec<u32>> {
+fn fixed_vectors<const N: usize, T: gltf::accessor::Item + Copy>(
+    accessor: &gltf::Accessor,
+    buffers: &[Cow<'_, [u8]>],
+    convert: impl Fn(T) -> f32,
+) -> Option<Vec<[f32; N]>> {
+    use gltf::accessor::Iter;
+    let count = accessor.count();
+    let get = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(Cow::as_ref);
+    let accessor = accessor.clone();
+    let mut out = Vec::with_capacity(count);
+    match N {
+        1 => {
+            for value in Iter::<T>::new(accessor, get)? {
+                let mut item = [0.0f32; N];
+                item[0] = convert(value);
+                out.push(item);
+            }
+        }
+        2 => {
+            for value in Iter::<[T; 2]>::new(accessor, get)? {
+                let mut item = [0.0f32; N];
+                item[0] = convert(value[0]);
+                item[1] = convert(value[1]);
+                out.push(item);
+            }
+        }
+        3 => {
+            for value in Iter::<[T; 3]>::new(accessor, get)? {
+                let mut item = [0.0f32; N];
+                item[0] = convert(value[0]);
+                item[1] = convert(value[1]);
+                item[2] = convert(value[2]);
+                out.push(item);
+            }
+        }
+        4 => {
+            for value in Iter::<[T; 4]>::new(accessor, get)? {
+                let mut item = [0.0f32; N];
+                item[0] = convert(value[0]);
+                item[1] = convert(value[1]);
+                item[2] = convert(value[2]);
+                item[3] = convert(value[3]);
+                out.push(item);
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+fn integers(accessor: &gltf::Accessor, buffers: &[Cow<'_, [u8]>]) -> Option<Vec<u32>> {
     match accessor.data_type() {
         DataType::U8 => components(accessor, buffers, |value: u8| u32::from(value)),
         DataType::U16 => components(accessor, buffers, |value: u16| u32::from(value)),
@@ -480,7 +533,7 @@ fn integers(accessor: &gltf::Accessor, buffers: &[Vec<u8>]) -> Option<Vec<u32>> 
     }
 }
 
-fn triangle_indices(primitive: &gltf::Primitive, buffers: &[Vec<u8>], vertices: usize) -> Result<Vec<u32>> {
+fn triangle_indices(primitive: &gltf::Primitive, buffers: &[Cow<'_, [u8]>], vertices: usize) -> Result<Vec<u32>> {
     let corners = match primitive.indices() {
         Some(accessor) if accessor.dimensions() == Dimensions::Scalar => integers(&accessor, buffers)
             .ok_or_else(|| Error::new("a model primitive has indices that are not whole numbers"))?,
@@ -509,22 +562,53 @@ fn triangle_indices(primitive: &gltf::Primitive, buffers: &[Vec<u8>], vertices: 
 
 fn components<T: gltf::accessor::Item + Copy, U>(
     accessor: &gltf::Accessor,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     convert: impl Fn(T) -> U,
 ) -> Option<Vec<U>> {
     use gltf::accessor::Iter;
-    if accessor.count() == 0 {
+    let count = accessor.count();
+    if count == 0 {
         return Some(Vec::new());
     }
-    let get = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(Vec::as_slice);
+    let get = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(Cow::as_ref);
     let accessor = accessor.clone();
-    Some(match accessor.dimensions() {
-        Dimensions::Scalar => Iter::<T>::new(accessor, get)?.map(convert).collect(),
-        Dimensions::Vec2 => Iter::<[T; 2]>::new(accessor, get)?.flatten().map(convert).collect(),
-        Dimensions::Vec3 => Iter::<[T; 3]>::new(accessor, get)?.flatten().map(convert).collect(),
-        Dimensions::Vec4 => Iter::<[T; 4]>::new(accessor, get)?.flatten().map(convert).collect(),
-        Dimensions::Mat2 | Dimensions::Mat3 | Dimensions::Mat4 => return None,
-    })
+    match accessor.dimensions() {
+        Dimensions::Scalar => {
+            let mut out = Vec::with_capacity(count);
+            for value in Iter::<T>::new(accessor, get)? {
+                out.push(convert(value));
+            }
+            Some(out)
+        }
+        Dimensions::Vec2 => {
+            let mut out = Vec::with_capacity(count * 2);
+            for value in Iter::<[T; 2]>::new(accessor, get)? {
+                out.push(convert(value[0]));
+                out.push(convert(value[1]));
+            }
+            Some(out)
+        }
+        Dimensions::Vec3 => {
+            let mut out = Vec::with_capacity(count * 3);
+            for value in Iter::<[T; 3]>::new(accessor, get)? {
+                out.push(convert(value[0]));
+                out.push(convert(value[1]));
+                out.push(convert(value[2]));
+            }
+            Some(out)
+        }
+        Dimensions::Vec4 => {
+            let mut out = Vec::with_capacity(count * 4);
+            for value in Iter::<[T; 4]>::new(accessor, get)? {
+                out.push(convert(value[0]));
+                out.push(convert(value[1]));
+                out.push(convert(value[2]));
+                out.push(convert(value[3]));
+            }
+            Some(out)
+        }
+        Dimensions::Mat2 | Dimensions::Mat3 | Dimensions::Mat4 => None,
+    }
 }
 
 pub(crate) fn read_uri(uri: &str, read: &mut ReadFile<'_>) -> Result<Vec<u8>> {
@@ -590,8 +674,8 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 fn collect_parts(
     node: &gltf::Node,
     nodes: &[AssetNode],
-    buffers: &[Vec<u8>],
-    cache: &mut TextureCache<'_, '_>,
+    buffers: &[Cow<'_, [u8]>],
+    cache: &mut TextureCache<'_, '_, '_>,
     parts: &mut Vec<AssetPart>,
 ) -> Result<()> {
     let document = cache.document;
@@ -752,7 +836,7 @@ fn lens(camera: &gltf::Camera<'_>) -> Result<Camera> {
 
 fn primitive_mesh(
     primitive: &gltf::Primitive,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     uv_sets: (u32, Option<u32>),
 ) -> Result<(Mesh, Option<MorphTargets>)> {
     let positions = primitive
@@ -790,7 +874,7 @@ fn primitive_mesh(
     Ok((mesh, morph))
 }
 
-fn vertex_colors(accessor: &gltf::Accessor, buffers: &[Vec<u8>]) -> Option<Vec<Vec4>> {
+fn vertex_colors(accessor: &gltf::Accessor, buffers: &[Cow<'_, [u8]>]) -> Option<Vec<Vec4>> {
     let normalized = accessor.data_type() != DataType::F32;
     if accessor.dimensions() == Dimensions::Vec3 {
         let colors = scaled_vectors::<3>(accessor, buffers, normalized)?;
@@ -801,7 +885,7 @@ fn vertex_colors(accessor: &gltf::Accessor, buffers: &[Vec<u8>]) -> Option<Vec<V
 
 fn morph_targets(
     primitive: &gltf::Primitive,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     vertices: usize,
     gather: Option<&[u32]>,
 ) -> Result<Option<MorphTargets>> {
@@ -849,7 +933,7 @@ fn morph_targets(
 
 fn displacements(
     accessor: &gltf::Accessor,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     vertices: usize,
     gather: Option<&[u32]>,
     target: usize,
@@ -947,7 +1031,7 @@ fn check_weights(weights: &[f32], targets: usize, holder: &str) -> Result<()> {
 fn skin_weights(
     primitive: &gltf::Primitive,
     skeleton: usize,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     vertices: usize,
 ) -> Result<Option<SkinWeights>> {
     let (Some(joints), Some(weights)) = (primitive.get(&Semantic::Joints(0)), primitive.get(&Semantic::Weights(0)))

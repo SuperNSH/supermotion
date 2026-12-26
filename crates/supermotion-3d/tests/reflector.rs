@@ -49,7 +49,7 @@ fn pixel(img: &Image, x: u32, y: u32) -> [u8; 4] {
 }
 
 fn project_px(cam: &Camera, size: (u32, u32), p: Vec3) -> (u32, u32) {
-    let view = Mat4::look_at_rh(cam.position, cam.target, cam.up);
+    let view = glam::camera::rh::view::look_at_mat4(cam.position, cam.target, cam.up);
     let proj = cam.projection(size.0 as f32 / size.1 as f32);
     let clip = proj * view * p.extend(1.0);
     let u = clip.x / clip.w * 0.5 + 0.5;

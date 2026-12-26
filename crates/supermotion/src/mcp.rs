@@ -1104,26 +1104,26 @@ fn inspect_display_list(list: &DisplayList) -> (Value, Vec<Value>, bool) {
                     "clipped": is_clipped(bounds, canvas.width, canvas.height),
                 }));
             }
-            DisplayItem::FillRRect { rect, radii, paint } => {
+            DisplayItem::FillRRect(fill) => {
                 let top = stack.last_mut().expect("root frame");
-                let bounds = top.xf.edges(*rect);
+                let bounds = top.xf.edges(fill.rect);
                 top.children.push(json!({
                     "kind": "rect",
-                    "rect": rect_json(*rect),
+                    "rect": rect_json(fill.rect),
                     "bounds": edges_json(bounds),
-                    "radii": [radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left],
-                    "paint": paint_json(paint),
+                    "radii": [fill.radii.top_left, fill.radii.top_right, fill.radii.bottom_right, fill.radii.bottom_left],
+                    "paint": paint_json(&fill.paint),
                     "clipped": is_clipped(bounds, canvas.width, canvas.height),
                 }));
             }
-            DisplayItem::StrokeRRect { rect, stroke, .. } => {
+            DisplayItem::StrokeRRect(item) => {
                 let top = stack.last_mut().expect("root frame");
-                let bounds = top.xf.edges(*rect);
+                let bounds = top.xf.edges(item.rect);
                 top.children.push(json!({
                     "kind": "border",
-                    "rect": rect_json(*rect),
+                    "rect": rect_json(item.rect),
                     "bounds": edges_json(bounds),
-                    "widths": stroke.widths,
+                    "widths": item.stroke.widths,
                 }));
             }
             DisplayItem::BoxShadow(shadow) => {
@@ -1162,12 +1162,12 @@ fn inspect_display_list(list: &DisplayList) -> (Value, Vec<Value>, bool) {
                     "clipped": is_clipped(bounds, canvas.width, canvas.height),
                 }));
             }
-            DisplayItem::FillPath { shape, paint } => {
+            DisplayItem::FillPath(fill) => {
                 let top = stack.last_mut().expect("root frame");
                 top.children.push(json!({
                     "kind": "path",
-                    "segments": shape.segments.len(),
-                    "paint": paint_json(paint),
+                    "segments": fill.shape.segments.len(),
+                    "paint": paint_json(&fill.paint),
                 }));
             }
             DisplayItem::Canvas(canvas_item) => {

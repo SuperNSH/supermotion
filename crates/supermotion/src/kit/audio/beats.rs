@@ -24,8 +24,29 @@ pub(super) struct Beats {
     pub(super) times: Vec<f64>,
 }
 
+#[cfg(test)]
 pub(crate) fn onsets(samples: &[f32], rate: u32) -> Vec<f64> {
     let envelope = onset_envelope(samples, rate);
+    let mut levels = new_refine_levels(samples.len());
+    onsets_from_envelope(samples, rate, &envelope, levels.as_deref_mut())
+}
+
+#[cfg(test)]
+pub(super) fn track(samples: &[f32], rate: u32) -> Beats {
+    let envelope = onset_envelope(samples, rate);
+    let mut levels = new_refine_levels(samples.len());
+    track_from_envelope(samples, rate, &envelope, levels.as_deref_mut())
+}
+
+pub(super) fn analyse(samples: &[f32], rate: u32) -> (Beats, Vec<f64>) {
+    let envelope = onset_envelope(samples, rate);
+    let mut levels = new_refine_levels(samples.len());
+    let beats = track_from_envelope(samples, rate, &envelope, levels.as_deref_mut());
+    let found_onsets = onsets_from_envelope(samples, rate, &envelope, levels.as_deref_mut());
+    (beats, found_onsets)
+}
+
+fn onsets_from_envelope(samples: &[f32], rate: u32, envelope: &Onsets, levels: Option<&mut [Option<f64>]>) -> Vec<f64> {
     let flux = &envelope.flux;
     let min_gap = (ONSET_MIN_GAP_SECONDS * f64::from(rate) / HOP as f64).ceil() as usize;
     let mut frames: Vec<usize> = Vec::new();
@@ -40,18 +61,28 @@ pub(crate) fn onsets(samples: &[f32], rate: u32) -> Vec<f64> {
         }
     }
     let times: Vec<f64> = frames.iter().map(|&frame| frame as f64 * HOP as f64 / f64::from(rate)).collect();
-    refine(samples, rate, &times)
+    match levels {
+        Some(levels) => refine_with(samples, rate, &times, levels),
+        None => times,
+    }
 }
 
-pub(super) fn track(samples: &[f32], rate: u32) -> Beats {
+fn track_from_envelope(samples: &[f32], rate: u32, onsets: &Onsets, levels: Option<&mut [Option<f64>]>) -> Beats {
     let frame_rate = f64::from(rate) / HOP as f64;
-    let onsets = onset_envelope(samples, rate);
     let Some(period) = tempo_period(&onsets.flux, frame_rate) else {
         return Beats { bpm: 0.0, times: Vec::new() };
     };
-    let frames = track_beats(&onsets, period);
+    let frames = track_beats(onsets, period);
     let times: Vec<f64> = frames.iter().map(|&frame| frame as f64 * HOP as f64 / f64::from(rate)).collect();
-    Beats { bpm: 60.0 * frame_rate / period, times: refine(samples, rate, &times) }
+    let refined = match levels {
+        Some(levels) => refine_with(samples, rate, &times, levels),
+        None => times,
+    };
+    Beats { bpm: 60.0 * frame_rate / period, times: refined }
+}
+
+fn new_refine_levels(sample_count: usize) -> Option<Vec<Option<f64>>> {
+    sample_count.checked_sub(REFINE_WINDOW).map(|last_window| vec![None; last_window / REFINE_HOP + 1])
 }
 
 struct Onsets {
@@ -160,11 +191,14 @@ fn track_beats(onsets: &Onsets, period: f64) -> Vec<usize> {
             continue;
         }
         let mut best = (0f64, NONE);
-        for (gap, cost) in (min_gap..=max_gap).zip(&penalty) {
-            let Some(earlier) = frame.checked_sub(gap) else { break };
-            let candidate = score[earlier] - cost;
-            if candidate > best.0 {
-                best = (candidate, earlier);
+        if frame >= min_gap {
+            let limit = penalty.len().min(frame - min_gap + 1);
+            for (offset, &cost) in penalty[..limit].iter().enumerate() {
+                let earlier = frame - (min_gap + offset);
+                let candidate = score[earlier] - cost;
+                if candidate > best.0 {
+                    best = (candidate, earlier);
+                }
             }
         }
         score[frame] = f64::from(onsets.flux[frame]) + best.0;
@@ -184,13 +218,9 @@ fn track_beats(onsets: &Onsets, period: f64) -> Vec<usize> {
     beats
 }
 
-fn refine(samples: &[f32], rate: u32, times: &[f64]) -> Vec<f64> {
+fn refine_with(samples: &[f32], rate: u32, times: &[f64], levels: &mut [Option<f64>]) -> Vec<f64> {
     let rate = f64::from(rate);
-    let Some(last_window) = samples.len().checked_sub(REFINE_WINDOW) else {
-        return times.to_vec();
-    };
-    let last = (last_window / REFINE_HOP) as f64;
-    let mut levels = vec![None; last_window / REFINE_HOP + 1];
+    let last = (levels.len() - 1) as f64;
     let mut decibels = |index: usize| {
         *levels[index].get_or_insert_with(|| {
             let start = index * REFINE_HOP;
@@ -291,5 +321,16 @@ mod tests {
         let beats = track(&vec![0f32; RATE as usize * 4], RATE);
         assert_eq!(beats.bpm, 0.0);
         assert!(beats.times.is_empty());
+    }
+
+    #[test]
+    fn analyse_matches_separate_track_and_onsets() {
+        let samples = clicks(120.0, 4.0);
+        let (beats, found_onsets) = analyse(&samples, RATE);
+        let separate_beats = track(&samples, RATE);
+        let separate_onsets = onsets(&samples, RATE);
+        assert_eq!(beats.bpm, separate_beats.bpm);
+        assert_eq!(beats.times, separate_beats.times);
+        assert_eq!(found_onsets, separate_onsets);
     }
 }

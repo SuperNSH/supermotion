@@ -51,6 +51,9 @@ struct Source {
     facets: Vec<Vec3>,
     smoothed: FxHashMap<(u32, u32), Vec3>,
     groups: Vec<Group>,
+    scratch_corners: Vec<Corner>,
+    scratch_points: Vec<Vec3>,
+    scratch_triangles: Vec<[usize; 3]>,
 }
 
 fn joined_lines(source: &str) -> impl Iterator<Item = (usize, String)> + '_ {
@@ -75,7 +78,9 @@ fn index(word: &str, count: usize) -> Option<u32> {
 
 impl Source {
     fn face(&mut self, words: &[&str], smoothing: u32, group: usize) -> Option<()> {
-        let mut corners = Vec::with_capacity(words.len());
+        self.scratch_corners.clear();
+        self.scratch_points.clear();
+        self.scratch_triangles.clear();
         for word in words {
             let mut parts = word.split('/');
             let position = index(parts.next()?, self.positions.len())?;
@@ -86,22 +91,28 @@ impl Source {
             let uv = optional(self.uvs.len())?;
             let normal = optional(self.normals.len())?;
             let normal = normal.map_or(CornerNormal::Smoothed(smoothing), CornerNormal::Given);
-            corners.push(Corner { position, uv, normal });
+            self.scratch_corners.push(Corner { position, uv, normal });
+            self.scratch_points.push(self.positions[position as usize]);
         }
-        let points: Vec<Vec3> = corners.iter().map(|corner| self.positions[corner.position as usize]).collect();
-        let area: Vec3 = points.windows(2).map(|edge| (edge[0] - points[0]).cross(edge[1] - points[0])).sum();
-        for corner in &corners {
-            if let CornerNormal::Smoothed(1..) = corner.normal {
-                *self.smoothed.entry((corner.position, smoothing)).or_default() += area;
+        let origin = self.scratch_points[0];
+        let area: Vec3 = self.scratch_points.windows(2).map(|edge| (edge[0] - origin).cross(edge[1] - origin)).sum();
+        if smoothing != 0 {
+            for corner in &self.scratch_corners {
+                if let CornerNormal::Smoothed(1..) = corner.normal {
+                    *self.smoothed.entry((corner.position, smoothing)).or_default() += area;
+                }
             }
         }
-        let mut triangles = Vec::new();
-        triangulate(&points, &mut triangles);
-        for triangle in triangles {
-            let [a, b, c] = triangle.map(|corner| points[corner]);
+        if self.scratch_points.len() == 3 {
+            self.scratch_triangles.push([0, 1, 2]);
+        } else {
+            triangulate(&self.scratch_points, &mut self.scratch_triangles);
+        }
+        for &triangle in &self.scratch_triangles {
+            let [a, b, c] = triangle.map(|corner| self.scratch_points[corner]);
             let facet = self.facets.len() as u32;
             for corner in triangle {
-                let mut corner = corners[corner];
+                let mut corner = self.scratch_corners[corner];
                 if corner.normal == CornerNormal::Smoothed(0) {
                     corner.normal = CornerNormal::Facet(facet);
                 }
@@ -291,7 +302,10 @@ fn map_line(rest: &str) -> MapLine {
 }
 
 fn is_coloured(texture: &Texture) -> bool {
-    texture.texels.iter().any(|texel| (texel.x - texel.z).abs() > 0.02 || (texel.y - texel.z).abs() > 0.02)
+    if let Some(raw) = &texture.raw_rgba8 {
+        return raw.as_chunks::<4>().0.iter().any(|&[r, g, b, _]| r.abs_diff(b) > 5 || g.abs_diff(b) > 5);
+    }
+    texture.texels().iter().any(|texel| (texel.x - texel.z).abs() > 0.02 || (texel.y - texel.z).abs() > 0.02)
 }
 
 impl Library {

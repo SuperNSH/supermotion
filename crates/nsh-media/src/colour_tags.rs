@@ -24,6 +24,12 @@ pub(crate) fn tag_bt709(path: &Path) -> io::Result<()> {
     let Some(new) = retag_moov(&old, at) else {
         return Ok(());
     };
+    if new.len() == old.len() {
+        drop(file);
+        let mut writable = fs::OpenOptions::new().write(true).open(path)?;
+        writable.seek(SeekFrom::Start(at))?;
+        return writable.write_all(&new);
+    }
     let mut beside = path.as_os_str().to_owned();
     beside.push(format!(".{}.tagging", std::process::id()));
     let out = File::create_new(&beside)?;
@@ -73,8 +79,10 @@ fn find_moov(file: &mut File) -> io::Result<Option<(u64, Vec<u8>)>> {
 }
 
 fn retag_moov(moov: &[u8], at: u64) -> Option<Vec<u8>> {
-    let grown = rebuild(moov, 0, at)?.len() as i64 - moov.len() as i64;
-    rebuild(moov, grown, at).filter(|new| new != moov)
+    let first = rebuild(moov, 0, at)?;
+    let grown = first.len() as i64 - moov.len() as i64;
+    let result = if grown == 0 { first } else { rebuild(moov, grown, at)? };
+    (result != moov).then_some(result)
 }
 
 fn rebuild(mut boxes: &[u8], grown: i64, moov_at: u64) -> Option<Vec<u8>> {

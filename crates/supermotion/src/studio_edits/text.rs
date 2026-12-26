@@ -409,7 +409,7 @@ impl Shaped {
             .collect();
         for pass in outline.map(Some).into_iter().chain([None]) {
             for (piece, text) in pieces.iter().zip(&texts) {
-                let item = DisplayItem::Text(TextItem {
+                let item = DisplayItem::Text(Box::new(TextItem {
                     origin: Point::new(rect.x, top),
                     size: DSize::new(rect.width, rect.height),
                     scale: pr,
@@ -420,7 +420,7 @@ impl Shaped {
                     center_y: false,
                     outline: pass,
                     fill: None,
-                });
+                }));
                 push_piece(list, piece.look, Point::new(rect.x, top), pr, item);
             }
         }
@@ -439,7 +439,7 @@ fn push_piece(list: &mut DisplayList, look: PieceLook, origin: Point, pr: f32, i
         matrix.0[12] = origin.x * (1.0 - look.scale) + look.shift.0 * pr;
         matrix.0[13] = origin.y * (1.0 - look.scale) + look.shift.1 * pr;
         list.push(DisplayItem::Save);
-        list.push(DisplayItem::Concat(matrix));
+        list.push(DisplayItem::Concat(Box::new(matrix)));
     }
     if look.blur > 0.0 {
         list.push(DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: look.blur * pr }] });

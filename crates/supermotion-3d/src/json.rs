@@ -431,7 +431,12 @@ fn subdivided(mesh: &Mesh, bind: Option<&Bind>, levels: u32, assets: &mut dyn As
         }
     }
     let key = MeshKey::hashed("subdivide", *hasher.finalize().as_bytes());
-    assets.mesh(key, &mut || Ok(geometry::subdivide(mesh, shape, levels)))
+    assets.mesh(key, &mut || {
+        Ok(match bind.and_then(|bind| bind.subdivision_plan(levels)) {
+            Some(plan) => plan.apply(mesh),
+            None => geometry::subdivide(mesh, shape, levels),
+        })
+    })
 }
 
 fn subdivided_parts(parts: &[ModelPart], levels: u32, assets: &mut dyn Assets) -> Result<Arc<Vec<ModelPart>>> {
@@ -565,7 +570,7 @@ fn furred(mesh: &Mesh, length: f32) -> Cow<'_, Mesh> {
         return Cow::Borrowed(mesh);
     }
     let positions = mesh.positions.iter().zip(&mesh.normals).map(|(&at, &normal)| at + normal * length).collect();
-    Cow::Owned(Mesh { positions, ..mesh.clone() })
+    Cow::Owned(Mesh { positions, normals: mesh.normals.clone(), ..Mesh::default() })
 }
 
 fn push_decals(
@@ -1761,7 +1766,7 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
         }
     }
     if let Some(shader) = shader_field(fields.get("shader"))? {
-        material.shader = Some(shader);
+        material.shader = Some(Box::new(shader));
     }
     Ok(material)
 }

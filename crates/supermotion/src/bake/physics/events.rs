@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use rapier3d::{
     dynamics::RigidBodyType,
@@ -6,6 +6,7 @@ use rapier3d::{
     math::{Pose, Vector},
     pipeline::PhysicsWorld,
 };
+use rustc_hash::FxHashSet;
 use serde_json::Value;
 use supermotion_3d::bake::Event;
 
@@ -71,7 +72,8 @@ struct Motion {
 #[derive(Default)]
 pub(super) struct Contacts {
     before: Vec<Motion>,
-    touching: BTreeSet<[u32; 2]>,
+    touching: FxHashSet<[u32; 2]>,
+    next_touching: FxHashSet<[u32; 2]>,
     touches: Vec<Touch>,
 }
 
@@ -93,7 +95,7 @@ impl Contacts {
 
     pub(super) fn after_step(&mut self, world: &PhysicsWorld, step: u64) {
         let longest = f64::from(world.integration_parameters.dt);
-        let mut touching = BTreeSet::new();
+        self.next_touching.clear();
         for pair in world.narrow_phase.contact_pairs() {
             // why: rapier reports a contact as started 2 cm early, so only its impulse says the two pushed.
             if pair.total_impulse_magnitude() <= 0.0 {
@@ -109,12 +111,12 @@ impl Contacts {
             let raw = |handle: ColliderHandle| handle.into_raw_parts().0;
             let mut ids = [raw(pair.collider1), raw(pair.collider2)];
             ids.sort_unstable();
-            touching.insert(ids);
+            self.next_touching.insert(ids);
             if !self.touching.contains(&ids) {
                 self.touches.extend(self.touch(world, pair, ids, step, longest));
             }
         }
-        self.touching = touching;
+        std::mem::swap(&mut self.touching, &mut self.next_touching);
     }
 
     fn touch(&self, world: &PhysicsWorld, pair: &ContactPair, ids: [u32; 2], step: u64, longest: f64) -> Option<Touch> {

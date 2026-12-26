@@ -14,7 +14,6 @@ const TEXT_STYLE: char = '\u{FE0E}';
 
 static JOINED_WARNED: AtomicBool = AtomicBool::new(false);
 
-/// What to do about `character` when no registered font draws it, if it is an emoji.
 pub fn emoji_font_advice(character: char) -> Option<&'static str> {
     (character.emoji_status() != EmojiStatus::NonEmoji).then_some(
         "To get the same emoji on every machine, run `supermotion fonts add \"Noto Color Emoji\"`, then add `import \"./fonts/NotoColorEmoji-400.ttf\";` to the composition.",
@@ -24,9 +23,11 @@ pub fn emoji_font_advice(character: char) -> Option<&'static str> {
 pub(crate) fn runs(text: &str) -> impl Iterator<Item = (bool, &str)> {
     let mut rest = text;
     std::iter::from_fn(move || {
-        let coloured = is_emoji(rest.graphemes(true).next()?);
-        let same = rest.graphemes(true).take_while(|cluster| is_emoji(cluster) == coloured);
-        let (run, after) = rest.split_at(same.map(str::len).sum());
+        let mut iter = rest.grapheme_indices(true);
+        let (_, first) = iter.next()?;
+        let coloured = is_emoji(first);
+        let end = iter.find(|(_, cluster)| is_emoji(cluster) != coloured).map_or(rest.len(), |(index, _)| index);
+        let (run, after) = rest.split_at(end);
         rest = after;
         Some((coloured, run))
     })
@@ -55,7 +56,7 @@ pub(crate) fn name_font_in_svg<'a>(svg: &'a [u8], family: Option<&str>) -> Cow<'
 }
 
 fn named_font(svg: &str, family: &str) -> Option<String> {
-    if !runs(svg).any(|(coloured, _)| coloured) {
+    if svg.is_ascii() || !runs(svg).any(|(coloured, _)| coloured) {
         return None;
     }
     let options = ParsingOptions { allow_dtd: true, ..ParsingOptions::default() };
@@ -73,8 +74,15 @@ fn named_font(svg: &str, family: &str) -> Option<String> {
         for (coloured, run) in runs(source) {
             if coloured {
                 warn_of_joined(run);
-                let drawn = run.chars().filter(|&c| c != EMOJI_STYLE && c != '\u{200D}').collect::<String>();
-                out.push_str(&format!("<tspan font-family=\"{family}\">{drawn}</tspan>"));
+                out.push_str("<tspan font-family=\"");
+                out.push_str(&family);
+                out.push_str("\">");
+                for c in run.chars() {
+                    if c != EMOJI_STYLE && c != '\u{200D}' {
+                        out.push(c);
+                    }
+                }
+                out.push_str("</tspan>");
             } else {
                 out.push_str(run);
             }

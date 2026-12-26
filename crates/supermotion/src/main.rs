@@ -1,10 +1,17 @@
+use std::io::Write;
 use std::process::ExitCode;
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> ExitCode {
-    supermotion::cli::run(supermotion::Extensions::default())
+    let (code, fast_exit) = supermotion::cli::run_for_main(supermotion::Extensions::default());
+    if fast_exit {
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        std::process::exit(0);
+    }
+    code
 }
 
 #[cfg(test)]

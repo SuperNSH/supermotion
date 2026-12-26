@@ -1372,9 +1372,9 @@ fn not_finite(list: &DisplayList) -> Option<&'static str> {
         DisplayItem::Translate { x, y } => (!(x.is_finite() && y.is_finite())).then_some("a translate"),
         DisplayItem::Concat(matrix) => (!matrix.0.iter().all(|value| value.is_finite())).then_some("a transform"),
         DisplayItem::ClipRect(bounds) | DisplayItem::ClipRRect { rect: bounds, .. } => rect(bounds).then_some("a clip"),
-        DisplayItem::FillRect { rect: bounds, .. }
-        | DisplayItem::FillRRect { rect: bounds, .. }
-        | DisplayItem::StrokeRRect { rect: bounds, .. } => rect(bounds).then_some("a box"),
+        DisplayItem::FillRect { rect: bounds, .. } => rect(bounds).then_some("a box"),
+        DisplayItem::FillRRect(fill) => rect(&fill.rect).then_some("a box"),
+        DisplayItem::StrokeRRect(item) => rect(&item.rect).then_some("a box"),
         DisplayItem::BoxShadow(shadow) => rect(&shadow.rect).then_some("a shadow"),
         DisplayItem::Image(image) => rect(&image.rect).then_some("an image"),
         DisplayItem::Text(text) => {
@@ -1806,7 +1806,8 @@ impl Pose {
         }
         let rects = match item {
             DisplayItem::FillRect { rect, paint } if is_opaque(paint) => vec![*rect],
-            DisplayItem::FillRRect { rect, radii, paint } if is_opaque(paint) => {
+            DisplayItem::FillRRect(fill) if is_opaque(&fill.paint) => {
+                let (rect, radii) = (&fill.rect, &fill.radii);
                 let corner = [radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left];
                 let corner = corner.into_iter().fold(0.0, f32::max);
                 vec![
@@ -1880,16 +1881,41 @@ impl TextPlace {
 }
 
 struct Masks {
-    inside: Vec<Vec<usize>>,
+    groups: Vec<Vec<usize>>,
+    group_of: Vec<usize>,
     drawing: Vec<bool>,
+}
+
+impl Masks {
+    fn empty() -> Self {
+        Self { groups: Vec::new(), group_of: Vec::new(), drawing: Vec::new() }
+    }
+
+    fn is_drawing(&self, index: usize) -> bool {
+        self.drawing.get(index).copied().unwrap_or(false)
+    }
+
+    fn inside(&self, index: usize) -> &[usize] {
+        match self.group_of.get(index) {
+            Some(&group) => &self.groups[group],
+            None => &[],
+        }
+    }
 }
 
 fn masks_of(list: &DisplayList) -> Masks {
     let items = list.items();
+    if !items.iter().any(|item| matches!(item, DisplayItem::SaveLayerBlend { blend: LayerBlend::DestinationIn, .. })) {
+        return Masks::empty();
+    }
     let mut open: Vec<(usize, bool)> = Vec::new();
+    let mut mask_depth: usize = 0;
     let mut masked = BTreeSet::new();
-    let mut groups = Vec::with_capacity(items.len());
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut group_of = Vec::with_capacity(items.len());
     let mut drawing = Vec::with_capacity(items.len());
+    let mut dirty = true;
+    let mut current_group = 0;
     let mut unbounded = false;
     for (index, item) in items.iter().enumerate() {
         match item {
@@ -1901,28 +1927,43 @@ fn masks_of(list: &DisplayList) -> Masks {
                     None => unbounded = true,
                 }
                 open.push((index, true));
+                mask_depth += 1;
+                dirty = true;
             }
             DisplayItem::Save
             | DisplayItem::SaveLayerAlpha { .. }
             | DisplayItem::SaveLayerBlend { .. }
             | DisplayItem::SaveLayerFilter { .. }
             | DisplayItem::SaveLayerShader { .. }
-            | DisplayItem::BackdropFilter { .. } => open.push((index, false)),
+            | DisplayItem::BackdropFilter { .. } => {
+                open.push((index, false));
+                dirty = true;
+            }
             DisplayItem::Restore | DisplayItem::RestoreLayer => {
-                open.pop();
+                if let Some((_, is_mask)) = open.pop() {
+                    if is_mask {
+                        mask_depth -= 1;
+                    }
+                    dirty = true;
+                }
             }
             _ => {}
         }
-        groups.push(open.iter().map(|&(layer, _)| layer).collect::<Vec<_>>());
-        drawing.push(open.iter().any(|&(_, mask)| mask));
+        if dirty {
+            current_group = groups.len();
+            groups.push(open.iter().map(|&(layer, _)| layer).collect());
+            dirty = false;
+        }
+        group_of.push(current_group);
+        drawing.push(unbounded || mask_depth > 0);
     }
     if unbounded {
         drawing.fill(true);
     }
-    for open in &mut groups {
-        open.retain(|layer| masked.contains(layer));
+    for group in &mut groups {
+        group.retain(|layer| masked.contains(layer));
     }
-    Masks { inside: groups, drawing }
+    Masks { groups, group_of, drawing }
 }
 
 fn text_ink_rect(item: &TextItem) -> Rect {
@@ -1986,22 +2027,32 @@ pub(crate) fn split_text(item: &TextItem) -> Option<SplitText<'_>> {
     split.then_some((item.text.text.as_str(), item.origin.x, item.origin.y))
 }
 
-fn holders_of(list: &DisplayList, item: usize, layer: usize) -> Vec<Holder> {
-    let holding = list.named().iter().filter(|named| named.items.contains(&item));
-    holding.map(|named| Holder { layer, node: named.id, name: Arc::clone(&named.name) }).collect()
+fn holder_index(list: &DisplayList, layer: usize) -> HashMap<usize, Vec<Holder>> {
+    let named = list.named();
+    if named.is_empty() {
+        return HashMap::new();
+    }
+    let mut index: HashMap<usize, Vec<Holder>> = HashMap::new();
+    for entry in named {
+        for item in entry.items.clone() {
+            index.entry(item).or_default().push(Holder { layer, node: entry.id, name: Arc::clone(&entry.name) });
+        }
+    }
+    index
 }
 
 fn text_places(list: &DisplayList, layer: usize, node: Option<&str>) -> Vec<TextPlace> {
     let mut places: Vec<TextPlace> = Vec::new();
     let mut last = None;
     let masks = masks_of(list);
+    let holders = holder_index(list, layer);
     placed(list, |index, item, pose| {
         let order = (layer, index);
-        if !masks.drawing[index] {
+        if !masks.is_drawing(index) {
             for area in pose.opaque_areas(item) {
                 for place in places.iter_mut() {
                     if place.bounds.is_some_and(|bounds| bounds.intersect(area).area() > 0.0) {
-                        let mask = masks.inside[index].last().map(|&mask| (layer, mask));
+                        let mask = masks.inside(index).last().map(|&mask| (layer, mask));
                         place.panels.push(Panel { order, area, mask });
                     }
                 }
@@ -2011,8 +2062,9 @@ fn text_places(list: &DisplayList, layer: usize, node: Option<&str>) -> Vec<Text
         if text.outline.is_some() {
             return;
         }
-        let mut place = TextPlace::new(text, pose, node.map(str::to_owned), holders_of(list, index, layer), order);
-        place.masks = masks.inside[index].iter().map(|&mask| (layer, mask)).collect();
+        let item_holders = holders.get(&index).cloned().unwrap_or_default();
+        let mut place = TextPlace::new(text, pose, node.map(str::to_owned), item_holders, order);
+        place.masks = masks.inside(index).iter().map(|&mask| (layer, mask)).collect();
         let split = split_text(text);
         match places.last_mut().filter(|_| split.is_some() && split == last) {
             Some(shown) if place.opacity > shown.opacity => *shown = place,

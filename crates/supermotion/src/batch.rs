@@ -1,14 +1,20 @@
 use std::{
-    collections::BTreeMap,
     ffi::OsStr,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use nsh_media::Container;
+use rustc_hash::FxHashMap;
 use serde_json::{Map, Value};
 
-use crate::{Cancel, Error, Extensions, RenderJob, RenderSummary, render, studio_edits::ChosenDocument};
+use crate::{
+    Bundle, Cancel, Error, Extensions, RenderJob, RenderSummary,
+    bundle::{CompileOptions, compile_with},
+    render::render_with_bundle,
+    studio_edits::ChosenDocument,
+};
 
 pub(crate) const ID_COLUMN: &str = "id";
 const MAX_NAME_BYTES: usize = 120;
@@ -93,6 +99,17 @@ pub(crate) fn run(job: &BatchJob, mut report: impl FnMut(&Outcome)) -> Result<Su
     if let Some(parent) = job.template.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|error| Error::io(format!("creating {}", parent.display()), error))?;
     }
+    let bundle = if planned.iter().any(|(_, output)| !(job.skip_existing && output.exists())) {
+        if job.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        Some(Arc::new(compile_with(
+            &job.entry,
+            &CompileOptions { extensions: job.extensions.clone(), ..CompileOptions::default() },
+        )?))
+    } else {
+        None
+    };
     let mut summary = Summary { rows: total, ..Summary::default() };
     let mut processed = 0;
     for (row, output) in planned {
@@ -103,7 +120,7 @@ pub(crate) fn run(job: &BatchJob, mut report: impl FnMut(&Outcome)) -> Result<Su
             summary.skipped += 1;
             Status::Skipped
         } else {
-            match render_row(job, &row, &output) {
+            match render_row(job, bundle.clone().expect("compiled for non-skipped row"), &row, &output) {
                 Ok(done) => {
                     summary.rendered += 1;
                     Status::Rendered { frames: done.frames, seconds: done.elapsed.as_secs_f64() }
@@ -127,7 +144,7 @@ pub(crate) fn run(job: &BatchJob, mut report: impl FnMut(&Outcome)) -> Result<Su
     Ok(summary)
 }
 
-fn render_row(job: &BatchJob, row: &Row, output: &Path) -> Result<RenderSummary, Error> {
+fn render_row(job: &BatchJob, bundle: Arc<Bundle>, row: &Row, output: &Path) -> Result<RenderSummary, Error> {
     let mut render_job = RenderJob::new(&job.entry, output);
     render_job.cancel = job.cancel.clone();
     render_job.extensions = job.extensions.clone();
@@ -136,11 +153,11 @@ fn render_row(job: &BatchJob, row: &Row, output: &Path) -> Result<RenderSummary,
     render_job.codec = crate::cli::default_codec(output);
     render_job.scale = job.scale;
     render_job.props = Some(row.props.clone());
-    render(&render_job, |_| {})
+    render_with_bundle(&render_job, bundle, |_| {})
 }
 
 fn plan(template: &Path, rows: Vec<Row>) -> Result<Vec<(Row, PathBuf)>, Error> {
-    let mut claimed: BTreeMap<String, usize> = BTreeMap::new();
+    let mut claimed: FxHashMap<String, usize> = FxHashMap::with_capacity_and_hasher(rows.len(), Default::default());
     let mut planned = Vec::with_capacity(rows.len());
     for row in rows {
         let output = output_path(template, &row)?;
@@ -171,7 +188,9 @@ fn output_path(template: &Path, row: &Row) -> Result<PathBuf, Error> {
     if name.contains("{id}") {
         name = name.replace("{id}", &safe_name(row)?);
     }
-    name = name.replace("{index}", &row.index.to_string());
+    if name.contains("{index}") {
+        name = name.replace("{index}", &row.index.to_string());
+    }
     if name.contains(['{', '}']) {
         return Err(Error::invalid(format!(
             "unknown placeholder in {name}: the placeholders are {{id}} and {{index}}"
@@ -293,7 +312,7 @@ pub(crate) fn csv_rows(text: &str, path: &Path) -> Result<Vec<Value>, Error> {
             return Err(Error::invalid(format!("{}: the header names {name:?} twice", path.display())));
         }
     }
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(records.len());
     for (offset, record) in records.enumerate() {
         if record.len() != header.len() {
             return Err(Error::invalid(format!(
@@ -320,11 +339,11 @@ fn csv_value(cell: Cell) -> Value {
     if cell.quoted {
         return Value::String(cell.text);
     }
-    let trimmed = cell.text.trim().to_owned();
-    match trimmed.as_str() {
+    let trimmed = cell.text.trim();
+    match trimmed {
         "true" => Value::Bool(true),
         "false" => Value::Bool(false),
-        _ => match serde_json::from_str::<Value>(&trimmed) {
+        _ => match serde_json::from_str::<Value>(trimmed) {
             Ok(number @ Value::Number(_)) => number,
             _ => Value::String(cell.text),
         },

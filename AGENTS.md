@@ -22,11 +22,18 @@ Skia; `nsh-media` encodes the frames with ffmpeg, or with the platform's own enc
 - Status claims in README and docs must match what was actually run.
 - Commit small changes, each with a short conventional message and no attribution lines. Agents leave
   committing to the orchestrator.
+- Track multi-item plans, audits and sweeps as nested GitHub Issues via `gh` (max 3 layers: umbrella -> optional group
+  -> actual task; use markdown checklists inside a task issue for sub-steps, never chat summaries or duplicate
+  markdown trackers). Each umbrella owns an integration branch and one PR to `master` (document the stack in the
+  umbrella body); each layer-2 group PRs into the umbrella branch. The main thread orchestrates only and delegates
+  tasks, audits, rebases, and conflicts to sub-agents (native by default; label `hc` workers with `issue=<N>`).
+  Close issues only with `file:line` and test evidence, and do not report done while `gate` fails.
 
 ## Toolchain
 
-- Edition 2024, `rust-version` 1.97. CI pins 1.99.1.
-- `skia-safe` is the vendored `nsh-skia-safe = "=0.158.0"` with `textlayout`, `svg` and `webp`; `nsh-render`
+- Edition 2024, `rust-version` 1.97. CI pins 1.101.0. Local development uses `stable` (and latest `nightly` only
+  when needed): do not add `rust-toolchain.toml` or install older/pinned Rust toolchains locally.
+- `skia-safe` is the vendored `nsh-skia-safe = "=0.158.1"` with `textlayout`, `svg` and `webp`; `nsh-render`
   adds `ganesh` and `metal` on macOS, and `ganesh` and `vulkan` on Linux and Windows. It stays vendored until
   the upstream fixes it carries are released ([docs/plans/upstream-switches.md](docs/plans/upstream-switches.md)).
 - NSH crates are pinned to `=0.11.0` from crates.io in the root `[workspace.dependencies]`, with no `[patch.crates-io]`:

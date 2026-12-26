@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn lookup_bends_toward_the_normal_and_clamps_inside_the_frame() {
-        let view_projection = Mat4::orthographic_rh(-1.0, 1.0, -1.0, 1.0, 0.0, 10.0);
+        let view_projection = glam::camera::rh::proj::directx::orthographic(-1.0, 1.0, -1.0, 1.0, 0.0, 10.0);
         let refraction = Refraction::new(mip(1, 1, &[0.0]), view_projection, 1);
         let eye = Vec3::new(0.0, 0.0, 500.0);
         let straight = refraction.lookup(Vec3::ZERO, Vec3::Z, eye, 1.5, 0.4);

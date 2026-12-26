@@ -1,6 +1,5 @@
 use std::fmt;
 
-/// Stable error codes, one per [`MediaError`] variant family.
 pub mod code {
     pub const FFMPEG_NOT_FOUND: &str = "ERR_MEDIA_FFMPEG_NOT_FOUND";
     pub const FFMPEG_FAILED: &str = "ERR_MEDIA_FFMPEG_FAILED";
@@ -17,102 +16,121 @@ pub mod code {
     pub const AUDIO: &str = "ERR_MEDIA_AUDIO";
 }
 
-/// Everything that can go wrong while writing stills, encoding video or probing a file.
 #[derive(Debug)]
-pub enum MediaError {
-    FfmpegNotFound {
-        binary: String,
-        hint: String,
-    },
-    FfmpegFailed {
-        status: String,
-        stderr_tail: String,
-    },
-    FfprobeNotFound {
-        binary: String,
-        hint: String,
-    },
-    FfprobeFailed {
-        message: String,
-        stderr_tail: String,
-    },
+pub struct MediaError(Box<MediaErrorKind>);
+
+#[derive(Debug)]
+enum MediaErrorKind {
+    FfmpegNotFound { binary: String, hint: String },
+    FfmpegFailed { status: String, stderr_tail: String },
+    FfprobeNotFound { binary: String, hint: String },
+    FfprobeFailed { message: String, stderr_tail: String },
     InvalidConfig(String),
     InvalidFrame(String),
-    Io {
-        context: String,
-        source: std::io::Error,
-    },
+    Io { context: String, source: std::io::Error },
     Writer(String),
     Png(png::EncodingError),
     Jpeg(jpeg_encoder::EncodingError),
-    Native {
-        message: String,
-    },
-    NoVideoStream {
-        path: String,
-    },
-    /// An audio clip the mixer cannot read; `path` names the file.
-    Audio {
-        path: String,
-        message: String,
-    },
+    Native { message: String },
+    NoVideoStream { path: String },
+    Audio { path: String, message: String },
 }
 
 impl MediaError {
-    /// The stable `ERR_MEDIA_*` code for this error.
     pub fn code(&self) -> &'static str {
-        match self {
-            Self::FfmpegNotFound { .. } => code::FFMPEG_NOT_FOUND,
-            Self::FfmpegFailed { .. } => code::FFMPEG_FAILED,
-            Self::FfprobeNotFound { .. } => code::FFPROBE_NOT_FOUND,
-            Self::FfprobeFailed { .. } => code::FFPROBE_FAILED,
-            Self::InvalidConfig(_) => code::INVALID_CONFIG,
-            Self::InvalidFrame(_) => code::INVALID_FRAME,
-            Self::Io { .. } => code::IO,
-            Self::Writer(_) => code::WRITER,
-            Self::Png(_) => code::PNG,
-            Self::Jpeg(_) => code::JPEG,
-            Self::Native { .. } => code::NATIVE,
-            Self::NoVideoStream { .. } => code::NO_VIDEO_STREAM,
-            Self::Audio { .. } => code::AUDIO,
+        match self.0.as_ref() {
+            MediaErrorKind::FfmpegNotFound { .. } => code::FFMPEG_NOT_FOUND,
+            MediaErrorKind::FfmpegFailed { .. } => code::FFMPEG_FAILED,
+            MediaErrorKind::FfprobeNotFound { .. } => code::FFPROBE_NOT_FOUND,
+            MediaErrorKind::FfprobeFailed { .. } => code::FFPROBE_FAILED,
+            MediaErrorKind::InvalidConfig(_) => code::INVALID_CONFIG,
+            MediaErrorKind::InvalidFrame(_) => code::INVALID_FRAME,
+            MediaErrorKind::Io { .. } => code::IO,
+            MediaErrorKind::Writer(_) => code::WRITER,
+            MediaErrorKind::Png(_) => code::PNG,
+            MediaErrorKind::Jpeg(_) => code::JPEG,
+            MediaErrorKind::Native { .. } => code::NATIVE,
+            MediaErrorKind::NoVideoStream { .. } => code::NO_VIDEO_STREAM,
+            MediaErrorKind::Audio { .. } => code::AUDIO,
+        }
+    }
+
+    pub fn ffmpeg_failed(status: impl Into<String>, stderr_tail: impl Into<String>) -> Self {
+        Self(Box::new(MediaErrorKind::FfmpegFailed { status: status.into(), stderr_tail: stderr_tail.into() }))
+    }
+
+    pub fn writer(message: impl Into<String>) -> Self {
+        Self(Box::new(MediaErrorKind::Writer(message.into())))
+    }
+
+    pub fn writer_message(&self) -> Option<&str> {
+        match self.0.as_ref() {
+            MediaErrorKind::Writer(message) => Some(message),
+            _ => None,
         }
     }
 
     pub(crate) fn ffmpeg_not_found(binary: &str) -> Self {
-        Self::FfmpegNotFound { binary: binary.to_string(), hint: ffmpeg_hint() }
+        Self(Box::new(MediaErrorKind::FfmpegNotFound { binary: binary.to_string(), hint: ffmpeg_hint() }))
     }
 
     pub(crate) fn gif_needs_ffmpeg(binary: &str) -> Self {
-        Self::FfmpegNotFound { binary: binary.to_string(), hint: format!("GIF needs ffmpeg; {FFMPEG_INSTALL}") }
+        Self(Box::new(MediaErrorKind::FfmpegNotFound {
+            binary: binary.to_string(),
+            hint: format!("GIF needs ffmpeg; {FFMPEG_INSTALL}"),
+        }))
     }
 
     pub(crate) fn ffprobe_not_found(binary: &str) -> Self {
-        Self::FfprobeNotFound {
+        Self(Box::new(MediaErrorKind::FfprobeNotFound {
             binary: binary.to_string(),
             hint:
                 "install ffmpeg's probe tool (macOS: brew install ffmpeg; Debian/Ubuntu: sudo apt-get install ffmpeg) \
                    or set FFPROBE to the binary path"
                     .to_string(),
-        }
+        }))
+    }
+
+    pub(crate) fn ffprobe_failed(message: impl Into<String>, stderr_tail: impl Into<String>) -> Self {
+        Self(Box::new(MediaErrorKind::FfprobeFailed { message: message.into(), stderr_tail: stderr_tail.into() }))
     }
 
     pub(crate) fn invalid_config(message: impl Into<String>) -> Self {
-        Self::InvalidConfig(message.into())
+        Self(Box::new(MediaErrorKind::InvalidConfig(message.into())))
     }
 
     pub(crate) fn invalid_frame(message: impl Into<String>) -> Self {
-        Self::InvalidFrame(message.into())
+        Self(Box::new(MediaErrorKind::InvalidFrame(message.into())))
     }
 
     pub(crate) fn io(context: impl Into<String>, source: std::io::Error) -> Self {
-        Self::Io { context: context.into(), source }
+        Self(Box::new(MediaErrorKind::Io { context: context.into(), source }))
+    }
+
+    pub(crate) fn png(error: png::EncodingError) -> Self {
+        Self(Box::new(MediaErrorKind::Png(error)))
+    }
+
+    pub(crate) fn jpeg(error: jpeg_encoder::EncodingError) -> Self {
+        Self(Box::new(MediaErrorKind::Jpeg(error)))
+    }
+
+    pub(crate) fn native(message: impl Into<String>) -> Self {
+        Self(Box::new(MediaErrorKind::Native { message: message.into() }))
+    }
+
+    pub(crate) fn no_video_stream(path: impl Into<String>) -> Self {
+        Self(Box::new(MediaErrorKind::NoVideoStream { path: path.into() }))
+    }
+
+    pub(crate) fn audio(path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self(Box::new(MediaErrorKind::Audio { path: path.into(), message: message.into() }))
     }
 }
 
 const FFMPEG_INSTALL: &str = "install ffmpeg (macOS: brew install ffmpeg; Debian/Ubuntu: sudo apt-get install ffmpeg) \
                               or set FFMPEG to the binary path";
 
-/// The hint for a missing ffmpeg. It names the native encoder of this platform, where there is one.
 fn ffmpeg_hint() -> String {
     let base = FFMPEG_INSTALL;
     if cfg!(target_os = "macos") {
@@ -132,43 +150,43 @@ fn ffmpeg_hint() -> String {
 impl fmt::Display for MediaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let code = self.code();
-        match self {
-            Self::FfmpegNotFound { binary, hint } => write!(f, "{code}: {binary:?} was not found; {hint}"),
-            Self::FfmpegFailed { status, stderr_tail } => {
+        match self.0.as_ref() {
+            MediaErrorKind::FfmpegNotFound { binary, hint } => write!(f, "{code}: {binary:?} was not found; {hint}"),
+            MediaErrorKind::FfmpegFailed { status, stderr_tail } => {
                 write!(f, "{code}: ffmpeg failed ({status})")?;
                 if !stderr_tail.is_empty() {
                     write!(f, "\n{stderr_tail}")?;
                 }
                 Ok(())
             }
-            Self::FfprobeNotFound { binary, hint } => write!(f, "{code}: {binary:?} was not found; {hint}"),
-            Self::FfprobeFailed { message, stderr_tail } => {
+            MediaErrorKind::FfprobeNotFound { binary, hint } => write!(f, "{code}: {binary:?} was not found; {hint}"),
+            MediaErrorKind::FfprobeFailed { message, stderr_tail } => {
                 write!(f, "{code}: {message}")?;
                 if !stderr_tail.is_empty() {
                     write!(f, "\n{stderr_tail}")?;
                 }
                 Ok(())
             }
-            Self::InvalidConfig(message) => write!(f, "{code}: {message}"),
-            Self::InvalidFrame(message) => write!(f, "{code}: {message}"),
-            Self::Io { context, source } if context.is_empty() => write!(f, "{code}: {source}"),
-            Self::Io { context, source } => write!(f, "{code}: {context}: {source}"),
-            Self::Writer(message) => write!(f, "{code}: {message}"),
-            Self::Png(error) => write!(f, "{code}: {error}"),
-            Self::Jpeg(error) => write!(f, "{code}: {error}"),
-            Self::Native { message } => write!(f, "{code}: {message}"),
-            Self::NoVideoStream { path } => write!(f, "{code}: {path} has no video stream"),
-            Self::Audio { path, message } => write!(f, "{code}: {path}: {message}"),
+            MediaErrorKind::InvalidConfig(message) => write!(f, "{code}: {message}"),
+            MediaErrorKind::InvalidFrame(message) => write!(f, "{code}: {message}"),
+            MediaErrorKind::Io { context, source } if context.is_empty() => write!(f, "{code}: {source}"),
+            MediaErrorKind::Io { context, source } => write!(f, "{code}: {context}: {source}"),
+            MediaErrorKind::Writer(message) => write!(f, "{code}: {message}"),
+            MediaErrorKind::Png(error) => write!(f, "{code}: {error}"),
+            MediaErrorKind::Jpeg(error) => write!(f, "{code}: {error}"),
+            MediaErrorKind::Native { message } => write!(f, "{code}: {message}"),
+            MediaErrorKind::NoVideoStream { path } => write!(f, "{code}: {path} has no video stream"),
+            MediaErrorKind::Audio { path, message } => write!(f, "{code}: {path}: {message}"),
         }
     }
 }
 
 impl std::error::Error for MediaError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io { source, .. } => Some(source),
-            Self::Png(error) => Some(error),
-            Self::Jpeg(error) => Some(error),
+        match self.0.as_ref() {
+            MediaErrorKind::Io { source, .. } => Some(source),
+            MediaErrorKind::Png(error) => Some(error),
+            MediaErrorKind::Jpeg(error) => Some(error),
             _ => None,
         }
     }
@@ -176,6 +194,16 @@ impl std::error::Error for MediaError {
 
 impl From<std::io::Error> for MediaError {
     fn from(source: std::io::Error) -> Self {
-        Self::Io { context: String::new(), source }
+        Self(Box::new(MediaErrorKind::Io { context: String::new(), source }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_is_pointer_sized() {
+        assert_eq!(std::mem::size_of::<MediaError>(), 8);
     }
 }

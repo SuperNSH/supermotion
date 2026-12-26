@@ -44,15 +44,25 @@ pub fn extrusion_beveled(contours: &[Vec<Vec2>], depth: f32, bevel_size: f32, be
     if loops.is_empty() {
         return Err(Error::new("an extrusion needs at least one contour of three or more points"));
     }
-    let solid_inside: Vec<bool> = (0..loops.len())
+    let bounds: Vec<(Vec2, Vec2)> = loops
+        .iter()
+        .map(|polygon| polygon.iter().fold((Vec2::INFINITY, Vec2::NEG_INFINITY), |(lo, hi), &p| (lo.min(p), hi.max(p))))
+        .collect();
+    let in_bounds = |p: Vec2, (lo, hi): (Vec2, Vec2)| p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y;
+    let depths: Vec<usize> = (0..loops.len())
         .map(|index| {
             let start = loops[index][0];
-            let nested =
-                loops.iter().enumerate().filter(|(other, polygon)| *other != index && contains(polygon, start)).count();
-            nested % 2 == 0
+            loops
+                .iter()
+                .enumerate()
+                .filter(|&(other, polygon)| {
+                    other != index && in_bounds(start, bounds[other]) && contains(polygon, start)
+                })
+                .count()
         })
         .collect();
-    for (polygon, solid) in loops.iter_mut().zip(solid_inside) {
+    for (polygon, &nested) in loops.iter_mut().zip(&depths) {
+        let solid = nested % 2 == 0;
         if (signed_area(polygon) > 0.0) != solid {
             polygon.reverse();
         }
@@ -60,7 +70,7 @@ pub fn extrusion_beveled(contours: &[Vec<Vec2>], depth: f32, bevel_size: f32, be
     let total_edges: usize = loops.iter().map(Vec::len).sum();
     let beveled = bevel_size > 0.0 && bevel_segments > 0;
     let ring_quads = if beveled { (bevel_segments as usize + 1) * 2 - 1 } else { 1 };
-    let cap_tris = cover(&loops);
+    let cap_tris = cover_components(&loops, &bounds, &depths);
     let wall_quads = total_edges * ring_quads;
     let cap_verts = cap_tris.len() * 6;
     let total_verts = wall_quads * 4 + cap_verts;
@@ -208,11 +218,46 @@ fn blend_normal(this: Vec2, other: Vec2) -> Vec2 {
     if this.dot(other) >= SMOOTH_COS { (this + other).normalize_or(this) } else { this }
 }
 
-fn cover(loops: &[Vec<Vec2>]) -> Vec<[Vec2; 3]> {
-    let total_verts: usize = loops.iter().map(Vec::len).sum();
+fn cover_components(loops: &[Vec<Vec2>], bounds: &[(Vec2, Vec2)], depths: &[usize]) -> Vec<[Vec2; 3]> {
+    let in_bounds = |p: Vec2, (lo, hi): (Vec2, Vec2)| p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y;
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    let mut solid_indices: Vec<usize> = Vec::new();
+    for (i, &depth) in depths.iter().enumerate() {
+        if depth % 2 == 0 {
+            solid_indices.push(i);
+            components.push(vec![i]);
+        }
+    }
+    for (hole_idx, &hole_depth) in depths.iter().enumerate() {
+        if hole_depth % 2 == 1 {
+            let probe = loops[hole_idx][0];
+            let owner = solid_indices.iter().enumerate().find(|&(_, &solid_idx)| {
+                depths[solid_idx] + 1 == hole_depth
+                    && in_bounds(probe, bounds[solid_idx])
+                    && contains(&loops[solid_idx], probe)
+            });
+            if let Some((comp_idx, _)) = owner {
+                components[comp_idx].push(hole_idx);
+            } else {
+                components.push(vec![hole_idx]);
+            }
+        }
+    }
+    let mut triangles = Vec::new();
+    let mut group: Vec<&[Vec2]> = Vec::new();
+    for indices in components {
+        group.clear();
+        group.extend(indices.into_iter().map(|i| loops[i].as_slice()));
+        cover_group(&group, &mut triangles);
+    }
+    triangles
+}
+
+fn cover_group(loops: &[&[Vec2]], triangles: &mut Vec<[Vec2; 3]>) {
+    let total_verts: usize = loops.iter().map(|polygon| polygon.len()).sum();
     let mut heights: Vec<f32> = Vec::with_capacity(total_verts);
     let mut edges: Vec<(Vec2, Vec2)> = Vec::with_capacity(total_verts);
-    for polygon in loops {
+    for &polygon in loops {
         let count = polygon.len();
         for i in 0..count {
             let a = polygon[i];
@@ -225,7 +270,7 @@ fn cover(loops: &[Vec<Vec2>]) -> Vec<[Vec2; 3]> {
     }
     heights.sort_by(f32::total_cmp);
     heights.dedup();
-    let mut triangles = Vec::with_capacity(heights.len().saturating_sub(1) * 2);
+    triangles.reserve(heights.len().saturating_sub(1) * 2);
     let mut crossings: Vec<(f32, Vec2, Vec2)> = Vec::new();
     for band in heights.windows(2) {
         let (low, high) = (band[0], band[1]);
@@ -247,7 +292,6 @@ fn cover(loops: &[Vec<Vec2>]) -> Vec<[Vec2; 3]> {
             triangles.push([left.1, right.2, left.2]);
         }
     }
-    triangles
 }
 
 fn x_at(a: Vec2, b: Vec2, y: f32) -> f32 {

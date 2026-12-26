@@ -44,6 +44,7 @@ type Point = readonly [number, number];
 type Cap = "butt" | "round" | "square";
 
 const SHARP = Math.PI / 9;
+const COS_SHARP = Math.cos(SHARP);
 const ARC_STEP = Math.PI / 12;
 
 function fan(out: Point[], center: StrokeSample, start: number, sweep: number): void {
@@ -54,34 +55,50 @@ function fan(out: Point[], center: StrokeSample, start: number, sweep: number): 
   }
 }
 
-function capOf(out: Point[], end: StrokeSample, heading: number, cap: Cap): void {
-  if (cap === "round") fan(out, end, heading + Math.PI / 2, -Math.PI);
+function capOf(out: Point[], end: StrokeSample, tx: number, ty: number, cap: Cap): void {
+  if (cap === "round") fan(out, end, Math.atan2(ty, tx) + Math.PI / 2, -Math.PI);
   if (cap !== "square") return;
-  const dx = Math.cos(heading) * end.half;
-  const dy = Math.sin(heading) * end.half;
+  const dx = tx * end.half;
+  const dy = ty * end.half;
   out.push([end.x + dx - dy, end.y + dy + dx], [end.x + dx + dy, end.y + dy - dx]);
 }
 
-function sideOf(points: readonly StrokeSample[], headings: readonly number[], side: 1 | -1): Point[] {
-  const out: Point[] = [];
-  const offset = (point: StrokeSample, heading: number) =>
-    out.push([point.x - Math.sin(heading) * point.half * side, point.y + Math.cos(heading) * point.half * side]);
-  offset(points[0], headings[0]);
-  for (let i = 1; i < headings.length; i++) {
+function sideOf(
+  points: readonly StrokeSample[],
+  txs: readonly number[],
+  tys: readonly number[],
+  side: 1 | -1,
+  out: Point[],
+): void {
+  const count = txs.length;
+  const pushOffset = (point: StrokeSample, tx: number, ty: number) =>
+    out.push([point.x - ty * point.half * side, point.y + tx * point.half * side]);
+  pushOffset(points[0], txs[0], tys[0]);
+  for (let i = 1; i < count; i++) {
     const point = points[i];
-    const turn = Math.atan2(Math.sin(headings[i] - headings[i - 1]), Math.cos(headings[i] - headings[i - 1]));
-    if (Math.abs(turn) <= SHARP) {
-      offset(point, headings[i - 1] + turn / 2);
-    } else if (side * turn < 0) {
-      fan(out, point, headings[i - 1] + (side * Math.PI) / 2, turn);
+    const tx0 = txs[i - 1];
+    const ty0 = tys[i - 1];
+    const tx1 = txs[i];
+    const ty1 = tys[i];
+    const dot = tx0 * tx1 + ty0 * ty1;
+    if (dot >= COS_SHARP) {
+      const bx = tx0 + tx1;
+      const by = ty0 + ty1;
+      const inv = 1 / Math.hypot(bx, by);
+      pushOffset(point, bx * inv, by * inv);
+      continue;
+    }
+    const cross = tx0 * ty1 - ty0 * tx1;
+    const turn = Math.atan2(cross, dot);
+    if (side * turn < 0) {
+      fan(out, point, Math.atan2(ty0, tx0) + (side * Math.PI) / 2, turn);
     } else {
-      offset(point, headings[i - 1]);
+      pushOffset(point, tx0, ty0);
       out.push([point.x, point.y]);
-      offset(point, headings[i]);
+      pushOffset(point, tx1, ty1);
     }
   }
-  offset(points[points.length - 1], headings[headings.length - 1]);
-  return out;
+  pushOffset(points[count], txs[count - 1], tys[count - 1]);
 }
 
 function visible(line: readonly StrokeSample[], from: number, to: number): StrokeSample[] {
@@ -115,12 +132,28 @@ export function emitRibbon(
     const loop = closed && from <= samples[0].at + SEAM && to >= samples[samples.length - 1].at - SEAM;
     if (loop) points.push(points[1]);
     const ends = loop ? "butt" : cap;
-    const headings = points.slice(1).map((point, i) => Math.atan2(point.y - points[i].y, point.x - points[i].x));
-    const outline = sideOf(points, headings, 1);
-    capOf(outline, points[points.length - 1], headings[headings.length - 1], ends);
-    outline.push(...sideOf(points, headings, -1).reverse());
-    capOf(outline, points[0], headings[0] + Math.PI, ends);
-    outline.forEach(([x, y], i) => (i === 0 ? cx.moveTo(x, y) : cx.lineTo(x, y)));
+    const segCount = points.length - 1;
+    const txs = new Array<number>(segCount);
+    const tys = new Array<number>(segCount);
+    for (let i = 0; i < segCount; i++) {
+      const dx = points[i + 1].x - points[i].x;
+      const dy = points[i + 1].y - points[i].y;
+      const inv = 1 / Math.hypot(dx, dy);
+      txs[i] = dx * inv;
+      tys[i] = dy * inv;
+    }
+    const outline: Point[] = [];
+    sideOf(points, txs, tys, 1, outline);
+    capOf(outline, points[segCount], txs[segCount - 1], tys[segCount - 1], ends);
+    const other: Point[] = [];
+    sideOf(points, txs, tys, -1, other);
+    for (let i = other.length - 1; i >= 0; i--) outline.push(other[i]);
+    capOf(outline, points[0], -txs[0], -tys[0], ends);
+    for (let i = 0; i < outline.length; i++) {
+      const [x, y] = outline[i];
+      if (i === 0) cx.moveTo(x, y);
+      else cx.lineTo(x, y);
+    }
     cx.closePath();
   }
 }

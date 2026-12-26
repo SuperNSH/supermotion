@@ -1,5 +1,3 @@
-// The player: a stage that shows a composition at a playhead, with transport controls. The preview window
-// (preview.ts) and apps that embed <Player> use it; a render never imports it.
 import { AudioPlayer, cleanup, createAnimatedValue, effect, keymap, signal, Text, token, untracked, View, type JSX, type Signal, type ViewStyle } from "nsh";
 import { Button, Slider } from "nsh/base";
 
@@ -484,7 +482,6 @@ export function attachPlayerController(controller: PlayerController, state: Play
   link.set(state);
 }
 
-/** A transport button: its screen reader label, whether it is on, its press, and the text it shows. */
 function Control(props: { label: string; active?: boolean; onPress: () => void; children: string }) {
   return (
     <Button
@@ -551,10 +548,8 @@ function LiveBaked(props: { entry: CompositionEntry; values: Record<string, unkn
   );
 }
 
-/** A composition rendered at `frame`: its clock follows the playhead, and its frame reads the playhead. */
 export function CompositionStage(props: { entry: CompositionEntry; frame: () => number }) {
   const entry = props.entry;
-  // The clock is set, never timed: a scrub or a step moves it at once, as a tick moves it while playing.
   const clock = createAnimatedValue(props.frame());
   effect(() => clock.set(props.frame()));
   const config = {
@@ -590,7 +585,6 @@ export function CompositionStage(props: { entry: CompositionEntry; frame: () => 
   );
 }
 
-/** The stage: the composition scaled to fit its box, centred, and clipped to its own bounds. */
 function StageView(props: { state: PlayerState; style: ViewStyle }) {
   const s = props.state;
   const box = signal({ width: 0, height: 0 });
@@ -602,7 +596,13 @@ function StageView(props: { state: PlayerState; style: ViewStyle }) {
   return (
     <View
       style={{ ...props.style, backgroundColor: token("muted"), borderRadius: 10, overflow: "hidden" }}
-      onLayout={({ bounds }) => box.set({ width: bounds.size.width, height: bounds.size.height })}
+      onLayout={({ bounds }) => {
+        const { width, height } = bounds.size;
+        const prev = untracked(box);
+        if (prev.width !== width || prev.height !== height) {
+          box.set({ width, height });
+        }
+      }}
     >
       <View
         style={{
@@ -626,7 +626,6 @@ function StageView(props: { state: PlayerState; style: ViewStyle }) {
   );
 }
 
-/** The composition picker: one button per entry, shown when there is more than one. */
 function Picker(props: { state: PlayerState }) {
   const s = props.state;
   return (
@@ -775,7 +774,6 @@ function Transport(props: { state: PlayerState }) {
 const HINTS =
   "Space play or pause · Left and Right: a frame, Shift for ten · Home and End · I and O: in and out points · L loop";
 
-/** The preview window's view over `state`, which preview.ts hands to the composition that owns the window. */
 export function previewWindow(state: PlayerState): () => JSX.Element {
   return () => <PreviewWindow state={state} />;
 }

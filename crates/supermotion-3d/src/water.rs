@@ -85,18 +85,35 @@ impl Water {
         let foam = f64::from(self.foam);
         let steps = self.segments;
         let [width, depth] = self.size.map(f64::from);
+        let wave_count = waves.len();
+        let steps_len = (steps + 1) as usize;
+        let mut x_trig = Vec::with_capacity(steps_len * wave_count);
+        for column in 0..=steps {
+            let u = f64::from(column) / f64::from(steps);
+            let rest_x = width * (u - 0.5);
+            for wave in &waves {
+                x_trig.push((wave.number * wave.x * rest_x).sin_cos());
+            }
+        }
+        let mut z_trig = Vec::with_capacity(wave_count);
         let mut mesh = Mesh::default();
         for row in 0..=steps {
             let v = f64::from(row) / f64::from(steps);
             let rest_z = depth * (0.5 - v);
+            z_trig.clear();
+            for wave in &waves {
+                z_trig.push((wave.number * wave.z * rest_z + wave.shift).sin_cos());
+            }
             for column in 0..=steps {
                 let u = f64::from(column) / f64::from(steps);
                 let rest_x = width * (u - 0.5);
                 let mut position = [rest_x, 0.0, rest_z];
                 let mut across = [1.0, 0.0, 0.0];
                 let mut down = [0.0, 0.0, 1.0];
-                for wave in &waves {
-                    let (sin, cos) = (wave.number * (wave.x * rest_x + wave.z * rest_z) + wave.shift).sin_cos();
+                let col_trig = &x_trig[column as usize * wave_count..][..wave_count];
+                for ((wave, &(sx, cx)), &(sz, cz)) in waves.iter().zip(col_trig).zip(&z_trig) {
+                    let sin = sx * cz + cx * sz;
+                    let cos = cx * cz - sx * sz;
                     let drift = pinch * wave.amplitude * sin;
                     position[0] -= wave.x * drift;
                     position[1] += wave.amplitude * cos;

@@ -618,26 +618,6 @@ function planGlyphs(layouts: Layout[], starts: number[], timing: Timing): Planne
   });
 }
 
-function glyphStyle(track: Track, frame: number, font: Font, width: number, height: number): TextStyle {
-  const box: TextStyle = {
-    ...textStyleOf(font),
-    position: "absolute",
-    width: width + font.fontSize,
-    height,
-    numberOfLines: 1,
-    textAlign: "left",
-  };
-  const pose = trackPose(track, frame);
-  if (pose === null) return { ...box, left: 0, top: 0, opacity: 0 };
-  return {
-    ...box,
-    left: pose.x,
-    top: pose.y,
-    opacity: pose.opacity,
-    ...(pose.blur > 0 ? { filter: `blur(${pose.blur}px)` } : {}),
-  };
-}
-
 function GlyphText(props: {
   text: string;
   track: Track;
@@ -646,9 +626,57 @@ function GlyphText(props: {
   width: number;
   height: number;
 }): JSX.Element {
-  return (
-    <Text style={glyphStyle(props.track, props.frame(), props.font, props.width, props.height)}>{props.text}</Text>
-  );
+  let lastFont: Font | undefined;
+  let lastWidth = -1;
+  let lastHeight = -1;
+  let box: TextStyle = {};
+  let hiddenStyle: TextStyle = {};
+  let lastX = NaN;
+  let lastY = NaN;
+  let lastOpacity = NaN;
+  let lastBlur = NaN;
+  let lastStyle: TextStyle | undefined;
+  const style = (): TextStyle => {
+    if (lastFont !== props.font || lastWidth !== props.width || lastHeight !== props.height) {
+      lastFont = props.font;
+      lastWidth = props.width;
+      lastHeight = props.height;
+      box = {
+        ...textStyleOf(props.font),
+        position: "absolute",
+        width: props.width + props.font.fontSize,
+        height: props.height,
+        numberOfLines: 1,
+        textAlign: "left",
+      };
+      hiddenStyle = { ...box, left: 0, top: 0, opacity: 0 };
+      lastStyle = undefined;
+    }
+    const pose = trackPose(props.track, props.frame());
+    if (pose === null) return hiddenStyle;
+    if (
+      lastStyle !== undefined &&
+      lastX === pose.x &&
+      lastY === pose.y &&
+      lastOpacity === pose.opacity &&
+      lastBlur === pose.blur
+    ) {
+      return lastStyle;
+    }
+    lastX = pose.x;
+    lastY = pose.y;
+    lastOpacity = pose.opacity;
+    lastBlur = pose.blur;
+    lastStyle = {
+      ...box,
+      left: pose.x,
+      top: pose.y,
+      opacity: pose.opacity,
+      ...(pose.blur > 0 ? { filter: `blur(${pose.blur}px)` } : {}),
+    };
+    return lastStyle;
+  };
+  return <Text style={style()}>{props.text}</Text>;
 }
 
 function startsFor(component: string, value: unknown, count: number): number[] {

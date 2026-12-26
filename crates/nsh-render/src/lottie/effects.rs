@@ -560,10 +560,8 @@ impl Style {
         let paint =
             |invert: f32, gain: f32| color_filter_of(COVERAGE_IN_COLOR_SKSL, &in_color(color, opacity, [invert, gain]));
         let inside = |shade: Option<ImageFilter>| image_filters::blend(BlendMode::DstIn, shade?, None, None);
-        let soft = |offset: Point| {
-            let moved = image_filters::offset(offset, None, None)?;
-            if sigma > 0.0 { image_filters::blur((sigma, sigma), TileMode::Decal, moved, None) } else { Some(moved) }
-        };
+        let blurred = if sigma > 0.0 { image_filters::blur((sigma, sigma), TileMode::Decal, None, None) } else { None };
+        let soft = |offset: Point| image_filters::offset(offset, blurred.clone(), None);
         let less = |more: Option<ImageFilter>, less: Option<ImageFilter>| {
             image_filters::arithmetic(0.0, 1.0, -1.0, 0.0, true, less?, more?, None)
         };
@@ -574,10 +572,12 @@ impl Style {
             )),
             StyleKind::Satin { invert } => {
                 let back = Point::new(-offset.x, -offset.y);
+                let forward = soft(offset)?;
+                let backward = soft(back)?;
                 let apart = image_filters::blend(
                     BlendMode::Plus,
-                    less(soft(offset), soft(back))?,
-                    less(soft(back), soft(offset))?,
+                    less(Some(forward.clone()), Some(backward.clone()))?,
+                    less(Some(backward), Some(forward))?,
                     None,
                 );
                 let invert = if *invert { 1.0 } else { 0.0 };

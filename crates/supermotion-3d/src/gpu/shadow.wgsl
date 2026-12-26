@@ -46,13 +46,13 @@ struct InstanceIn {
 
 @vertex
 fn vs_shadow(vertex: VertexShadowIn) -> @builtin(position) vec4f {
-    return layer.view_projection * draw.model * vec4f(vertex.position, 1.0);
+    return layer.view_projection * (draw.model * vec4f(vertex.position, 1.0));
 }
 
 @vertex
 fn vs_shadow_instanced(vertex: VertexShadowIn, inst: InstanceIn) -> @builtin(position) vec4f {
     let model = mat4x4f(inst.m0, inst.m1, inst.m2, inst.m3);
-    return layer.view_projection * model * vec4f(vertex.position, 1.0);
+    return layer.view_projection * (model * vec4f(vertex.position, 1.0));
 }
 
 @vertex

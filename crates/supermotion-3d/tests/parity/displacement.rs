@@ -36,7 +36,7 @@ fn shaded(fragment: &str, offset: Option<Vec3>, transparent: bool) -> Material {
         shader.uniforms[0] = offset.extend(0.0);
     }
     let mut material = Material::default();
-    material.shader = Some(shader);
+    material.shader = Some(Box::new(shader));
     material
 }
 
@@ -74,7 +74,7 @@ fn displace_vertex(input: VertexInput) -> VertexOutput {
     shader.uniforms[0] = Vec4::new(1.2, 0.0, 0.0, 0.0);
     shader.uniform_layout = vec![("amount".to_owned(), supermotion_3d::ShaderUniformKind::Float)];
     let mut material = Material::default();
-    material.shader = Some(shader);
+    material.shader = Some(Box::new(shader));
     let mut scene = scene(vec![mesh("plane", &[1.0, 1.0], Mat4::IDENTITY, material)?]);
     scene.camera.position = Vec3::new(0.0, 0.0, 4.0);
     let image = gpu.paint_one_and_four(&scene, (96, 96))?;

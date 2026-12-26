@@ -1,5 +1,7 @@
+use std::sync::{Arc, Mutex, PoisonError};
+
 use nsh_scene::{DisplayItem, display::LayerFilter};
-use skia_safe::Image;
+use skia_safe::{Data, Image, ImageInfo, images};
 
 const MAX_ENTRIES: usize = 32;
 const MAX_BYTES: usize = 64 << 20;
@@ -99,6 +101,165 @@ impl LayerCache {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum SharedPixels {
+    Cpu { width: i32, height: i32, row_bytes: usize, bytes: Arc<[u8]> },
+    Gpu { width: i32, height: i32, texture: Arc<wgpu::Texture> },
+}
+
+impl SharedPixels {
+    pub(crate) fn bytes(&self) -> usize {
+        let (width, height) = match self {
+            Self::Cpu { width, height, .. } | Self::Gpu { width, height, .. } => (*width, *height),
+        };
+        width.max(0) as usize * height.max(0) as usize * 4
+    }
+
+    pub(crate) fn cpu_image(&self) -> Option<Image> {
+        let Self::Cpu { width, height, row_bytes, bytes } = self else {
+            return None;
+        };
+        let info = ImageInfo::new_n32_premul((*width, *height), None);
+        images::raster_from_data(&info, Data::new_copy(bytes), *row_bytes)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SharedCached {
+    pub(crate) pixels: SharedPixels,
+    pub(crate) origin: (f32, f32),
+    pub(crate) skipped: usize,
+}
+
+struct SharedEntry {
+    placement: Placement,
+    filters: Vec<LayerFilter>,
+    items: Vec<DisplayItem>,
+    cached: SharedCached,
+    used: u64,
+}
+
+#[derive(Default)]
+struct SharedLayerCacheInner {
+    entries: Vec<SharedEntry>,
+    bytes: usize,
+    tick: u64,
+    hits: usize,
+    misses: usize,
+    retired: Vec<Arc<wgpu::Texture>>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SharedLayerCache {
+    inner: Arc<Mutex<SharedLayerCacheInner>>,
+}
+
+impl SharedLayerCache {
+    pub(crate) fn get(
+        &self,
+        placement: Placement,
+        filters: &[LayerFilter],
+        items: &[DisplayItem],
+        same: impl Fn(&DisplayItem, &DisplayItem) -> bool,
+    ) -> Option<SharedCached> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.tick += 1;
+        let tick = inner.tick;
+        let found = inner
+            .entries
+            .iter_mut()
+            .find(|entry| {
+                entry.placement == placement
+                    && entry.filters == filters
+                    && entry.items.len() == items.len()
+                    && entry.items.iter().zip(items).all(|(a, b)| same(a, b))
+            })
+            .map(|entry| {
+                entry.used = tick;
+                entry.cached.clone()
+            });
+        if found.is_some() {
+            inner.hits += 1;
+        } else {
+            inner.misses += 1;
+        }
+        found
+    }
+
+    pub(crate) fn insert(
+        &self,
+        placement: Placement,
+        filters: &[LayerFilter],
+        items: &[DisplayItem],
+        cached: SharedCached,
+        same: impl Fn(&DisplayItem, &DisplayItem) -> bool,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.tick += 1;
+        let tick = inner.tick;
+        if let Some(existing) = inner.entries.iter_mut().find(|entry| {
+            entry.placement == placement
+                && entry.filters == filters
+                && entry.items.len() == items.len()
+                && entry.items.iter().zip(items).all(|(a, b)| same(a, b))
+        }) {
+            existing.used = tick;
+            if let SharedPixels::Gpu { texture, .. } = cached.pixels {
+                inner.retired.push(texture);
+            }
+            return;
+        }
+        let bytes = cached.pixels.bytes();
+        while inner.entries.len() >= MAX_ENTRIES || inner.bytes + bytes > MAX_BYTES {
+            let Some(oldest) =
+                inner.entries.iter().enumerate().min_by_key(|(_, entry)| entry.used).map(|(index, _)| index)
+            else {
+                break;
+            };
+            let removed = inner.entries.swap_remove(oldest);
+            inner.bytes -= removed.cached.pixels.bytes();
+            if let SharedPixels::Gpu { texture, .. } = removed.cached.pixels {
+                inner.retired.push(texture);
+            }
+        }
+        inner.bytes += bytes;
+        inner.entries.push(SharedEntry {
+            placement,
+            filters: filters.to_vec(),
+            items: items.to_vec(),
+            cached,
+            used: tick,
+        });
+    }
+
+    pub(crate) fn take_retired(&self) -> Vec<Arc<wgpu::Texture>> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut inner.retired)
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let inner = &mut *inner;
+        for removed in inner.entries.drain(..) {
+            if let SharedPixels::Gpu { texture, .. } = removed.cached.pixels {
+                inner.retired.push(texture);
+            }
+        }
+        inner.bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> (usize, usize, usize, usize) {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        (inner.entries.len(), inner.bytes, inner.hits, inner.misses)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retired_len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).retired.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use nsh_scene::{DisplayItem, display::LayerFilter};
@@ -135,5 +296,107 @@ mod tests {
             cache.insert(placement(index), &filters, &items, cached(MAX_SIDE));
         }
         assert!(cache.bytes <= MAX_BYTES, "{} bytes held", cache.bytes);
+    }
+
+    fn shared_cpu_cached(side: i32, fill: u8) -> SharedCached {
+        let row_bytes = side as usize * 4;
+        let bytes = Arc::from(vec![fill; row_bytes * side as usize]);
+        SharedCached {
+            pixels: SharedPixels::Cpu { width: side, height: side, row_bytes, bytes },
+            origin: (1.0, 2.0),
+            skipped: 3,
+        }
+    }
+
+    #[test]
+    fn shared_layer_cache_evicts_by_entry_and_byte_limit_and_shares_bit_identical_pixels_across_threads() {
+        let filters = [LayerFilter::Blur { sigma: 4.0 }];
+        let items = [DisplayItem::Save];
+        let cache = SharedLayerCache::default();
+        for index in 0..(MAX_ENTRIES as u32 + 6) {
+            cache.insert(placement(index), &filters, &items, shared_cpu_cached(4, (index % 250) as u8), |_, _| true);
+            assert!(cache.get(placement(0), &filters, &items, |_, _| true).is_some());
+        }
+        let (len, _, _, _) = cache.stats();
+        assert_eq!(len, MAX_ENTRIES);
+        assert!(cache.get(placement(1), &filters, &items, |_, _| true).is_none());
+
+        for index in 100..108 {
+            cache.insert(placement(index), &filters, &items, shared_cpu_cached(MAX_SIDE, 7), |_, _| true);
+        }
+        let (_, bytes, _, _) = cache.stats();
+        assert!(bytes <= MAX_BYTES, "{bytes} bytes held");
+
+        let seed = shared_cpu_cached(4, 137);
+        let target = placement(999);
+        cache.insert(target, &filters, &items, seed, |_, _| true);
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let cache = cache.clone();
+                let filters = filters.to_vec();
+                let items = items.to_vec();
+                std::thread::spawn(move || {
+                    let hit = cache.get(target, &filters, &items, |_, _| true).expect("shared hit");
+                    let image = hit.pixels.cpu_image().expect("cpu image");
+                    let info = ImageInfo::new_n32_premul((4, 4), None);
+                    let mut out = vec![0u8; 4 * 4 * 4];
+                    assert!(image.read_pixels(&info, &mut out, 16, (0, 0), skia_safe::image::CachingHint::Disallow));
+                    (out, hit.origin, hit.skipped)
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            let (out, origin, skipped) = handle.join().expect("thread");
+            assert_eq!(out, vec![137u8; 4 * 4 * 4]);
+            assert_eq!(origin, (1.0, 2.0));
+            assert_eq!(skipped, 3);
+        }
+    }
+
+    #[test]
+    fn shared_layer_cache_defers_gpu_texture_drop_on_eviction_and_clear() {
+        let Ok(shared) = crate::SharedGpuContext::get() else {
+            return;
+        };
+        let make_tex = || {
+            Arc::new(shared.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("nsh shared cache test"),
+                size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: crate::gpu::SHARED_TEXTURE_USAGES,
+                view_formats: &[],
+            }))
+        };
+        let filters = [LayerFilter::Blur { sigma: 2.0 }];
+        let items = [DisplayItem::Save];
+        let cache = SharedLayerCache::default();
+        for index in 0..(MAX_ENTRIES as u32 + 2) {
+            let texture = make_tex();
+            cache.insert(
+                placement(index),
+                &filters,
+                &items,
+                SharedCached {
+                    pixels: SharedPixels::Gpu { width: 4, height: 4, texture },
+                    origin: (0.0, 0.0),
+                    skipped: 0,
+                },
+                |_, _| true,
+            );
+        }
+        assert_eq!(cache.retired_len(), 2);
+        let evicted = cache.take_retired();
+        assert_eq!(evicted.len(), 2);
+        assert_eq!(cache.retired_len(), 0);
+        drop(evicted);
+
+        cache.clear();
+        assert_eq!(cache.retired_len(), MAX_ENTRIES);
+        assert_eq!(cache.take_retired().len(), MAX_ENTRIES);
     }
 }

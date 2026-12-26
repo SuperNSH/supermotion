@@ -8,6 +8,8 @@ struct Frame {
 @group(0) @binding(0) var picture: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read_write> planes: array<u32>;
 @group(0) @binding(2) var<uniform> frame: Frame;
+@group(0) @binding(3) var plane_y: texture_storage_2d<r8unorm, write>;
+@group(0) @binding(4) var plane_uv: texture_storage_2d<rg8unorm, write>;
 
 fn rgb(x: i32, y: i32) -> vec3<i32> {
     let texel = textureLoad(picture, vec2<i32>(x, y), 0);
@@ -104,4 +106,32 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         planes[at] = pack(b0, r0, b1, r1);
         planes[at + 1u] = pack(b2, r2, b3, r3);
     }
+}
+
+@compute @workgroup_size(16, 4)
+fn main_biplanar(@builtin(global_invocation_id) id: vec3<u32>) {
+    let dims = textureDimensions(picture);
+    let x = id.x * 2u;
+    let y = id.y * 2u;
+    if (x >= dims.x || y >= dims.y) {
+        return;
+    }
+    let ix = i32(x);
+    let iy = i32(y);
+
+    let c00 = rgb(ix, iy);
+    let c10 = rgb(ix + 1, iy);
+    let c01 = rgb(ix, iy + 1);
+    let c11 = rgb(ix + 1, iy + 1);
+
+    textureStore(plane_y, vec2<i32>(ix, iy), vec4<f32>(f32(luma(c00)) / 255.0, 0.0, 0.0, 1.0));
+    textureStore(plane_y, vec2<i32>(ix + 1, iy), vec4<f32>(f32(luma(c10)) / 255.0, 0.0, 0.0, 1.0));
+    textureStore(plane_y, vec2<i32>(ix, iy + 1), vec4<f32>(f32(luma(c01)) / 255.0, 0.0, 0.0, 1.0));
+    textureStore(plane_y, vec2<i32>(ix + 1, iy + 1), vec4<f32>(f32(luma(c11)) / 255.0, 0.0, 0.0, 1.0));
+
+    let sb = blue(c00) + blue(c10) + blue(c01) + blue(c11);
+    let sr = red(c00) + red(c10) + red(c01) + red(c11);
+    let u = u32((sb + 2) / 4);
+    let v = u32((sr + 2) / 4);
+    textureStore(plane_uv, vec2<i32>(i32(id.x), i32(id.y)), vec4<f32>(f32(u) / 255.0, f32(v) / 255.0, 0.0, 1.0));
 }

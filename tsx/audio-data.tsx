@@ -33,44 +33,68 @@ export type AudioDataOptions = {
 type Analysis = {
   frames: number;
   bands: number;
-  volume: number[];
-  peak: number[];
-  spectrum: number[];
+  volume: Uint8Array;
+  peak: Uint8Array;
+  spectrum: Uint8Array;
 };
 
-const SILENT_ANALYSIS: Analysis = { frames: 0, bands: 0, volume: [], peak: [], spectrum: [] };
+type AnalysisWire = {
+  frames: number;
+  bands: number;
+  volume: string;
+  peak: string;
+  spectrum: string;
+};
+
+const SILENT_WIRE: AnalysisWire = { frames: 0, bands: 0, volume: "", peak: "", spectrum: "" };
+
+function decodeAnalysis(wire: AnalysisWire): Analysis {
+  return {
+    frames: wire.frames,
+    bands: wire.bands,
+    volume: Buffer.from(wire.volume, "base64"),
+    peak: Buffer.from(wire.peak, "base64"),
+    spectrum: Buffer.from(wire.spectrum, "base64"),
+  };
+}
 
 export function useAudioData(src: string, options: AudioDataOptions = {}): () => AudioData {
   const bands = wholeCount(options.bands ?? DEFAULT_BANDS, "useAudioData", "bands");
   const config = ConfigContext();
-  const answer = useKit<Analysis>(
+  const answer = useKit<AnalysisWire>(
     "audio-data",
     { src, fps: config.fps, bands, covers: config.durationInFrames },
-    SILENT_ANALYSIS,
+    SILENT_WIRE,
   );
-  let view: { analysis: Analysis; data: AudioData } | undefined;
+  let view: { wire: AnalysisWire; data: AudioData } | undefined;
   return () => {
-    const analysis = answer();
-    if (view?.analysis !== analysis) view = { analysis, data: sampleAt(analysis, bands) };
+    const wire = answer();
+    if (view?.wire !== wire) view = { wire, data: sampleAt(decodeAnalysis(wire), bands) };
     return view.data;
   };
 }
 
+const rawAnalysis = new WeakMap<AudioData, { analysis: Analysis; bands: number }>();
+
 function sampleAt(analysis: Analysis, bands: number): AudioData {
   const silent: AudioSample = { volume: 0, peak: 0, bands: new Array<number>(bands).fill(0) };
-  return {
+  const data: AudioData = {
     at(frame: number): AudioSample {
       rejectAccessor("useAudioData.at", "frame", frame);
       const index = Math.floor(frame);
       if (!(index >= 0 && index < analysis.frames)) return silent;
       const start = index * bands;
+      const values = new Array<number>(bands);
+      for (let band = 0; band < bands; band++) values[band] = analysis.spectrum[start + band] / BYTE;
       return {
         volume: analysis.volume[index] / BYTE,
         peak: analysis.peak[index] / BYTE,
-        bands: analysis.spectrum.slice(start, start + bands).map((level) => level / BYTE),
+        bands: values,
       };
     },
   };
+  rawAnalysis.set(data, { analysis, bands });
+  return data;
 }
 
 export type WaveformData = {
@@ -90,7 +114,9 @@ export function useWaveform(src: string, options: WaveformOptions = {}): () => W
   return () => {
     const raw = answer();
     if (view?.answer !== raw) {
-      const peaks = raw.peaks.map((level) => (level / BYTE) * 2 - 1);
+      const bytes = Buffer.from(raw.peaks, "base64");
+      const peaks = new Array<number>(bytes.length);
+      for (let i = 0; i < bytes.length; i++) peaks[i] = (bytes[i] / BYTE) * 2 - 1;
       view = { answer: raw, data: { points: raw.points, seconds: raw.seconds, peaks } };
     }
     return view.data;
@@ -395,8 +421,27 @@ function meterLevel(volume: number): number {
 function releasedLevel(data: AudioData, frame: number, fps: number, release: number): number {
   let held = 0;
   const reach = Math.ceil(release * fps * RELEASE_SPAN);
+  const decay = Math.exp(-1 / (release * fps));
+  const raw = rawAnalysis.get(data);
+  let fade = 1;
+  if (raw !== undefined) {
+    const { analysis } = raw;
+    for (let ago = 0; ago <= reach && frame - ago >= 0; ago++) {
+      if (fade <= held) break;
+      const index = frame - ago;
+      if (index < analysis.frames) {
+        const value = meterLevel(analysis.volume[index] / BYTE) * fade;
+        if (value > held) held = value;
+      }
+      fade *= decay;
+    }
+    return held;
+  }
   for (let ago = 0; ago <= reach && frame - ago >= 0; ago++) {
-    held = Math.max(held, meterLevel(data.at(frame - ago).volume) * Math.exp(-ago / (release * fps)));
+    if (fade <= held) break;
+    const value = meterLevel(data.at(frame - ago).volume) * fade;
+    if (value > held) held = value;
+    fade *= decay;
   }
   return held;
 }
@@ -404,8 +449,23 @@ function releasedLevel(data: AudioData, frame: number, fps: number, release: num
 function heldPeak(data: AudioData, frame: number, fps: number, seconds: number): number {
   let held = 0;
   const reach = Math.ceil(seconds * fps);
+  const raw = rawAnalysis.get(data);
+  if (raw !== undefined) {
+    const { analysis } = raw;
+    for (let ago = 0; ago <= reach && frame - ago >= 0; ago++) {
+      const index = frame - ago;
+      if (index < analysis.frames) {
+        const value = analysis.peak[index] / BYTE;
+        if (value > held) held = value;
+        if (held >= 1) break;
+      }
+    }
+    return held;
+  }
   for (let ago = 0; ago <= reach && frame - ago >= 0; ago++) {
-    held = Math.max(held, data.at(frame - ago).peak);
+    const value = data.at(frame - ago).peak;
+    if (value > held) held = value;
+    if (held >= 1) break;
   }
   return held;
 }
@@ -453,20 +513,23 @@ export type WaveformProps = {
   style?: ViewStyle;
 };
 
-type WaveformAnswer = { points: number; seconds: number; peaks: number[] };
+type WaveformAnswer = { points: number; seconds: number; peaks: string };
 
-const NO_WAVEFORM: WaveformAnswer = { points: 0, seconds: 0, peaks: [] };
+const NO_WAVEFORM: WaveformAnswer = { points: 0, seconds: 0, peaks: "" };
 
 export function Waveform(props: WaveformProps): JSX.Element {
   if (isAudioPass()) return null;
   const points = wholeCount(props.points ?? 160, "Waveform", "points", 4096);
   const answer = useKit<WaveformAnswer>("audio-waveform", { src: props.src, points }, NO_WAVEFORM);
+  let decoded: { raw: WaveformAnswer; peaks: Uint8Array } | undefined;
   return (
     <Canvas
       style={{ width: 960, height: 160, ...props.style }}
       draw={(cx, size) => {
+        const raw = answer();
+        if (decoded?.raw !== raw) decoded = { raw, peaks: Buffer.from(raw.peaks, "base64") };
         const played = props.progress ? Math.min(1, Math.max(0, props.progress())) : 1;
-        drawWaveform(cx, size, answer().peaks, played, props.color ?? "#38bdf8");
+        drawWaveform(cx, size, decoded.peaks, played, props.color ?? "#38bdf8");
       }}
     />
   );
@@ -475,7 +538,7 @@ export function Waveform(props: WaveformProps): JSX.Element {
 function drawWaveform(
   cx: CanvasRenderingContext2D,
   size: { width: number; height: number },
-  peaks: number[],
+  peaks: Uint8Array,
   played: number,
   color: string,
 ): void {
@@ -556,10 +619,33 @@ function positive(value: number, who: string, name: string): number {
 function releasedBands(data: AudioData, frame: number, fps: number, release: number, bands: number): number[] {
   const held = new Array<number>(bands).fill(0);
   const reach = Math.ceil(release * fps * RELEASE_SPAN);
+  const decay = Math.exp(-1 / (release * fps));
+  const raw = rawAnalysis.get(data);
+  let fade = 1;
+  if (raw !== undefined && raw.bands === bands) {
+    const { analysis } = raw;
+    const scale = 1 / BYTE;
+    for (let ago = 0; ago <= reach && frame - ago >= 0; ago++) {
+      const index = frame - ago;
+      if (index < analysis.frames) {
+        const start = index * bands;
+        const factor = fade * scale;
+        for (let band = 0; band < bands; band++) {
+          const value = analysis.spectrum[start + band] * factor;
+          if (value > held[band]) held[band] = value;
+        }
+      }
+      fade *= decay;
+    }
+    return held;
+  }
   for (let ago = 0; ago <= reach && frame - ago >= 0; ago++) {
-    const fade = Math.exp(-ago / (release * fps));
     const levels = data.at(frame - ago).bands;
-    for (let band = 0; band < bands; band++) held[band] = Math.max(held[band], levels[band] * fade);
+    for (let band = 0; band < bands; band++) {
+      const value = levels[band] * fade;
+      if (value > held[band]) held[band] = value;
+    }
+    fade *= decay;
   }
   return held;
 }

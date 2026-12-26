@@ -254,11 +254,13 @@ function measured(font: Font, text: string): number {
 }
 
 function advancesOf(font: Font, pieces: readonly string[]): (number | undefined)[] {
+  const context = meter();
+  setCanvasFont(context, font);
   let before = 0;
   let shown = "";
   return pieces.map((piece) => {
     shown += piece;
-    const upTo = measured(font, shown);
+    const upTo = context.measureText(shown).width;
     const advance = upTo - before;
     before = upTo;
     return advance > 0 ? advance + font.letterSpacing * [...piece].length : undefined;
@@ -384,7 +386,27 @@ export function MotionText(props: MotionTextProps): JSX.Element {
           },
           { ...REST_POSE, dx: 0 },
         );
-      return { run, box, pose };
+      let lastPose: PlacedPose | undefined;
+      let lastStyle: ViewStyle | undefined;
+      const base = placedAt(box);
+      const style = (): ViewStyle => {
+        const current = pose();
+        if (
+          lastStyle !== undefined &&
+          lastPose !== undefined &&
+          lastPose.opacity === current.opacity &&
+          lastPose.dx === current.dx &&
+          lastPose.dy === current.dy &&
+          lastPose.scale === current.scale &&
+          lastPose.blur === current.blur
+        ) {
+          return lastStyle;
+        }
+        lastPose = current;
+        lastStyle = { ...base, ...poseStyle(current, box) };
+        return lastStyle;
+      };
+      return { run, box, style };
     });
   });
 
@@ -393,13 +415,13 @@ export function MotionText(props: MotionTextProps): JSX.Element {
     <View nativeID={ONE_TEXT} style={{ width: look().style.width, height: moving() ? layout()?.height : undefined, filter: shadowFilter(look()) }}>
       <Block look={look()} layout={layout()}>
         <If when={look().outline !== null && !moving()}>{() => <Outline look={look()} layout={layout() ?? NO_TEXT} glyphs={glyphs()} />}</If>
-        {(look().outline === null ? [] : pieces()).map(({ run, box, pose }) => (
-          <View style={{ ...placedAt(box), ...poseStyle(pose(), box) }}>
+        {(look().outline === null ? [] : pieces()).map(({ run, box, style }) => (
+          <View style={style()}>
             <Outline look={look()} layout={layout() ?? NO_TEXT} glyphs={run} origin={box} />
           </View>
         ))}
-        {pieces().map(({ box, pose }) => (
-          <View style={{ ...placedAt(box), ...poseStyle(pose(), box) }}>
+        {pieces().map(({ box, style }) => (
+          <View style={style()}>
             <Run look={look()} text={box.text} firstLineY={layout()?.units[0]?.y ?? 0} />
           </View>
         ))}

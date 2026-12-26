@@ -82,16 +82,21 @@ impl MeshCache {
         self.meshes.is_empty()
     }
 
-    pub fn get_or_build(&mut self, key: MeshKey, build: &mut dyn FnMut() -> Result<Mesh>) -> Result<Arc<Mesh>> {
+    pub fn get(&mut self, key: &MeshKey) -> Option<Arc<Mesh>> {
         self.clock += 1;
-        if let Some((mesh, used)) = self.meshes.get_mut(&key) {
-            *used = self.clock;
-            return Ok(mesh.clone());
-        }
-        let mesh = Arc::new(build()?);
+        let (mesh, used) = self.meshes.get_mut(key)?;
+        *used = self.clock;
+        Some(mesh.clone())
+    }
+
+    pub fn insert(&mut self, key: MeshKey, mesh: Arc<Mesh>) {
+        self.clock += 1;
         let size = size_of_mesh(&mesh);
         if size > MAX_BYTES {
-            return Ok(mesh);
+            return;
+        }
+        if let Some((old, _)) = self.meshes.remove(&key) {
+            self.bytes -= size_of_mesh(&old);
         }
         while self.meshes.len() >= self.limit || self.bytes + size > MAX_BYTES {
             let Some(oldest) = self.meshes.iter().min_by_key(|(_, (_, used))| *used).map(|(key, _)| key.clone()) else {
@@ -102,7 +107,15 @@ impl MeshCache {
             }
         }
         self.bytes += size;
-        self.meshes.insert(key, (mesh.clone(), self.clock));
+        self.meshes.insert(key, (mesh, self.clock));
+    }
+
+    pub fn get_or_build(&mut self, key: MeshKey, build: &mut dyn FnMut() -> Result<Mesh>) -> Result<Arc<Mesh>> {
+        if let Some(mesh) = self.get(&key) {
+            return Ok(mesh);
+        }
+        let mesh = Arc::new(build()?);
+        self.insert(key, mesh.clone());
         Ok(mesh)
     }
 }

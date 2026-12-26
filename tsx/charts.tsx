@@ -1758,7 +1758,7 @@ export function RaceChart(props: RaceChartProps) {
   const width = sizeOf(name, "width", props.width, 1280);
   const height = sizeOf(name, "height", props.height, 720);
   const progress = progressOf(name, () => props.progress, () => Math.max(1, props.keyframes.length - 1) * (props.stepFrames ?? DEFAULT_FRAMES));
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (!Array.isArray(props.keyframes) || props.keyframes.length === 0) fail(name, "needs at least one keyframe");
     const frames = props.keyframes.length;
@@ -1829,6 +1829,11 @@ export function RaceChart(props: RaceChartProps) {
     checkRect(name, rect, box);
     const toX = scale([0, maxValue], [rect.left, rect.right]);
     const rowHeight = (rect.bottom - rect.top) / top;
+    return { ink, frames, names, values, top, colors, periods, chrome, valueFormat, epsilon, nameWidth, rect, toX, rowHeight };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, frames, names, values, top, colors, periods, chrome, valueFormat, epsilon, nameWidth, rect, toX, rowHeight } = layout();
+    drawChrome(cx, box, ink, chrome);
     const amount = progress();
     const spread = Math.max(0, frames - 1) * amount;
     const at = Math.min(Math.floor(spread), Math.max(0, frames - 2));
@@ -2469,8 +2474,14 @@ function spiralSpot(
       if (x < box.right + 4 && box.left < right + 4 && y < box.bottom + 4) hit = box;
     }
     if (hit === undefined) {
-      const below = placed.findIndex((box) => box.top > y);
-      placed.splice(below < 0 ? placed.length : below, 0, { left: x, top: y, right, bottom });
+      let insertAt = low;
+      let upper = placed.length;
+      while (insertAt < upper) {
+        const middle = (insertAt + upper) >> 1;
+        if (placed[middle].top <= y) insertAt = middle + 1;
+        else upper = middle;
+      }
+      placed.splice(insertAt, 0, { left: x, top: y, right, bottom });
       return { x: x + width / 2, y: y + height / 2 };
     }
     blocker = hit;
@@ -2578,7 +2589,16 @@ function packCircles(radii: number[], aspect: number): Circle[] {
       add({ x: placed.length === 0 ? 0 : placed[0].r + r, y: 0, r });
       continue;
     }
-    near = near.map((list, at) => list.filter((other) => reaches(placed[at], placed[other], r)));
+    for (let at = 0; at < near.length; at++) {
+      const list = near[at];
+      const base = placed[at];
+      let write = 0;
+      for (let k = 0; k < list.length; k++) {
+        const other = list[k];
+        if (reaches(base, placed[other], r)) list[write++] = other;
+      }
+      list.length = write;
+    }
     let best: Circle | null = null;
     let score = Infinity;
     let blocker = placed[0];
@@ -2607,8 +2627,15 @@ function packCircles(radii: number[], aspect: number): Circle[] {
           const y = a.y + along * dy + side * across * dx;
           const cost = (x / aspect) * (x / aspect) + y * y;
           if (cost >= score || covers(blocker, x, y) || covers(own, x, y)) continue;
-          const hit = around.find((at) => covers(placed[at], x, y));
-          if (hit !== undefined) {
+          let hit = -1;
+          for (let k = 0; k < around.length; k++) {
+            const at = around[k];
+            if (covers(placed[at], x, y)) {
+              hit = at;
+              break;
+            }
+          }
+          if (hit >= 0) {
             blocker = placed[hit];
             continue;
           }
@@ -3872,6 +3899,7 @@ function traceLevels(
     if (from !== null && to !== null) curves[index].push([from, to]);
   };
   const sorted = sortedLevels(levels);
+  const crossed: (Point | null)[] = [null, null, null, null];
   for (let j = 0; j < cells; j++) {
     for (let i = 0; i < cells; i++) {
       const first = j * (cells + 1) + i;
@@ -3881,7 +3909,7 @@ function traceLevels(
       const d = values[first + cells + 1];
       const low = Math.min(a, b, c, d);
       const high = Math.max(a, b, c, d);
-      for (let rank = firstLevelAbove(sorted, low); sorted.values[rank] <= high; rank++) {
+      for (let rank = firstLevelAbove(sorted, low); rank < sorted.values.length && sorted.values[rank] <= high; rank++) {
         const level = sorted.values[rank];
         const index = sorted.order[rank];
         if (!Number.isFinite(high - low)) continue;
@@ -3889,19 +3917,20 @@ function traceLevels(
         const insideB = b >= level;
         const insideC = c >= level;
         const insideD = d >= level;
-        const crossed: (Point | null)[] = [];
-        if (insideA !== insideB) crossed.push(edge(index, i, j, false));
-        if (insideB !== insideC) crossed.push(edge(index, i + 1, j, true));
-        if (insideC !== insideD) crossed.push(edge(index, i, j + 1, false));
-        if (insideD !== insideA) crossed.push(edge(index, i, j, true));
-        const [bottom, right, top, left] = crossed;
-        if (crossed.length === 2) join(index, bottom, right);
-        else if (a - level + (b - level) + (c - level) + (d - level) >= 0 === insideA) {
-          join(index, bottom, right);
-          join(index, top, left);
-        } else {
-          join(index, bottom, left);
-          join(index, right, top);
+        let count = 0;
+        if (insideA !== insideB) crossed[count++] = edge(index, i, j, false);
+        if (insideB !== insideC) crossed[count++] = edge(index, i + 1, j, true);
+        if (insideC !== insideD) crossed[count++] = edge(index, i, j + 1, false);
+        if (insideD !== insideA) crossed[count++] = edge(index, i, j, true);
+        if (count === 2) join(index, crossed[0], crossed[1]);
+        else if (count === 4) {
+          if (a - level + (b - level) + (c - level) + (d - level) >= 0 === insideA) {
+            join(index, crossed[0], crossed[1]);
+            join(index, crossed[2], crossed[3]);
+          } else {
+            join(index, crossed[0], crossed[3]);
+            join(index, crossed[1], crossed[2]);
+          }
         }
       }
     }
@@ -3957,19 +3986,24 @@ export function ImplicitPlot(props: ImplicitPlotProps) {
     const amount = progress();
     paintPlane(cx, ink, plane, amount, grid);
     cx.save();
-    clipTo(cx, { left: rect.left, top: rect.top, right: lerp(rect.left, rect.right, amount), bottom: rect.bottom });
+    if (amount < 1) {
+      clipTo(cx, { left: rect.left, top: rect.top, right: lerp(rect.left, rect.right, amount), bottom: rect.bottom });
+    }
     cx.globalAlpha = 1;
     cx.lineWidth = LINE_WIDTH;
     cx.lineCap = "round";
-    curves.forEach((curve) => {
+    for (let i = 0; i < curves.length; i++) {
+      const curve = curves[i];
+      const segments = curve.segments;
       cx.strokeStyle = curve.color;
       cx.beginPath();
-      curve.segments.forEach(([from, to]) => {
+      for (let j = 0; j < segments.length; j++) {
+        const [from, to] = segments[j];
         cx.moveTo(from.x, from.y);
         cx.lineTo(to.x, to.y);
-      });
+      }
       cx.stroke();
-    });
+    }
     cx.restore();
   });
 }

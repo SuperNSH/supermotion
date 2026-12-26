@@ -1,8 +1,8 @@
-use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 use std::ops::Range;
 
 use glam::Vec3;
+use rustc_hash::FxHashMap;
 
 use super::bvh::Ray;
 use super::{Pass, Point, Random, Tracer, around};
@@ -30,7 +30,8 @@ struct Photon {
 
 pub(super) struct Photons {
     radius: f32,
-    cells: HashMap<[i32; 3], Range<usize>>,
+    bounds: [Vec3; 2],
+    cells: FxHashMap<[i32; 3], (u32, u32)>,
     photons: Vec<Photon>,
 }
 
@@ -84,34 +85,58 @@ impl Photons {
                 stream += 1;
             }
         }
-        photons.sort_by_key(|photon| cell(photon.position, radius));
-        let mut cells = HashMap::new();
+        let mut low = Vec3::INFINITY;
+        let mut high = Vec3::NEG_INFINITY;
+        let mut keyed: Vec<([i32; 3], Photon)> = photons
+            .into_iter()
+            .map(|photon| {
+                low = low.min(photon.position);
+                high = high.max(photon.position);
+                (cell(photon.position, radius), photon)
+            })
+            .collect();
+        keyed.sort_by_key(|(key, _)| *key);
+        let mut cells = FxHashMap::default();
         let mut start = 0;
-        for run in photons.chunk_by(|a, b| cell(a.position, radius) == cell(b.position, radius)) {
-            cells.insert(cell(run[0].position, radius), start..start + run.len());
+        for run in keyed.chunk_by(|a, b| a.0 == b.0) {
+            cells.insert(run[0].0, (start as u32, (start + run.len()) as u32));
             start += run.len();
         }
-        Some(Self { radius, cells, photons })
+        let photons: Vec<Photon> = keyed.into_iter().map(|(_, photon)| photon).collect();
+        let bounds = if photons.is_empty() {
+            [Vec3::INFINITY, Vec3::NEG_INFINITY]
+        } else {
+            [low - Vec3::splat(radius), high + Vec3::splat(radius)]
+        };
+        Some(Self { radius, bounds, cells, photons })
     }
 
     pub(super) fn gather(&self, point: &Point) -> Vec3 {
+        if point.position.cmplt(self.bounds[0]).any() || point.position.cmpgt(self.bounds[1]).any() {
+            return Vec3::ZERO;
+        }
         let [x, y, z] = cell(point.position, self.radius);
         let reach = self.radius * self.radius;
+        let max_plane = self.radius * 0.25;
         let mut sum = Vec3::ZERO;
-        for key in (-1..=1).flat_map(|i| (-1..=1).flat_map(move |j| (-1..=1).map(move |k| [x + i, y + j, z + k]))) {
-            let Some(run) = self.cells.get(&key) else { continue };
-            for photon in &self.photons[run.clone()] {
-                let offset = photon.position - point.position;
-                let distance = offset.length_squared();
-                if distance >= reach
-                    || photon.normal.dot(point.geometric) < 0.7
-                    || offset.dot(point.geometric).abs() > self.radius * 0.25
-                    || point.normal.dot(photon.from) <= 0.0
-                {
-                    continue;
+        for i in -1..=1 {
+            for j in -1..=1 {
+                for k in -1..=1 {
+                    let Some(&(start, end)) = self.cells.get(&[x + i, y + j, z + k]) else { continue };
+                    for photon in &self.photons[start as usize..end as usize] {
+                        let offset = photon.position - point.position;
+                        let distance = offset.length_squared();
+                        if distance >= reach
+                            || photon.normal.dot(point.geometric) < 0.7
+                            || offset.dot(point.geometric).abs() > max_plane
+                            || point.normal.dot(photon.from) <= 0.0
+                        {
+                            continue;
+                        }
+                        let reflected = point.reflected(photon.from);
+                        sum += (reflected.specular + reflected.diffuse) * photon.power * (1.0 - distance / reach);
+                    }
                 }
-                let reflected = point.reflected(photon.from);
-                sum += (reflected.specular + reflected.diffuse) * photon.power * (1.0 - distance / reach);
             }
         }
         sum * (2.0 / (PI * reach))

@@ -5,7 +5,7 @@ for, and what to change when it ships.
 
 ## nsh-skia-safe back to skia-safe
 
-Today the workspace depends on `skia-safe = { package = "nsh-skia-safe", version = "=0.158.0" }` (`Cargo.toml`),
+Today the workspace depends on `skia-safe = { package = "nsh-skia-safe", version = "=0.158.1" }` (`Cargo.toml`),
 a vendored rust-skia build, with `textlayout`, `svg` and `webp`. `crates/nsh-render/Cargo.toml` adds `ganesh` and
 `metal` on macOS, and `ganesh` and `vulkan` on Linux and Windows.
 

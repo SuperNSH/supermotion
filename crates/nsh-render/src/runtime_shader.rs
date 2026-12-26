@@ -7,7 +7,7 @@ use std::{
 
 use nsh_scene::display::Pixels;
 use skia_safe::{
-    AlphaType, BlendMode, Color, ColorType, Data, FilterMode, Image, ImageInfo, Matrix, MipmapMode, Paint, Rect,
+    AlphaType, BlendMode, Color, ColorSpace, ColorType, Data, FilterMode, Image, ImageInfo, Matrix, MipmapMode, Paint,
     RuntimeEffect, SamplingOptions, Surface, TileMode,
     image::CachingHint,
     runtime_effect::{ChildPtr, ChildType, Uniform, uniform},
@@ -17,7 +17,6 @@ use skia_safe::{
 
 use crate::{
     canvas,
-    decode::decode_srgb,
     emoji::name_font_in_svg,
     fonts::{FontRegistry, FontSet},
     painter::{SkiaImageContext, pixel_image},
@@ -287,12 +286,12 @@ pub fn render_into_surface(
     let canvas = surface.canvas();
     canvas.save();
     canvas.reset_matrix();
-    canvas.clear(Color::TRANSPARENT);
+    canvas.discard();
     canvas.scale((pixel_w as f32 / logical_w, pixel_h as f32 / logical_h));
     let mut paint = Paint::default();
     paint.set_blend_mode(BlendMode::Src);
     paint.set_shader(shader);
-    canvas.draw_rect(Rect::new(0.0, 0.0, logical_w, logical_h), &paint);
+    canvas.draw_paint(&paint);
     canvas.restore();
     Ok(())
 }
@@ -598,19 +597,40 @@ pub fn decode_image_pixels(
     if bytes.starts_with(&[0x1f, 0x8b]) || nsh_core::svg::sniff(bytes) {
         return rasterize_svg_pixels(bytes, fonts, target_size);
     }
-    let image = decode_srgb(bytes).map_err(|error| format!("RuntimeShader: {error}"))?;
+    let image = Image::from_encoded(Data::new_copy(bytes))
+        .ok_or_else(|| format!("RuntimeShader: {} bytes are not a decodable image", bytes.len()))?;
     let width = u32::try_from(image.width()).ok().filter(|&w| w > 0).ok_or("RuntimeShader: image has zero width")?;
     let height = u32::try_from(image.height()).ok().filter(|&h| h > 0).ok_or("RuntimeShader: image has zero height")?;
     if width > MAX_DIMENSION || height > MAX_DIMENSION {
         return Err(format!("RuntimeShader: image {width}x{height} exceeds {MAX_DIMENSION}x{MAX_DIMENSION}"));
     }
+    // why: Skia also makes a colour space of a PNG's gAMA and cHRM chunks; only an ICC profile is honoured here.
+    let profiled = image.color_space().is_some_and(|space| !space.is_srgb()) && embeds_icc_profile(bytes);
     let row_bytes = width as usize * 4;
-    let info = ImageInfo::new((width as i32, height as i32), ColorType::RGBA8888, AlphaType::Premul, None);
+    let info = ImageInfo::new(
+        (width as i32, height as i32),
+        ColorType::RGBA8888,
+        AlphaType::Premul,
+        profiled.then(ColorSpace::new_srgb),
+    );
     let mut out = vec![0u8; row_bytes * height as usize];
     if !image.read_pixels(&info, &mut out, row_bytes, (0, 0), CachingHint::Disallow) {
         return Err(format!("RuntimeShader: failed to decode {width}x{height} image pixels"));
     }
     Ok(Pixels { width, height, rgba: Arc::new(out).into(), premultiplied: true })
+}
+
+fn embeds_icc_profile(bytes: &[u8]) -> bool {
+    let holds = |bytes: &[u8], marker: &[u8]| bytes.windows(marker.len()).any(|window| window == marker);
+    if bytes.starts_with(b"\x89PNG") {
+        let pixels = bytes.windows(4).position(|window| window == b"IDAT").unwrap_or(bytes.len());
+        return holds(&bytes[..pixels], b"iCCP");
+    }
+    if bytes.starts_with(b"RIFF") {
+        // why: an extended WebP puts its profile right after the 30 bytes of its RIFF and VP8X headers.
+        return bytes.get(30..34) == Some(b"ICCP");
+    }
+    holds(bytes, b"ICC_PROFILE\0")
 }
 
 pub fn rasterize_svg_pixels(
@@ -942,10 +962,31 @@ fn parse_alpha(part: &str, raw: &str) -> Result<f32, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_color;
+    use skia_safe::{
+        AlphaType, ColorSpace, ColorType, Data, EncodedImageFormat, ImageInfo, images, named_gamut, named_transfer_fn,
+    };
+
+    use super::{decode_image_pixels, parse_color};
 
     fn near(actual: [f32; 4], expected: [f32; 4]) -> bool {
         actual.iter().zip(expected).all(|(a, b)| (a - b).abs() <= 1.0 / 255.0 + 1e-6)
+    }
+
+    fn encode_png(rgba: [u8; 4], alpha: AlphaType, space: Option<ColorSpace>) -> Vec<u8> {
+        let side = 4i32;
+        let info = ImageInfo::new((side, side), ColorType::RGBA8888, alpha, space);
+        let pixels = rgba.repeat((side * side) as usize);
+        images::raster_from_data(&info, Data::new_copy(&pixels), side as usize * 4)
+            .and_then(|image| image.encode(None, EncodedImageFormat::PNG, 100))
+            .expect("encoded png")
+            .as_bytes()
+            .to_vec()
+    }
+
+    fn png_crc32(bytes: &[u8]) -> u32 {
+        !bytes.iter().fold(!0u32, |crc, &byte| {
+            (0..8).fold(crc ^ u32::from(byte), |crc, _| if crc & 1 == 1 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 })
+        })
     }
 
     #[test]
@@ -961,5 +1002,38 @@ mod tests {
         assert!(near(parse_color("hsla(240 100% 50% / 0.25)").expect("modern hsla"), [0.0, 0.0, 1.0, 0.25]));
         assert!(near(parse_color("transparent").expect("transparent"), [0.0, 0.0, 0.0, 0.0]));
         assert!(parse_color("not-a-colour").is_err());
+    }
+
+    #[test]
+    fn decode_image_pixels_handles_icc_gamma_and_premul_in_one_pass() {
+        let p3 = ColorSpace::new_rgb(&named_transfer_fn::SRGB, &named_gamut::DISPLAY_P3).expect("Display P3");
+        let p3_png = encode_png([202, 59, 51, 255], AlphaType::Opaque, Some(p3));
+        let p3_pixels = decode_image_pixels(&p3_png, None, None).expect("decode p3");
+        let p3_rgba = p3_pixels.rgba.load().expect("bytes");
+        assert!(p3_pixels.premultiplied);
+        assert!(p3_rgba[0].abs_diff(220) <= 1 && p3_rgba[1].abs_diff(40) <= 1 && p3_rgba[2].abs_diff(40) <= 1);
+        assert_eq!(p3_rgba[3], 255);
+
+        let plain = encode_png([13, 137, 201, 255], AlphaType::Opaque, None);
+        let mut chunk = b"gAMA".to_vec();
+        chunk.extend_from_slice(&100_000u32.to_be_bytes());
+        let header_end = 8 + 25;
+        let mut gamma_png = plain[..header_end].to_vec();
+        gamma_png.extend_from_slice(&4u32.to_be_bytes());
+        gamma_png.extend_from_slice(&chunk);
+        gamma_png.extend_from_slice(&png_crc32(&chunk).to_be_bytes());
+        gamma_png.extend_from_slice(&plain[header_end..]);
+        let gamma_pixels = decode_image_pixels(&gamma_png, None, None).expect("decode gamma");
+        assert_eq!(&gamma_pixels.rgba.load().expect("bytes")[..4], &[13, 137, 201, 255]);
+
+        let semi_png = encode_png([200, 100, 50, 128], AlphaType::Unpremul, None);
+        let semi_pixels = decode_image_pixels(&semi_png, None, None).expect("decode semi");
+        let semi_rgba = semi_pixels.rgba.load().expect("bytes");
+        assert!(semi_pixels.premultiplied);
+        assert!(semi_rgba[0].abs_diff(100) <= 1 && semi_rgba[1].abs_diff(50) <= 1 && semi_rgba[2].abs_diff(25) <= 1);
+        assert_eq!(semi_rgba[3], 128);
+
+        let error = decode_image_pixels(b"not an image", None, None).expect_err("invalid");
+        assert!(error.contains("not a decodable image"), "{error}");
     }
 }

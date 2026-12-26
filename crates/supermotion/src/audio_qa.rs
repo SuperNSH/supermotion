@@ -152,18 +152,42 @@ fn interpolation_taps() -> Vec<Vec<f64>> {
         .collect()
 }
 
+fn window_max_abs(at: &impl Fn(i64) -> f64, first: i64, count: usize) -> f64 {
+    (0..count as i64).fold(0.0f64, |max, offset| max.max(at(first + offset).abs()))
+}
+
 fn true_peak(stereo: &[f32]) -> f64 {
     let taps = interpolation_taps();
+    let l1_bounds: Vec<f64> =
+        taps.iter().map(|phase| phase.iter().map(|weight| weight.abs()).sum::<f64>() * (1.0 + 1e-6)).collect();
+    let max_l1 = l1_bounds.iter().copied().fold(0.0f64, f64::max);
+    let tap_count = 2 * INTERPOLATION_HALF_TAPS;
     let frames = stereo.len() / 2;
     let mut peak = 0.0f64;
     for channel in 0..2 {
         let at = |index: i64| -> f64 {
             if index < 0 || index >= frames as i64 { 0.0 } else { f64::from(stereo[index as usize * 2 + channel]) }
         };
+        let mut window_max = window_max_abs(&at, -(INTERPOLATION_HALF_TAPS as i64) + 1, tap_count);
         for frame in 0..frames as i64 {
             peak = peak.max(at(frame).abs());
-            for phase in &taps {
-                let first = frame - INTERPOLATION_HALF_TAPS as i64 + 1;
+            let first = frame - INTERPOLATION_HALF_TAPS as i64 + 1;
+            if frame > 0 {
+                let leaving = at(first - 1).abs();
+                let entering = at(first + tap_count as i64 - 1).abs();
+                if entering >= window_max {
+                    window_max = entering;
+                } else if leaving == window_max && window_max > 0.0 {
+                    window_max = window_max_abs(&at, first, tap_count);
+                }
+            }
+            if window_max * max_l1 <= peak {
+                continue;
+            }
+            for (phase, &bound) in taps.iter().zip(&l1_bounds) {
+                if window_max * bound <= peak {
+                    continue;
+                }
                 let value: f64 = phase.iter().enumerate().map(|(tap, weight)| weight * at(first + tap as i64)).sum();
                 peak = peak.max(value.abs());
             }
@@ -618,6 +642,42 @@ mod tests {
         let loudness = analyze(&silence(2.0));
         assert_eq!((loudness.integrated_lufs, loudness.sample_peak_dbfs), (None, None));
         assert_eq!(loudness.silent_ranges, [(0.0, 2.0)]);
+    }
+
+    #[test]
+    fn true_peak_matches_unpruned_reference() {
+        fn unpruned_true_peak(stereo: &[f32]) -> f64 {
+            let taps = interpolation_taps();
+            let frames = stereo.len() / 2;
+            let mut peak = 0.0f64;
+            for channel in 0..2 {
+                let at = |index: i64| -> f64 {
+                    if index < 0 || index >= frames as i64 {
+                        0.0
+                    } else {
+                        f64::from(stereo[index as usize * 2 + channel])
+                    }
+                };
+                for frame in 0..frames as i64 {
+                    peak = peak.max(at(frame).abs());
+                    for phase in &taps {
+                        let first = frame - INTERPOLATION_HALF_TAPS as i64 + 1;
+                        let value: f64 =
+                            phase.iter().enumerate().map(|(tap, weight)| weight * at(first + tap as i64)).sum();
+                        peak = peak.max(value.abs());
+                    }
+                }
+            }
+            peak
+        }
+
+        let mut samples = tone(12_000.0, 0.45, 0.1, PI / 4.0);
+        samples.extend(silence(0.05));
+        samples.extend(tone(997.0, 0.9, 0.05, 0.3));
+        samples.extend(tone(18_500.0, 0.8, 0.05, 0.7));
+        samples.extend([-0.95, 0.95, 0.0, 0.0, 0.99, -0.99]);
+        assert_eq!(true_peak(&samples).to_bits(), unpruned_true_peak(&samples).to_bits());
+        assert_eq!(true_peak(&silence(0.02)).to_bits(), 0.0f64.to_bits());
     }
 
     #[test]

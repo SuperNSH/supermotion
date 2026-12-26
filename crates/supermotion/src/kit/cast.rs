@@ -93,7 +93,7 @@ fn size_of(cols: u64, rows: u64, line: usize) -> Result<(usize, usize), String> 
 
 struct Film {
     steps: Vec<Value>,
-    shown: Vec<Value>,
+    shown: Vec<Vec<Run>>,
     cursor: Value,
     cols: usize,
     rows: usize,
@@ -102,7 +102,7 @@ struct Film {
 impl Film {
     fn take(&mut self, frame: u64, screen: &mut Screen) {
         let mut changed = Vec::new();
-        self.shown.resize(screen.grid.len().max(self.shown.len()), json!([]));
+        self.shown.resize_with(screen.grid.len().max(self.shown.len()), Vec::new);
         for (index, shown) in self.shown.iter_mut().enumerate() {
             let runs = match screen.grid.get_mut(index) {
                 Some(row) if !row.dirty => continue,
@@ -110,11 +110,12 @@ impl Film {
                     row.dirty = false;
                     runs_of(&row.cells)
                 }
-                None => json!([]),
+                None => Vec::new(),
             };
             if *shown != runs {
-                shown.clone_from(&runs);
-                changed.push(json!([index, runs]));
+                let wire = Value::Array(runs.iter().map(Run::wire).collect());
+                *shown = runs;
+                changed.push(json!([index, wire]));
             }
         }
         let cursor =
@@ -209,7 +210,22 @@ impl Row {
     }
 }
 
-fn runs_of(cells: &[Cell]) -> Value {
+#[derive(PartialEq)]
+struct Run {
+    start: usize,
+    length: usize,
+    text: String,
+    fg: Paint,
+    bg: Paint,
+}
+
+impl Run {
+    fn wire(&self) -> Value {
+        json!([self.start, self.length, self.text, self.fg.wire(), self.bg.wire()])
+    }
+}
+
+fn runs_of(cells: &[Cell]) -> Vec<Run> {
     let mut runs = Vec::new();
     let mut start = 0;
     while start < cells.len() {
@@ -233,11 +249,11 @@ fn runs_of(cells: &[Cell]) -> Value {
             text.truncate(kept);
         }
         if length > 0 {
-            runs.push(json!([start, length, text, fg.wire(), bg.wire()]));
+            runs.push(Run { start, length, text, fg, bg });
         }
         start = end;
     }
-    Value::Array(runs)
+    runs
 }
 
 #[derive(Clone, Copy, Default)]

@@ -173,6 +173,57 @@ pub(crate) fn prepare(scene: &Scene, aspect: f32) -> Result<(Rays, Vec<Marched>)
     Ok((rays, marched))
 }
 
+fn screen_bounds(rays: &Rays, volume: &Marched, width: usize, height: usize) -> Option<(usize, usize, usize, usize)> {
+    let full = (0, 0, width - 1, height - 1);
+    let to_world = volume.inverse.inverse();
+    let right_len2 = rays.right.length_squared();
+    let up_len2 = rays.up.length_squared();
+    if !to_world.is_finite() || right_len2 <= 0.0 || up_len2 <= 0.0 {
+        return Some(full);
+    }
+    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for sx in [-1.0f32, 1.0] {
+        for sy in [-1.0f32, 1.0] {
+            for sz in [-1.0f32, 1.0] {
+                let offset = to_world.transform_point3(Vec3::new(sx, sy, sz)) - rays.eye;
+                let z = offset.dot(rays.forward);
+                let (ndc_x, ndc_y) = if rays.ortho {
+                    (offset.dot(rays.right) / right_len2, offset.dot(rays.up) / up_len2)
+                } else {
+                    if z <= rays.near.max(1e-4) {
+                        return Some(full);
+                    }
+                    (offset.dot(rays.right) / (right_len2 * z), offset.dot(rays.up) / (up_len2 * z))
+                };
+                if !ndc_x.is_finite() || !ndc_y.is_finite() {
+                    return Some(full);
+                }
+                let px = (ndc_x * 0.5 + 0.5) * width as f32;
+                let py = (0.5 - ndc_y * 0.5) * height as f32;
+                min_x = min_x.min(px);
+                max_x = max_x.max(px);
+                min_y = min_y.min(py);
+                max_y = max_y.max(py);
+            }
+        }
+    }
+    let pad = 2.0;
+    let x0 = (min_x - pad).floor();
+    let y0 = (min_y - pad).floor();
+    let x1 = (max_x + pad).ceil();
+    let y1 = (max_y + pad).ceil();
+    if x1 < 0.0 || y1 < 0.0 || x0 >= width as f32 || y0 >= height as f32 {
+        return None;
+    }
+    Some((
+        x0.max(0.0) as usize,
+        y0.max(0.0) as usize,
+        (x1.min((width - 1) as f32)) as usize,
+        (y1.min((height - 1) as f32)) as usize,
+    ))
+}
+
 pub(crate) fn draw(
     radiance: &mut [[f32; 4]],
     depth: &[f32],
@@ -182,20 +233,40 @@ pub(crate) fn draw(
 ) {
     let table = noise::table();
     let (width, height) = (width as usize, height as usize);
+    if width == 0 || height == 0 {
+        return;
+    }
+    let visible: Vec<(Marched, (usize, usize, usize, usize))> = volumes
+        .iter()
+        .filter_map(|&volume| screen_bounds(rays, &volume, width, height).map(|bounds| (volume, bounds)))
+        .collect();
+    if visible.is_empty() {
+        return;
+    }
+    let visible = visible.as_slice();
     let rows = height.div_ceil(threads.clamp(1, height));
     std::thread::scope(|scope| {
         for (band, chunk) in radiance.chunks_mut(rows * width).enumerate() {
+            let band_y0 = band * rows;
+            let band_y1 = (band_y0 + chunk.len() / width).saturating_sub(1);
+            if !visible.iter().any(|&(_, (_, y0, _, y1))| y0 <= band_y1 && y1 >= band_y0) {
+                continue;
+            }
             scope.spawn(move || {
                 for (offset, pixel) in chunk.iter_mut().enumerate() {
-                    let index = band * rows * width + offset;
-                    let uv = Vec2::new(
-                        ((index % width) as f32 + 0.5) / width as f32,
-                        ((index / width) as f32 + 0.5) / height as f32,
-                    );
+                    let index = band_y0 * width + offset;
+                    let (x, y) = (index % width, index / width);
+                    if !visible.iter().any(|&(_, (x0, y0, x1, y1))| x >= x0 && x <= x1 && y >= y0 && y <= y1) {
+                        continue;
+                    }
+                    let uv = Vec2::new((x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32);
                     let (origin, direction) = rays.through(uv);
                     let cosine = direction.dot(rays.forward);
                     let span = (rays.near / cosine, rays.view_depth(depth[index]) / cosine);
-                    for volume in volumes {
+                    for &(volume, (x0, y0, x1, y1)) in visible {
+                        if x < x0 || x > x1 || y < y0 || y > y1 {
+                            continue;
+                        }
                         let [r, g, b, a] = volume.march(table, origin, direction, span);
                         let behind = 1.0 - a;
                         let under = *pixel;

@@ -307,14 +307,39 @@ export function Animate(props: AnimateProps) {
     return visual;
   };
   const frame = info.frame;
+  let lastOwn: ViewStyle | undefined;
+  let lastVisual: Visual | undefined;
+  let lastStyle: ViewStyle | undefined;
   const style = (): ViewStyle => {
+    const own = props.style;
     const visual = visualAt(frame());
-    return {
-      ...props.style,
-      opacity: fadeOf(props.style?.opacity, visual.opacity),
-      transform: joinTransform(props.style?.transform, transformOf(visual), transformSteps(visual)),
-      filter: joinStyle(props.style?.filter, visual.blur > 0 ? `blur(${visual.blur}px)` : "none"),
+    if (
+      lastStyle !== undefined &&
+      lastOwn === own &&
+      lastVisual !== undefined &&
+      lastVisual.opacity === visual.opacity &&
+      lastVisual.x === visual.x &&
+      lastVisual.y === visual.y &&
+      lastVisual.scale === visual.scale &&
+      lastVisual.scaleX === visual.scaleX &&
+      lastVisual.scaleY === visual.scaleY &&
+      lastVisual.rotate === visual.rotate &&
+      lastVisual.rotateX === visual.rotateX &&
+      lastVisual.rotateY === visual.rotateY &&
+      lastVisual.skewX === visual.skewX &&
+      lastVisual.blur === visual.blur
+    ) {
+      return lastStyle;
+    }
+    lastOwn = own;
+    lastVisual = visual;
+    lastStyle = {
+      ...own,
+      opacity: fadeOf(own?.opacity, visual.opacity),
+      transform: joinTransform(own?.transform, transformOf(visual), transformSteps(visual)),
+      filter: joinStyle(own?.filter, visual.blur > 0 ? `blur(${visual.blur}px)` : "none"),
     };
+    return lastStyle;
   };
   return <View style={style()}>{props.children}</View>;
 }

@@ -337,14 +337,14 @@ fn balanced_width(shaper: &mut TextShaper<'_>, shape: &TextShape) -> Option<f32>
 
 fn hyphenated(shaper: &mut TextShaper<'_>, shape: TextShape, dictionary: &Standard, balance: bool) -> TextShape {
     let Some(limit) = shape.max_width else { return shape };
-    let (mut lines, _) = hyphen_lines(shaper, &shape, limit, dictionary);
+    let (mut lines, _) = hyphen_lines(shaper, &shape, limit, dictionary, None, false);
     let count = lines.len();
     let kept = shape.max_lines as usize;
     if balance && count > 1 && (kept == 0 || count <= kept) {
         let (mut low, mut high) = (1.0, limit);
         for _ in 0..FIT_STEPS {
             let middle = (low + high) / 2.0;
-            let (trial, whole) = hyphen_lines(shaper, &shape, middle, dictionary);
+            let (trial, whole) = hyphen_lines(shaper, &shape, middle, dictionary, Some(count), true);
             if whole && trial.len() <= count {
                 (high, lines) = (middle, trial);
             } else {
@@ -363,6 +363,8 @@ fn hyphen_lines(
     shape: &TextShape,
     width: f32,
     dictionary: &Standard,
+    max_lines: Option<usize>,
+    abort_on_broken: bool,
 ) -> (Vec<String>, bool) {
     let mut lines = Vec::new();
     let mut whole = true;
@@ -370,6 +372,9 @@ fn hyphen_lines(
     for paragraph in shape.text.split('\n') {
         let mut rest = paragraph;
         loop {
+            if max_lines.is_some_and(|max| lines.len() >= max) {
+                return (lines, false);
+            }
             trial.max_width = Some(width);
             let wrapped = first_lines(shaper, &mut trial, rest);
             let [first, second, ..] = wrapped.as_slice() else {
@@ -406,6 +411,9 @@ fn hyphen_lines(
                         Some(at) => (&rest[..at], at),
                         None => {
                             whole &= !inside;
+                            if abort_on_broken && !whole {
+                                return (lines, false);
+                            }
                             (first.text.as_str(), next)
                         }
                     };
@@ -448,6 +456,9 @@ fn breaks_anywhere(character: char) -> bool {
 }
 
 fn byte_at(text: &str, utf16: u32) -> usize {
+    if text.is_ascii() {
+        return (utf16 as usize).min(text.len());
+    }
     let mut seen = 0;
     for (byte, character) in text.char_indices() {
         if seen >= utf16 {
@@ -656,6 +667,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hyphen_lines_aborts_when_exceeding_max_lines_or_breaking_a_word() {
+        let registry = FontRegistry::new(false);
+        let mut shaper = TextShaper::new(&registry);
+        let dictionary = ENGLISH.as_ref().expect("the embedded dictionary");
+        let text = "Representative internationalisation\nunquestionably here";
+        let shape = plain(text);
+        let (full, full_whole) = hyphen_lines(&mut shaper, &shape, 150.0, dictionary, None, false);
+        assert!(full.len() > 2);
+        let (aborted, aborted_whole) = hyphen_lines(&mut shaper, &shape, 150.0, dictionary, Some(2), true);
+        assert!(!aborted_whole);
+        assert_eq!(aborted.len(), 2);
+        let (exact, exact_whole) = hyphen_lines(&mut shaper, &shape, 150.0, dictionary, Some(full.len()), true);
+        assert_eq!(exact_whole, full_whole);
+        assert_eq!(exact, full);
+        let unbreakable = plain("xyzzyqwrtplkjhgfdsmnbvcz");
+        let (_, broken_whole) = hyphen_lines(&mut shaper, &unbreakable, 20.0, dictionary, None, false);
+        assert!(!broken_whole);
+        let (broken_early, broken_early_whole) = hyphen_lines(&mut shaper, &unbreakable, 20.0, dictionary, None, true);
+        assert!(!broken_early_whole);
+        assert!(broken_early.is_empty());
+        assert_eq!(byte_at("hello", 3), 3);
+        assert_eq!(byte_at("hello", 9), 5);
+        assert_eq!(byte_at("a\u{1F600}b", 3), 5);
     }
 
     #[test]

@@ -226,7 +226,7 @@ pub(crate) fn audio_error(path: &Path, error: SymphoniaError) -> MediaError {
 }
 
 pub(crate) fn audio_failure(path: &Path, message: &str) -> MediaError {
-    MediaError::Audio { path: path.display().to_string(), message: message.to_string() }
+    MediaError::audio(path.display().to_string(), message)
 }
 
 #[cfg(target_os = "macos")]

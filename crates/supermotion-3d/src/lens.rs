@@ -81,13 +81,14 @@ impl Bent {
         let wide = (grown(width, extent.x, reach.x)?, grown(height, extent.y, reach.y)?);
         let middle = Vec2::new(wide.0 as f32, wide.1 as f32) * 0.5 - 0.5;
         let nearest = scene.output == Output::ObjectId;
-        let map = (0..height)
-            .flat_map(|y| (0..width).map(move |x| (x, y)))
-            .map(|(x, y)| {
-                let from = curve.source(Vec2::new(x as f32, y as f32) - reach) + middle;
-                (if nearest { from.round() } else { from }).to_array()
-            })
-            .collect();
+        let mut map = Vec::with_capacity(width as usize * height as usize);
+        for y in 0..height {
+            let fy = y as f32 - reach.y;
+            for x in 0..width {
+                let from = curve.source(Vec2::new(x as f32 - reach.x, fy)) + middle;
+                map.push((if nearest { from.round() } else { from }).to_array());
+            }
+        }
         Ok(Self { wide, map })
     }
 
@@ -115,15 +116,18 @@ impl Bent {
 
     pub(crate) fn remap(&self, wide: &Image, (width, height): (u32, u32), threads: usize) -> Image {
         let mut rgba = vec![0u8; width as usize * height as usize * 4];
-        let last = Vec2::new(wide.width as f32 - 1.0, wide.height as f32 - 1.0);
+        let wide_width = wide.width as usize;
+        let width_usize = width as usize;
+        let last_x = wide.width as f32 - 1.0;
+        let last_y = wide.height as f32 - 1.0;
         let texel = |x: f32, y: f32| -> [f32; 4] {
-            let at = (y.clamp(0.0, last.y) as usize * wide.width as usize + x.clamp(0.0, last.x) as usize) * 4;
+            let at = (y.clamp(0.0, last_y) as usize * wide_width + x.clamp(0.0, last_x) as usize) * 4;
             let [r, g, b, a] = [0, 1, 2, 3].map(|channel| f32::from(wide.rgba[at + channel]) / 255.0);
             [r * a, g * a, b * a, a]
         };
-        let rows: Vec<_> = rgba.chunks_mut(width as usize * 4).enumerate().collect();
+        let rows: Vec<_> = rgba.chunks_mut(width_usize * 4).enumerate().collect();
         parallel::for_each(rows, threads, |(y, row)| {
-            let from = &self.map[y * width as usize..][..width as usize];
+            let from = &self.map[y * width_usize..][..width_usize];
             for (out, &[x, y]) in row.as_chunks_mut::<4>().0.iter_mut().zip(from) {
                 let (left, top) = (x.floor(), y.floor());
                 let (tx, ty) = (x - left, y - top);

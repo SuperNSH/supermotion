@@ -45,11 +45,27 @@ use crate::{
 
 pub(crate) const MAX_CONCURRENCY: usize = 256;
 
+const MAX_AUTO_GPU_CONCURRENCY: usize = 4;
+
+const MAX_CPU_SW_CONCURRENCY: usize = 12;
+
+const MAX_CPU_LIGHT_CONCURRENCY: usize = 16;
+
 const PAINTERS_STOPPED: &str = "the paint workers stopped";
 
 const PUMP_STOPPED: &str = "the frame pump stopped";
 
 pub(crate) const ENGINE_STACK_BYTES: usize = 16 << 20;
+
+static FAST_EXIT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn enable_fast_exit() {
+    FAST_EXIT.store(true, Ordering::Release);
+}
+
+fn fast_exit_enabled() -> bool {
+    FAST_EXIT.load(Ordering::Acquire)
+}
 
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 
@@ -477,6 +493,22 @@ pub struct FramesSummary {
 }
 
 pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) -> Result<RenderSummary, Error> {
+    render_inner(job, None, progress)
+}
+
+pub(crate) fn render_with_bundle(
+    job: &RenderJob,
+    bundle: Arc<Bundle>,
+    progress: impl FnMut(Progress) + Send + 'static,
+) -> Result<RenderSummary, Error> {
+    render_inner(job, Some(bundle), progress)
+}
+
+fn render_inner(
+    job: &RenderJob,
+    bundle: Option<Arc<Bundle>>,
+    progress: impl FnMut(Progress) + Send + 'static,
+) -> Result<RenderSummary, Error> {
     if !job.null_encoder && Container::from_path(&job.output).is_ok_and(Container::is_audio_only) {
         return Err(Error::invalid(format!("{} is an audio file; render it with render_audio", job.output.display())));
     }
@@ -487,6 +519,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
     let profiler = Arc::new(Profiler::default());
     let config = RunConfig {
         entry: job.entry.clone(),
+        bundle,
         composition: job.composition.clone(),
         scale: job.scale,
         fps: job.fps,
@@ -538,6 +571,7 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
     let started = Instant::now();
     let config = RunConfig {
         entry: job.entry.clone(),
+        bundle: None,
         composition: job.composition.clone(),
         scale: job.scale,
         fps: job.fps,
@@ -565,6 +599,7 @@ pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 's
     let started = Instant::now();
     let config = RunConfig {
         entry: job.entry.clone(),
+        bundle: None,
         composition: job.composition.clone(),
         scale: job.scale,
         fps: job.fps,
@@ -701,6 +736,7 @@ fn write_timings(path: &Path, report: &Value) -> Result<(), Error> {
 #[derive(Clone, Debug)]
 struct RunConfig {
     entry: PathBuf,
+    bundle: Option<Arc<Bundle>>,
     composition: Option<String>,
     scale: f32,
     fps: Option<f64>,
@@ -788,7 +824,7 @@ fn report_shaders(
             continue;
         };
         if let Err(message) = gpu.prepare(&shader) {
-            return Err(Error::Render(nsh_render::RenderError::Shader { message }));
+            return Err(Error::Render(nsh_render::RenderError::shader(message)));
         }
         driver.report_shader_ready(id, revision);
     }
@@ -800,7 +836,7 @@ fn require_gpu(gpu: &nsh_render::Gpu, checked: &mut bool) -> Result<(), Error> {
         return Ok(());
     }
     if !gpu.available() {
-        return Err(Error::Render(nsh_render::RenderError::Shader { message: nsh_render::NO_ADAPTER.to_owned() }));
+        return Err(Error::Render(nsh_render::RenderError::shader(nsh_render::NO_ADAPTER)));
     }
     *checked = true;
     Ok(())
@@ -896,7 +932,7 @@ impl Sink {
         match self {
             Self::Pump(sender) => sender
                 .send(FrameJob { index, kind: FrameKind::Paint(frame), _in_flight: in_flight })
-                .map_err(|_| Error::Media(nsh_media::MediaError::Writer(PUMP_STOPPED.into()))),
+                .map_err(|_| Error::Media(nsh_media::MediaError::writer(PUMP_STOPPED))),
             Self::Sequence { sequence, flatten } => {
                 let frame = if *flatten { flatten_over_black(&frame)? } else { frame };
                 sequence.write(u64::from(index), &frame)?;
@@ -935,7 +971,7 @@ impl Sink {
         };
         sender
             .send(FrameJob { index, kind: FrameKind::Duplicate, _in_flight: in_flight })
-            .map_err(|_| Error::Media(nsh_media::MediaError::Writer(PUMP_STOPPED.into())))
+            .map_err(|_| Error::Media(nsh_media::MediaError::writer(PUMP_STOPPED)))
     }
 }
 
@@ -1080,10 +1116,13 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     if !config.scale.is_finite() || config.scale <= 0.0 {
         return Err(Error::invalid(format!("scale must be positive, got {}", config.scale)));
     }
-    let concurrency = config.concurrency.unwrap_or_else(|| default_concurrency(config.renderer));
+    let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let concurrency =
+        config.concurrency.unwrap_or_else(|| default_concurrency_for(config.renderer, &config.mode, cores));
     if !(1..=MAX_CONCURRENCY).contains(&concurrency) {
         return Err(Error::invalid(format!("concurrency must be between 1 and {MAX_CONCURRENCY}, got {concurrency}")));
     }
+    let gpu_concurrency = gpu_concurrency_for(config.renderer, config.concurrency, concurrency, cores);
     if let Some(blur) = config.motion_blur {
         MotionBlur::new(blur.samples, blur.shutter_angle)?;
     }
@@ -1106,16 +1145,19 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     };
 
     let bundle_started = Instant::now();
-    let use_studio_tracks = config.frames.is_some() && !matches!(&config.mode, Mode::Video { cache: Some(_), .. });
-    let bundle = Arc::new(compile_with(
-        &config.entry,
-        &CompileOptions {
-            extensions: config.extensions.clone(),
-            fps: config.fps,
-            studio: use_studio_tracks,
-            ..CompileOptions::default()
-        },
-    )?);
+    let use_studio_tracks = !matches!(&config.mode, Mode::Video { cache: Some(_), .. });
+    let bundle = match config.bundle {
+        Some(bundle) => bundle,
+        None => Arc::new(compile_with(
+            &config.entry,
+            &CompileOptions {
+                extensions: config.extensions.clone(),
+                fps: config.fps,
+                studio: use_studio_tracks,
+                ..CompileOptions::default()
+            },
+        )?),
+    };
     profiler.add_bundle(bundle_started.elapsed());
     let muted = matches!(&config.mode, Mode::Video { encoding, .. } if encoding.muted);
     let silent = matches!(config.mode, Mode::Video { codec: Codec::Gif | Codec::WebpAnim | Codec::Apng, .. });
@@ -1175,6 +1217,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     let _ = events.send(Event::Decoders(decoders_killer.clone()));
     let cancel = config.cancel.clone();
     let step_start_started = Instant::now();
+    let shared_fonts_arc = shared_fonts.get().clone();
     let mut stepper = Stepper::start_sharing(
         &bundle,
         StepSetup {
@@ -1190,8 +1233,8 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             delay_timeout: config.delay_timeout,
             images: images.clone(),
         },
-        answers,
-        Some(shared_fonts.get().clone()),
+        answers.clone(),
+        Some(shared_fonts_arc.clone()),
         false,
         config.frames,
         move || cancel.is_cancelled(),
@@ -1257,7 +1300,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     let audio_left_out = silent && !audio.is_empty();
     let counts = match &config.mode {
         Mode::Video { codec, backend, hardware, null_encoder, .. } => {
-            let counts = segment_frame_counts(config.segments, range.count(), meta.fps)?;
+            let counts = segment_frame_counts(config.segments, range.count(), meta.fps, size)?;
             if !*null_encoder && !matches!(config.segments, Segments::Off) {
                 check_segmenting(*codec, *backend, *hardware)?;
             }
@@ -1286,20 +1329,20 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
         Mode::Video { codec, hardware, .. } if planar_wanted => yuv_layout(*codec, *hardware),
         _ => FrameLayout::Rgba,
     };
-    let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let window = segment_window(config.segments, counts.len(), concurrency, cores);
     let seg_threads = segment_threads(window, cores);
     let failures: FailureSlot = Arc::default();
     let mut partial: Option<PartialVideo> = None;
     let mut segment_dir: Option<PartialVideo> = None;
     let mut join: Option<JoinPlan> = None;
+    let mut subtitles_inlined = false;
     let mut pending_seg_audio: Option<PendingSegmentAudio> = None;
     let mut cached_lanes = vec![false; counts.len()];
     let mut segment_commits: Option<Arc<SegmentCommits>> = None;
     let paints_on_gpu = Arc::new(AtomicBool::new(false));
     let target = match &config.mode {
         Mode::Video { null_encoder: true, .. } => LaneTarget::Null,
-        Mode::Video { output, codec, crf, bitrate, hardware, backend, encoding, cache, .. } => {
+        Mode::Video { output, codec, crf, bitrate, hardware, backend, encoding, cache, subtitles, .. } => {
             let fps = fps_from_f64(meta.fps)?;
             check_output(output)?;
             if let Some(format) = encoding.pixel_format
@@ -1443,10 +1486,13 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 layout,
                 loudness: meta.loudness.map(Loudness::from),
                 segment_threads: seg_threads,
+                subtitles: subtitles.clone(),
             };
-            for ((file, &count), &cached) in files.iter().zip(&counts).zip(&cached_lanes) {
+            subtitles_inlined = segmented || *backend != Backend::Native;
+            for (lane, ((file, &count), &cached)) in files.iter().zip(&counts).zip(&cached_lanes).enumerate() {
                 if !cached {
-                    settings.encoder(file, count, segmented).validate().map_err(Error::Media)?;
+                    let position = segmented.then_some((lane, counts.len()));
+                    settings.encoder(file, count, position).validate().map_err(Error::Media)?;
                 }
             }
             let range_start_s = f64::from(range.start) / meta.fps;
@@ -1466,13 +1512,15 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 Vec::new()
             } else {
                 let (assets, videos) = (assets.unrecorded(), stepper.videos());
-                settings.loudness = span_loudness(&audio, &assets, videos, &meta, range_start_s, range_duration_s)?;
-                audio_inputs(&audio, &assets, videos, range_start_s, range_duration_s)?
+                let (inputs, loudness) = span_audio(&audio, &assets, videos, &meta, range_start_s, range_duration_s)?;
+                settings.loudness = loudness;
+                inputs
             };
             if let Some(directory) = directory {
-                let mut joined = settings.encoder(&temp, range.count(), true);
+                let mut joined = settings.encoder(&temp, range.count(), Some((0, 1)));
                 joined.faststart = true;
                 joined.threads = None;
+                joined.subtitles = settings.subtitles.clone();
                 joined.validate().map_err(Error::Media)?;
                 let container = Container::from_path(output).map_err(Error::Media)?;
                 let audio_path = directory.join(format!("audio.{}", container.temp_audio_extension()));
@@ -1529,6 +1577,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             fonts: fonts.clone(),
             gpu: gpu.clone(),
             images: images.clone(),
+            shared_caches: Some(Painter::new_shared_caches()),
             layout,
             pool: BufferPool::default(),
             cache: video.then(|| Arc::new(Mutex::new(FrameCache::default()))),
@@ -1541,71 +1590,128 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             #[cfg(target_os = "macos")]
             apple_pool: Arc::new(OnceLock::new()),
         };
-        let mut lanes = Lanes::start(concurrency, window, first, counts, target, shared)?;
+        let lane_starts = first.clone();
+        let mut lanes = Lanes::start(concurrency, gpu_concurrency, window, first, counts, target, shared)?;
 
         let mut last_painted: Option<([u8; 32], u32)> = None;
-        let stepped = (|| -> Result<(), Error> {
-            for frame in stepper.start_frame()..=last_step_frame {
-                if config.cancel.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                if failures.failed.load(Ordering::Acquire)
-                    || pending_seg_audio.as_ref().is_some_and(PendingSegmentAudio::has_failed)
-                {
-                    return Err(Error::engine(PAINTERS_STOPPED));
-                }
-                let in_range = frame >= range.start && frame % every == 0;
-                let lane = in_range.then(|| lanes.lane_of(frame));
-                let should_paint = lane.is_some_and(|lane| !cached_lanes[lane]);
-                let step_started = Instant::now();
-                let stepped = stepper.step(frame, should_paint)?;
-                profiler.add_step(step_started.elapsed());
-                let (Some(lane), Some(Stepped { mut key, mut parts, total })) = (lane, stepped) else {
-                    continue;
-                };
-                if let Some(studio) = &mut studio {
-                    let overlay = studio.frame(frame)?;
-                    if !overlay.is_empty() {
-                        for (list, _) in parts.iter_mut() {
-                            *list = studio_edits::composite(list, &overlay);
-                        }
-                        key = parts_key(parts.iter().map(|(list, _)| list.hash()), total);
+        let driver_count = parallel_driver_count(
+            &bundle,
+            range.count(),
+            stepper.samples(),
+            cores,
+            studio.is_some(),
+            stepper.declares_bakes(),
+        );
+        let mut emit_frame = |frame: u32, stepped: Option<Stepped>| -> Result<(), Error> {
+            let in_range = frame >= range.start && frame.is_multiple_of(every);
+            let lane = in_range.then(|| lanes.lane_of(frame));
+            let (Some(lane), Some(Stepped { mut key, mut parts, total })) = (lane, stepped) else {
+                return Ok(());
+            };
+            if let Some(studio) = &mut studio {
+                let overlay = studio.frame(frame)?;
+                if !overlay.is_empty() {
+                    for (list, _) in parts.iter_mut() {
+                        *list = studio_edits::composite(list, &overlay);
                     }
+                    key = parts_key(parts.iter().map(|(list, _)| list.hash()), total);
                 }
-                let on_gpu = should_use_gpu(config.renderer, &parts, total)?;
-                if on_gpu || gains_from_gpu(&parts, total) {
-                    paints_on_gpu.store(true, Ordering::Release);
-                }
-                let opening = !lanes.is_open(lane);
-                if opening {
-                    lanes.open(lane, &failures, &config.cancel)?;
-                }
-                let duplicate = video && !opening && last_painted.is_some_and(|(previous, _)| previous == key);
-                let sink = lanes.sink(lane)?;
-                let task = if duplicate {
-                    Task::Duplicate { sink, index: frame }
-                } else {
-                    if video {
-                        last_painted = Some((key, frame));
-                    }
-                    if parts.len() == 1 {
-                        let (list, _) = parts.swap_remove(0);
-                        Task::Paint { sink, index: frame, key, list, on_gpu }
-                    } else {
-                        Task::Blend { sink, index: frame, key, parts, total, on_gpu }
-                    }
-                };
-                // why: a lane may report its frame written at once, so the total is announced before the frame is dispatched.
-                let _ = events.send(Event::Stepped { frame, total: total_to_paint });
-                lanes.dispatch(lane, task, &failures, &config.cancel)?;
             }
-            Ok(())
-        })();
+            let on_gpu = should_use_gpu(config.renderer, &parts, total)?;
+            if on_gpu || gains_from_gpu(&parts, total) {
+                paints_on_gpu.store(true, Ordering::Release);
+            }
+            let opening = !lanes.is_open(lane);
+            if opening {
+                lanes.open(lane, &failures, &config.cancel)?;
+            }
+            let duplicate = video && !opening && last_painted.is_some_and(|(previous, _)| previous == key);
+            let sink = lanes.sink(lane)?;
+            let task = if duplicate {
+                Task::Duplicate { sink, index: frame }
+            } else {
+                if video {
+                    last_painted = Some((key, frame));
+                }
+                if parts.len() == 1 {
+                    let (list, _) = parts.swap_remove(0);
+                    Task::Paint { sink, index: frame, key, list, on_gpu }
+                } else {
+                    Task::Blend { sink, index: frame, key, parts, total, on_gpu }
+                }
+            };
+            // why: a lane may report its frame written at once, so the total is announced before the frame is dispatched.
+            let _ = events.send(Event::Stepped { frame, total: total_to_paint });
+            lanes.dispatch(lane, task, &failures, &config.cancel)
+        };
+        let stepped = if driver_count > 1 {
+            let chunk_size = if stepper.samples() >= 4 { 6 } else { 8 };
+            let should_paint = |frame: u32| {
+                let lane = lane_starts.partition_point(|&first| first <= frame).saturating_sub(1);
+                frame >= range.start && frame.is_multiple_of(every) && !cached_lanes[lane]
+            };
+            let aborted = || {
+                config.cancel.is_cancelled()
+                    || failures.failed.load(Ordering::Acquire)
+                    || pending_seg_audio.as_ref().is_some_and(PendingSegmentAudio::has_failed)
+            };
+            let extra = ParallelDriverSetup {
+                bundle: bundle.clone(),
+                scale: config.scale,
+                props: config.props.clone(),
+                composition: config.composition.clone(),
+                motion_blur: config.motion_blur,
+                system_fonts: config.system_fonts,
+                decoders: decoders_killer.clone(),
+                gpu: Some(gpu.clone()),
+                delay_timeout: config.delay_timeout,
+                images: images.clone(),
+                answers: answers.clone(),
+                shared_fonts: shared_fonts_arc.clone(),
+                frames: config.frames,
+                cancel: config.cancel.clone(),
+            };
+            let start_frame = stepper.start_frame();
+            run_parallel_stepping(
+                driver_count,
+                &mut stepper,
+                extra,
+                start_frame,
+                last_step_frame,
+                chunk_size,
+                &should_paint,
+                &aborted,
+                &profiler,
+                &mut emit_frame,
+            )
+        } else {
+            (|| -> Result<(), Error> {
+                for frame in stepper.start_frame()..=last_step_frame {
+                    if config.cancel.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    if failures.failed.load(Ordering::Acquire)
+                        || pending_seg_audio.as_ref().is_some_and(PendingSegmentAudio::has_failed)
+                    {
+                        return Err(Error::engine(PAINTERS_STOPPED));
+                    }
+                    let in_range = frame >= range.start && frame % every == 0;
+                    let lane = in_range.then(|| lane_starts.partition_point(|&first| first <= frame).saturating_sub(1));
+                    let should_paint = lane.is_some_and(|lane| !cached_lanes[lane]);
+                    let step_started = Instant::now();
+                    let stepped = stepper.step(frame, should_paint)?;
+                    profiler.add_step(step_started.elapsed());
+                    emit_frame(frame, stepped)?;
+                }
+                Ok(())
+            })()
+        };
         if stepped.is_err() || failures.failed.load(Ordering::Acquire) {
             lanes.abort_audio();
             if let Some(audio_job) = pending_seg_audio.as_ref() {
                 audio_job.abort();
             }
+            lanes.abort();
         }
         lanes.finish(&failures);
 
@@ -1644,7 +1750,8 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 .map_err(Error::Media)?;
             profiler.add_encode(encode_started.elapsed());
         }
-        if let Mode::Video { subtitles, .. } = &config.mode
+        if !subtitles_inlined
+            && let Mode::Video { subtitles, .. } = &config.mode
             && !subtitles.is_empty()
         {
             let temp = partial_path(&output)
@@ -1670,7 +1777,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
         })?;
     }
     drop(segment_dir);
-    Ok(RunOutcome {
+    let outcome = RunOutcome {
         output,
         frames: total_to_paint,
         width,
@@ -1678,7 +1785,15 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
         segments,
         left_out: left_out(|kind| stepper.views_left_out(kind)),
         audio_left_out,
-    })
+    };
+    if fast_exit_enabled() && !config.cancel.is_cancelled() && decoders_killer.running() == 0 {
+        drop(bundle);
+        std::mem::forget(stepper);
+        std::mem::forget(images);
+        std::mem::forget(shared_fonts);
+        std::mem::forget(config.extensions);
+    }
+    Ok(outcome)
 }
 
 fn configure(painter: &mut Painter, assets: &AssetResolver) {
@@ -1701,43 +1816,278 @@ fn injected_failure(index: u32) -> Result<(), Error> {
     Ok(())
 }
 
-struct InFlightGuard {
-    queue: Arc<SegmentQueue>,
+struct SchedulerGuard<T> {
+    queue: Arc<ChunkScheduler<T>>,
     lane: usize,
 }
 
-impl Drop for InFlightGuard {
+impl<T> Drop for SchedulerGuard<T> {
     fn drop(&mut self) {
         self.queue.release(self.lane);
     }
 }
 
-struct SegmentQueue {
-    state: Mutex<SegmentQueueState>,
+type InFlightGuard = SchedulerGuard<Task>;
+
+const DEFAULT_SCHEDULER_CHUNK_SIZE: usize = 8;
+
+struct Chunk<T> {
+    id: u64,
+    lane: usize,
+    tasks: VecDeque<T>,
+}
+
+struct ChunkSchedulerState<T> {
+    mailboxes: Vec<VecDeque<Chunk<T>>>,
+    in_flight: Vec<usize>,
+    lane_tail: Vec<Option<(usize, u64)>>,
+    lane_cursor: Vec<usize>,
+    max_in_flight: usize,
+    max_queued: usize,
+    chunk_size: usize,
+    total_queued: usize,
+    next_chunk_id: u64,
+    idle_workers: usize,
+    closed: bool,
+}
+
+struct ChunkScheduler<T> {
+    state: Mutex<ChunkSchedulerState<T>>,
     not_empty: Condvar,
     not_full: Condvar,
 }
 
-struct SegmentQueueState {
-    lanes: Vec<VecDeque<Task>>,
-    in_flight: Vec<usize>,
-    max_in_flight: usize,
-    total_queued: usize,
-    max_queued: usize,
-    cursor: usize,
-    closed: bool,
+fn affine_worker_range(lane: usize, lane_count: usize, worker_count: usize) -> std::ops::Range<usize> {
+    let workers = worker_count.max(1);
+    let lanes = lane_count.max(1);
+    if workers <= lanes {
+        let home = lane % workers;
+        home..(home + 1)
+    } else {
+        let start = (lane * workers) / lanes;
+        let end = ((lane + 1) * workers) / lanes;
+        start..end
+    }
 }
 
-impl SegmentQueue {
-    fn new(lane_count: usize, max_in_flight: usize, max_queued: usize) -> Arc<Self> {
+fn scheduler_chunk_size(threads: usize, total: &[u32]) -> usize {
+    let total_frames: usize = total.iter().map(|&n| n as usize).sum();
+    let cap = (total_frames / (threads.max(1) * 2)).max(1);
+    DEFAULT_SCHEDULER_CHUNK_SIZE.min(cap)
+}
+
+fn mailbox_task_count<T>(mailbox: &VecDeque<Chunk<T>>) -> usize {
+    mailbox.iter().map(|chunk| chunk.tasks.len()).sum()
+}
+
+fn pick_worker_for_chunk<T>(state: &mut ChunkSchedulerState<T>, lane: usize) -> usize {
+    let lane_count = state.in_flight.len();
+    let worker_count = state.mailboxes.len();
+    let range = affine_worker_range(lane, lane_count, worker_count);
+    let span = range.len();
+    let offset = state.lane_cursor[lane] % span;
+    let mut best = range.start + offset;
+    let mut best_load = mailbox_task_count(&state.mailboxes[best]);
+    for step in 1..span {
+        let candidate = range.start + (offset + step) % span;
+        let load = mailbox_task_count(&state.mailboxes[candidate]);
+        if load < best_load {
+            best = candidate;
+            best_load = load;
+        }
+    }
+    state.lane_cursor[lane] = (offset + 1) % span;
+    best
+}
+
+fn append_task<T>(state: &mut ChunkSchedulerState<T>, lane: usize, task: T) {
+    if let Some((worker, tail_id)) = state.lane_tail[lane]
+        && let Some(back) = state.mailboxes[worker].back_mut()
+        && back.id == tail_id
+        && back.lane == lane
+        && back.tasks.len() < state.chunk_size
+    {
+        back.tasks.push_back(task);
+        state.total_queued += 1;
+        return;
+    }
+    let worker = pick_worker_for_chunk(state, lane);
+    let id = state.next_chunk_id;
+    state.next_chunk_id = state.next_chunk_id.wrapping_add(1);
+    let mut tasks = VecDeque::with_capacity(state.chunk_size);
+    tasks.push_back(task);
+    state.mailboxes[worker].push_back(Chunk { id, lane, tasks });
+    state.lane_tail[lane] = Some((worker, id));
+    state.total_queued += 1;
+}
+
+fn take_from_mailbox_matching<T>(
+    mailbox: &mut VecDeque<Chunk<T>>,
+    in_flight: &[usize],
+    max_in_flight: usize,
+    allow: &impl Fn(&T) -> bool,
+) -> Option<(usize, T)> {
+    let (pos, task_pos) = mailbox.iter().enumerate().find_map(|(ci, chunk)| {
+        if in_flight[chunk.lane] >= max_in_flight {
+            return None;
+        }
+        chunk.tasks.iter().position(allow).map(|ti| (ci, ti))
+    })?;
+    let lane = mailbox[pos].lane;
+    let task = mailbox[pos].tasks.remove(task_pos).expect("checked task index");
+    if mailbox[pos].tasks.is_empty() {
+        mailbox.remove(pos);
+    }
+    Some((lane, task))
+}
+
+fn steal_for_worker_matching<T>(
+    state: &mut ChunkSchedulerState<T>,
+    worker_id: usize,
+    allow: &impl Fn(&T) -> bool,
+) -> Option<(usize, T)> {
+    let worker_count = state.mailboxes.len();
+    for offset in 1..worker_count {
+        let victim = (worker_id + offset) % worker_count;
+        if state.mailboxes[victim].is_empty() {
+            continue;
+        }
+        let whole_pos = if state.mailboxes[victim].len() >= 2 {
+            state.mailboxes[victim].iter().rposition(|chunk| {
+                !chunk.tasks.is_empty()
+                    && state.in_flight[chunk.lane] < state.max_in_flight
+                    && chunk.tasks.iter().any(allow)
+            })
+        } else {
+            None
+        };
+        if let Some(pos) = whole_pos {
+            let mut stolen = state.mailboxes[victim].remove(pos).expect("checked index");
+            let lane = stolen.lane;
+            let id = stolen.id;
+            let task_pos = stolen.tasks.iter().position(allow).expect("checked matching task");
+            let task = stolen.tasks.remove(task_pos).expect("checked task index");
+            if !stolen.tasks.is_empty() {
+                if state.lane_tail[lane] == Some((victim, id)) {
+                    state.lane_tail[lane] = Some((worker_id, id));
+                }
+                state.mailboxes[worker_id].push_back(stolen);
+            } else if state.lane_tail[lane] == Some((victim, id)) {
+                state.lane_tail[lane] = None;
+            }
+            return Some((lane, task));
+        }
+        let split_pos = state.mailboxes[victim].iter().rposition(|chunk| {
+            chunk.tasks.len() >= 2 && state.in_flight[chunk.lane] < state.max_in_flight && chunk.tasks.iter().any(allow)
+        });
+        if let Some(pos) = split_pos {
+            let (lane, old_id, mut tail) = {
+                let chunk = &mut state.mailboxes[victim][pos];
+                let half = chunk.tasks.len() / 2;
+                (chunk.lane, chunk.id, chunk.tasks.split_off(half))
+            };
+            let task = if let Some(task_pos) = tail.iter().position(allow) {
+                tail.remove(task_pos).expect("checked task index")
+            } else {
+                let chunk = &mut state.mailboxes[victim][pos];
+                let task_pos = chunk.tasks.iter().position(allow).expect("checked matching task");
+                chunk.tasks.remove(task_pos).expect("checked task index")
+            };
+            if !tail.is_empty() {
+                let new_id = state.next_chunk_id;
+                state.next_chunk_id = state.next_chunk_id.wrapping_add(1);
+                if state.lane_tail[lane] == Some((victim, old_id)) {
+                    state.lane_tail[lane] = Some((worker_id, new_id));
+                }
+                state.mailboxes[worker_id].push_back(Chunk { id: new_id, lane, tasks: tail });
+            } else if state.lane_tail[lane] == Some((victim, old_id)) {
+                state.lane_tail[lane] = None;
+            }
+            if state.mailboxes[victim][pos].tasks.is_empty() {
+                state.mailboxes[victim].remove(pos);
+            }
+            return Some((lane, task));
+        }
+        let single_pos = state.mailboxes[victim].iter().enumerate().find_map(|(ci, chunk)| {
+            if state.in_flight[chunk.lane] >= state.max_in_flight {
+                return None;
+            }
+            chunk.tasks.iter().position(allow).map(|ti| (ci, ti))
+        });
+        if let Some((pos, task_pos)) = single_pos {
+            let lane = state.mailboxes[victim][pos].lane;
+            let id = state.mailboxes[victim][pos].id;
+            let task = state.mailboxes[victim][pos].tasks.remove(task_pos).expect("checked task index");
+            if state.mailboxes[victim][pos].tasks.is_empty() {
+                state.mailboxes[victim].remove(pos);
+                if state.lane_tail[lane] == Some((victim, id)) {
+                    state.lane_tail[lane] = None;
+                }
+            }
+            return Some((lane, task));
+        }
+    }
+    None
+}
+
+fn take_oldest_stalled<T>(
+    state: &mut ChunkSchedulerState<T>,
+    allow: &impl Fn(&T) -> bool,
+    order: &impl Fn(&T) -> u32,
+) -> Option<(usize, T)> {
+    let mut best: Option<(u32, usize, usize, usize)> = None;
+    for (worker, mailbox) in state.mailboxes.iter().enumerate() {
+        for (ci, chunk) in mailbox.iter().enumerate() {
+            if state.in_flight[chunk.lane] < state.max_in_flight {
+                continue;
+            }
+            for (ti, task) in chunk.tasks.iter().enumerate() {
+                if !allow(task) {
+                    continue;
+                }
+                let key = order(task);
+                if best.is_none_or(|(best_key, ..)| key < best_key) {
+                    best = Some((key, worker, ci, ti));
+                }
+            }
+        }
+    }
+    let (_, worker, pos, task_pos) = best?;
+    let lane = state.mailboxes[worker][pos].lane;
+    let id = state.mailboxes[worker][pos].id;
+    let task = state.mailboxes[worker][pos].tasks.remove(task_pos).expect("checked task index");
+    if state.mailboxes[worker][pos].tasks.is_empty() {
+        state.mailboxes[worker].remove(pos);
+        if state.lane_tail[lane] == Some((worker, id)) {
+            state.lane_tail[lane] = None;
+        }
+    }
+    Some((lane, task))
+}
+
+impl<T> ChunkScheduler<T> {
+    fn new(
+        lane_count: usize,
+        worker_count: usize,
+        chunk_size: usize,
+        max_in_flight: usize,
+        max_queued: usize,
+    ) -> Arc<Self> {
+        let lanes = lane_count.max(1);
+        let workers = worker_count.max(1);
+        let max_in_flight = max_in_flight.max(1);
         Arc::new(Self {
-            state: Mutex::new(SegmentQueueState {
-                lanes: (0..lane_count).map(|_| VecDeque::new()).collect(),
-                in_flight: vec![0; lane_count],
-                max_in_flight: max_in_flight.max(1),
+            state: Mutex::new(ChunkSchedulerState {
+                mailboxes: (0..workers).map(|_| VecDeque::new()).collect(),
+                in_flight: vec![0; lanes],
+                lane_tail: vec![None; lanes],
+                lane_cursor: vec![0; lanes],
+                max_in_flight,
+                max_queued: max_queued.max(max_in_flight),
+                chunk_size: chunk_size.max(1),
                 total_queued: 0,
-                max_queued: max_queued.max(max_in_flight.max(1)),
-                cursor: 0,
+                next_chunk_id: 0,
+                idle_workers: 0,
                 closed: false,
             }),
             not_empty: Condvar::new(),
@@ -1745,8 +2095,7 @@ impl SegmentQueue {
         })
     }
 
-    fn push(&self, lane: usize, task: Task, failures: &FailureSlot, cancel: &Cancel) -> Result<(), Error> {
-        let tight = task_has_eager_pixels(&task);
+    fn push(&self, lane: usize, task: T, tight: bool, failures: &FailureSlot, cancel: &Cancel) -> Result<(), Error> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let limit = if tight { state.max_in_flight } else { state.max_queued };
         while !state.closed && state.total_queued >= limit {
@@ -1763,56 +2112,92 @@ impl SegmentQueue {
         if state.closed {
             return Err(Error::engine(PAINTERS_STOPPED));
         }
-        state.lanes[lane].push_back(task);
-        state.total_queued += 1;
-        self.not_empty.notify_one();
+        append_task(&mut state, lane, task);
+        if state.idle_workers > 0 {
+            self.not_empty.notify_all();
+        }
         Ok(())
     }
 
-    fn pop(self: &Arc<Self>) -> Option<(Task, InFlightGuard)> {
+    #[cfg(test)]
+    fn pop(self: &Arc<Self>, worker_id: usize) -> Option<(T, SchedulerGuard<T>)> {
+        self.pop_matching(worker_id, |_| true)
+    }
+
+    #[cfg(test)]
+    fn pop_matching(self: &Arc<Self>, worker_id: usize, allow: impl Fn(&T) -> bool) -> Option<(T, SchedulerGuard<T>)> {
+        self.pop_matching_ordered(worker_id, allow, None::<fn(&T) -> u32>)
+    }
+
+    fn pop_matching_ordered(
+        self: &Arc<Self>,
+        worker_id: usize,
+        allow: impl Fn(&T) -> bool,
+        order: Option<impl Fn(&T) -> u32>,
+    ) -> Option<(T, SchedulerGuard<T>)> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
-            let count = state.lanes.len();
-            if count > 0 {
-                let mut best: Option<(usize, usize, usize)> = None;
-                let start = state.cursor;
-                for offset in 0..count {
-                    let lane = (start + offset) % count;
-                    let queued = state.lanes[lane].len();
-                    let flying = state.in_flight[lane];
-                    if queued == 0 || flying >= state.max_in_flight {
-                        continue;
-                    }
-                    let better = match best {
-                        None => true,
-                        Some((_, best_flying, best_queued)) => {
-                            flying < best_flying || (flying == best_flying && queued > best_queued)
-                        }
-                    };
-                    if better {
-                        best = Some((lane, flying, queued));
-                    }
+            let picked = {
+                let state = &mut *state;
+                take_from_mailbox_matching(
+                    &mut state.mailboxes[worker_id],
+                    &state.in_flight,
+                    state.max_in_flight,
+                    &allow,
+                )
+            }
+            .or_else(|| steal_for_worker_matching(&mut state, worker_id, &allow))
+            .or_else(|| {
+                let order = order.as_ref()?;
+                if state.total_queued == 0 || state.idle_workers + 1 < state.mailboxes.len() {
+                    return None;
                 }
-                if let Some((lane, _, _)) = best {
-                    let task = state.lanes[lane].pop_front().expect("checked non-empty");
-                    state.total_queued -= 1;
-                    state.in_flight[lane] += 1;
-                    state.cursor = (lane + 1) % count;
-                    self.not_full.notify_one();
-                    return Some((task, InFlightGuard { queue: Arc::clone(self), lane }));
+                take_oldest_stalled(&mut state, &allow, order)
+            });
+            if let Some((lane, task)) = picked {
+                state.total_queued -= 1;
+                state.in_flight[lane] += 1;
+                self.not_full.notify_one();
+                if state.closed && state.total_queued == 0 && state.idle_workers > 0 {
+                    self.not_empty.notify_all();
                 }
+                return Some((task, SchedulerGuard { queue: Arc::clone(self), lane }));
             }
             if state.closed && state.total_queued == 0 {
                 return None;
             }
+            state.idle_workers += 1;
             state = self.not_empty.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.idle_workers = state.idle_workers.saturating_sub(1);
         }
+    }
+
+    #[cfg(test)]
+    fn try_pop(self: &Arc<Self>, worker_id: usize) -> Option<(T, SchedulerGuard<T>)> {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = &mut *state;
+        let picked =
+            take_from_mailbox_matching(&mut state.mailboxes[worker_id], &state.in_flight, state.max_in_flight, &|_| {
+                true
+            })
+            .or_else(|| steal_for_worker_matching(state, worker_id, &|_| true));
+        let (lane, task) = picked?;
+        state.total_queued -= 1;
+        state.in_flight[lane] += 1;
+        self.not_full.notify_one();
+        if state.closed && state.total_queued == 0 && state.idle_workers > 0 {
+            self.not_empty.notify_all();
+        }
+        Some((task, SchedulerGuard { queue: Arc::clone(self), lane }))
     }
 
     fn release(&self, lane: usize) {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let was_full = state.in_flight[lane] >= state.max_in_flight;
         state.in_flight[lane] = state.in_flight[lane].saturating_sub(1);
-        self.not_empty.notify_one();
+        if was_full && state.idle_workers > 0 {
+            self.not_empty.notify_all();
+        }
     }
 
     fn close(&self) {
@@ -1820,6 +2205,25 @@ impl SegmentQueue {
         state.closed = true;
         self.not_empty.notify_all();
         self.not_full.notify_all();
+    }
+
+    fn abort(&self) {
+        let drained = {
+            let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.closed = true;
+            state.total_queued = 0;
+            state.lane_tail.fill(None);
+            let mut drained = Vec::with_capacity(state.mailboxes.len());
+            for mailbox in &mut state.mailboxes {
+                if !mailbox.is_empty() {
+                    drained.push(std::mem::take(mailbox));
+                }
+            }
+            self.not_empty.notify_all();
+            self.not_full.notify_all();
+            drained
+        };
+        drop(drained);
     }
 }
 
@@ -1842,30 +2246,27 @@ fn task_has_eager_pixels(task: &Task) -> bool {
     }
 }
 
-#[derive(Clone)]
-enum WorkPool {
-    Channel(Arc<Mutex<Receiver<Task>>>),
-    Segmented(Arc<SegmentQueue>),
-}
-
-impl WorkPool {
-    fn next(&self) -> Option<(Task, Option<InFlightGuard>)> {
+impl Task {
+    fn index(&self) -> u32 {
         match self {
-            Self::Channel(rx) => {
-                let receiver = rx.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                receiver.recv().ok().map(|task| (task, None))
-            }
-            Self::Segmented(queue) => queue.pop().map(|(task, guard)| (task, Some(guard))),
+            Self::Paint { index, .. } | Self::Blend { index, .. } | Self::Duplicate { index, .. } => *index,
+        }
+    }
+
+    fn is_gpu(&self) -> bool {
+        match self {
+            Self::Paint { on_gpu, .. } | Self::Blend { on_gpu, .. } => *on_gpu,
+            Self::Duplicate { .. } => false,
         }
     }
 }
 
-enum WorkSender {
-    Channel(SyncSender<Task>),
-    Segmented(Arc<SegmentQueue>),
-}
-
-fn paint(work: WorkPool, shared: LaneShared) -> Result<(), Error> {
+fn paint(
+    work: Arc<ChunkScheduler<Task>>,
+    worker_id: usize,
+    shared: LaneShared,
+    can_paint_gpu: bool,
+) -> Result<(), Error> {
     let output = FrameOutput {
         layout: shared.layout,
         pool: shared.pool.clone(),
@@ -1878,27 +2279,49 @@ fn paint(work: WorkPool, shared: LaneShared) -> Result<(), Error> {
     let mut painters = LanePainters::default();
     let mut blur = BlurBuffers::default();
     let mut scratch = Vec::new();
-    while let Some((task, in_flight)) = work.next() {
+    while let Some((task, in_flight)) =
+        work.pop_matching_ordered(worker_id, |task| can_paint_gpu || !task.is_gpu(), Some(Task::index))
+    {
         if shared.cancel.is_cancelled() || shared.failures.failed.load(Ordering::Acquire) {
-            continue;
+            work.abort();
+            break;
         }
         let outcome = match task {
             Task::Paint { sink, index, key, list, on_gpu } => {
                 injected_failure(index)?;
-                let painter = painters.get(on_gpu, &shared.assets, &shared.fonts, &shared.gpu, &shared.images)?;
+                let painter = painters.get(
+                    on_gpu,
+                    &shared.assets,
+                    &shared.fonts,
+                    &shared.gpu,
+                    &shared.images,
+                    shared.shared_caches.as_ref(),
+                )?;
                 cached_frame(&output, key, || paint_list(painter, &list, &output, &mut scratch))
-                    .and_then(|frame| sink.store(index, frame, &shared.events, in_flight))
+                    .and_then(|frame| sink.store(index, frame, &shared.events, Some(in_flight)))
             }
             Task::Blend { sink, index, key, parts, total, on_gpu } => {
-                let painter = painters.get(on_gpu, &shared.assets, &shared.fonts, &shared.gpu, &shared.images)?;
+                let painter = painters.get(
+                    on_gpu,
+                    &shared.assets,
+                    &shared.fonts,
+                    &shared.gpu,
+                    &shared.images,
+                    shared.shared_caches.as_ref(),
+                )?;
                 cached_frame(&output, key, || blend(painter, &mut blur, &parts, total, &output))
-                    .and_then(|frame| sink.store(index, frame, &shared.events, in_flight))
+                    .and_then(|frame| sink.store(index, frame, &shared.events, Some(in_flight)))
             }
-            Task::Duplicate { sink, index } => sink.duplicate(index, in_flight),
+            Task::Duplicate { sink, index } => sink.duplicate(index, Some(in_flight)),
         };
         if let Err(error) = outcome {
             return if writer_stopped(&error, PUMP_STOPPED) { Ok(()) } else { Err(error) };
         }
+    }
+    if fast_exit_enabled() && !shared.cancel.is_cancelled() && !shared.failures.failed.load(Ordering::Acquire) {
+        std::mem::forget(painters);
+        std::mem::forget(blur);
+        std::mem::forget(scratch);
     }
     Ok(())
 }
@@ -2009,17 +2432,65 @@ fn cached_frame(
 }
 
 #[cfg(target_os = "macos")]
+fn choose_zero_copy_pool(
+    segmented: bool,
+    flatten: bool,
+    hashes: bool,
+    layout: FrameLayout,
+    bgra: impl FnOnce() -> Option<nsh_media::ApplePixelPool>,
+    nv12: impl FnOnce() -> Option<nsh_media::ApplePixelPool>,
+) -> Option<nsh_media::ApplePixelPool> {
+    if segmented || flatten {
+        return None;
+    }
+    if !hashes
+        && matches!(layout, FrameLayout::Rgba | FrameLayout::Nv12)
+        && let Some(pool) = nv12()
+    {
+        return Some(pool);
+    }
+    (layout == FrameLayout::Rgba).then(bgra).flatten()
+}
+
+#[cfg(target_os = "macos")]
 fn paint_into_pixel_buffer(
     painter: &mut Painter,
     output: &FrameOutput,
-    paint: impl FnOnce(&mut Painter, &objc2_io_surface::IOSurfaceRef) -> Result<(), nsh_render::RenderError>,
+    paint_bgra: impl FnOnce(&mut Painter, &objc2_io_surface::IOSurfaceRef) -> Result<(), nsh_render::RenderError>,
+    paint_nv12: impl FnOnce(
+        &mut Painter,
+        &objc2_io_surface::IOSurfaceRef,
+        &objc2_io_surface::IOSurfaceRef,
+    ) -> Result<bool, nsh_render::RenderError>,
 ) -> Result<Option<Frame>, Error> {
-    let Some(pool) = output.apple_pool.get().filter(|_| painter.is_gpu() && output.layout == FrameLayout::Rgba) else {
+    let Some(pool) = output.apple_pool.get().filter(|_| painter.is_gpu()) else {
         return Ok(None);
     };
+    if pool.is_420v() {
+        if !matches!(output.layout, FrameLayout::Rgba | FrameLayout::Nv12) || !painter.supports_biplanar_io_surface() {
+            return Ok(None);
+        }
+        let buffer = pool.checkout()?;
+        let y = buffer
+            .plane_io_surface(0)
+            .ok_or_else(|| Error::engine("the encoder's 420v pixel buffer is missing its Y plane"))?;
+        let uv = buffer
+            .plane_io_surface(1)
+            .ok_or_else(|| Error::engine("the encoder's 420v pixel buffer is missing its UV plane"))?;
+        if !paint_nv12(painter, &y, &uv)? {
+            return Ok(None);
+        }
+        if let Some(profiler) = &output.profiler {
+            profiler.record_zero_copy();
+        }
+        return Ok(Some(Frame::from_apple_pixel_buffer(buffer)));
+    }
+    if output.layout != FrameLayout::Rgba {
+        return Ok(None);
+    }
     let buffer = pool.checkout()?;
     let surface = buffer.io_surface().ok_or_else(|| Error::engine("the encoder's pixel buffer has no IOSurface"))?;
-    paint(painter, &surface)?;
+    paint_bgra(painter, &surface)?;
     if let Some(profiler) = &output.profiler {
         profiler.record_zero_copy();
     }
@@ -2041,9 +2512,12 @@ fn paint_list(
     let height = list.size().height.round().max(1.0) as u32;
     let size = FrameSize::new(width, height);
     #[cfg(target_os = "macos")]
-    if let Some(frame) =
-        paint_into_pixel_buffer(painter, output, |painter, surface| painter.paint_into_io_surface(list, surface))?
-    {
+    if let Some(frame) = paint_into_pixel_buffer(
+        painter,
+        output,
+        |painter, surface| painter.paint_into_io_surface(list, surface),
+        |painter, y, uv| painter.paint_into_420v_io_surface(list, y, uv),
+    )? {
         return Ok(frame);
     }
     match output.layout {
@@ -2080,15 +2554,17 @@ struct VideoSettings {
     layout: FrameLayout,
     loudness: Option<Loudness>,
     segment_threads: Option<u32>,
+    subtitles: Vec<SubtitleTrack>,
 }
 
 impl VideoSettings {
-    fn encoder(&self, file: &Path, frames: u32, segment: bool) -> EncoderConfig {
+    fn encoder(&self, file: &Path, frames: u32, segment: Option<(usize, usize)>) -> EncoderConfig {
+        let is_segment = segment.is_some();
         let mut config = EncoderConfig::new(file, self.size, self.fps, u64::from(frames), self.codec);
         config.crf = self.crf;
         config.bitrate = self.bitrate;
-        config.hardware = if segment { Hardware::Software } else { self.hardware };
-        config.backend = if segment { Backend::Ffmpeg } else { self.backend };
+        config.hardware = self.hardware;
+        config.backend = if is_segment { Backend::Ffmpeg } else { self.backend };
         if self.codec == Codec::Vp9 && self.alpha_background {
             config.pix_fmt = Some(PixelFormat::Yuva420p);
         }
@@ -2103,9 +2579,15 @@ impl VideoSettings {
             config.pix_fmt = Some(format);
         }
         config.input = self.layout;
-        config.loudness = if segment { None } else { self.loudness.clone() };
-        config.faststart = !segment;
-        config.threads = if segment { self.segment_threads } else { None };
+        config.loudness = if is_segment { None } else { self.loudness.clone() };
+        config.faststart = !is_segment;
+        config.threads = if is_segment { self.segment_threads } else { None };
+        config.subtitles =
+            if is_segment || self.backend == Backend::Native { Vec::new() } else { self.subtitles.clone() };
+        if let Some((lane, count)) = segment {
+            config.frames_before = lane > 0;
+            config.frames_after = lane + 1 < count;
+        }
         config
     }
 }
@@ -2148,6 +2630,7 @@ struct LaneShared {
     fonts: Arc<FontRegistry>,
     gpu: Arc<nsh_render::Gpu>,
     images: ImageStore,
+    shared_caches: Option<Arc<dyn std::any::Any + Send + Sync>>,
     layout: FrameLayout,
     pool: BufferPool,
     cache: Option<Arc<Mutex<FrameCache>>>,
@@ -2188,7 +2671,7 @@ struct Lanes {
     window: usize,
     target: LaneTarget,
     shared: LaneShared,
-    queue: Option<WorkSender>,
+    queue: Option<Arc<ChunkScheduler<Task>>>,
     painters: Vec<thread::JoinHandle<()>>,
     audio_abort: Option<Arc<AtomicBool>>,
 }
@@ -2196,6 +2679,7 @@ struct Lanes {
 impl Lanes {
     fn start(
         threads: usize,
+        gpu_workers: usize,
         window: usize,
         first: Vec<u32>,
         total: Vec<u32>,
@@ -2204,26 +2688,38 @@ impl Lanes {
     ) -> Result<Self, Error> {
         let (done_sender, done_receiver) = mpsc::channel();
         let segmented = first.len() > 1;
-        let (queue, work) = if segmented {
-            let max_in_flight = (threads * 2).max(4);
+        let (max_in_flight, max_queued, chunk_size) = if segmented {
+            let in_flight = (threads * 2).max(4);
             let window_frames: usize = total.iter().take(window).map(|&n| n as usize).sum();
-            let max_queued = window_frames.clamp(max_in_flight * 2, 1024);
-            let seg_queue = SegmentQueue::new(first.len(), max_in_flight, max_queued);
-            (WorkSender::Segmented(seg_queue.clone()), WorkPool::Segmented(seg_queue))
+            (in_flight, window_frames.clamp(in_flight * 2, 1024), scheduler_chunk_size(threads, &total))
         } else {
-            let (tx, rx) = mpsc::sync_channel::<Task>(threads * 2);
-            (WorkSender::Channel(tx), WorkPool::Channel(Arc::new(Mutex::new(rx))))
+            (threads.max(1), (threads * 2).max(4), 1)
         };
+        let queue = ChunkScheduler::new(first.len(), threads, chunk_size, max_in_flight, max_queued);
         let mut painters = Vec::with_capacity(threads);
+        struct PainterAbortGuard<T> {
+            queue: Arc<ChunkScheduler<T>>,
+            clean: bool,
+        }
+        impl<T> Drop for PainterAbortGuard<T> {
+            fn drop(&mut self) {
+                if !self.clean {
+                    self.queue.abort();
+                }
+            }
+        }
         for index in 0..threads {
-            let work = work.clone();
+            let work = Arc::clone(&queue);
             let shared = shared.clone();
+            let can_paint_gpu = index < gpu_workers;
             let handle = thread::Builder::new()
                 .name(format!("supermotion-paint-{index}"))
                 .spawn(move || {
+                    let mut abort_guard = PainterAbortGuard { queue: Arc::clone(&work), clean: false };
                     let failures = shared.failures.clone();
-                    if let Err(error) = paint(work, shared) {
-                        record_failure(&failures, error);
+                    match paint(work, index, shared, can_paint_gpu) {
+                        Ok(()) => abort_guard.clean = true,
+                        Err(error) => record_failure(&failures, error),
                     }
                 })
                 .map_err(|error| Error::io("spawning a paint thread", error))?;
@@ -2291,7 +2787,8 @@ impl Lanes {
         let (sink, pump) = match &mut self.target {
             LaneTarget::Video { settings, files, inputs, segmented, deferred_audio } => {
                 let segmented = *segmented;
-                let mut encoder = settings.encoder(&files[lane], total, segmented);
+                let position = segmented.then_some((lane, self.total.len()));
+                let mut encoder = settings.encoder(&files[lane], total, position);
                 let deferred = if !segmented { deferred_audio.take() } else { None };
                 let (job_sender, jobs) = mpsc::sync_channel::<FrameJob>(self.painters.len() * 2);
                 let done = LaneDone { lane, sender: self.done_sender.clone() };
@@ -2320,14 +2817,7 @@ impl Lanes {
                                     )));
                                 }
                                 let mut videos = VideoFrames::new(deferred.assets.clone(), deferred.decoders);
-                                encoder.audio = audio_inputs(
-                                    &clips,
-                                    &deferred.assets,
-                                    &mut videos,
-                                    deferred.range_start_s,
-                                    deferred.range_duration_s,
-                                )?;
-                                encoder.loudness = span_loudness(
+                                let (inputs, loudness) = span_audio(
                                     &clips,
                                     &deferred.assets,
                                     &mut videos,
@@ -2335,20 +2825,27 @@ impl Lanes {
                                     deferred.range_start_s,
                                     deferred.range_duration_s,
                                 )?;
+                                encoder.audio = inputs;
+                                encoder.loudness = loudness;
                                 encoder.validate().map_err(Error::Media)?;
                                 let spawned = Encoder::spawn(encoder)?;
                                 #[cfg(target_os = "macos")]
-                                if !segmented
-                                    && !flatten
-                                    && layout == FrameLayout::Rgba
-                                    && let Some(pool) = spawned.zero_copy_pool()
-                                {
+                                if let Some(pool) = choose_zero_copy_pool(
+                                    segmented,
+                                    flatten,
+                                    hashes,
+                                    layout,
+                                    || spawned.zero_copy_pool(),
+                                    || spawned.zero_copy_420v_pool(),
+                                ) {
                                     let _ = apple_pool.set(pool);
                                 }
                                 let _ = events.send(Event::Encoders(vec![spawned.cancel_handle()]));
                                 let writer = OrderedWriter::new(spawned, 8)?;
-                                pump_frames(writer, jobs, hashes, first, total, events, cancel, flatten, profiler)
-                                    .map(|_| ())
+                                pump_frames(
+                                    writer, jobs, hashes, first, total, events, cancel, &failures, flatten, profiler,
+                                )
+                                .map(|_| ())
                             };
                             if let Err(error) = run() {
                                 record_failure(&failures, error);
@@ -2362,11 +2859,14 @@ impl Lanes {
                     encoder.validate().map_err(Error::Media)?;
                     let spawned = Encoder::spawn(encoder)?;
                     #[cfg(target_os = "macos")]
-                    if !segmented
-                        && !self.shared.flatten
-                        && self.shared.layout == FrameLayout::Rgba
-                        && let Some(pool) = spawned.zero_copy_pool()
-                    {
+                    if let Some(pool) = choose_zero_copy_pool(
+                        segmented,
+                        self.shared.flatten,
+                        hashes,
+                        self.shared.layout,
+                        || spawned.zero_copy_pool(),
+                        || spawned.zero_copy_420v_pool(),
+                    ) {
                         let _ = self.shared.apple_pool.set(pool);
                     }
                     let _ = self.shared.events.send(Event::Encoders(vec![spawned.cancel_handle()]));
@@ -2376,8 +2876,9 @@ impl Lanes {
                         .name(format!("supermotion-pump-{lane}"))
                         .spawn(move || {
                             let _done = done;
-                            let pumped =
-                                pump_frames(writer, jobs, hashes, first, total, events, cancel, flatten, profiler);
+                            let pumped = pump_frames(
+                                writer, jobs, hashes, first, total, events, cancel, &failures, flatten, profiler,
+                            );
                             let committed = pumped.and_then(|complete| match segments {
                                 Some(segments) if complete => segments.commit(lane),
                                 _ => Ok(()),
@@ -2418,10 +2919,8 @@ impl Lanes {
     }
 
     fn dispatch(&self, lane: usize, task: Task, failures: &FailureSlot, cancel: &Cancel) -> Result<(), Error> {
-        match self.queue.as_ref().ok_or_else(|| Error::engine(PAINTERS_STOPPED))? {
-            WorkSender::Channel(queue) => queue.send(task).map_err(|_| Error::engine(PAINTERS_STOPPED)),
-            WorkSender::Segmented(queue) => queue.push(lane, task, failures, cancel),
-        }
+        let tight = task_has_eager_pixels(&task);
+        self.queue.as_ref().ok_or_else(|| Error::engine(PAINTERS_STOPPED))?.push(lane, task, tight, failures, cancel)
     }
 
     fn abort_audio(&self) {
@@ -2430,17 +2929,27 @@ impl Lanes {
         }
     }
 
+    fn abort(&self) {
+        if let Some(queue) = &self.queue {
+            queue.abort();
+        }
+    }
+
     fn finish(&mut self, failures: &FailureSlot) {
-        if let Some(WorkSender::Segmented(queue)) = self.queue.take() {
-            queue.close();
+        if let Some(queue) = self.queue.take() {
+            if failures.failed.load(Ordering::Acquire) || self.shared.cancel.is_cancelled() {
+                queue.abort();
+            } else {
+                queue.close();
+            }
+        }
+        for opened in self.open.iter_mut().flatten() {
+            opened.sink = None;
         }
         for handle in self.painters.drain(..) {
             if handle.join().is_err() {
                 record_failure(failures, Error::engine("a paint thread panicked"));
             }
-        }
-        for opened in self.open.iter_mut().flatten() {
-            opened.sink = None;
         }
         for opened in self.open.iter_mut().flatten() {
             if let Some(pump) = opened.pump.take()
@@ -2468,7 +2977,16 @@ fn segment_threads(window: usize, cores: usize) -> Option<u32> {
     Some(((cores * 3 / 2) / window).clamp(2, cores.max(2)) as u32)
 }
 
-fn segment_frame_counts(segments: Segments, total: u32, fps: f64) -> Result<Vec<u32>, Error> {
+const AUTO_SEGMENT_PIXEL_BUDGET: u64 = 300_000_000;
+
+fn auto_segment_length(total: u32, fps: f64, size: FrameSize) -> u32 {
+    let by_time = (2.0 * fps).ceil() as u32;
+    let pixels_per_frame = u64::from(size.width).saturating_mul(u64::from(size.height)).max(1);
+    let by_pixels = (AUTO_SEGMENT_PIXEL_BUDGET / pixels_per_frame).clamp(1, u64::from(u32::MAX)) as u32;
+    by_time.min(by_pixels).max(total.div_ceil(MAX_SEGMENTS)).clamp(1, total.max(1))
+}
+
+fn segment_frame_counts(segments: Segments, total: u32, fps: f64, size: FrameSize) -> Result<Vec<u32>, Error> {
     let counts = match segments {
         Segments::Off => vec![total],
         Segments::Count(count) => {
@@ -2480,7 +2998,7 @@ fn segment_frame_counts(segments: Segments, total: u32, fps: f64) -> Result<Vec<
             (0..count).map(|index| each + u32::from(index < extra)).collect()
         }
         Segments::Auto => {
-            let length = ((2.0 * fps).ceil() as u32).max(total.div_ceil(MAX_SEGMENTS)).clamp(1, total.max(1));
+            let length = auto_segment_length(total, fps, size);
             let mut counts = Vec::new();
             let mut left = total;
             while left > 0 {
@@ -2508,8 +3026,8 @@ fn check_segmenting(codec: Codec, backend: Backend, hardware: Hardware) -> Resul
     if backend == Backend::Native {
         return Err(Error::invalid("--segments needs the ffmpeg encoder; use --encoder ffmpeg or drop --segments"));
     }
-    if nsh_media::resolve_hardware(codec, hardware).map_err(Error::Media)? == Hardware::VideoToolbox {
-        return Err(Error::invalid("--segments needs a software encoder; use --hardware software or drop --segments"));
+    if hardware == Hardware::VideoToolbox && !matches!(codec, Codec::H264 | Codec::Hevc) {
+        return Err(Error::invalid(format!("VideoToolbox cannot encode {codec}; use --hardware software")));
     }
     Ok(())
 }
@@ -2532,9 +3050,12 @@ fn blend(
         return Err(Error::engine("a blended frame has no sub-frames"));
     };
     #[cfg(target_os = "macos")]
-    if let Some(frame) = paint_into_pixel_buffer(painter, output, |painter, surface| {
-        painter.paint_blended_into_io_surface(parts, total, surface)
-    })? {
+    if let Some(frame) = paint_into_pixel_buffer(
+        painter,
+        output,
+        |painter, surface| painter.paint_blended_into_io_surface(parts, total, surface),
+        |painter, y, uv| painter.paint_blended_into_420v_io_surface(parts, total, y, uv),
+    )? {
         return Ok(frame);
     }
     let width = first.size().width.round().max(1.0) as u32;
@@ -2555,10 +3076,16 @@ fn blend(
         buffers.sums.clear();
         buffers.sums.resize(len, 0);
         buffers.scratch.resize(len, 0);
-        for (list, weight) in parts {
-            painter.paint(list, &mut buffers.scratch)?;
-            accumulate(&buffers.scratch, *weight, &mut buffers.sums, output.opaque);
-        }
+        painter.begin_blend(parts);
+        let painted = (|| -> Result<(), Error> {
+            for (list, weight) in parts {
+                painter.paint(list, &mut buffers.scratch)?;
+                accumulate(&buffers.scratch, *weight, &mut buffers.sums, output.opaque);
+            }
+            Ok(())
+        })();
+        painter.end_blend();
+        painted?;
         resolve(&buffers.sums, total, &mut straight);
     }
     let straight = Frame::pooled(size, FrameLayout::Rgba, straight, &output.pool)?;
@@ -2591,35 +3118,91 @@ fn whole_for_undrawable(
     Ok(kept)
 }
 
-struct SubFrames {
-    parts: Vec<(DisplayList, [u8; 32], u32)>,
-    hasher: blake3::Hasher,
+enum SubFrames {
+    Empty,
+    Single { list: DisplayList, hash: [u8; 32] },
+    Multi { parts: Vec<(DisplayList, u32)>, last_hash: [u8; 32], hasher: Box<blake3::Hasher> },
 }
 
 impl SubFrames {
     fn new() -> Self {
-        Self { parts: Vec::new(), hasher: blake3::Hasher::new() }
+        Self::Empty
     }
 
     fn push(&mut self, list: DisplayList, hash: [u8; 32], times: u32) {
-        for _ in 0..times {
-            self.hasher.update(&hash);
-        }
-        match self.parts.last_mut() {
-            Some((_, previous, weight)) if *previous == hash => *weight += times,
-            _ => self.parts.push((list, hash, times)),
+        match self {
+            Self::Empty if times == 1 => {
+                *self = Self::Single { list, hash };
+            }
+            Self::Empty => {
+                let mut hasher = Box::new(blake3::Hasher::new());
+                for _ in 0..times {
+                    hasher.update(&hash);
+                }
+                let mut parts = Vec::with_capacity(16);
+                parts.push((list, times));
+                *self = Self::Multi { parts, last_hash: hash, hasher };
+            }
+            Self::Single { .. } => {
+                let Self::Single { list: first, hash: first_hash } = std::mem::replace(self, Self::Empty) else {
+                    unreachable!()
+                };
+                let mut hasher = Box::new(blake3::Hasher::new());
+                hasher.update(&first_hash);
+                for _ in 0..times {
+                    hasher.update(&hash);
+                }
+                let mut parts = Vec::with_capacity(16);
+                if first_hash == hash {
+                    parts.push((first, 1 + times));
+                } else {
+                    parts.push((first, 1));
+                    parts.push((list, times));
+                }
+                *self = Self::Multi { parts, last_hash: hash, hasher };
+            }
+            Self::Multi { parts, last_hash, hasher } => {
+                for _ in 0..times {
+                    hasher.update(&hash);
+                }
+                if *last_hash == hash
+                    && let Some((_, weight)) = parts.last_mut()
+                {
+                    *weight += times;
+                } else {
+                    *last_hash = hash;
+                    parts.push((list, times));
+                }
+            }
         }
     }
 
     fn repeat_whole(&mut self) {
-        let (_, hash, weight) = &mut self.parts[0];
-        self.hasher.update(hash);
-        *weight += 1;
+        match self {
+            Self::Empty => {}
+            Self::Single { .. } => {
+                let Self::Single { list, hash } = std::mem::replace(self, Self::Empty) else { unreachable!() };
+                let mut hasher = Box::new(blake3::Hasher::new());
+                hasher.update(&hash);
+                hasher.update(&hash);
+                *self = Self::Multi { parts: vec![(list, 2)], last_hash: hash, hasher };
+            }
+            Self::Multi { parts, last_hash, hasher } => {
+                hasher.update(last_hash);
+                parts[0].1 += 1;
+            }
+        }
     }
 
     fn finish(self, samples: u32) -> ([u8; 32], Vec<(DisplayList, u32)>) {
-        let key = if samples == 1 { self.parts[0].1 } else { *self.hasher.finalize().as_bytes() };
-        (key, self.parts.into_iter().map(|(list, _, weight)| (list, weight)).collect())
+        match self {
+            Self::Empty => ([0; 32], Vec::new()),
+            Self::Single { list, hash } => (hash, vec![(list, 1)]),
+            Self::Multi { parts, last_hash, hasher } => {
+                let key = if samples == 1 { last_hash } else { *hasher.finalize().as_bytes() };
+                (key, parts)
+            }
+        }
     }
 }
 
@@ -2788,6 +3371,25 @@ impl Stepper {
 
     pub(crate) fn start_frame(&self) -> u32 {
         self.start_frame
+    }
+
+    pub(crate) fn samples(&self) -> u32 {
+        self.samples
+    }
+
+    pub(crate) fn declares_bakes(&self) -> bool {
+        self.driver.declares_bakes(&self.meta.id)
+    }
+
+    fn seek_for_parallel(&mut self, prev_end: u32, target: u32) -> Result<(), Error> {
+        let mut cursor = prev_end;
+        while let Some(boundary) = next_overlapping_sequence_start(&self.driver.studio().tracks, cursor, target) {
+            self.driver.seek_to(boundary);
+            self.step(boundary, false)?;
+            cursor = boundary;
+        }
+        self.driver.seek_to(target);
+        Ok(())
     }
 
     pub(crate) fn meta(&self) -> &CompositionMeta {
@@ -2971,7 +3573,7 @@ impl FramePainter {
 
     pub(crate) fn paint(&mut self, stepped: &Stepped) -> Result<Frame, Error> {
         let on_gpu = should_use_gpu(self.renderer, &stepped.parts, stepped.total)?;
-        let painter = self.painters.get(on_gpu, &self.assets, &self.fonts, &self.gpu, &self.images)?;
+        let painter = self.painters.get(on_gpu, &self.assets, &self.fonts, &self.gpu, &self.images, None)?;
         match stepped.parts.as_slice() {
             [(list, _)] => paint_list(painter, list, &self.output, &mut Vec::new()),
             parts => blend(painter, &mut self.blur, parts, stepped.total, &self.output),
@@ -3029,7 +3631,7 @@ fn gains_from_gpu(parts: &[(DisplayList, u32)], total: u32) -> bool {
 fn gpu_ready() -> Result<(), Error> {
     nsh_render::SharedGpuContext::get()
         .and_then(|shared| shared.ganesh_available())
-        .map_err(|message| Error::Render(nsh_render::RenderError::GpuRenderer { message }))
+        .map_err(|message| Error::Render(nsh_render::RenderError::gpu_renderer(message)))
 }
 
 #[derive(Default)]
@@ -3046,10 +3648,11 @@ impl LanePainters {
         fonts: &Arc<FontRegistry>,
         gpu: &Arc<nsh_render::Gpu>,
         images: &ImageStore,
+        shared_caches: Option<&Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Result<&mut Painter, Error> {
         let slot = if on_gpu { &mut self.gpu } else { &mut self.cpu };
         if slot.is_none() {
-            *slot = Some(lane_painter(on_gpu, assets, fonts.clone(), gpu.clone(), images)?);
+            *slot = Some(lane_painter(on_gpu, assets, fonts.clone(), gpu.clone(), images, shared_caches)?);
         }
         Ok(slot.as_mut().expect("a painter"))
     }
@@ -3061,6 +3664,7 @@ fn lane_painter(
     fonts: Arc<FontRegistry>,
     gpu: Arc<nsh_render::Gpu>,
     images: &ImageStore,
+    shared_caches: Option<&Arc<dyn std::any::Any + Send + Sync>>,
 ) -> Result<Painter, Error> {
     let mut painter = if on_gpu { Painter::with_gpu()? } else { Painter::new() };
     configure(&mut painter, assets);
@@ -3069,6 +3673,9 @@ fn lane_painter(
     painter.set_image_store(images.clone());
     painter.set_texture_source(Arc::new(KitTextures));
     painter.set_skia_image_source(Arc::new(CompositeSkiaImages));
+    if let Some(caches) = shared_caches {
+        painter.attach_shared_caches(caches);
+    }
     Ok(painter)
 }
 
@@ -3170,10 +3777,10 @@ fn check_output(output: &Path) -> Result<(), Error> {
         && !parent.is_dir()
     {
         // why: ffmpeg exits with this code when it cannot open the output, so a missing directory gets the same error.
-        return Err(Error::Media(nsh_media::MediaError::FfmpegFailed {
-            status: format!("the output directory {} does not exist", parent.display()),
-            stderr_tail: String::new(),
-        }));
+        return Err(Error::Media(nsh_media::MediaError::ffmpeg_failed(
+            format!("the output directory {} does not exist", parent.display()),
+            String::new(),
+        )));
     }
     Ok(())
 }
@@ -3426,12 +4033,15 @@ fn drain_ordered_frames(
             match kind {
                 FrameKind::Paint(frame) => {
                     let frame = if flatten { flatten_over_black(&frame)? } else { frame };
-                    last = Some(frame.clone());
+                    let is_last = next.saturating_sub(first).saturating_add(1) == total;
+                    if !is_last {
+                        last = Some(frame.clone());
+                    }
                     emit(next, frame, false)?;
                 }
                 FrameKind::Duplicate => {
                     let Some(pixels) = last.as_ref() else {
-                        return Err(Error::Media(nsh_media::MediaError::Writer(format!(
+                        return Err(Error::Media(nsh_media::MediaError::writer(format!(
                             "frame {next} is held but no earlier frame was painted"
                         ))));
                     };
@@ -3439,11 +4049,15 @@ fn drain_ordered_frames(
                 }
             }
             next = next.saturating_add(1);
+            if next.saturating_sub(first) == total {
+                return Ok(true);
+            }
         }
     }
     Ok(next.saturating_sub(first) == total)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pump_frames(
     writer: OrderedWriter,
     jobs: Receiver<FrameJob>,
@@ -3452,6 +4066,7 @@ fn pump_frames(
     total: u32,
     events: Sender<Event>,
     cancel: Cancel,
+    failures: &FailureSlot,
     flatten: bool,
     profiler: Arc<Profiler>,
 ) -> Result<bool, Error> {
@@ -3464,6 +4079,10 @@ fn pump_frames(
         // why: ffmpeg exits with an error after a cut stream, which is not a failure once the render was stopped.
         let _ = writer.abort(CANCEL_GRACE);
         return Err(Error::Cancelled);
+    }
+    if matches!(result, Ok(false)) && failures.failed.load(Ordering::Acquire) {
+        let _ = writer.abort(CANCEL_GRACE);
+        return Ok(false);
     }
     // why: when ffmpeg dies its stderr names the cause, while the pump only sees a closed writer channel.
     let finish_started = Instant::now();
@@ -3500,7 +4119,7 @@ fn pump_null(
 }
 
 fn writer_stopped(error: &Error, message: &str) -> bool {
-    matches!(error, Error::Media(nsh_media::MediaError::Writer(text)) if text == message)
+    matches!(error, Error::Media(media) if media.writer_message() == Some(message))
 }
 
 fn write_frame(
@@ -3637,6 +4256,571 @@ fn bundle_can_direct_seek(bundle: &Bundle) -> bool {
     })
 }
 
+const MULTI_DRIVER_MAX: usize = 4;
+const MULTI_DRIVER_MIN_STEPS: u32 = 96;
+
+fn parallel_driver_count(
+    bundle: &Bundle,
+    total_frames: u32,
+    samples: u32,
+    cores: usize,
+    has_studio: bool,
+    has_bakes: bool,
+) -> usize {
+    if has_studio || has_bakes || !bundle.studio || !bundle_can_parallel_step(bundle) {
+        return 1;
+    }
+    if bundle.code().contains(crate::video::CARRIER) {
+        return 1;
+    }
+    let total_steps = total_frames.saturating_mul(samples);
+    if total_steps < MULTI_DRIVER_MIN_STEPS {
+        return 1;
+    }
+    ((total_steps / 64) as usize).min((cores / 3).max(1)).clamp(1, MULTI_DRIVER_MAX)
+}
+
+fn bundle_can_parallel_step(bundle: &Bundle) -> bool {
+    if !bundle_can_direct_seek(bundle) {
+        return false;
+    }
+    let code = bundle.code();
+    if crate::webgpu_views::uses_webgpu(code)
+        || code.contains("gpuView")
+        || code.contains("GpuView")
+        || code.contains("function Loop(")
+        || code.contains("function SeamlessLoop(")
+        || code.contains("function Freeze(")
+    {
+        return false;
+    }
+    if any_user_line(bundle, |line| {
+        line.contains("premountFor")
+            || line.contains("postmountFor")
+            || line.contains("playbackRate")
+            || line.contains("onLayout")
+    }) {
+        return false;
+    }
+    user_code_regions(bundle).into_iter().all(|region| user_region_is_pure(&region))
+}
+
+fn user_code_regions(bundle: &Bundle) -> Vec<String> {
+    let code = bundle.code();
+    let mut regions = Vec::new();
+    let mut current = String::new();
+    let mut in_internal = code.contains("//#region ");
+    for line in code.lines() {
+        if let Some(region) = line.strip_prefix("//#region ") {
+            if !in_internal && !current.trim().is_empty() {
+                regions.push(std::mem::take(&mut current));
+            }
+            in_internal = crate::bundle::is_internal_module_path(region.trim());
+            continue;
+        }
+        if line == "//#endregion" {
+            if !in_internal && !current.trim().is_empty() {
+                regions.push(std::mem::take(&mut current));
+            }
+            in_internal = false;
+            continue;
+        }
+        if !in_internal {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    if !in_internal && !current.trim().is_empty() {
+        regions.push(current);
+    }
+    regions
+}
+
+fn is_forbidden_parallel_ident(name: &str) -> bool {
+    matches!(
+        name,
+        "Loop"
+            | "SeamlessLoop"
+            | "Freeze"
+            | "premountFor"
+            | "postmountFor"
+            | "playbackRate"
+            | "onLayout"
+            | "signal"
+            | "createSignal"
+            | "effect"
+            | "onCleanup"
+            | "cleanup"
+            | "setTimeout"
+            | "setInterval"
+            | "requestAnimationFrame"
+            | "registerFont"
+            | "queueMicrotask"
+            | "delayRender"
+            | "kitCall"
+            | "useKit"
+            | "createAnimatedValue"
+    )
+}
+
+fn user_region_is_pure(source: &str) -> bool {
+    let allocator = oxc::allocator::Allocator::default();
+    let parsed = oxc::parser::Parser::new(&allocator, source, oxc::span::SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return false;
+    }
+    let mut scan = PurityScan { fn_depth: 0, scopes: vec![Vec::new()], forbidden: false };
+    oxc::ast_visit::Visit::visit_program(&mut scan, &parsed.program);
+    !scan.forbidden
+}
+
+struct PurityScan {
+    fn_depth: usize,
+    scopes: Vec<Vec<(String, usize)>>,
+    forbidden: bool,
+}
+
+impl PurityScan {
+    fn declare(&mut self, name: &str) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.push((name.to_owned(), self.fn_depth));
+        }
+    }
+
+    fn declare_params(&mut self, params: &oxc::ast::ast::FormalParameters<'_>) {
+        for item in &params.items {
+            for ident in item.pattern.get_binding_identifiers() {
+                self.declare(ident.name.as_str());
+            }
+        }
+        if let Some(rest) = &params.rest {
+            for ident in rest.rest.argument.get_binding_identifiers() {
+                self.declare(ident.name.as_str());
+            }
+        }
+    }
+
+    fn check_mutation(&mut self, root: &str) {
+        for scope in self.scopes.iter().rev() {
+            if let Some(&(_, depth)) = scope.iter().rev().find(|(name, _)| name == root) {
+                if depth < self.fn_depth {
+                    self.forbidden = true;
+                }
+                return;
+            }
+        }
+        if self.fn_depth > 0 {
+            self.forbidden = true;
+        }
+    }
+}
+
+fn expression_root<'a>(expr: &'a oxc::ast::ast::Expression<'a>) -> Option<&'a str> {
+    use oxc::ast::ast::Expression;
+    match expr {
+        Expression::Identifier(id) => Some(id.name.as_str()),
+        Expression::StaticMemberExpression(member) => expression_root(&member.object),
+        Expression::ComputedMemberExpression(member) => expression_root(&member.object),
+        Expression::PrivateFieldExpression(member) => expression_root(&member.object),
+        Expression::ParenthesizedExpression(paren) => expression_root(&paren.expression),
+        _ => None,
+    }
+}
+
+fn assignment_target_root<'a>(target: &'a oxc::ast::ast::AssignmentTarget<'a>) -> Option<&'a str> {
+    use oxc::ast::ast::AssignmentTarget;
+    match target {
+        AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.as_str()),
+        AssignmentTarget::StaticMemberExpression(member) => expression_root(&member.object),
+        AssignmentTarget::ComputedMemberExpression(member) => expression_root(&member.object),
+        AssignmentTarget::PrivateFieldExpression(member) => expression_root(&member.object),
+        _ => None,
+    }
+}
+
+fn simple_target_root<'a>(target: &'a oxc::ast::ast::SimpleAssignmentTarget<'a>) -> Option<&'a str> {
+    use oxc::ast::ast::SimpleAssignmentTarget;
+    match target {
+        SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.as_str()),
+        SimpleAssignmentTarget::StaticMemberExpression(member) => expression_root(&member.object),
+        SimpleAssignmentTarget::ComputedMemberExpression(member) => expression_root(&member.object),
+        SimpleAssignmentTarget::PrivateFieldExpression(member) => expression_root(&member.object),
+        _ => None,
+    }
+}
+
+impl<'a> oxc::ast_visit::Visit<'a> for PurityScan {
+    fn visit_identifier_reference(&mut self, it: &oxc::ast::ast::IdentifierReference<'a>) {
+        if is_forbidden_parallel_ident(it.name.as_str()) {
+            self.forbidden = true;
+        }
+    }
+
+    fn visit_property_key(&mut self, it: &oxc::ast::ast::PropertyKey<'a>) {
+        if let oxc::ast::ast::PropertyKey::StaticIdentifier(id) = it
+            && is_forbidden_parallel_ident(id.name.as_str())
+        {
+            self.forbidden = true;
+        }
+        oxc::ast_visit::walk::walk_property_key(self, it);
+    }
+
+    fn visit_variable_declaration(&mut self, it: &oxc::ast::ast::VariableDeclaration<'a>) {
+        for declarator in &it.declarations {
+            for ident in declarator.id.get_binding_identifiers() {
+                self.declare(ident.name.as_str());
+            }
+        }
+        oxc::ast_visit::walk::walk_variable_declaration(self, it);
+    }
+
+    fn visit_function(&mut self, it: &oxc::ast::ast::Function<'a>, flags: oxc::syntax::scope::ScopeFlags) {
+        if let Some(id) = &it.id {
+            self.declare(id.name.as_str());
+        }
+        self.fn_depth += 1;
+        self.scopes.push(Vec::new());
+        self.declare_params(&it.params);
+        oxc::ast_visit::walk::walk_function(self, it, flags);
+        self.scopes.pop();
+        self.fn_depth -= 1;
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &oxc::ast::ast::ArrowFunctionExpression<'a>) {
+        self.fn_depth += 1;
+        self.scopes.push(Vec::new());
+        self.declare_params(&it.params);
+        oxc::ast_visit::walk::walk_arrow_function_expression(self, it);
+        self.scopes.pop();
+        self.fn_depth -= 1;
+    }
+
+    fn visit_block_statement(&mut self, it: &oxc::ast::ast::BlockStatement<'a>) {
+        self.scopes.push(Vec::new());
+        oxc::ast_visit::walk::walk_block_statement(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_assignment_expression(&mut self, it: &oxc::ast::ast::AssignmentExpression<'a>) {
+        if let Some(root) = assignment_target_root(&it.left) {
+            self.check_mutation(root);
+        }
+        oxc::ast_visit::walk::walk_assignment_expression(self, it);
+    }
+
+    fn visit_update_expression(&mut self, it: &oxc::ast::ast::UpdateExpression<'a>) {
+        if let Some(root) = simple_target_root(&it.argument) {
+            self.check_mutation(root);
+        }
+        oxc::ast_visit::walk::walk_update_expression(self, it);
+    }
+}
+
+#[derive(Clone)]
+struct ParallelDriverSetup {
+    bundle: Arc<Bundle>,
+    scale: f32,
+    props: Option<Value>,
+    composition: Option<String>,
+    motion_blur: Option<MotionBlur>,
+    system_fonts: bool,
+    decoders: DecoderKill,
+    gpu: Option<Arc<nsh_render::Gpu>>,
+    delay_timeout: Duration,
+    images: ImageStore,
+    answers: KitAnswers,
+    shared_fonts: Arc<FontRegistry>,
+    frames: Option<FrameSpan>,
+    cancel: Cancel,
+}
+
+struct StepWindowState {
+    next_chunk: u32,
+    oldest_unemitted: u32,
+    ready: BTreeMap<u32, Option<Stepped>>,
+    error: Option<Error>,
+    abort: bool,
+}
+
+struct StepWindow {
+    state: Mutex<StepWindowState>,
+    cv: Condvar,
+}
+
+impl StepWindow {
+    fn new(start: u32) -> Self {
+        Self {
+            state: Mutex::new(StepWindowState {
+                next_chunk: start,
+                oldest_unemitted: start,
+                ready: BTreeMap::new(),
+                error: None,
+                abort: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn claim_chunk(
+        &self,
+        end: u32,
+        chunk_size: u32,
+        max_step_ahead: u32,
+        aborted: &dyn Fn() -> bool,
+    ) -> Option<(u32, u32)> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if state.abort || aborted() {
+                state.abort = true;
+                self.cv.notify_all();
+                return None;
+            }
+            if state.next_chunk > end {
+                return None;
+            }
+            if state.next_chunk == state.oldest_unemitted
+                || state.next_chunk < state.oldest_unemitted.saturating_add(max_step_ahead)
+            {
+                let chunk_start = state.next_chunk;
+                let chunk_end = chunk_start.saturating_add(chunk_size.saturating_sub(1)).min(end);
+                state.next_chunk = chunk_end.saturating_add(1);
+                return Some((chunk_start, chunk_end));
+            }
+            let (guard, _) = self.cv.wait_timeout(state, CANCEL_POLL).unwrap_or_else(PoisonError::into_inner);
+            state = guard;
+        }
+    }
+
+    fn publish(&self, frame: u32, stepped: Option<Stepped>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.ready.insert(frame, stepped);
+        self.cv.notify_all();
+    }
+
+    fn try_take(&self, frame: u32) -> Option<Option<Stepped>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).ready.remove(&frame)
+    }
+
+    fn set_oldest(&self, frame: u32) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.oldest_unemitted = frame;
+        self.cv.notify_all();
+    }
+
+    fn fail(&self, error: Error) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.error.is_none() {
+            state.error = Some(error);
+        }
+        state.abort = true;
+        self.cv.notify_all();
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).abort
+    }
+
+    fn take_error(&self) -> Option<Error> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).error.take()
+    }
+
+    fn wait_for_ready(&self, frame: u32, aborted: &dyn Fn() -> bool) -> Option<Option<Stepped>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(stepped) = state.ready.remove(&frame) {
+                return Some(stepped);
+            }
+            if state.abort || aborted() {
+                state.abort = true;
+                self.cv.notify_all();
+                return None;
+            }
+            let (guard, _) = self.cv.wait_timeout(state, CANCEL_POLL).unwrap_or_else(PoisonError::into_inner);
+            state = guard;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_parallel_stepping(
+    driver_count: usize,
+    primary: &mut Stepper,
+    extra: ParallelDriverSetup,
+    start: u32,
+    end: u32,
+    chunk_size: u32,
+    should_paint: &(dyn Fn(u32) -> bool + Sync),
+    aborted: &(dyn Fn() -> bool + Sync),
+    profiler: &Profiler,
+    emit: &mut dyn FnMut(u32, Option<Stepped>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if start > end {
+        return Ok(());
+    }
+    let window = StepWindow::new(start);
+    let max_step_ahead = (driver_count as u32).saturating_mul(chunk_size).saturating_mul(2);
+    let chunk_size = chunk_size.max(1);
+    let mut primary_cursor = primary.start_frame();
+    let mut next_emit = start;
+
+    let drain_ready = |next_emit: &mut u32, emit: &mut dyn FnMut(u32, Option<Stepped>) -> Result<(), Error>| {
+        while *next_emit <= end {
+            let Some(stepped) = window.try_take(*next_emit) else { break };
+            if let Err(error) = emit(*next_emit, stepped) {
+                window.fail(error);
+                return false;
+            }
+            *next_emit = next_emit.saturating_add(1);
+            window.set_oldest(*next_emit);
+        }
+        true
+    };
+
+    thread::scope(|scope| {
+        for index in 1..driver_count {
+            let extra = extra.clone();
+            let window = &window;
+            let spawn = thread::Builder::new()
+                .name(format!("supermotion-driver-{index}"))
+                .stack_size(ENGINE_STACK_BYTES)
+                .spawn_scoped(scope, move || {
+                    let cancel = extra.cancel.clone();
+                    let mut stepper = match Stepper::start_sharing(
+                        &extra.bundle,
+                        StepSetup {
+                            scale: extra.scale,
+                            props: extra.props.as_ref(),
+                            composition: extra.composition.as_deref(),
+                            motion_blur: extra.motion_blur,
+                            system_fonts: extra.system_fonts,
+                            decoders: extra.decoders.clone(),
+                            gpu: extra.gpu.clone(),
+                            gpu_views: true,
+                            warnings: false,
+                            delay_timeout: extra.delay_timeout,
+                            images: extra.images.clone(),
+                        },
+                        extra.answers.clone(),
+                        Some(extra.shared_fonts.clone()),
+                        false,
+                        extra.frames,
+                        move || cancel.is_cancelled(),
+                    ) {
+                        Ok(stepper) => stepper,
+                        Err(error) => {
+                            window.fail(error);
+                            return;
+                        }
+                    };
+                    let mut cursor = stepper.start_frame();
+                    while let Some((chunk_start, chunk_end)) =
+                        window.claim_chunk(end, chunk_size, max_step_ahead, aborted)
+                    {
+                        if let Err(error) = stepper.seek_for_parallel(cursor, chunk_start) {
+                            window.fail(error);
+                            return;
+                        }
+                        for frame in chunk_start..=chunk_end {
+                            if window.is_aborted() || aborted() {
+                                return;
+                            }
+                            let step_started = Instant::now();
+                            let stepped = match stepper.step(frame, should_paint(frame)) {
+                                Ok(stepped) => stepped,
+                                Err(error) => {
+                                    window.fail(error);
+                                    return;
+                                }
+                            };
+                            profiler.add_step(step_started.elapsed());
+                            window.publish(frame, stepped);
+                        }
+                        cursor = chunk_end;
+                    }
+                });
+            if let Err(error) = spawn {
+                window.fail(Error::io("spawning parallel stepper thread", error));
+                break;
+            }
+        }
+
+        while next_emit <= end && !window.is_aborted() {
+            if !drain_ready(&mut next_emit, emit) || next_emit > end || window.is_aborted() {
+                break;
+            }
+            if aborted() {
+                window.fail(if extra.cancel.is_cancelled() {
+                    Error::Cancelled
+                } else {
+                    Error::engine(PAINTERS_STOPPED)
+                });
+                break;
+            }
+            let next_unclaimed = window.state.lock().unwrap_or_else(PoisonError::into_inner).next_chunk;
+            if next_unclaimed > end {
+                let Some(stepped) = window.wait_for_ready(next_emit, aborted) else { break };
+                if let Err(error) = emit(next_emit, stepped) {
+                    window.fail(error);
+                    break;
+                }
+                next_emit = next_emit.saturating_add(1);
+                window.set_oldest(next_emit);
+                continue;
+            }
+            let Some((chunk_start, chunk_end)) = window.claim_chunk(end, chunk_size, max_step_ahead, aborted) else {
+                break;
+            };
+            if let Err(error) = primary.seek_for_parallel(primary_cursor, chunk_start) {
+                window.fail(error);
+                break;
+            }
+            for frame in chunk_start..=chunk_end {
+                if window.is_aborted() || aborted() {
+                    if !window.is_aborted() {
+                        window.fail(if extra.cancel.is_cancelled() {
+                            Error::Cancelled
+                        } else {
+                            Error::engine(PAINTERS_STOPPED)
+                        });
+                    }
+                    break;
+                }
+                let step_started = Instant::now();
+                let stepped = match primary.step(frame, should_paint(frame)) {
+                    Ok(stepped) => stepped,
+                    Err(error) => {
+                        window.fail(error);
+                        break;
+                    }
+                };
+                profiler.add_step(step_started.elapsed());
+                if frame == next_emit {
+                    if let Err(error) = emit(frame, stepped) {
+                        window.fail(error);
+                        break;
+                    }
+                    next_emit = next_emit.saturating_add(1);
+                    window.set_oldest(next_emit);
+                    if !drain_ready(&mut next_emit, emit) {
+                        break;
+                    }
+                } else {
+                    window.publish(frame, stepped);
+                }
+            }
+            primary_cursor = chunk_end;
+        }
+    });
+
+    if let Some(error) = window.take_error() {
+        return Err(if extra.cancel.is_cancelled() { Error::Cancelled } else { error });
+    }
+    if next_emit <= end {
+        return Err(if extra.cancel.is_cancelled() { Error::Cancelled } else { Error::engine(PAINTERS_STOPPED) });
+    }
+    Ok(())
+}
+
 struct AudioPass<'a> {
     answers: KitAnswers,
     props: Option<&'a Value>,
@@ -3741,18 +4925,12 @@ fn spawn_segment_audio_from_deferred(
                     )));
                 }
                 let mut videos = VideoFrames::new(deferred.assets.clone(), deferred.decoders);
-                let inputs = audio_inputs(
-                    &clips,
-                    &deferred.assets,
-                    &mut videos,
-                    deferred.range_start_s,
-                    deferred.range_duration_s,
-                )?;
+                let (start_s, duration_s) = (deferred.range_start_s, deferred.range_duration_s);
+                let (inputs, loudness) =
+                    span_audio(&clips, &deferred.assets, &mut videos, &audio_meta, start_s, duration_s)?;
                 if inputs.is_empty() {
                     return Ok(None);
                 }
-                let (start_s, duration_s) = (deferred.range_start_s, deferred.range_duration_s);
-                let loudness = span_loudness(&clips, &deferred.assets, &mut videos, &audio_meta, start_s, duration_s)?;
                 encode_segment_audio(&output, container, &inputs, duration_s, bitrate, loudness.as_ref(), || {
                     cancel.is_cancelled() || thread_abort.load(Ordering::Acquire)
                 })
@@ -4139,8 +5317,7 @@ pub(crate) fn mix_plan(request: MixRequest<'_>, cancel: &Cancel) -> Result<MixPl
     let duration_s = f64::from(range.end - range.start + 1) / meta.fps;
     let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
     let mut videos = VideoFrames::new(assets.clone(), DecoderKill::default());
-    let inputs = audio_inputs(&clips, &assets, &mut videos, start_s, duration_s)?;
-    let loudness = span_loudness(&clips, &assets, &mut videos, &meta, start_s, duration_s)?;
+    let (inputs, loudness) = span_audio(&clips, &assets, &mut videos, &meta, start_s, duration_s)?;
     Ok(MixPlan { inputs, loudness, meta, range, studio })
 }
 
@@ -4187,11 +5364,10 @@ fn write_audio(
     let duration_s = f64::from(frames) / meta.fps;
     let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
     let mut videos = VideoFrames::new(assets.clone(), DecoderKill::default());
-    let inputs = audio_inputs(&clips, &assets, &mut videos, start_s, duration_s)?;
+    let (inputs, loudness) = span_audio(&clips, &assets, &mut videos, &meta, start_s, duration_s)?;
     if inputs.is_empty() {
         return Ok(None);
     }
-    let loudness = span_loudness(&clips, &assets, &mut videos, &meta, start_s, duration_s)?;
     let encoded = nsh_media::encode_audio(output, &inputs, duration_s, options.bitrate, loudness.as_ref(), || {
         cancel.is_cancelled()
     });
@@ -4263,7 +5439,7 @@ pub fn scale_to(
 
 pub(crate) fn size_scale(width: u32, height: u32, meta: &CompositionMeta) -> Option<f32> {
     (u64::from(width) * u64::from(meta.height) == u64::from(height) * u64::from(meta.width))
-        .then(|| width as f32 / meta.width as f32)
+        .then_some(width as f32 / meta.width as f32)
 }
 
 pub(crate) fn draft_scale(
@@ -4332,32 +5508,42 @@ fn check_crop(crop: Crop, size: FrameSize) -> Result<(), Error> {
     }
 }
 
-fn span_loudness(
+type ResolvedClip = Option<Option<(PathBuf, usize)>>;
+
+fn span_audio(
     clips: &[crate::MixClip],
     assets: &AssetResolver,
     videos: &mut VideoFrames,
     meta: &CompositionMeta,
     range_start_s: f64,
     range_duration_s: f64,
-) -> Result<Option<Loudness>, Error> {
-    let Some(target) = meta.loudness else { return Ok(None) };
+) -> Result<(Vec<AudioInput>, Option<Loudness>), Error> {
+    let mut resolved = vec![None; clips.len()];
+    let inputs = audio_inputs_with(clips, assets, videos, range_start_s, range_duration_s, &mut resolved)?;
+    let Some(target) = meta.loudness else {
+        return Ok((inputs, None));
+    };
     let duration_s = f64::from(meta.duration_in_frames) / meta.fps;
     if range_start_s == 0.0 && range_duration_s == duration_s {
-        return Ok(Some(target.into()));
+        return Ok((inputs, Some(target.into())));
     }
-    let audio = audio_inputs(clips, assets, videos, 0.0, duration_s)?;
-    Ok(Some(Loudness { target, cut_from: Some(WholeMix { audio, duration_s }) }))
+    if inputs.is_empty() {
+        return Ok((inputs, Some(target.into())));
+    }
+    let audio = audio_inputs_with(clips, assets, videos, 0.0, duration_s, &mut resolved)?;
+    Ok((inputs, Some(Loudness { target, cut_from: Some(WholeMix { audio, duration_s }) })))
 }
 
-fn audio_inputs(
+fn audio_inputs_with(
     clips: &[crate::MixClip],
     assets: &AssetResolver,
     videos: &mut VideoFrames,
     range_start_s: f64,
     range_duration_s: f64,
+    resolved: &mut [ResolvedClip],
 ) -> Result<Vec<AudioInput>, Error> {
     let mut inputs = Vec::with_capacity(clips.len());
-    for crate::MixClip { clip, mix } in clips {
+    for (index, crate::MixClip { clip, mix }) in clips.iter().enumerate() {
         let source_start = clip.trim_start_s.max(0.0);
         let source_end = match (clip.trim_end_s, clip.end_s) {
             _ if clip.looped => clip.trim_end_s,
@@ -4383,16 +5569,25 @@ fn audio_inputs(
         if source_end.is_some_and(|end| end <= trim_start_s) {
             continue;
         }
-        let what = if clip.from_video { "video" } else { "audio" };
-        let path = resolve_media(&clip.src, assets, what)?;
-        if clip.from_video && !videos.has_audio(&clip.src)? {
-            continue;
-        }
-        let (path, stream_index) = match &clip.effects {
-            None => (path, mix.stream_index),
-            Some(effects) => {
-                let made = crate::materialized::effected_file(&path, mix.stream_index, effects, !clip.looped);
-                (made.map_err(Error::invalid)?, 0)
+        let (path, stream_index) = match &resolved[index] {
+            Some(Some(cached)) => cached.clone(),
+            Some(None) => continue,
+            None => {
+                let what = if clip.from_video { "video" } else { "audio" };
+                let path = resolve_media(&clip.src, assets, what)?;
+                if clip.from_video && !videos.has_audio(&clip.src)? {
+                    resolved[index] = Some(None);
+                    continue;
+                }
+                let entry = match &clip.effects {
+                    None => (path, mix.stream_index),
+                    Some(effects) => {
+                        let made = crate::materialized::effected_file(&path, mix.stream_index, effects, !clip.looped);
+                        (made.map_err(Error::invalid)?, 0)
+                    }
+                };
+                resolved[index] = Some(Some(entry.clone()));
+                entry
             }
         };
         let mut input = AudioInput::new(path);
@@ -4496,12 +5691,27 @@ fn resolve_range(frames: Option<FrameSpan>, meta: &CompositionMeta) -> Result<Fr
     }
 }
 
-fn default_concurrency(renderer: Renderer) -> usize {
-    let cap = match renderer {
-        Renderer::Gpu => 4,
-        Renderer::Auto | Renderer::Cpu => 8,
-    };
-    thread::available_parallelism().map(|cores| cores.get()).unwrap_or(1).clamp(1, cap)
+fn default_concurrency_for(renderer: Renderer, mode: &Mode, cores: usize) -> usize {
+    match renderer {
+        Renderer::Gpu => cores.clamp(1, MAX_AUTO_GPU_CONCURRENCY),
+        Renderer::Auto | Renderer::Cpu => match mode {
+            Mode::Still { .. } => 1,
+            Mode::Sequence { .. } => cores.saturating_sub(2).clamp(1, MAX_CPU_LIGHT_CONCURRENCY),
+            Mode::Video { null_encoder: true, .. } => cores.saturating_sub(2).clamp(1, MAX_CPU_LIGHT_CONCURRENCY),
+            Mode::Video { hardware: Hardware::VideoToolbox, .. } | Mode::Video { backend: Backend::Native, .. } => {
+                cores.saturating_sub(2).clamp(1, MAX_CPU_LIGHT_CONCURRENCY)
+            }
+            Mode::Video { .. } => (cores * 3 / 4).clamp(1, MAX_CPU_SW_CONCURRENCY),
+        },
+    }
+}
+
+fn gpu_concurrency_for(renderer: Renderer, explicit: Option<usize>, concurrency: usize, cores: usize) -> usize {
+    match (renderer, explicit) {
+        (Renderer::Cpu, _) => 0,
+        (Renderer::Auto, None) => concurrency.min(cores.clamp(1, MAX_AUTO_GPU_CONCURRENCY)),
+        (Renderer::Auto, Some(_)) | (Renderer::Gpu, _) => concurrency,
+    }
 }
 
 fn fps_from_f64(fps: f64) -> Result<Fps, Error> {
@@ -4580,7 +5790,7 @@ mod tests {
     ) -> Result<Vec<AudioInput>, Error> {
         let mixed: Vec<crate::MixClip> =
             clips.iter().map(|clip| crate::MixClip { clip: clip.clone(), mix: crate::ClipMix::default() }).collect();
-        super::audio_inputs(&mixed, assets, videos, range_start_s, range_duration_s)
+        super::audio_inputs_with(&mixed, assets, videos, range_start_s, range_duration_s, &mut vec![None; mixed.len()])
     }
 
     #[test]
@@ -4612,11 +5822,111 @@ mod tests {
             duck: Some(nsh_media::Duck::default()),
         };
         let mixed = [crate::MixClip { clip, mix }];
-        let inputs = super::audio_inputs(&mixed, &assets_at(dir.path()), &mut videos(dir.path()), 1.5, 2.0).unwrap();
+        let inputs =
+            super::audio_inputs_with(&mixed, &assets_at(dir.path()), &mut videos(dir.path()), 1.5, 2.0, &mut [None])
+                .unwrap();
         let input = &inputs[0];
         assert!(!input.preserve_pitch && input.voice && input.stream_index == 2, "{input:?}");
         assert_eq!((input.loop_curve, input.duck), (nsh_media::LoopCurve::Repeat, Some(nsh_media::Duck::default())));
         assert_eq!(input.envelope, [(0.0, 0.0), (0.5, 1.0)], "a repeating curve keeps its pass time");
+    }
+
+    #[test]
+    fn span_audio_reuses_resolved_clips_for_whole_mix_loudness() {
+        let dir = tempfile::tempdir().unwrap();
+        let tone_path = dir.path().join("tone.wav");
+        let tail_path = dir.path().join("tail.wav");
+        std::fs::write(&tone_path, b"RIFF").unwrap();
+        std::fs::write(&tail_path, b"RIFF").unwrap();
+        let clips = vec![
+            crate::MixClip {
+                clip: crate::AudioClip {
+                    src: "tone.wav".into(),
+                    start_s: 0.0,
+                    end_s: Some(4.0),
+                    trim_start_s: 0.0,
+                    trim_end_s: Some(4.0),
+                    volume: 1.0,
+                    envelope: vec![],
+                    looped: false,
+                    from_video: false,
+                    pan: 0.0,
+                    playback_rate: 1.0,
+                    pitch_semitones: 0.0,
+                    lowpass_hz: None,
+                    highpass_hz: None,
+                    effects: None,
+                },
+                mix: crate::ClipMix::default(),
+            },
+            crate::MixClip {
+                clip: crate::AudioClip {
+                    src: "tail.wav".into(),
+                    start_s: 3.0,
+                    end_s: Some(4.0),
+                    trim_start_s: 0.0,
+                    trim_end_s: Some(1.0),
+                    volume: 0.5,
+                    envelope: vec![],
+                    looped: false,
+                    from_video: false,
+                    pan: 0.0,
+                    playback_rate: 1.0,
+                    pitch_semitones: 0.0,
+                    lowpass_hz: None,
+                    highpass_hz: None,
+                    effects: None,
+                },
+                mix: crate::ClipMix::default(),
+            },
+        ];
+        let meta = CompositionMeta {
+            id: "test".into(),
+            width: 100,
+            height: 100,
+            fps: 10.0,
+            duration_in_frames: 40,
+            seed: None,
+            background: nsh_core::Color::BLACK,
+            motion_blur: None,
+            loudness: Some(-16.0),
+            schema: None,
+        };
+        let assets = assets_at(dir.path());
+        let mut video_frames = videos(dir.path());
+
+        let (full_inputs, full_loudness) = span_audio(&clips, &assets, &mut video_frames, &meta, 0.0, 4.0).unwrap();
+        assert_eq!(full_inputs.len(), 2);
+        assert_eq!(full_loudness, Some(Loudness { target: -16.0, cut_from: None }));
+
+        let (span_inputs, span_loudness) = span_audio(&clips, &assets, &mut video_frames, &meta, 1.5, 1.0).unwrap();
+        assert_eq!(span_inputs.len(), 1);
+        assert_eq!(span_inputs[0].trim_start_s, 1.5);
+        assert_eq!(
+            span_loudness,
+            Some(Loudness { target: -16.0, cut_from: Some(WholeMix { audio: full_inputs, duration_s: 4.0 }) })
+        );
+
+        let mut no_loudness_meta = meta.clone();
+        no_loudness_meta.loudness = None;
+        let (plain_inputs, plain_loudness) =
+            span_audio(&clips, &assets, &mut video_frames, &no_loudness_meta, 1.5, 1.0).unwrap();
+        assert_eq!(plain_inputs, span_inputs);
+        assert_eq!(plain_loudness, None);
+
+        let (empty_inputs, empty_loudness) = span_audio(&clips, &assets, &mut video_frames, &meta, 4.5, 1.0).unwrap();
+        assert!(empty_inputs.is_empty());
+        assert_eq!(empty_loudness, Some(Loudness { target: -16.0, cut_from: None }));
+
+        let mut resolved = vec![None; clips.len()];
+        let cached_span =
+            super::audio_inputs_with(&clips, &assets, &mut video_frames, 1.5, 1.0, &mut resolved).unwrap();
+        assert_eq!(cached_span, span_inputs);
+        std::fs::remove_file(&tone_path).unwrap();
+        let cached_whole =
+            super::audio_inputs_with(&clips, &assets, &mut video_frames, 0.0, 4.0, &mut resolved).unwrap();
+        assert_eq!(cached_whole.len(), 2);
+        assert_eq!(cached_whole[0].path, cached_span[0].path);
     }
     use crate::bundle::verbatim_text;
 
@@ -5054,9 +6364,17 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
     fn a_painter_treats_a_stopped_pump_as_a_consequence() {
         let (pump, jobs) = mpsc::sync_channel(1);
         drop(jobs);
-        let (work, tasks) = mpsc::sync_channel(1);
-        work.send(Task::Duplicate { sink: Arc::new(Sink::Pump(pump)), index: 3 }).unwrap();
-        drop(work);
+        let queue = ChunkScheduler::new(1, 1, 1, 1, 1);
+        queue
+            .push(
+                0,
+                Task::Duplicate { sink: Arc::new(Sink::Pump(pump)), index: 3 },
+                false,
+                &FailureSlot::default(),
+                &Cancel::new(),
+            )
+            .unwrap();
+        queue.close();
         let (events, _received) = mpsc::channel();
         let shared = LaneShared {
             events,
@@ -5065,6 +6383,7 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
             fonts: Arc::new(FontRegistry::new(false)),
             gpu: nsh_render::Gpu::lazy(),
             images: ImageStore::default(),
+            shared_caches: None,
             layout: FrameLayout::Rgba,
             pool: BufferPool::default(),
             cache: None,
@@ -5077,7 +6396,7 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
             #[cfg(target_os = "macos")]
             apple_pool: Arc::default(),
         };
-        let result = paint(WorkPool::Channel(Arc::new(Mutex::new(tasks))), shared);
+        let result = paint(queue, 0, shared, false);
         assert!(result.is_ok(), "the pump records the encoder failure: {result:?}");
     }
 
@@ -5578,6 +6897,55 @@ mod plane_tests {
         assert_eq!(yuv_layout(Codec::Hevc, Hardware::VideoToolbox), FrameLayout::Nv12);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn frame_hashes_never_selects_420v_zero_copy_pool() {
+        let size = FrameSize::new(64, 48);
+        let bgra = nsh_media::ApplePixelPool::new(size).expect("32BGRA pool");
+        let nv12 = nsh_media::ApplePixelPool::new_420v(size).expect("420v pool");
+
+        let with_hashes = choose_zero_copy_pool(
+            false,
+            false,
+            true,
+            FrameLayout::Rgba,
+            || Some(bgra.clone()),
+            || panic!("frame_hashes must never select the 420v pool"),
+        );
+        assert!(with_hashes.is_some_and(|pool| !pool.is_420v()));
+
+        let with_hashes_nv12 = choose_zero_copy_pool(
+            false,
+            false,
+            true,
+            FrameLayout::Nv12,
+            || Some(bgra.clone()),
+            || panic!("frame_hashes must never select the 420v pool"),
+        );
+        assert!(with_hashes_nv12.is_none());
+
+        let without_hashes_rgba =
+            choose_zero_copy_pool(false, false, false, FrameLayout::Rgba, || Some(bgra.clone()), || Some(nv12.clone()));
+        assert!(without_hashes_rgba.is_some_and(|pool| pool.is_420v()));
+
+        let without_hashes_nv12 =
+            choose_zero_copy_pool(false, false, false, FrameLayout::Nv12, || Some(bgra.clone()), || Some(nv12.clone()));
+        assert!(without_hashes_nv12.is_some_and(|pool| pool.is_420v()));
+
+        let fallback_bgra =
+            choose_zero_copy_pool(false, false, false, FrameLayout::Rgba, || Some(bgra.clone()), || None);
+        assert!(fallback_bgra.is_some_and(|pool| !pool.is_420v()));
+
+        assert!(
+            choose_zero_copy_pool(true, false, false, FrameLayout::Rgba, || Some(bgra.clone()), || Some(nv12.clone()))
+                .is_none()
+        );
+        assert!(
+            choose_zero_copy_pool(false, true, false, FrameLayout::Rgba, || Some(bgra.clone()), || Some(nv12.clone()))
+                .is_none()
+        );
+    }
+
     #[test]
     fn segment_window_and_threads_cap_parallel_encoder_oversubscription() {
         assert_eq!(super::segment_window(Segments::Off, 1, 8, 16), 1);
@@ -5594,27 +6962,74 @@ mod plane_tests {
     }
 
     #[test]
-    fn segments_cut_at_lengths_that_depend_on_the_frame_count_only() {
-        assert_eq!(segment_frame_counts(Segments::Off, 10, 30.0).unwrap(), vec![10]);
-        assert_eq!(segment_frame_counts(Segments::Count(3), 10, 30.0).unwrap(), vec![4, 3, 3]);
-        assert_eq!(segment_frame_counts(Segments::Count(4), 10, 30.0).unwrap(), vec![3, 3, 2, 2]);
-        assert_eq!(segment_frame_counts(Segments::Count(3), 2, 30.0).unwrap(), vec![1, 1]);
-        assert_eq!(segment_frame_counts(Segments::Count(3), 1, 30.0).unwrap(), vec![1]);
-        assert_eq!(segment_frame_counts(Segments::Auto, 1800, 30.0).unwrap().len(), 30);
-        assert_eq!(segment_frame_counts(Segments::Auto, 60, 30.0).unwrap(), vec![60]);
-        assert_eq!(segment_frame_counts(Segments::Auto, 18_000, 30.0).unwrap().len(), 128);
-        assert!(segment_frame_counts(Segments::Count(0), 10, 30.0).is_err());
-        assert!(segment_frame_counts(Segments::Count(129), 1000, 30.0).is_err());
+    fn segments_cut_at_lengths_that_depend_on_the_frame_count_and_size() {
+        let hd = FrameSize::new(1920, 1080);
+        let uhd = FrameSize::new(3840, 2160);
+        assert_eq!(segment_frame_counts(Segments::Off, 10, 30.0, hd).unwrap(), vec![10]);
+        assert_eq!(segment_frame_counts(Segments::Count(3), 10, 30.0, hd).unwrap(), vec![4, 3, 3]);
+        assert_eq!(segment_frame_counts(Segments::Count(4), 10, 30.0, hd).unwrap(), vec![3, 3, 2, 2]);
+        assert_eq!(segment_frame_counts(Segments::Count(3), 2, 30.0, hd).unwrap(), vec![1, 1]);
+        assert_eq!(segment_frame_counts(Segments::Count(3), 1, 30.0, hd).unwrap(), vec![1]);
+        assert_eq!(segment_frame_counts(Segments::Auto, 1800, 30.0, hd).unwrap().len(), 30);
+        assert_eq!(segment_frame_counts(Segments::Auto, 60, 30.0, hd).unwrap(), vec![60]);
+        assert_eq!(segment_frame_counts(Segments::Auto, 60, 30.0, uhd).unwrap(), vec![36, 24]);
+        assert_eq!(segment_frame_counts(Segments::Auto, 18_000, 30.0, hd).unwrap().len(), 128);
+        assert!(segment_frame_counts(Segments::Count(0), 10, 30.0, hd).is_err());
+        assert!(segment_frame_counts(Segments::Count(129), 1000, 30.0, hd).is_err());
     }
 
     #[test]
-    fn segments_need_a_software_h264_hevc_vp9_or_av1_encoder_from_ffmpeg() {
+    fn segments_need_h264_hevc_vp9_or_av1_from_ffmpeg() {
         assert!(check_segmenting(Codec::H264, Backend::Auto, Hardware::Software).is_ok());
+        assert!(check_segmenting(Codec::H264, Backend::Auto, Hardware::VideoToolbox).is_ok());
+        assert!(check_segmenting(Codec::Hevc, Backend::Ffmpeg, Hardware::VideoToolbox).is_ok());
         assert!(check_segmenting(Codec::Av1, Backend::Ffmpeg, Hardware::Auto).is_ok());
+        assert!(check_segmenting(Codec::Av1, Backend::Auto, Hardware::VideoToolbox).is_err());
         assert!(check_segmenting(Codec::ProRes422, Backend::Auto, Hardware::Software).is_err());
         assert!(check_segmenting(Codec::Gif, Backend::Auto, Hardware::Software).is_err());
         assert!(check_segmenting(Codec::H264, Backend::Native, Hardware::Software).is_err());
-        assert!(check_segmenting(Codec::H264, Backend::Auto, Hardware::VideoToolbox).is_err());
+    }
+
+    #[test]
+    fn video_settings_preserves_hardware_and_sets_segment_neighbor_flags() {
+        let settings = VideoSettings {
+            codec: Codec::H264,
+            crf: Some(18),
+            bitrate: None,
+            hardware: Hardware::VideoToolbox,
+            backend: Backend::Auto,
+            encoding: Encoding::default(),
+            size: FrameSize::new(1920, 1080),
+            fps: Fps::new(30, 1),
+            alpha_background: false,
+            layout: FrameLayout::Nv12,
+            loudness: None,
+            segment_threads: Some(6),
+            subtitles: vec!["eng=/tmp/en.srt".parse().expect("valid subtitle")],
+        };
+        let single = settings.encoder(Path::new("out.mp4"), 30, None);
+        assert_eq!(single.subtitles.len(), 1);
+        assert_eq!(single.subtitles[0].language, "eng");
+
+        let first = settings.encoder(Path::new("0.mp4"), 30, Some((0, 3)));
+        assert_eq!(first.hardware, Hardware::VideoToolbox);
+        assert_eq!(first.backend, Backend::Ffmpeg);
+        assert!(!first.faststart);
+        assert!(!first.frames_before);
+        assert!(first.frames_after);
+        assert!(first.subtitles.is_empty());
+
+        let middle = settings.encoder(Path::new("1.mp4"), 30, Some((1, 3)));
+        assert!(middle.frames_before);
+        assert!(middle.frames_after);
+
+        let last = settings.encoder(Path::new("2.mp4"), 30, Some((2, 3)));
+        assert!(last.frames_before);
+        assert!(!last.frames_after);
+
+        let mut settings = settings;
+        settings.backend = Backend::Native;
+        assert!(settings.encoder(Path::new("out.mp4"), 30, None).subtitles.is_empty());
     }
 
     #[test]
@@ -5653,7 +7068,7 @@ mod plane_tests {
     }
 
     fn shadow(blur: f32) -> DisplayItem {
-        DisplayItem::BoxShadow(nsh_scene::display::Shadow {
+        DisplayItem::BoxShadow(Box::new(nsh_scene::display::Shadow {
             rect: nsh_scene::display::Rect::new(10.0, 10.0, 40.0, 40.0),
             radii: nsh_scene::display::Radii::uniform(4.0),
             offset_x: 0.0,
@@ -5662,7 +7077,7 @@ mod plane_tests {
             spread: 0.0,
             color: nsh_scene::display::Rgba::BLACK,
             inset: false,
-        })
+        }))
     }
 
     #[test]
@@ -5705,6 +7120,106 @@ mod plane_tests {
     #[test]
     fn the_cpu_renderer_never_asks_for_a_gpu() {
         assert!(!should_use_gpu(Renderer::Cpu, &one_list(3840.0, 2160.0, Vec::new()), 16).expect("no GPU needed"));
+    }
+
+    fn video_mode(hardware: Hardware, backend: Backend, null_encoder: bool) -> Mode {
+        Mode::Video {
+            output: PathBuf::from("out.mp4"),
+            codec: Codec::H264,
+            crf: None,
+            bitrate: None,
+            hardware,
+            backend,
+            encoding: Encoding::default(),
+            null_encoder,
+            cache: None,
+            subtitles: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn default_concurrency_caps_cpu_and_gpu_by_workload_and_cores() {
+        let sw_video = video_mode(Hardware::Software, Backend::Ffmpeg, false);
+        let auto_video = video_mode(Hardware::Auto, Backend::Auto, false);
+        let vt_video = video_mode(Hardware::VideoToolbox, Backend::Ffmpeg, false);
+        let native_video = video_mode(Hardware::Auto, Backend::Native, false);
+        let null_video = video_mode(Hardware::Software, Backend::Ffmpeg, true);
+        let sequence =
+            Mode::Sequence { dir: PathBuf::from("frames"), format: ImageFormat::Png, every: 1, pattern: None };
+        let still = Mode::Still { path: PathBuf::from("still.png"), format: ImageFormat::Png, crop: None, scope: None };
+
+        for (cores, expected) in [(1, 1), (2, 2), (4, 4), (8, 4), (16, 4), (32, 4)] {
+            assert_eq!(default_concurrency_for(Renderer::Gpu, &sw_video, cores), expected);
+            assert_eq!(default_concurrency_for(Renderer::Gpu, &sequence, cores), expected);
+        }
+
+        for (cores, expected) in [(1, 1), (2, 1), (4, 3), (8, 6), (12, 9), (16, 12), (24, 12), (32, 12)] {
+            for mode in [&sw_video, &auto_video] {
+                assert_eq!(default_concurrency_for(Renderer::Cpu, mode, cores), expected);
+                assert_eq!(default_concurrency_for(Renderer::Auto, mode, cores), expected);
+            }
+        }
+
+        for (cores, expected) in [(1, 1), (2, 1), (4, 2), (8, 6), (16, 14), (18, 16), (32, 16)] {
+            for mode in [&vt_video, &native_video, &null_video, &sequence] {
+                assert_eq!(default_concurrency_for(Renderer::Cpu, mode, cores), expected);
+                assert_eq!(default_concurrency_for(Renderer::Auto, mode, cores), expected);
+            }
+        }
+
+        assert_eq!(default_concurrency_for(Renderer::Cpu, &still, 16), 1);
+        assert_eq!(default_concurrency_for(Renderer::Auto, &still, 16), 1);
+    }
+
+    #[test]
+    fn gpu_concurrency_caps_auto_without_changing_explicit_concurrency() {
+        for cores in [1, 2, 4, 8, 16, 32] {
+            assert_eq!(gpu_concurrency_for(Renderer::Cpu, None, 12, cores), 0);
+            assert_eq!(gpu_concurrency_for(Renderer::Cpu, Some(8), 8, cores), 0);
+        }
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 1, 1), 1);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 1, 2), 1);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 3, 4), 3);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 6, 8), 4);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 12, 16), 4);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 16, 32), 4);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, Some(8), 8, 16), 8);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, Some(2), 2, 16), 2);
+        assert_eq!(gpu_concurrency_for(Renderer::Gpu, Some(8), 8, 16), 8);
+        assert_eq!(gpu_concurrency_for(Renderer::Gpu, None, 4, 16), 4);
+    }
+
+    #[test]
+    fn segment_queue_keeps_gpu_tasks_on_gpu_workers() {
+        let (pump, _jobs) = mpsc::sync_channel(4);
+        let sink = Arc::new(Sink::Pump(pump));
+        let queue = ChunkScheduler::new(1, 2, 1, 2, 4);
+        let failures = FailureSlot::default();
+        let cancel = Cancel::new();
+        let list = DisplayList::new(nsh_scene::display::Size::new(64.0, 64.0), 1.0, nsh_scene::display::Rgba::BLACK);
+        queue
+            .push(
+                0,
+                Task::Paint { sink: Arc::clone(&sink), index: 10, key: [0; 32], list, on_gpu: true },
+                false,
+                &failures,
+                &cancel,
+            )
+            .unwrap();
+        queue.push(0, Task::Duplicate { sink: Arc::clone(&sink), index: 11 }, false, &failures, &cancel).unwrap();
+
+        let (cpu_task, cpu_guard) = queue.pop_matching(0, |task| !task.is_gpu()).unwrap();
+        assert!(!cpu_task.is_gpu());
+        assert!(matches!(cpu_task, Task::Duplicate { index: 11, .. }));
+
+        let (gpu_task, gpu_guard) = queue.pop_matching(1, |_| true).unwrap();
+        assert!(gpu_task.is_gpu());
+        assert!(matches!(gpu_task, Task::Paint { index: 10, on_gpu: true, .. }));
+
+        drop(cpu_guard);
+        drop(gpu_guard);
+        queue.close();
+        assert!(queue.pop_matching(1, |_| true).is_none());
     }
 
     #[test]
@@ -6508,5 +8023,503 @@ mount(() => <Composition id="bad-angle" width={64} height={64} fps={30} duration
         let angle_err = render_still(&StillJob::new(&bad_angle, dir.path().join("bad-angle.png")))
             .expect_err("NaN light angle fails cleanly");
         assert!(angle_err.to_string().contains("Light") && angle_err.to_string().contains("angle"), "{angle_err}");
+    }
+
+    #[test]
+    fn bundle_can_parallel_step_rejects_every_g22_construct() {
+        let dir = tempfile::tempdir().unwrap();
+        let compile_case = |name: &str, body: &str| {
+            let path = dir.path().join(format!("{name}.tsx"));
+            std::fs::write(&path, body).unwrap();
+            crate::bundle::compile_with(&path, &CompileOptions { studio: true, ..CompileOptions::default() }).unwrap()
+        };
+
+        let pure = compile_case(
+            "pure",
+            r##"
+import { mount, View } from "nsh";
+import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "supermotion";
+function Scene() {
+  const frame = useCurrentFrame();
+  let sum = 0;
+  for (let i = 0; i < 4; i++) {
+    sum += i;
+  }
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#111827" }}>
+      <Sequence from={4} durationInFrames={12}>
+        <View style={{ width: 20 + frame() + sum, height: 20, backgroundColor: "#38bdf8" }} />
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+mount(() => <Composition id="pure" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+        );
+        assert!(bundle_can_parallel_step(&pure), "pure declarative composition allows parallel stepping");
+
+        let rejected: [(&str, &str); 11] = [
+            (
+                "loop",
+                r##"
+import { mount, View } from "nsh";
+import { Composition, Loop } from "supermotion";
+function Scene() { return <Loop durationInFrames={5}><View /></Loop>; }
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "seamless-loop",
+                r##"
+import { mount, View } from "nsh";
+import { Composition, SeamlessLoop } from "supermotion";
+function Scene() { return <SeamlessLoop durationInFrames={10} overlap={2}><View /></SeamlessLoop>; }
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "freeze",
+                r##"
+import { mount, View } from "nsh";
+import { Composition, Freeze } from "supermotion";
+function Scene() { return <Freeze frame={3}><View /></Freeze>; }
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "premount-for",
+                r##"
+import { mount, View } from "nsh";
+import { Composition, Sequence } from "supermotion";
+function Scene() { return <Sequence from={5} premountFor={2}><View /></Sequence>; }
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "postmount-for",
+                r##"
+import { mount, View } from "nsh";
+import { Composition, Sequence } from "supermotion";
+function Scene() { return <Sequence from={5} durationInFrames={8} postmountFor={2}><View /></Sequence>; }
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "playback-rate",
+                r##"
+import { mount, View } from "nsh";
+import { Composition, Sequence } from "supermotion";
+function Scene() { return <Sequence from={0} playbackRate={2}><View /></Sequence>; }
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "webgpu",
+                r##"
+import { mount, View } from "nsh";
+import { Composition } from "supermotion";
+const marker = "supermotion:webgpu-device";
+function Scene() { return <View accessibilityLabel={marker} />; }
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "gpu-views",
+                r##"
+import { mount, View } from "nsh";
+import { Composition } from "supermotion";
+const marker = "gpuView";
+function Scene() { return <View accessibilityLabel={marker} />; }
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "module-mutation",
+                r##"
+import { mount, View } from "nsh";
+import { Composition } from "supermotion";
+let counter = 0;
+function Scene() {
+  counter += 1;
+  return <View style={{ width: counter, height: 10 }} />;
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "closure-mutation",
+                r##"
+import { mount, View } from "nsh";
+import { Composition } from "supermotion";
+function Scene() {
+  let counter = 0;
+  const bump = () => ++counter;
+  return <View style={{ width: bump(), height: 10 }} />;
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "on-layout",
+                r##"
+import { mount, View } from "nsh";
+import { Composition } from "supermotion";
+function Scene() { return <View onLayout={() => {}} />; }
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+        ];
+
+        for (name, source) in rejected {
+            let bundle = compile_case(name, source);
+            assert!(!bundle_can_parallel_step(&bundle), "{name} must be rejected by bundle_can_parallel_step");
+        }
+    }
+
+    #[test]
+    fn parallel_stepping_matches_single_driver_bit_for_bit() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("parallel-determinism.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount, View } from "nsh";
+import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "supermotion";
+
+function LateAct() {
+  const frame = useCurrentFrame();
+  const mountedAt = frame();
+  return (
+    <AbsoluteFill>
+      <View style={{ position: "absolute", left: 8 + mountedAt * 3, top: 10, width: 16, height: 16, backgroundColor: "#38bdf8" }} />
+    </AbsoluteFill>
+  );
+}
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#0f172a" }}>
+      <View style={{ position: "absolute", left: frame() * 2, top: 4, width: 12, height: 12, backgroundColor: "#ef4444" }} />
+      <Sequence from={6} durationInFrames={18}>
+        <LateAct />
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="det" width={128} height={64} fps={30} durationInFrames={24} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = Arc::new(
+            crate::bundle::compile_with(&entry, &CompileOptions { studio: true, ..CompileOptions::default() }).unwrap(),
+        );
+        assert!(bundle_can_parallel_step(&bundle), "test scene must support parallel stepping");
+
+        let collect = |driver_count: usize| -> Vec<(u32, [u8; 32])> {
+            let answers = KitAnswers::default();
+            let shared_fonts = Arc::new(FontRegistry::new(false));
+            let images = ImageStore::default();
+            let decoders = DecoderKill::default();
+            let cancel = Cancel::new();
+            let frames = Some(FrameRange::new(0, 23).unwrap().into());
+            let mut primary = Stepper::start_sharing(
+                &bundle,
+                StepSetup {
+                    scale: 1.0,
+                    props: None,
+                    composition: None,
+                    motion_blur: None,
+                    system_fonts: false,
+                    decoders: decoders.clone(),
+                    gpu: None,
+                    gpu_views: false,
+                    warnings: false,
+                    delay_timeout: Duration::from_secs(10),
+                    images: images.clone(),
+                },
+                answers.clone(),
+                Some(shared_fonts.clone()),
+                false,
+                frames,
+                || false,
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            if driver_count == 1 {
+                for frame in 0..=23 {
+                    let stepped = primary.step(frame, true).unwrap().unwrap();
+                    out.push((frame, stepped.key));
+                }
+            } else {
+                let extra = ParallelDriverSetup {
+                    bundle: bundle.clone(),
+                    scale: 1.0,
+                    props: None,
+                    composition: None,
+                    motion_blur: None,
+                    system_fonts: false,
+                    decoders,
+                    gpu: None,
+                    delay_timeout: Duration::from_secs(10),
+                    images,
+                    answers,
+                    shared_fonts,
+                    frames,
+                    cancel,
+                };
+                let profiler = Profiler::default();
+                run_parallel_stepping(
+                    driver_count,
+                    &mut primary,
+                    extra,
+                    0,
+                    23,
+                    4,
+                    &|_| true,
+                    &|| false,
+                    &profiler,
+                    &mut |frame, stepped| {
+                        out.push((frame, stepped.expect("painted frame").key));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            }
+            out
+        };
+
+        let baseline = collect(1);
+        assert_eq!(baseline.len(), 24);
+        for drivers in [2, 3, 4] {
+            let actual = collect(drivers);
+            assert_eq!(actual, baseline, "K={drivers} must produce bit-identical frame keys to K=1");
+        }
+    }
+
+    #[test]
+    fn chunk_scheduler_routes_lanes_to_affine_mailboxes_in_contiguous_chunks() {
+        let failures = FailureSlot::default();
+        let cancel = Cancel::new();
+
+        for (lanes, workers) in [(1, 4), (2, 4), (2, 5), (3, 3), (4, 2), (8, 3)] {
+            for lane in 0..lanes {
+                let range = affine_worker_range(lane, lanes, workers);
+                assert!(!range.is_empty());
+                assert!(range.end <= workers);
+            }
+        }
+
+        let scheduler = ChunkScheduler::<u32>::new(2, 4, 3, 16, 32);
+        for frame in 0..6 {
+            scheduler.push(0, frame, false, &failures, &cancel).unwrap();
+        }
+        for frame in 100..106 {
+            scheduler.push(1, frame, false, &failures, &cancel).unwrap();
+        }
+
+        let drained = {
+            let state = scheduler.state.lock().unwrap();
+            let mut per_worker = Vec::new();
+            for mailbox in &state.mailboxes {
+                let chunks: Vec<(usize, Vec<u32>)> =
+                    mailbox.iter().map(|chunk| (chunk.lane, chunk.tasks.iter().copied().collect())).collect();
+                per_worker.push(chunks);
+            }
+            per_worker
+        };
+
+        for entries in drained.iter().take(2) {
+            assert!(!entries.is_empty());
+            for (lane, frames) in entries {
+                assert_eq!(*lane, 0);
+                assert_eq!(frames.len(), 3);
+                assert_eq!(frames[1], frames[0] + 1);
+                assert_eq!(frames[2], frames[1] + 1);
+            }
+        }
+        for entries in drained.iter().take(4).skip(2) {
+            assert!(!entries.is_empty());
+            for (lane, frames) in entries {
+                assert_eq!(*lane, 1);
+                assert_eq!(frames.len(), 3);
+                assert_eq!(frames[1], frames[0] + 1);
+                assert_eq!(frames[2], frames[1] + 1);
+            }
+        }
+
+        let folded = ChunkScheduler::<u32>::new(4, 2, 4, 16, 32);
+        for lane in 0..4 {
+            for offset in 0..2 {
+                folded.push(lane, (lane as u32) * 10 + offset, false, &failures, &cancel).unwrap();
+            }
+        }
+        let state = folded.state.lock().unwrap();
+        for chunk in &state.mailboxes[0] {
+            assert_eq!(chunk.lane % 2, 0);
+        }
+        for chunk in &state.mailboxes[1] {
+            assert_eq!(chunk.lane % 2, 1);
+        }
+    }
+
+    #[test]
+    fn chunk_scheduler_steals_back_half_tail_when_affine_worker_is_empty() {
+        let failures = FailureSlot::default();
+        let cancel = Cancel::new();
+
+        let split = ChunkScheduler::<u32>::new(1, 2, 6, 8, 16);
+        for frame in 0..6 {
+            split.push(0, frame, false, &failures, &cancel).unwrap();
+        }
+        let (stolen, _guard) = split.try_pop(1).expect("idle worker steals back half");
+        assert_eq!(stolen, 3);
+        let (stolen_next, _guard2) = split.try_pop(1).expect("thief retains stolen tail");
+        assert_eq!(stolen_next, 4);
+        let (stolen_last, _guard3) = split.try_pop(1).expect("thief retains stolen tail");
+        assert_eq!(stolen_last, 5);
+        let (owner_first, _g4) = split.try_pop(0).expect("owner keeps front half");
+        let (owner_second, _g5) = split.try_pop(0).expect("owner keeps front half");
+        let (owner_third, _g6) = split.try_pop(0).expect("owner keeps front half");
+        assert_eq!([owner_first, owner_second, owner_third], [0, 1, 2]);
+
+        let whole = ChunkScheduler::<u32>::new(2, 2, 4, 16, 32);
+        for frame in 0..8 {
+            whole.push(0, frame, false, &failures, &cancel).unwrap();
+        }
+        let (stolen_chunk_first, _g7) = whole.try_pop(1).expect("idle worker steals back chunk");
+        assert_eq!(stolen_chunk_first, 4);
+        let (owner_chunk_first, _g8) = whole.try_pop(0).expect("owner keeps front chunk");
+        assert_eq!(owner_chunk_first, 0);
+    }
+
+    #[test]
+    fn chunk_scheduler_preserves_exact_order_under_out_of_order_completion() {
+        let failures = FailureSlot::default();
+        let cancel = Cancel::new();
+        let scheduler = ChunkScheduler::<(u32, u64)>::new(3, 4, 4, 4, 12);
+        let results = Arc::new(Mutex::new(BTreeMap::<u32, u64>::new()));
+
+        let total = 60u32;
+        let expected: Vec<(u32, u64)> = (0..total).map(|frame| (frame, u64::from(frame) * 17 + 3)).collect();
+
+        thread::scope(|scope| {
+            for worker_id in 0..4 {
+                let scheduler = Arc::clone(&scheduler);
+                let results = Arc::clone(&results);
+                scope.spawn(move || {
+                    while let Some(((frame, payload), _guard)) = scheduler.pop(worker_id) {
+                        if frame % 5 == 0 {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        results.lock().unwrap().insert(frame, payload);
+                    }
+                });
+            }
+
+            for &(frame, payload) in &expected {
+                let lane = (frame / 20) as usize;
+                scheduler.push(lane, (frame, payload), false, &failures, &cancel).unwrap();
+            }
+            scheduler.close();
+        });
+
+        let actual: Vec<(u32, u64)> = results.lock().unwrap().iter().map(|(&k, &v)| (k, v)).collect();
+        assert_eq!(actual, expected);
+        let state = scheduler.state.lock().unwrap();
+        assert_eq!(state.total_queued, 0);
+        assert!(state.in_flight.iter().all(|&count| count == 0));
+    }
+
+    #[test]
+    fn chunk_scheduler_enforces_backpressure_and_wakes_on_release() {
+        let failures = FailureSlot::default();
+        let cancel = Cancel::new();
+        let scheduler = ChunkScheduler::<u32>::new(1, 2, 4, 2, 8);
+        for frame in 0..4 {
+            scheduler.push(0, frame, false, &failures, &cancel).unwrap();
+        }
+        let (first, guard_first) = scheduler.try_pop(0).unwrap();
+        let (second, guard_second) = scheduler.try_pop(0).unwrap();
+        assert_eq!([first, second], [0, 1]);
+        assert!(scheduler.try_pop(0).is_none());
+        assert!(scheduler.try_pop(1).is_none());
+
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let waiter = Arc::clone(&scheduler);
+            scope.spawn(move || {
+                let (frame, _guard) = waiter.pop(0).unwrap();
+                tx.send(frame).unwrap();
+            });
+            thread::sleep(Duration::from_millis(20));
+            drop(guard_first);
+            let woke = rx.recv_timeout(Duration::from_secs(2)).expect("waiter must wake on release");
+            assert_eq!(woke, 2);
+            drop(guard_second);
+            scheduler.close();
+        });
+    }
+
+    #[test]
+    fn chunk_scheduler_unblocks_head_of_line_stall() {
+        let failures = FailureSlot::default();
+        let cancel = Cancel::new();
+        let scheduler = ChunkScheduler::<u32>::new(1, 2, 1, 2, 4);
+        for frame in [0, 1, 2] {
+            scheduler.push(0, frame, false, &failures, &cancel).unwrap();
+        }
+        let (first, guard_first) = scheduler.try_pop(0).unwrap();
+        let (second, guard_second) = scheduler.try_pop(1).unwrap();
+        assert_eq!([first, second], [0, 1]);
+        scheduler.push(0, 3, false, &failures, &cancel).unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let idle = Arc::clone(&scheduler);
+            let waiter = Arc::clone(&scheduler);
+            scope.spawn(move || {
+                let _ = idle.pop_matching_ordered(0, |&f| f == u32::MAX, Some(|&f: &u32| f));
+            });
+            thread::sleep(Duration::from_millis(20));
+            scope.spawn(move || {
+                let (frame, _guard) = waiter.pop_matching_ordered(1, |_| true, Some(|&f: &u32| f)).unwrap();
+                tx.send(frame).unwrap();
+            });
+            let woke = rx.recv_timeout(Duration::from_secs(2)).expect("head-of-line frame must unblock");
+            assert_eq!(woke, 2);
+            drop(guard_first);
+            drop(guard_second);
+            let (last, _guard_last) = scheduler.try_pop(0).expect("drain remaining frame");
+            assert_eq!(last, 3);
+            scheduler.close();
+        });
+    }
+
+    #[test]
+    fn chunk_scheduler_abort_clears_stalled_queue_and_wakes_waiters() {
+        let failures = FailureSlot::default();
+        let cancel = Cancel::new();
+        let token = Arc::new(());
+        let scheduler = ChunkScheduler::<Arc<()>>::new(1, 2, 1, 2, 4);
+        for _ in 0..3 {
+            scheduler.push(0, Arc::clone(&token), false, &failures, &cancel).unwrap();
+        }
+        let (first, guard_first) = scheduler.try_pop(0).unwrap();
+        let (second, guard_second) = scheduler.try_pop(1).unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let waiter = Arc::clone(&scheduler);
+            scope.spawn(move || {
+                let result = waiter.pop_matching_ordered(1, |_| true, Some(|_: &Arc<()>| 0u32));
+                tx.send(result.is_none()).unwrap();
+            });
+            thread::sleep(Duration::from_millis(20));
+            scheduler.abort();
+            let exited_empty = rx.recv_timeout(Duration::from_secs(2)).expect("waiter must wake on abort");
+            assert!(exited_empty);
+        });
+        drop((first, guard_first, second, guard_second));
+        assert_eq!(Arc::strong_count(&token), 1);
     }
 }

@@ -1,18 +1,16 @@
 use std::{
     fs::File,
-    io::{ErrorKind, Write},
+    io::{BufWriter, ErrorKind, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
 use crate::{Frame, FrameSize, MediaError, ffmpeg_binary, ffprobe_binary, util::stderr_tail};
 
-/// Writes a lossless PNG with an 8-bit RGBA color type.
 pub fn write_png(path: impl AsRef<Path>, frame: &Frame) -> Result<(), MediaError> {
     png_file(path.as_ref(), frame, png::Compression::default())
 }
 
-/// The PNG bytes `write_png` would write.
 pub fn encode_png(frame: &Frame) -> Result<Vec<u8>, MediaError> {
     let mut bytes = Vec::new();
     png_into(&mut bytes, frame, png::Compression::default())?;
@@ -21,7 +19,9 @@ pub fn encode_png(frame: &Frame) -> Result<Vec<u8>, MediaError> {
 
 fn png_file(path: &Path, frame: &Frame, compression: png::Compression) -> Result<(), MediaError> {
     let file = File::create(path).map_err(|error| MediaError::io(format!("create {}", path.display()), error))?;
-    png_into(file, frame, compression)
+    let mut writer = BufWriter::new(file);
+    png_into(&mut writer, frame, compression)?;
+    writer.flush().map_err(|error| MediaError::io(format!("flush {}", path.display()), error))
 }
 
 fn png_into(writer: impl Write, frame: &Frame, compression: png::Compression) -> Result<(), MediaError> {
@@ -30,20 +30,20 @@ fn png_into(writer: impl Write, frame: &Frame, compression: png::Compression) ->
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(compression);
-    let mut writer = encoder.write_header().map_err(MediaError::Png)?;
-    writer.write_image_data(frame.data()).map_err(MediaError::Png)?;
-    writer.finish().map_err(MediaError::Png)
+    let mut writer = encoder.write_header().map_err(MediaError::png)?;
+    writer.write_image_data(frame.data()).map_err(MediaError::png)?;
+    writer.finish().map_err(MediaError::png)
 }
 
-/// Writes a JPEG. Alpha is dropped; `quality` is the usual 1-100 scale.
 pub fn write_jpeg(path: impl AsRef<Path>, frame: &Frame, quality: u8) -> Result<(), MediaError> {
     let path = path.as_ref();
     jpeg_dimensions(frame)?;
     let file = File::create(path).map_err(|error| MediaError::io(format!("create {}", path.display()), error))?;
-    jpeg_into(file, frame, quality)
+    let mut writer = BufWriter::new(file);
+    jpeg_into(&mut writer, frame, quality)?;
+    writer.flush().map_err(|error| MediaError::io(format!("flush {}", path.display()), error))
 }
 
-/// The JPEG bytes `write_jpeg` would write.
 pub fn encode_jpeg(frame: &Frame, quality: u8) -> Result<Vec<u8>, MediaError> {
     let mut bytes = Vec::new();
     jpeg_into(&mut bytes, frame, quality)?;
@@ -54,10 +54,9 @@ fn jpeg_into(writer: impl jpeg_encoder::JfifWrite, frame: &Frame, quality: u8) -
     let (width, height) = jpeg_dimensions(frame)?;
     jpeg_encoder::Encoder::new(writer, quality)
         .encode(frame.data(), width, height, jpeg_encoder::ColorType::Rgba)
-        .map_err(MediaError::Jpeg)
+        .map_err(MediaError::jpeg)
 }
 
-/// The frame's size as JPEG's 16-bit dimensions, or an error when a side does not fit.
 fn jpeg_dimensions(frame: &Frame) -> Result<(u16, u16), MediaError> {
     let size = frame.size();
     let width = u16::try_from(size.width)
@@ -67,8 +66,6 @@ fn jpeg_dimensions(frame: &Frame) -> Result<(u16, u16), MediaError> {
     Ok((width, height))
 }
 
-/// Composites straight RGBA over opaque black into an opaque frame. The frame already holds its background (the
-/// painter clears to it), so only black is added underneath. Outputs without alpha store the result.
 pub fn flatten_over_black(frame: &Frame) -> Result<Frame, MediaError> {
     let mut data = frame.data().to_vec();
     for pixel in data.as_chunks_mut::<4>().0 {
@@ -150,7 +147,6 @@ impl FramePattern {
     }
 }
 
-/// An image sequence directory: `frame-00000.png` (or `.jpg`), zero-padded to five digits.
 #[derive(Clone, Debug)]
 pub struct ImageSequence {
     dir: PathBuf,
@@ -198,7 +194,6 @@ impl ImageSequence {
         &self.dir
     }
 
-    /// The file for `index`, without touching the filesystem.
     pub fn path_for(&self, index: u64) -> PathBuf {
         let name = match &self.pattern {
             Some(pattern) => pattern.name(index),
@@ -207,7 +202,6 @@ impl ImageSequence {
         self.dir.join(name)
     }
 
-    /// Writes one frame, creating the directory when needed. Returns the written path.
     pub fn write(&self, index: u64, frame: &Frame) -> Result<PathBuf, MediaError> {
         std::fs::create_dir_all(&self.dir)
             .map_err(|error| MediaError::io(format!("create {}", self.dir.display()), error))?;
@@ -251,7 +245,7 @@ fn converted(mut command: Command, binary: &str) -> Result<(), MediaError> {
         return Ok(());
     }
     let stderr = stderr_tail(&String::from_utf8_lossy(&output.stderr));
-    Err(MediaError::FfmpegFailed { status: output.status.to_string(), stderr_tail: stderr })
+    Err(MediaError::ffmpeg_failed(output.status.to_string(), stderr))
 }
 
 // why: an AVIF keeps its transparency as a second, grey picture that ffmpeg does not merge by itself.
@@ -289,7 +283,6 @@ mod tests {
 
     #[test]
     fn flatten_over_black_composites_straight_alpha_over_black() {
-        // The painter's translucent white arrives as [255, 255, 255, 128]: half of it over black.
         let size = FrameSize::new(3, 1);
         let frame = Frame::new(size, vec![255, 255, 255, 128, 255, 0, 0, 255, 0, 0, 0, 0]).unwrap();
         let flat = flatten_over_black(&frame).unwrap();

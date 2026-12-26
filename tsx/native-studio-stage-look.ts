@@ -146,27 +146,45 @@ struct Uniforms {
   colors: array<vec4f, ${MAX_SHADOWS}>,
 }
 
-fn shadow_at(uv: vec2f, drop: vec4f) -> f32 {
-  var total = 0.0;
-  var weight = 0.0;
-  for (var j = -6; j <= 6; j++) {
-    for (var i = -6; i <= 6; i++) {
-      let t = vec2f(f32(i), f32(j)) * 0.5;
-      let w = exp(-0.5 * dot(t, t));
-      total += sample_content(uv - (drop.xy + t * drop.z) / nsh.size).a * w;
-      weight += w;
-    }
+const SHADOW_GAUSS_W = array<f32, 7>(1.0, 0.882496903, 0.606530660, 0.324652467, 0.135335283, 0.043936934, 0.011108997);
+const SHADOW_INV_SUM_SQ = 0.0398703562;
+
+fn shadow_at(uv: vec2f, drop: vec4f, inv_size: vec2f) -> f32 {
+  let base = uv - drop.xy * inv_size;
+  if (drop.z <= 0.0001) {
+    return sample_content(base).a;
   }
-  return total / weight;
+  let step = drop.z * 0.5 * inv_size;
+  var total = 0.0;
+  for (var j = -6; j <= 6; j++) {
+    let wy = SHADOW_GAUSS_W[abs(j)];
+    let row_y = base.y - f32(j) * step.y;
+    var row = 0.0;
+    for (var i = -6; i <= 6; i++) {
+      row += sample_content(vec2f(base.x - f32(i) * step.x, row_y)).a * SHADOW_GAUSS_W[abs(i)];
+    }
+    total += row * wy;
+  }
+  return total * SHADOW_INV_SUM_SQ;
 }
 
 fn shade(uv: vec2f) -> vec4f {
   let content = sample_content(uv);
   var total = vec4f(content.rgb * content.a, content.a);
-  for (var i = 0; i < i32(uniforms.count); i++) {
-    let color = uniforms.colors[i];
-    let under = color.a * shadow_at(uv, uniforms.drops[i]) * (1.0 - total.a);
-    total += vec4f(color.rgb * under, under);
+  if (total.a < 1.0) {
+    let inv_size = 1.0 / nsh.size;
+    let count = i32(uniforms.count);
+    for (var i = 0; i < count; i++) {
+      if (total.a >= 1.0) {
+        break;
+      }
+      let color = uniforms.colors[i];
+      if (color.a <= 0.0) {
+        continue;
+      }
+      let under = color.a * shadow_at(uv, uniforms.drops[i], inv_size) * (1.0 - total.a);
+      total += vec4f(color.rgb * under, under);
+    }
   }
   return vec4f(total.rgb / max(total.a, 0.0001), total.a);
 }

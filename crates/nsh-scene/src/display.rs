@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -6,9 +7,10 @@ use nsh_core::geometry::{self, Bounds, Corners, Points};
 use nsh_core::shader::{Shader, ShaderRole};
 use nsh_core::shape::{self, Segment};
 use nsh_core::{
-    AttributedText, BlendMode, Color, DecorationStyle, EllipsizeMode, FontSmoothing, ResolvedTextStyle, TextAlign,
-    TextDecoration, TextLayout, TextLine, TextShadow, TextTransform,
+    AttributedText, BlendMode, Color, DecorationStyle, EllipsizeMode, FontFamily, FontSmoothing, FontVariationSettings,
+    ResolvedTextStyle, TextAlign, TextDecoration, TextLayout, TextLine, TextShadow, TextTransform,
 };
+use rustc_hash::FxHashMap;
 
 const HASH_VERSION: u32 = 11;
 
@@ -36,11 +38,13 @@ impl Rgba {
         Self { r, g, b, a }
     }
 
+    #[inline]
     pub fn from_color(color: Color) -> Self {
         let c = color.0;
         Self::new((c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8, c as u8)
     }
 
+    #[inline]
     pub fn is_transparent(self) -> bool {
         self.a == 0
     }
@@ -83,26 +87,32 @@ impl Rect {
         Self { x, y, width, height }
     }
 
+    #[inline]
     pub fn left(self) -> f32 {
         self.x
     }
 
+    #[inline]
     pub fn top(self) -> f32 {
         self.y
     }
 
+    #[inline]
     pub fn right(self) -> f32 {
         self.x + self.width
     }
 
+    #[inline]
     pub fn bottom(self) -> f32 {
         self.y + self.height
     }
 
+    #[inline]
     pub fn translated(self, dx: f32, dy: f32) -> Self {
         Self::new(self.x + dx, self.y + dy, self.width, self.height)
     }
 
+    #[inline]
     pub fn inset(self, inset: f32) -> Self {
         Self::new(
             self.x + inset,
@@ -112,6 +122,7 @@ impl Rect {
         )
     }
 
+    #[inline]
     pub fn inset_edges(self, edges: [f32; 4]) -> Self {
         let [top, right, bottom, left] = edges;
         Self::new(
@@ -147,22 +158,32 @@ impl Radii {
         }
     }
 
+    #[inline]
     pub fn fitted(self, width: f32, height: f32) -> Self {
+        if self.is_zero() {
+            return self;
+        }
         let mut factor = 1.0f32;
+        let w = width.max(0.0);
+        let h = height.max(0.0);
         let sides = [
-            (self.top_left + self.top_right, width),
-            (self.top_right + self.bottom_right, height),
-            (self.bottom_right + self.bottom_left, width),
-            (self.bottom_left + self.top_left, height),
+            (self.top_left + self.top_right, w),
+            (self.top_right + self.bottom_right, h),
+            (self.bottom_right + self.bottom_left, w),
+            (self.bottom_left + self.top_left, h),
         ];
         for (sum, side) in sides {
-            if sum > side.max(0.0) && sum > 0.0 {
-                factor = factor.min(side.max(0.0) / sum);
+            if sum > side && sum > 0.0 {
+                factor = factor.min(side / sum);
             }
+        }
+        if factor == 1.0 {
+            return self;
         }
         self.map(|radius| radius * factor)
     }
 
+    #[inline]
     pub fn is_zero(&self) -> bool {
         self.top_left == 0.0 && self.top_right == 0.0 && self.bottom_right == 0.0 && self.bottom_left == 0.0
     }
@@ -183,6 +204,7 @@ impl Matrix {
         Self(out)
     }
 
+    #[inline]
     pub fn is_identity(&self) -> bool {
         self.0 == Self::IDENTITY.0
     }
@@ -264,9 +286,9 @@ pub struct ConicGradient {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Paint {
     Solid(Rgba),
-    Linear(LinearGradient),
-    Radial(RadialGradient),
-    Conic(ConicGradient),
+    Linear(Box<LinearGradient>),
+    Radial(Box<RadialGradient>),
+    Conic(Box<ConicGradient>),
 }
 
 impl Paint {
@@ -570,7 +592,7 @@ impl ClipShape {
             bottom_right: corner(radii.bottom_right),
             bottom_left: corner(radii.bottom_left),
         };
-        let mut segments = Vec::new();
+        let mut segments = Vec::with_capacity(if radii.continuous { 20 } else { 10 });
         shape::rounded_rect(bounds, corners, radii.continuous, false, &mut |segment| segments.push(segment.into()));
         Self { segments, even_odd: false, anti_alias: true }
     }
@@ -618,26 +640,46 @@ pub struct ShaderItem {
     pub clear: Rgba,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct FillRRectItem {
+    pub rect: Rect,
+    pub radii: Radii,
+    pub paint: Paint,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrokeRRectItem {
+    pub rect: Rect,
+    pub radii: Radii,
+    pub stroke: BorderStroke,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FillPathItem {
+    pub shape: ClipShape,
+    pub paint: Paint,
+}
+
 #[derive(Clone, Debug)]
 pub enum DisplayItem {
     Save,
     Restore,
     Translate { x: f32, y: f32 },
-    Concat(Matrix),
+    Concat(Box<Matrix>),
     ClipRect(Rect),
     ClipRRect { rect: Rect, radii: Radii },
     SaveLayerAlpha { alpha: f32 },
     SaveLayerFilter { filters: Vec<LayerFilter> },
     FillRect { rect: Rect, paint: Paint },
-    FillRRect { rect: Rect, radii: Radii, paint: Paint },
-    StrokeRRect { rect: Rect, radii: Radii, stroke: BorderStroke },
-    BoxShadow(Shadow),
-    Text(TextItem),
+    FillRRect(Box<FillRRectItem>),
+    StrokeRRect(Box<StrokeRRectItem>),
+    BoxShadow(Box<Shadow>),
+    Text(Box<TextItem>),
     Image(Box<ImageItem>),
     SaveLayerBlend { alpha: f32, blend: LayerBlend },
     BackdropFilter { filters: Vec<LayerFilter>, alpha: f32 },
     ClipPath { shape: ClipShape },
-    FillPath { shape: ClipShape, paint: Paint },
+    FillPath(Box<FillPathItem>),
     Canvas(Box<CanvasItem>),
     ShaderFill { item: Box<ShaderItem>, radii: Radii },
     ShaderBackdrop { item: Box<ShaderItem> },
@@ -660,6 +702,7 @@ pub struct DisplayList {
     items: Arc<Vec<DisplayItem>>,
     fonts: u32,
     named: Vec<NamedNode>,
+    hash_cache: OnceLock<[u8; 32]>,
 }
 
 impl DisplayList {
@@ -675,6 +718,7 @@ impl DisplayList {
             items: Arc::new(Vec::with_capacity(capacity)),
             fonts: 0,
             named: Vec::new(),
+            hash_cache: OnceLock::new(),
         }
     }
 
@@ -692,7 +736,10 @@ impl DisplayList {
     }
 
     pub fn set_fonts(&mut self, version: u32) {
-        self.fonts = version;
+        if self.fonts != version {
+            self.fonts = version;
+            self.hash_cache.take();
+        }
     }
 
     pub fn size(&self) -> Size {
@@ -708,7 +755,10 @@ impl DisplayList {
     }
 
     pub fn set_background(&mut self, background: Rgba) {
-        self.background = background;
+        if self.background != background {
+            self.background = background;
+            self.hash_cache.take();
+        }
     }
 
     pub fn items(&self) -> &[DisplayItem] {
@@ -724,6 +774,7 @@ impl DisplayList {
     }
 
     pub fn items_mut(&mut self) -> &mut [DisplayItem] {
+        self.hash_cache.take();
         Arc::make_mut(&mut self.items).as_mut_slice()
     }
 
@@ -737,6 +788,7 @@ impl DisplayList {
     }
 
     pub fn visit_mut(&mut self, f: &mut impl FnMut(&mut DisplayItem)) {
+        self.hash_cache.take();
         for item in Arc::make_mut(&mut self.items) {
             f(item);
             if let Some(from) = shader_from_mut(item) {
@@ -746,6 +798,7 @@ impl DisplayList {
     }
 
     pub fn visit_top_and_nested_mut(&mut self, f: &mut impl FnMut(&mut DisplayItem, bool)) {
+        self.hash_cache.take();
         for item in Arc::make_mut(&mut self.items) {
             f(item, false);
             if let Some(from) = shader_from_mut(item) {
@@ -755,6 +808,7 @@ impl DisplayList {
     }
 
     pub fn push(&mut self, item: DisplayItem) {
+        self.hash_cache.take();
         Arc::make_mut(&mut self.items).push(item);
     }
 
@@ -767,6 +821,10 @@ impl DisplayList {
     }
 
     pub fn hash(&self) -> [u8; 32] {
+        *self.hash_cache.get_or_init(|| self.compute_hash())
+    }
+
+    fn compute_hash(&self) -> [u8; 32] {
         let mut h = HashWriter::new();
         h.u32(HASH_VERSION);
         h.size(self.size);
@@ -781,7 +839,7 @@ impl DisplayList {
     }
 }
 
-const HASH_STAGE: usize = 4096;
+const HASH_STAGE: usize = 8192;
 
 struct HashWriter {
     hasher: blake3::Hasher,
@@ -794,10 +852,17 @@ impl HashWriter {
         Self { hasher: blake3::Hasher::new(), stage: [0; HASH_STAGE], staged: 0 }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn flush(&mut self) {
+        self.hasher.update(&self.stage[..self.staged]);
+        self.staged = 0;
+    }
+
+    #[inline(always)]
     fn update(&mut self, bytes: &[u8]) {
         if self.staged + bytes.len() > HASH_STAGE {
-            self.hasher.update(&self.stage[..self.staged]);
-            self.staged = 0;
+            self.flush();
             if bytes.len() > HASH_STAGE {
                 self.hasher.update(bytes);
                 return;
@@ -808,49 +873,61 @@ impl HashWriter {
     }
 
     fn finish(mut self) -> [u8; 32] {
-        self.hasher.update(&self.stage[..self.staged]);
+        if self.staged > 0 {
+            self.hasher.update(&self.stage[..self.staged]);
+        }
         *self.hasher.finalize().as_bytes()
     }
 
+    #[inline(always)]
     fn u8(&mut self, v: u8) {
         self.update(&[v]);
     }
 
+    #[inline(always)]
     fn u32(&mut self, v: u32) {
         self.update(&v.to_le_bytes());
     }
 
+    #[inline(always)]
     fn u64(&mut self, v: u64) {
         self.update(&v.to_le_bytes());
     }
 
+    #[inline(always)]
     fn f32(&mut self, v: f32) {
         self.update(&v.to_bits().to_le_bytes());
     }
 
+    #[inline(always)]
     fn bool(&mut self, v: bool) {
         self.u8(u8::from(v));
     }
 
+    #[inline(always)]
     fn bytes(&mut self, v: &[u8]) {
         self.u32(v.len() as u32);
         self.update(v);
     }
 
+    #[inline(always)]
     fn str(&mut self, v: &str) {
         self.bytes(v.as_bytes());
     }
 
+    #[inline(always)]
     fn point(&mut self, v: Point) {
         self.f32(v.x);
         self.f32(v.y);
     }
 
+    #[inline(always)]
     fn size(&mut self, v: Size) {
         self.f32(v.width);
         self.f32(v.height);
     }
 
+    #[inline(always)]
     fn rect(&mut self, v: Rect) {
         self.f32(v.x);
         self.f32(v.y);
@@ -858,6 +935,7 @@ impl HashWriter {
         self.f32(v.height);
     }
 
+    #[inline(always)]
     fn radii(&mut self, v: Radii) {
         self.f32(v.top_left);
         self.f32(v.top_right);
@@ -868,14 +946,18 @@ impl HashWriter {
         }
     }
 
+    #[inline(always)]
     fn rgba(&mut self, v: Rgba) {
         self.update(&[v.r, v.g, v.b, v.a]);
     }
 
+    #[inline]
     fn matrix(&mut self, v: Matrix) {
-        for entry in v.0 {
-            self.f32(entry);
+        let mut buf = [0u8; 64];
+        for (dst, entry) in buf.as_chunks_mut::<4>().0.iter_mut().zip(v.0) {
+            dst.copy_from_slice(&entry.to_bits().to_le_bytes());
         }
+        self.update(&buf);
     }
 }
 
@@ -890,7 +972,7 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
         }
         DisplayItem::Concat(matrix) => {
             h.u8(4);
-            h.matrix(*matrix);
+            h.matrix(**matrix);
         }
         DisplayItem::ClipRect(rect) => {
             h.u8(5);
@@ -914,23 +996,23 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
             h.rect(*rect);
             hash_paint(h, paint);
         }
-        DisplayItem::FillRRect { rect, radii, paint } => {
+        DisplayItem::FillRRect(fill) => {
             h.u8(10);
-            h.rect(*rect);
-            h.radii(*radii);
-            hash_paint(h, paint);
+            h.rect(fill.rect);
+            h.radii(fill.radii);
+            hash_paint(h, &fill.paint);
         }
-        DisplayItem::StrokeRRect { rect, radii, stroke } => {
+        DisplayItem::StrokeRRect(item) => {
             h.u8(11);
-            h.rect(*rect);
-            h.radii(*radii);
-            for width in stroke.widths {
+            h.rect(item.rect);
+            h.radii(item.radii);
+            for width in item.stroke.widths {
                 h.f32(width);
             }
-            for color in stroke.colors {
+            for color in item.stroke.colors {
                 h.rgba(color);
             }
-            h.u8(match stroke.style {
+            h.u8(match item.stroke.style {
                 BorderStyle::Solid => 0,
                 BorderStyle::Dashed => 1,
                 BorderStyle::Dotted => 2,
@@ -1051,10 +1133,10 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
             h.u8(17);
             hash_clip_shape(h, shape);
         }
-        DisplayItem::FillPath { shape, paint } => {
+        DisplayItem::FillPath(fill) => {
             h.u8(18);
-            hash_clip_shape(h, shape);
-            hash_paint(h, paint);
+            hash_clip_shape(h, &fill.shape);
+            hash_paint(h, &fill.paint);
         }
         DisplayItem::ShaderFill { item, radii } => {
             h.u8(20);
@@ -1533,9 +1615,11 @@ fn hash_filters(h: &mut HashWriter, filters: &[LayerFilter]) {
             }
             LayerFilter::ColorMatrix(matrix) => {
                 h.u8(3);
-                for entry in matrix {
-                    h.f32(entry);
+                let mut buf = [0u8; 80];
+                for (dst, entry) in buf.as_chunks_mut::<4>().0.iter_mut().zip(matrix) {
+                    dst.copy_from_slice(&entry.to_bits().to_le_bytes());
                 }
+                h.update(&buf);
             }
         }
     }
@@ -1649,6 +1733,21 @@ fn hash_shadow(h: &mut HashWriter, shadow: &TextShadow) {
     h.f32(shadow.radius.0);
 }
 
+thread_local! {
+    static FONT_FAMILIES: RefCell<FxHashMap<FontFamily, Arc<str>>> = RefCell::new(FxHashMap::default());
+}
+
+fn family_name(family: FontFamily) -> Arc<str> {
+    FONT_FAMILIES.with(|cache| {
+        if let Some(name) = cache.borrow().get(&family) {
+            return Arc::clone(name);
+        }
+        let name = family.name();
+        cache.borrow_mut().insert(family, Arc::clone(&name));
+        name
+    })
+}
+
 fn hash_style(h: &mut HashWriter, style: &ResolvedTextStyle) {
     h.u32(style.color.0);
     h.f32(style.font_size.0);
@@ -1657,7 +1756,7 @@ fn hash_style(h: &mut HashWriter, style: &ResolvedTextStyle) {
     match style.font_family {
         Some(family) => {
             h.bool(true);
-            h.str(&family.name());
+            h.str(&family_name(family));
         }
         None => h.bool(false),
     }
@@ -1722,7 +1821,7 @@ fn hash_style(h: &mut HashWriter, style: &ResolvedTextStyle) {
         h.u8(SHIFTED_BASELINE);
         h.f32(style.baseline_shift.0);
     }
-    if !style.font_variation_settings.axes().is_empty() {
+    if style.font_variation_settings != FontVariationSettings::default() {
         h.u8(VARIED_AXES);
         h.str(style.font_variation_settings.css());
     }
@@ -1741,11 +1840,11 @@ mod tests {
         let mut list = DisplayList::new(Size::new(1920.0, 1080.0), 1.0, Rgba::BLACK);
         list.push(DisplayItem::Save);
         list.push(DisplayItem::Translate { x: 10.0, y: 20.0 });
-        list.push(DisplayItem::FillRRect {
+        list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
             rect: Rect::new(0.0, 0.0, 100.0, 50.0),
             radii: Radii::uniform(8.0),
             paint: Paint::solid(color),
-        });
+        })));
         list.push(DisplayItem::SaveLayerAlpha { alpha: 0.5 });
         list.push(DisplayItem::Restore);
         list.push(DisplayItem::Restore);
@@ -1754,7 +1853,7 @@ mod tests {
 
     fn text_list(text: &str) -> DisplayList {
         let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
-        list.push(DisplayItem::Text(TextItem {
+        list.push(DisplayItem::Text(Box::new(TextItem {
             origin: Point::new(1.0, 2.0),
             size: Size::new(3.0, 4.0),
             scale: 1.0,
@@ -1765,7 +1864,7 @@ mod tests {
             center_y: false,
             outline: None,
             fill: None,
-        }));
+        })));
         list
     }
 
@@ -1874,7 +1973,7 @@ mod tests {
     fn text_hashes_its_locale() {
         let list = |locale: Option<nsh_core::platform::Locale>| {
             let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
-            list.push(DisplayItem::Text(TextItem {
+            list.push(DisplayItem::Text(Box::new(TextItem {
                 origin: Point::new(0.0, 0.0),
                 size: Size::new(10.0, 10.0),
                 scale: 1.0,
@@ -1885,7 +1984,7 @@ mod tests {
                 center_y: false,
                 outline: None,
                 fill: None,
-            }));
+            })));
             list.hash()
         };
         let en = nsh_core::platform::Locale::parse("en-US");
@@ -1964,8 +2063,13 @@ mod tests {
         let clip = |shape| one_item(DisplayItem::ClipPath { shape }).hash();
         assert_ne!(clip(shape(0.0, false)), clip(shape(1.0, false)));
         assert_ne!(clip(shape(0.0, false)), clip(shape(0.0, true)));
-        let fill =
-            |color| one_item(DisplayItem::FillPath { shape: shape(0.0, false), paint: Paint::solid(color) }).hash();
+        let fill = |color| {
+            one_item(DisplayItem::FillPath(Box::new(FillPathItem {
+                shape: shape(0.0, false),
+                paint: Paint::solid(color),
+            })))
+            .hash()
+        };
         assert_ne!(fill(Rgba::BLACK), fill(Rgba::WHITE));
     }
 
@@ -1974,12 +2078,12 @@ mod tests {
         let linear = |repeat| {
             one_item(DisplayItem::FillRect {
                 rect: Rect::new(0.0, 0.0, 10.0, 10.0),
-                paint: Paint::Linear(LinearGradient {
+                paint: Paint::Linear(Box::new(LinearGradient {
                     start: Point::new(0.0, 0.0),
                     end: Point::new(10.0, 0.0),
                     stops: vec![GradientStop::new(0.0, Rgba::BLACK), GradientStop::new(1.0, Rgba::WHITE)],
                     repeat,
-                }),
+                })),
             })
             .hash()
         };
@@ -2277,8 +2381,8 @@ mod tests {
     }
 
     #[test]
-    fn a_display_item_is_at_most_104_bytes_and_a_clone_of_a_list_shares_its_items() {
-        assert!(std::mem::size_of::<DisplayItem>() <= 104, "{} bytes", std::mem::size_of::<DisplayItem>());
+    fn a_display_item_is_at_most_48_bytes_and_a_clone_of_a_list_shares_its_items() {
+        assert!(std::mem::size_of::<DisplayItem>() <= 48, "{} bytes", std::mem::size_of::<DisplayItem>());
         let list = golden_sample(1, 4);
         let copy = list.clone();
         assert!(Arc::ptr_eq(&list.shared_items(), &copy.shared_items()));

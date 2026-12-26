@@ -1,8 +1,9 @@
-use std::{path::Path, slice};
+use std::{path::Path, ptr::NonNull, slice};
 
 use objc2::{
     AnyThread,
     rc::{Retained, autoreleasepool},
+    runtime::ProtocolObject,
 };
 use objc2_av_foundation::{
     AVAssetReader, AVAssetReaderStatus, AVAssetReaderTrackOutput, AVAssetTrack, AVMediaType, AVMediaTypeAudio,
@@ -21,19 +22,21 @@ use objc2_core_media::{
     kCMSampleAttachmentKey_NotSync, kCMTimePositiveInfinity,
 };
 use objc2_core_video::{
-    CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRow,
-    CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
-    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
-    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBuffer, CVPixelBufferGetBaseAddress,
+    CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane,
+    CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount,
+    CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8VideoRange_8A_TriPlanar,
     kCVPixelFormatType_420YpCbCr10BiPlanarFullRange, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
     kCVPixelFormatType_422YpCbCr8BiPlanarFullRange, kCVPixelFormatType_422YpCbCr8BiPlanarVideoRange,
     kCVPixelFormatType_422YpCbCr10BiPlanarFullRange, kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
     kCVPixelFormatType_444YpCbCr8BiPlanarFullRange, kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
     kCVPixelFormatType_444YpCbCr10BiPlanarFullRange, kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange,
-    kCVPixelFormatType_4444AYpCbCr16,
+    kCVPixelFormatType_4444AYpCbCr16, kCVReturnSuccess,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
+use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTexture};
 
 use super::{audio::seconds, dictionary, guarded, native_error, number};
 use crate::{
@@ -95,6 +98,33 @@ struct Side<'a> {
 
 impl Side<'_> {
     fn copy(&self, turn: Turn, shift: Option<u32>, out: &mut [u8]) {
+        if !turn.swap && !turn.flip_x && !turn.flip_y {
+            if self.step == 1 && shift.is_none() {
+                if self.stride == self.width {
+                    let len = self.width * self.height;
+                    out[..len].copy_from_slice(&self.bytes[self.offset..self.offset + len]);
+                } else {
+                    for (row, out_row) in out.chunks_exact_mut(self.width).take(self.height).enumerate() {
+                        let start = self.offset + row * self.stride;
+                        out_row.copy_from_slice(&self.bytes[start..start + self.width]);
+                    }
+                }
+                return;
+            }
+            if let Some(shift) = shift
+                && self.step == 2
+            {
+                let row_bytes = self.width * 2;
+                for (row, out_row) in out.chunks_exact_mut(row_bytes).take(self.height).enumerate() {
+                    let start = self.offset + row * self.stride;
+                    let src_row = &self.bytes[start..start + row_bytes];
+                    for (dst, src) in out_row.as_chunks_mut::<2>().0.iter_mut().zip(src_row.as_chunks::<2>().0) {
+                        *dst = (u16::from_le_bytes(*src) >> shift).to_le_bytes();
+                    }
+                }
+                return;
+            }
+        }
         let (step, stride) = (self.step as isize, self.stride as isize);
         let (columns, rows, mut across, mut down) =
             if turn.swap { (self.height, self.width, stride, step) } else { (self.width, self.height, step, stride) };
@@ -199,9 +229,10 @@ impl FrameReader {
             return Ok(Some(false));
         }
         if time > expected + TIME_TOLERANCE_S {
-            return Err(MediaError::Native {
-                message: format!("{} has no decodable frame at {expected} s: the next one is at {time} s", self.name),
-            });
+            return Err(MediaError::native(format!(
+                "{} has no decodable frame at {expected} s: the next one is at {time} s",
+                self.name
+            )));
         }
         copy_picture(&picture, self.pixel_format, self.planes, self.turn, frame)?;
         Ok(Some(true))
@@ -215,12 +246,12 @@ fn copy_picture(
     turn: Turn,
     out: &mut [u8],
 ) -> Result<(), MediaError> {
-    let failed = |what: &str| MediaError::Native { message: format!("{what} a decoded picture failed") };
+    let failed = |what: &str| MediaError::native(format!("{what} a decoded picture failed"));
     let (width, height) = (CVPixelBufferGetWidth(picture), CVPixelBufferGetHeight(picture));
     if CVPixelBufferGetPixelFormatType(picture) != pixel_format || out.len() != planes.frame_len(width, height) {
-        return Err(MediaError::Native {
-            message: format!("AVFoundation decoded a {width}x{height} picture in a layout that was not asked for"),
-        });
+        return Err(MediaError::native(format!(
+            "AVFoundation decoded a {width}x{height} picture in a layout that was not asked for"
+        )));
     }
     // SAFETY: a live buffer, locked for reading and unlocked below.
     if unsafe { CVPixelBufferLockBaseAddress(picture, CVPixelBufferLockFlags::ReadOnly) } != 0 {
@@ -294,9 +325,10 @@ fn pixel_format(planes: PlaneFormat, full_range: bool) -> Result<u32, MediaError
         (Chroma::Yuv444, 10, false, false) => kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange,
         (Chroma::Yuv444, 10, false, true) => kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
         _ => {
-            return Err(MediaError::Native {
-                message: format!("AVFoundation gives no {} pictures; install ffmpeg to read this clip", planes.name()),
-            });
+            return Err(MediaError::native(format!(
+                "AVFoundation gives no {} pictures; install ffmpeg to read this clip",
+                planes.name()
+            )));
         }
     };
     Ok(format)
@@ -330,7 +362,7 @@ fn stream_of(track: &AVAssetTrack) -> u64 {
 }
 
 fn unreadable(path: &Path) -> MediaError {
-    MediaError::Native { message: format!("AVFoundation cannot read {}; install ffmpeg to read it", path.display()) }
+    MediaError::native(format!("AVFoundation cannot read {}; install ffmpeg to read it", path.display()))
 }
 
 fn track_reader(
@@ -348,9 +380,7 @@ fn track_reader(
     unsafe { output.setAlwaysCopiesSampleData(false) };
     // SAFETY: a read of whether the reader accepts the output; it has not started.
     if !unsafe { reader.canAddOutput(&output) } {
-        return Err(MediaError::Native {
-            message: format!("AVAssetReader refuses the video track of {}", path.display()),
-        });
+        return Err(MediaError::native(format!("AVAssetReader refuses the video track of {}", path.display())));
     }
     // SAFETY: canAddOutput was checked above, and the reader has not started.
     unsafe { reader.addOutput(&output) };
@@ -364,11 +394,12 @@ impl Clip {
         let Some(track) = video_track(&asset)? else {
             let has_audio = !tracks(&asset, constant!(AVMediaTypeAudio)).is_empty();
             return Err(if has_audio {
-                MediaError::NoVideoStream { path: path.display().to_string() }
+                MediaError::no_video_stream(path.display().to_string())
             } else {
-                MediaError::Native {
-                    message: format!("AVFoundation finds no video in {}; install ffmpeg to read it", path.display()),
-                }
+                MediaError::native(format!(
+                    "AVFoundation finds no video in {}; install ffmpeg to read it",
+                    path.display()
+                ))
             });
         };
         let format = Format::of(&track, path)?;
@@ -411,9 +442,10 @@ impl Clip {
                 continue;
             }
             if count != 1 {
-                return Err(MediaError::Native {
-                    message: format!("AVFoundation packs {count} frames of {} together", path.display()),
-                });
+                return Err(MediaError::native(format!(
+                    "AVFoundation packs {count} frames of {} together",
+                    path.display()
+                )));
             }
             let (stored, key) = (seconds(time), is_sync(&sample));
             samples.extend(edits.iter().filter_map(|edit| edit.shown_at(stored)).map(|time| Sample {
@@ -428,7 +460,7 @@ impl Clip {
         }
         samples.sort_by(|a, b| a.time.total_cmp(&b.time));
         if samples.is_empty() {
-            return Err(MediaError::Native { message: format!("{} has no frames", path.display()) });
+            return Err(MediaError::native(format!("{} has no frames", path.display())));
         }
         Ok(samples)
     }
@@ -482,9 +514,9 @@ impl Format {
     fn of(track: &AVAssetTrack, path: &Path) -> Result<Self, MediaError> {
         // SAFETY: a read of the track's format descriptions, which are CMFormatDescription objects.
         let formats = unsafe { track.formatDescriptions() };
-        let first = formats.firstObject().ok_or_else(|| MediaError::Native {
-            message: format!("AVFoundation gives no video format for {}", path.display()),
-        })?;
+        let first = formats
+            .firstObject()
+            .ok_or_else(|| MediaError::native(format!("AVFoundation gives no video format for {}", path.display())))?;
         // SAFETY: a video track's format descriptions are CMFormatDescription objects, toll-free as AnyObject.
         let description =
             unsafe { CFRetained::retain(core::ptr::NonNull::from(&*first).cast::<CMFormatDescription>()) };
@@ -511,21 +543,19 @@ impl Format {
             b"apco" | b"apcs" | b"apcn" | b"apch" => ("prores", Some((Chroma::Yuv422, 10))),
             b"ap4h" | b"ap4x" => ("prores", Some((Chroma::Yuv444, 12))),
             other => {
-                return Err(MediaError::Native {
-                    message: format!(
-                        "{} is {} video; without ffmpeg only H.264, HEVC and ProRes are read, so install ffmpeg",
-                        path.display(),
-                        String::from_utf8_lossy(other)
-                    ),
-                });
+                return Err(MediaError::native(format!(
+                    "{} is {} video; without ffmpeg only H.264, HEVC and ProRes are read, so install ffmpeg",
+                    path.display(),
+                    String::from_utf8_lossy(other)
+                )));
             }
         };
-        let (chroma, depth) = planes.ok_or_else(|| MediaError::Native {
-            message: format!("{} has an unusual pixel format; install ffmpeg to read it", path.display()),
+        let (chroma, depth) = planes.ok_or_else(|| {
+            MediaError::native(format!("{} has an unusual pixel format; install ffmpeg to read it", path.display()))
         })?;
         // SAFETY: a read of the track's transform.
-        let turn = Turn::from_transform(unsafe { track.preferredTransform() }).ok_or_else(|| MediaError::Native {
-            message: format!("{} is rotated by an odd angle; install ffmpeg to read it", path.display()),
+        let turn = Turn::from_transform(unsafe { track.preferredTransform() }).ok_or_else(|| {
+            MediaError::native(format!("{} is rotated by an odd angle; install ffmpeg to read it", path.display()))
         })?;
         // why: a quarter turn makes 4:2:2 into 4:4:0, which nothing reads, so the chroma is asked for in full.
         let chroma = if turn.swap && chroma == Chroma::Yuv422 { Chroma::Yuv444 } else { chroma };
@@ -658,7 +688,7 @@ fn failure(reader: &AVAssetReader, path: &Path) -> MediaError {
     // SAFETY: a read of the reader's error.
     match unsafe { reader.error() } {
         Some(error) => native_error(&context, &error),
-        None => MediaError::Native { message: format!("{context} failed") },
+        None => MediaError::native(format!("{context} failed")),
     }
 }
 
@@ -717,8 +747,8 @@ fn video_shape(track: &AVAssetTrack, format: &Format, path: &Path) -> Result<Vid
         quarter_turn: format.turn.swap,
     }
     .colour(untagged_hd)
-    .ok_or_else(|| MediaError::Native {
-        message: format!("{} has a colour matrix that is not read without ffmpeg", path.display()),
+    .ok_or_else(|| {
+        MediaError::native(format!("{} has a colour matrix that is not read without ffmpeg", path.display()))
     })?;
     // SAFETY: a read of the track's frame rate.
     let fps = standard_rate(f64::from(unsafe { track.nominalFrameRate() }));
@@ -773,6 +803,112 @@ fn standard_rate(fps: f64) -> f64 {
     [fps.round(), ntsc].into_iter().find(|rate| (rate - fps).abs() < NTSC_TOLERANCE).unwrap_or(fps)
 }
 
+#[allow(dead_code)]
+pub(crate) struct MetalTextureCache {
+    cache: CFRetained<CVMetalTextureCache>,
+}
+
+#[allow(dead_code)]
+impl MetalTextureCache {
+    pub(crate) fn new(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self, MediaError> {
+        let mut created: *mut CVMetalTextureCache = std::ptr::null_mut();
+        // SAFETY: `device` is a live Metal device and `created` is valid for one write.
+        let status = unsafe { CVMetalTextureCache::create(None, None, device, None, NonNull::from(&mut created)) };
+        let Some(cache) = NonNull::new(created).filter(|_| status == kCVReturnSuccess) else {
+            return Err(MediaError::native(format!("CVMetalTextureCacheCreate returned {status}")));
+        };
+        // SAFETY: `create` returns a +1 CoreFoundation reference owned by `CFRetained`.
+        Ok(Self { cache: unsafe { CFRetained::from_raw(cache) } })
+    }
+
+    pub(crate) fn wrap_420v(&self, buffer: &CVPixelBuffer) -> Result<BiPlanarMetalTextures, MediaError> {
+        let pixel_format = CVPixelBufferGetPixelFormatType(buffer);
+        if pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+            return Err(MediaError::native(format!(
+                "expected 420v pixel buffer ({kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:#x}), got {pixel_format:#x}"
+            )));
+        }
+        let planes = CVPixelBufferGetPlaneCount(buffer);
+        if planes != 2 {
+            return Err(MediaError::native(format!("expected biplanar 420v buffer with 2 planes, got {planes}")));
+        }
+        let (luma_w, luma_h) = (CVPixelBufferGetWidthOfPlane(buffer, 0), CVPixelBufferGetHeightOfPlane(buffer, 0));
+        let (chroma_w, chroma_h) = (CVPixelBufferGetWidthOfPlane(buffer, 1), CVPixelBufferGetHeightOfPlane(buffer, 1));
+        if luma_w == 0 || luma_h == 0 || chroma_w == 0 || chroma_h == 0 {
+            return Err(MediaError::native(format!(
+                "invalid 420v plane dimensions: luma {luma_w}x{luma_h}, chroma {chroma_w}x{chroma_h}"
+            )));
+        }
+        // why: retaining per-frame CVMetalTexture instead of caching MTLTexture avoids pinning IOSurface memory across frames.
+        let luma = self.create_plane_texture(buffer, MTLPixelFormat::R8Unorm, luma_w, luma_h, 0)?;
+        let chroma = self.create_plane_texture(buffer, MTLPixelFormat::RG8Unorm, chroma_w, chroma_h, 1)?;
+        Ok(BiPlanarMetalTextures { luma, chroma })
+    }
+
+    fn create_plane_texture(
+        &self,
+        buffer: &CVPixelBuffer,
+        pixel_format: MTLPixelFormat,
+        width: usize,
+        height: usize,
+        plane: usize,
+    ) -> Result<CFRetained<CVMetalTexture>, MediaError> {
+        let mut created: *mut CVMetalTexture = std::ptr::null_mut();
+        // SAFETY: `self.cache` and `buffer` are live CoreVideo objects and `created` is valid for one write.
+        let status = unsafe {
+            CVMetalTextureCache::create_texture_from_image(
+                None,
+                &self.cache,
+                buffer,
+                None,
+                pixel_format,
+                width,
+                height,
+                plane,
+                NonNull::from(&mut created),
+            )
+        };
+        let Some(texture) = NonNull::new(created).filter(|_| status == kCVReturnSuccess) else {
+            return Err(MediaError::native(format!(
+                "CVMetalTextureCacheCreateTextureFromImage failed for plane {plane} with {status}"
+            )));
+        };
+        // SAFETY: `create_texture_from_image` returns a +1 CoreFoundation reference owned by `CFRetained`.
+        Ok(unsafe { CFRetained::from_raw(texture) })
+    }
+
+    pub(crate) fn flush(&self) {
+        self.cache.flush(0);
+    }
+}
+
+impl Drop for MetalTextureCache {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) struct BiPlanarMetalTextures {
+    luma: CFRetained<CVMetalTexture>,
+    chroma: CFRetained<CVMetalTexture>,
+}
+
+#[allow(dead_code)]
+impl BiPlanarMetalTextures {
+    pub(crate) fn luma_texture(&self) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+        CVMetalTextureGetTexture(&self.luma)
+    }
+
+    pub(crate) fn chroma_texture(&self) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+        CVMetalTextureGetTexture(&self.chroma)
+    }
+
+    pub(crate) fn plane_count(&self) -> usize {
+        2
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -809,5 +945,72 @@ mod tests {
         assert_eq!(standard_rate(f64::from(29.97003_f32)), 30_000.0 / 1001.0);
         assert_eq!(standard_rate(f64::from(24.0_f32)), 24.0);
         assert_eq!(standard_rate(12.7), 12.7);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn make_metal_pixel_buffer(width: usize, height: usize, format: u32) -> CFRetained<CVPixelBuffer> {
+        use objc2_core_video::{
+            CVPixelBufferCreate, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
+        };
+        let key = |name: &'static CFString| -> &'static NSString {
+            // SAFETY: CoreVideo key constants are immutable static CFStrings toll-free bridged to NSString.
+            unsafe { &*core::ptr::from_ref(name).cast::<NSString>() }
+        };
+        // SAFETY: reading immutable CoreVideo framework key constants.
+        let (surfaces_key, metal_key) =
+            unsafe { (kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey) };
+        let empty = NSDictionary::<NSString, objc2::runtime::AnyObject>::from_retained_objects::<NSString>(&[], &[]);
+        let attrs = dictionary(vec![
+            (key(surfaces_key), super::super::object(&*empty)),
+            (key(metal_key), number(NSNumber::numberWithBool(true))),
+        ]);
+        // SAFETY: NSDictionary and CFDictionary are toll-free bridged and `attrs` outlives the call.
+        let attrs_cf = unsafe { &*core::ptr::from_ref(&*attrs).cast::<CFDictionary>() };
+        let mut created: *mut CVPixelBuffer = std::ptr::null_mut();
+        // SAFETY: `attrs_cf` holds valid CoreVideo attributes and `created` is valid for one write.
+        let status =
+            unsafe { CVPixelBufferCreate(None, width, height, format, Some(attrs_cf), NonNull::from(&mut created)) };
+        assert_eq!(status, kCVReturnSuccess);
+        let ptr = NonNull::new(created).expect("CVPixelBufferCreate returned null");
+        // SAFETY: `CVPixelBufferCreate` returns a +1 CoreFoundation reference owned by `CFRetained`.
+        unsafe { CFRetained::from_raw(ptr) }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_texture_cache_wraps_420v_biplanar_zero_copy() {
+        let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let cache = MetalTextureCache::new(&device).expect("create CVMetalTextureCache");
+        let buffer = make_metal_pixel_buffer(64, 48, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        let wrapped = cache.wrap_420v(&buffer).expect("wrap 420v pixel buffer");
+        assert_eq!(wrapped.plane_count(), 2);
+
+        let luma = wrapped.luma_texture().expect("luma MTLTexture");
+        assert_eq!(luma.pixelFormat(), MTLPixelFormat::R8Unorm);
+        assert_eq!(luma.width(), 64);
+        assert_eq!(luma.height(), 48);
+
+        let chroma = wrapped.chroma_texture().expect("chroma MTLTexture");
+        assert_eq!(chroma.pixelFormat(), MTLPixelFormat::RG8Unorm);
+        assert_eq!(chroma.width(), 32);
+        assert_eq!(chroma.height(), 24);
+
+        drop(luma);
+        drop(chroma);
+        drop(wrapped);
+        cache.flush();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_texture_cache_rejects_non_420v_pixel_buffer() {
+        let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let cache = MetalTextureCache::new(&device).expect("create CVMetalTextureCache");
+        let buffer = make_metal_pixel_buffer(16, 16, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+        assert!(cache.wrap_420v(&buffer).is_err());
     }
 }

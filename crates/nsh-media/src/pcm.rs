@@ -38,8 +38,7 @@ fn cache() -> &'static Mutex<Entries> {
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn slot_for(key: (PathBuf, u32)) -> Slot {
-    let mut entries = cache().lock().unwrap_or_else(PoisonError::into_inner);
+fn slot_in(entries: &mut Entries, key: (PathBuf, u32)) -> Slot {
     if let Some((_, slot)) = entries.iter().find(|(existing, _)| *existing == key) {
         return slot.clone();
     }
@@ -49,6 +48,11 @@ fn slot_for(key: (PathBuf, u32)) -> Slot {
     let slot = Slot::default();
     entries.push((key, slot.clone()));
     slot
+}
+
+fn slot_for(key: (PathBuf, u32)) -> Slot {
+    let mut entries = cache().lock().unwrap_or_else(PoisonError::into_inner);
+    slot_in(&mut entries, key)
 }
 
 pub fn decode_mono(path: &Path, sample_rate: u32) -> Result<Arc<Pcm>, MediaError> {
@@ -72,7 +76,7 @@ fn decode_capped(path: &Path, sample_rate: u32, max_seconds: u32) -> Result<Arc<
 
 fn run_ffmpeg(path: &Path, sample_rate: u32, max_seconds: u32) -> Result<Pcm, MediaError> {
     let binary = ffmpeg_binary();
-    let rejected = |message: String| MediaError::Audio { path: path.display().to_string(), message };
+    let rejected = |message: String| MediaError::audio(path.display().to_string(), message);
     let mut child = Command::new(&binary)
         .args(["-nostdin", "-v", "error", "-i"])
         .arg(path)
@@ -131,7 +135,6 @@ fn read_capped(pipe: &mut impl Read, limit: usize) -> std::io::Result<Option<Vec
     }
 }
 
-/// The 44-byte header of a 16-bit 48 kHz WAV file with `frames` frames of `channels` samples.
 pub(crate) fn wav_header(frames: u64, channels: u16) -> Result<[u8; 44], MediaError> {
     header_of(frames, channels, 1, 2)
 }
@@ -232,10 +235,11 @@ mod tests {
 
     #[test]
     fn the_cache_keeps_only_a_few_files() {
+        let mut entries = Entries::new();
         for index in 0..CACHE_ENTRIES + 2 {
-            slot_for((PathBuf::from(format!("/nonexistent/cache-{index}.wav")), 22050));
+            slot_in(&mut entries, (PathBuf::from(format!("/nonexistent/cache-{index}.wav")), 22050));
         }
-        assert!(cache().lock().unwrap_or_else(PoisonError::into_inner).len() <= CACHE_ENTRIES);
+        assert!(entries.len() <= CACHE_ENTRIES);
     }
 
     #[test]

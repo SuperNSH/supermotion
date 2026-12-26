@@ -103,9 +103,38 @@ export function CameraLayer(props: CameraLayerProps) {
   if (!Number.isFinite(depth) || depth <= 0) {
     throw new Error(`CameraLayer: depth must be a finite number above 0, not ${depth}`);
   }
-  return (
-    <View style={layerStyle(camera.state(), depth, config.width, config.height)}>{props.children}</View>
-  );
+  let lastX = NaN;
+  let lastY = NaN;
+  let lastZoom = NaN;
+  let lastRotation = NaN;
+  let lastWidth = NaN;
+  let lastHeight = NaN;
+  let lastStyle: ViewStyle | undefined;
+  const style = (): ViewStyle => {
+    const state = camera.state();
+    const width = config.width;
+    const height = config.height;
+    if (
+      lastStyle !== undefined &&
+      lastX === state.x &&
+      lastY === state.y &&
+      lastZoom === state.zoom &&
+      lastRotation === state.rotation &&
+      lastWidth === width &&
+      lastHeight === height
+    ) {
+      return lastStyle;
+    }
+    lastX = state.x;
+    lastY = state.y;
+    lastZoom = state.zoom;
+    lastRotation = state.rotation;
+    lastWidth = width;
+    lastHeight = height;
+    lastStyle = layerStyle(state, depth, width, height);
+    return lastStyle;
+  };
+  return <View style={style()}>{props.children}</View>;
 }
 
 function layerStyle(state: CameraState, depth: number, width: number, height: number): ViewStyle {
@@ -212,6 +241,7 @@ function shiftedFrame(parent: FrameInfo, shift: number): FrameInfo {
     animated: parent.animated?.sub(shift),
     looped: parent.looped,
     visibleFrom: (parent.visibleFrom ?? 0) + Math.min(0, shift / parent.rate),
+    nonAffine: true,
   };
 }
 
@@ -219,13 +249,20 @@ const FULL: ViewStyle = { position: "absolute", left: 0, top: 0, width: "100%", 
 
 function ownContent(component: string, children: () => CopiedContent | undefined): (copy: number) => CopiedContent {
   const copyOf = new WeakMap<object, number>();
+  const checkElement = (copy: number, element: unknown): void => {
+    if (typeof element !== "object" || element === null) return;
+    if ((copyOf.get(element) ?? copy) !== copy) {
+      throw new Error(`${component}: one element cannot be drawn in every copy: write it between the tags, or pass a function that returns it`);
+    }
+    copyOf.set(element, copy);
+  };
   const checked = <T,>(copy: number, content: T): T => {
-    for (const element of [content].flat(Infinity)) {
-      if (typeof element !== "object" || element === null) continue;
-      if ((copyOf.get(element) ?? copy) !== copy) {
-        throw new Error(`${component}: one element cannot be drawn in every copy: write it between the tags, or pass a function that returns it`);
-      }
-      copyOf.set(element, copy);
+    if (!Array.isArray(content)) {
+      checkElement(copy, content);
+      return content;
+    }
+    for (const element of content.flat(Infinity)) {
+      checkElement(copy, element);
     }
     return content;
   };
@@ -247,10 +284,11 @@ export function Trail(props: TrailProps) {
   const copies = Array.from({ length: layers }, (_, index) => {
     const layer = layers - 1 - index;
     const shift = layer * lag;
+    const style: ViewStyle = { ...FULL, opacity: 1 - layer / layers };
     return (
       <If when={parent.frame() - shift >= 0}>
         {() => (
-          <View style={{ ...FULL, opacity: 1 - layer / layers }}>
+          <View style={style}>
             <FrameContext.Provider value={shiftedFrame(parent, shift)}>{content(layer)}</FrameContext.Provider>
           </View>
         )}
@@ -269,13 +307,18 @@ export function EchoTunnel(props: EchoTunnelProps) {
   }
   if (!Number.isFinite(lag) || lag < 0) throw new Error(`EchoTunnel: lag must be a finite number of 0 or more, not ${lag}`);
   const content = ownContent("EchoTunnel", () => props.children);
+  const styleCache: { scale: number; rotate: number; style: ViewStyle }[] = [];
   const style = (index: number): ViewStyle => {
     const scale = props.scale ?? 0.92;
     const rotate = props.rotate ?? 0;
     if (!Number.isFinite(scale) || scale <= 0) throw new Error(`EchoTunnel: scale must be a finite number above 0, not ${scale}`);
     if (!Number.isFinite(rotate)) throw new Error(`EchoTunnel: rotate must be a finite number, not ${rotate}`);
+    const cached = styleCache[index];
+    if (cached !== undefined && cached.scale === scale && cached.rotate === rotate) return cached.style;
     const zIndex = scale < 1 ? index : copies - 1 - index;
-    return { ...FULL, zIndex, transform: `scale(${scale ** index}) rotate(${rotate * index}deg)` };
+    const next: ViewStyle = { ...FULL, zIndex, transform: `scale(${scale ** index}) rotate(${rotate * index}deg)` };
+    styleCache[index] = { scale, rotate, style: next };
+    return next;
   };
   const echoes = Array.from({ length: copies }, (_, index) => {
     const shift = index * lag;

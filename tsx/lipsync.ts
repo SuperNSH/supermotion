@@ -100,8 +100,11 @@ export function mouthWeights(cues: readonly VisemeCue[], frame: number, options:
     return weights;
   }
   let covered = 0;
+  const end = at + span / 2;
+  const start = at - span / 2;
   for (const cue of cues) {
-    const overlap = Math.min(cue.toMs, at + span / 2) - Math.max(cue.fromMs, at - span / 2);
+    if (cue.fromMs >= end) break;
+    const overlap = Math.min(cue.toMs, end) - Math.max(cue.fromMs, start);
     if (overlap <= 0) continue;
     weights[cue.shape] += overlap;
     covered += overlap;

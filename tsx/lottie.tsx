@@ -242,9 +242,10 @@ export function Lottie(props: LottieProps): JSX.Element {
   const affine =
     !info.looped &&
     info.loop === undefined &&
-    info.animated === undefined &&
+    !info.nonAffine &&
     Number.isFinite(info.start) &&
-    Number.isFinite(info.rate)
+    Number.isFinite(info.rate) &&
+    Number.isFinite(info.trimBefore)
       ? { start: info.start, rate: info.rate, trimBefore: info.trimBefore }
       : null;
   send("supermotion:lottie", {

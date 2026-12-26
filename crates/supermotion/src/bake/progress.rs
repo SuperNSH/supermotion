@@ -57,8 +57,11 @@ impl<'a> Progress<'a> {
     }
 
     pub(crate) fn frame(&self, done: u32) {
+        if !shown() {
+            return;
+        }
         let mut meter = self.meter.borrow_mut();
-        if shown() && meter.take(done, self.total, Instant::now()) {
+        if meter.take(done, self.total, Instant::now()) {
             let line = format!("baking {}: frame {done} of {}", self.name, self.total);
             let _ = if meter.terminal {
                 write!(std::io::stderr(), "\r\x1b[2K{line}")

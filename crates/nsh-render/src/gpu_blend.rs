@@ -1,4 +1,4 @@
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Arc, OnceLock, atomic::AtomicU8};
 
 use crate::{
     blend::{LINEAR_TO_SRGB, SRGB_TO_LINEAR},
@@ -10,7 +10,10 @@ const WORKGROUP_X: u32 = 16;
 const WORKGROUP_Y: u32 = 4;
 const CLEAR: u32 = 1;
 const TO_PIXELS: u32 = 2;
+#[cfg(any(target_os = "macos", test))]
 const TO_TARGET: u32 = 4;
+const TO_YUV: u32 = 8;
+const YUV_PLANAR: u32 = 16;
 const PARAMS_BYTES: u64 = 96;
 const DUMMY_BYTES: u64 = 16;
 const MAX_CACHED_GROUPS: usize = 8;
@@ -29,7 +32,12 @@ pub(crate) struct BlendBuffers {
     pixels: wgpu::Buffer,
     readback: wgpu::Buffer,
     pixels_full: bool,
+    yuv: wgpu::Buffer,
+    yuv_readback: wgpu::Buffer,
+    yuv_full: bool,
+    map_state: Arc<AtomicU8>,
     params: wgpu::Buffer,
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) target: wgpu::Texture,
     target_view: wgpu::TextureView,
     groups: Vec<(Vec<wgpu::Texture>, wgpu::BindGroup)>,
@@ -38,7 +46,11 @@ pub(crate) struct BlendBuffers {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Resolve {
     Pixels,
+    #[cfg(any(target_os = "macos", test))]
     Target,
+    Yuv {
+        planar: bool,
+    },
 }
 
 pub(crate) struct Batch<'a> {
@@ -109,6 +121,7 @@ fn build_pipeline(device: &wgpu::Device, queue: &wgpu::Queue) -> Pipeline {
                 view_dimension: wgpu::TextureViewDimension::D2,
             },
         ),
+        entry(22, storage(false)),
     ]);
     let layout = device
         .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("nsh blend"), entries: &entries });
@@ -147,8 +160,10 @@ fn buffers<'a>(
     size: (u32, u32),
     need_sums: bool,
     need_pixels: bool,
+    need_yuv: bool,
 ) -> &'a mut BlendBuffers {
     let pixels = u64::from(size.0) * u64::from(size.1);
+    let yuv_bytes = pixels * 3 / 2;
     if held.as_ref().is_none_or(|buffers| buffers.size != size) {
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("nsh blend target"),
@@ -183,12 +198,27 @@ fn buffers<'a>(
                 wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             ),
             pixels_full: need_pixels,
+            yuv: make_buffer(
+                device,
+                "nsh blend yuv",
+                if need_yuv { yuv_bytes } else { DUMMY_BYTES },
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            ),
+            yuv_readback: make_buffer(
+                device,
+                "nsh blend yuv readback",
+                if need_yuv { yuv_bytes } else { DUMMY_BYTES },
+                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            ),
+            yuv_full: need_yuv,
+            map_state: Arc::new(AtomicU8::new(crate::gpu_lane::MAP_PENDING)),
             params: make_buffer(
                 device,
                 "nsh blend params",
                 PARAMS_BYTES,
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             ),
+            #[cfg(any(target_os = "macos", test))]
             target,
             target_view,
             groups: Vec::new(),
@@ -216,6 +246,18 @@ fn buffers<'a>(
         buffers.pixels_full = true;
         buffers.groups.clear();
     }
+    if need_yuv && !buffers.yuv_full {
+        buffers.yuv =
+            make_buffer(device, "nsh blend yuv", yuv_bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        buffers.yuv_readback = make_buffer(
+            device,
+            "nsh blend yuv readback",
+            yuv_bytes,
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        );
+        buffers.yuv_full = true;
+        buffers.groups.clear();
+    }
     buffers
 }
 
@@ -241,6 +283,7 @@ impl BlendBuffers {
             wgpu::BindGroupEntry { binding: 19, resource: pipeline.linear_to_srgb.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 20, resource: self.pixels.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(&self.target_view) },
+            wgpu::BindGroupEntry { binding: 22, resource: self.yuv.as_entire_binding() },
         ]);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("nsh blend"),
@@ -271,11 +314,18 @@ pub(crate) fn blend(
     let pipeline = pipeline(device, queue);
     let need_sums = !batch.first || batch.resolve.is_none();
     let need_pixels = batch.resolve == Some(Resolve::Pixels);
-    let buffers = buffers(device, held, (width, height), need_sums, need_pixels);
+    let need_yuv = matches!(batch.resolve, Some(Resolve::Yuv { .. }));
+    if need_yuv && !crate::gpu_yuv::fits(width, height) {
+        return Err(format!("a {width}x{height} blend does not fit a 4:2:0 buffer"));
+    }
+    let buffers = buffers(device, held, (width, height), need_sums, need_pixels, need_yuv);
     let flags = (u32::from(batch.first) * CLEAR)
         | match batch.resolve {
             Some(Resolve::Pixels) => TO_PIXELS,
+            #[cfg(any(target_os = "macos", test))]
             Some(Resolve::Target) => TO_TARGET,
+            Some(Resolve::Yuv { planar: true }) => TO_YUV | YUV_PLANAR,
+            Some(Resolve::Yuv { planar: false }) => TO_YUV,
             None => 0,
         };
     let mut words = [0u32; PARAMS_BYTES as usize / 4];
@@ -294,6 +344,9 @@ pub(crate) fn blend(
     if need_pixels {
         encoder.copy_buffer_to_buffer(&buffers.pixels, 0, &buffers.readback, 0, None);
     }
+    if need_yuv {
+        encoder.copy_buffer_to_buffer(&buffers.yuv, 0, &buffers.yuv_readback, 0, None);
+    }
     let submission = queue.submit([encoder.finish()]);
     Ok(batch.resolve.map(|_| submission))
 }
@@ -304,40 +357,45 @@ pub(crate) fn read_pixels(
     submission: wgpu::SubmissionIndex,
     out: &mut [u8],
 ) -> Result<(), String> {
+    read_buffer(shared, held, false, submission, out)
+}
+
+pub(crate) fn read_yuv(
+    shared: &SharedGpuContext,
+    held: &mut Option<BlendBuffers>,
+    submission: wgpu::SubmissionIndex,
+    out: &mut [u8],
+) -> Result<(), String> {
+    read_buffer(shared, held, true, submission, out)
+}
+
+fn read_buffer(
+    shared: &SharedGpuContext,
+    held: &mut Option<BlendBuffers>,
+    yuv: bool,
+    submission: wgpu::SubmissionIndex,
+    out: &mut [u8],
+) -> Result<(), String> {
     let Some(buffers) = held.as_ref() else {
         return Err("no blend was resolved".to_owned());
     };
-    if out.len() as u64 != buffers.readback.size() {
+    let readback = if yuv { &buffers.yuv_readback } else { &buffers.readback };
+    if out.len() as u64 != readback.size() {
         return Err(format!("a {}x{} blend does not fit {} bytes", buffers.size.0, buffers.size.1, out.len()));
     }
-    let (sender, receiver) = mpsc::channel::<Result<(), wgpu::BufferAsyncError>>();
-    buffers.readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
-    let read = shared
-        .device()
-        .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
-        .map_err(|error| format!("waiting for the blended frame: {error}"))
-        .and_then(|_| {
-            receiver
-                .recv()
-                .map_err(|_| "the blended frame was never mapped".to_owned())?
-                .map_err(|error| format!("mapping the blended frame: {error}"))
-        })
-        .and_then(|()| {
-            let data = buffers
-                .readback
-                .slice(..)
-                .get_mapped_range()
-                .map_err(|error| format!("reading the blended frame: {error}"))?;
-            out.copy_from_slice(&data);
-            Ok(())
-        });
+    let read = crate::gpu_lane::read_mapped(
+        shared.device(),
+        readback,
+        &buffers.map_state,
+        submission,
+        "the blended frame",
+        out,
+    );
     // why: a failed read can leave the readback mapped, and the next frame's copy into a mapped buffer is invalid.
     if read.is_err() {
         *held = None;
     } else {
-        buffers.readback.unmap();
+        readback.unmap();
     }
     read
 }
@@ -492,5 +550,53 @@ mod tests {
         let mut out = vec![0u8; (width * height * 4) as usize];
         read_pixels(shared, &mut held, sub, &mut out).expect("read");
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn fused_yuv_matches_separate_target_blend_and_yuv_pass_for_partial_workgroups() {
+        let Ok(shared) = SharedGpuContext::get() else {
+            return;
+        };
+        let _queue = shared.lock_queue();
+        let (width, height) = (24u32, 10u32);
+        let weights = [1u32, 2, 3, 2];
+        let total: u32 = weights.iter().sum();
+        let mut textures = Vec::new();
+        for f in 0..weights.len() as u32 {
+            let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    let a = if (x + y + f).is_multiple_of(3) { 255 } else { ((x * 29 + y * 13 + f * 7) & 255) as u8 };
+                    let r = ((x * 17 + f * 23) & 255) as u8;
+                    let g = ((y * 31 + f * 11) & 255) as u8;
+                    let b = (((x + y) * 19 + f * 5) & 255) as u8;
+                    rgba.extend_from_slice(&premul_texel(r, g, b, a));
+                }
+            }
+            textures.push(upload_frame(shared, width, height, &rgba));
+        }
+        let mut held = None;
+        let mut yuv_held = None;
+        let len = (width * height * 3 / 2) as usize;
+        for planar in [false, true] {
+            let target_batch =
+                Batch { frames: &textures, weights: &weights, total, first: true, resolve: Some(Resolve::Target) };
+            super::blend(shared, &mut held, &target_batch).expect("target blend");
+            let target = held.as_ref().expect("buffers").target.clone();
+            let mut expected = vec![0u8; len];
+            crate::gpu_yuv::convert(shared, &mut yuv_held, &target, planar, &mut expected).expect("yuv pass");
+
+            let fused_batch = Batch {
+                frames: &textures,
+                weights: &weights,
+                total,
+                first: true,
+                resolve: Some(Resolve::Yuv { planar }),
+            };
+            let sub = super::blend(shared, &mut held, &fused_batch).expect("fused blend").expect("submission");
+            let mut fused = vec![0u8; len];
+            read_yuv(shared, &mut held, sub, &mut fused).expect("read fused yuv");
+            assert_eq!(fused, expected, "planar={planar}");
+        }
     }
 }

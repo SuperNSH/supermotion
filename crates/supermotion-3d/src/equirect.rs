@@ -82,14 +82,17 @@ pub(crate) fn render(
 
 fn join(faces: &[Image], (width, height): (u32, u32), reach: f32, nearest: bool) -> Image {
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    let lons: Vec<(f32, f32)> = (0..width).map(|x| (TAU * ((x as f32 + 0.5) / width as f32 - 0.5)).sin_cos()).collect();
     for y in 0..height {
         let (lat_sin, lat_cos) = (PI * (0.5 - (y as f32 + 0.5) / height as f32)).sin_cos();
-        for x in 0..width {
-            let (lon_sin, lon_cos) = (TAU * ((x as f32 + 0.5) / width as f32 - 0.5)).sin_cos();
+        for &(lon_sin, lon_cos) in &lons {
             let direction = Vec3::new(lat_cos * lon_sin, lat_sin, lat_cos * lon_cos);
             let mut index = 0;
-            for (candidate, [_, _, forward]) in FACES.iter().enumerate() {
-                if direction.dot(*forward) > direction.dot(FACES[index][2]) {
+            let mut best = direction.dot(FACES[0][2]);
+            for (candidate, [_, _, forward]) in FACES.iter().enumerate().skip(1) {
+                let d = direction.dot(*forward);
+                if d > best {
+                    best = d;
                     index = candidate;
                 }
             }

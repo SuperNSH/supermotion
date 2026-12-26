@@ -40,7 +40,7 @@ fn encoded(slope: [f32; 2]) -> [u8; 3] {
 }
 
 fn stored(material: &Material, column: usize) -> [u8; 3] {
-    let texel = material.normal_map.as_ref().expect("a normal map").texels[4 + column];
+    let texel = material.normal_map.as_ref().expect("a normal map").texels()[4 + column];
     [texel.x, texel.y, texel.z].map(|value| (value * 255.0).round() as u8)
 }
 

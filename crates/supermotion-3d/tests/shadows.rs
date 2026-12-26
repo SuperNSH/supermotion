@@ -15,8 +15,10 @@ fn pixel(image: &Image, x: u32, y: u32) -> [u8; 4] {
 }
 
 fn floor_pixel(image: &Image, x: f32, z: f32) -> [u8; 4] {
-    let view = Mat4::look_at_rh(Vec3::new(0.0, 7.0, 0.01), Vec3::ZERO, Vec3::Y);
-    let clip = Mat4::perspective_rh(45.0_f32.to_radians(), 1.0, 0.1, 100.0) * view * Vec4::new(x, 0.0, z, 1.0);
+    let view = glam::camera::rh::view::look_at_mat4(Vec3::new(0.0, 7.0, 0.01), Vec3::ZERO, Vec3::Y);
+    let clip = glam::camera::rh::proj::directx::perspective(45.0_f32.to_radians(), 1.0, 0.1, 100.0)
+        * view
+        * Vec4::new(x, 0.0, z, 1.0);
     let ndc = clip.truncate() / clip.w;
     pixel(image, ((ndc.x * 0.5 + 0.5) * SIDE as f32) as u32, ((0.5 - ndc.y * 0.5) * SIDE as f32) as u32)
 }

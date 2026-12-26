@@ -522,8 +522,8 @@ fn shadows_and_fills(document: &EditDocument) -> Vec<&'static str> {
     let named = |item: &DisplayItem| match item {
         DisplayItem::BoxShadow(shadow) if shadow.inset => Some("inset"),
         DisplayItem::BoxShadow(shadow) => Some(if shadow.offset_x == 1.0 { "first" } else { "second" }),
-        DisplayItem::FillRect { .. } | DisplayItem::FillRRect { .. } => Some("fill"),
-        DisplayItem::StrokeRRect { .. } => Some("border"),
+        DisplayItem::FillRect { .. } | DisplayItem::FillRRect(_) => Some("fill"),
+        DisplayItem::StrokeRRect(_) => Some("border"),
         _ => None,
     };
     items(document, 0).iter().filter_map(named).collect()

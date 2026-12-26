@@ -33,7 +33,10 @@ mod writer;
 mod yuv;
 
 #[cfg(target_os = "macos")]
-pub use apple::{AppleCancel, AppleEncoder, ApplePixelBuffer, ApplePixelPool};
+pub use apple::{
+    AppleCancel, AppleEncoder, ApplePixelBuffer, ApplePixelFormat, ApplePixelPool, VtEncodedParams,
+    VtPassthroughEncoder,
+};
 pub use decode::{
     AudioShape, DecoderKill, Decoders, HARD_DECODER_CAP, MediaShape, ScaledPictures, SourceInfo, VideoShape,
     VideoSource, probe_shape, probe_source, read_ffmpeg,
@@ -51,6 +54,7 @@ pub use ffmpeg::{
 pub use frame::{BufferPool, Frame, FrameLayout};
 #[cfg(target_os = "linux")]
 pub use gstreamer::GStreamerEncoder;
+pub use mp4::splice_mp4;
 pub use pcm::{MAX_DECODE_SECONDS, Pcm, decode_mono};
 pub use picture::{Picture, View};
 pub use probe::{MediaInfo, ProbeInfo, ffprobe_binary, media_info, probe};
