@@ -19,21 +19,25 @@ use windows::{
     Win32::{
         Foundation::HMODULE,
         Media::MediaFoundation::{
-            IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter,
+            CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+            CODECAPI_AVEncMPVDefaultBPictureCount, ICodecAPI, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaType,
+            IMFSample, IMFSinkWriter, MF_LOW_LATENCY, MF_MPEG4SINK_MOOV_BEFORE_MDAT,
             MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
             MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
             MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
             MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
             MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
             MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_ALL_STREAMS, MF_SINK_WRITER_DISABLE_THROTTLING,
-            MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM, MFMediaType_Audio, MFMediaType_Video,
-            MFNominalRange_16_235, MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER, MFT_REGISTER_TYPE_INFO,
-            MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-            MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
+            MF_SINK_WRITER_STATISTICS, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM, MFMediaType_Audio,
+            MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+            MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
+            eAVEncCommonRateControlMode_Quality,
         },
         System::{
             Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
             LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+            Variant::VARIANT,
         },
     },
     core::{GUID, HRESULT, Interface, PCSTR, PCWSTR},
@@ -63,8 +67,14 @@ const STOP_LIMIT: Duration = Duration::from_secs(3);
 /// How long the audio may go without a written frame before the encode fails.
 const AUDIO_STALL_LIMIT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(10);
-/// How often the audio thread checks its stop flag once its work is done.
 const IDLE_POLL: Duration = Duration::from_millis(50);
+const BACKPRESSURE_POLL: Duration = Duration::from_millis(1);
+const MAX_QUEUED_SAMPLES: u64 = 12;
+const MAX_QUEUED_BYTES: u32 = 64 * 1024 * 1024;
+const NV12_STRIDE_ALIGN: usize = 64;
+const MF_64_BYTE_ALIGNMENT: u32 = 63;
+const QUALITY_VS_SPEED_DEFAULT: u32 = 33;
+const QUALITY_VS_SPEED_DRAFT: u32 = 0;
 
 /// A video encode through Media Foundation's sink writer. See the module comment.
 pub struct WindowsEncoder {
@@ -292,8 +302,8 @@ impl Sink {
     }
 
     fn write_video(&self, index: u64, frame: &Frame, fps: Fps) -> Result<(), MediaError> {
-        let width = frame.size().width as usize;
-        let bytes = yuv::nv12(frame, width)?;
+        let stride = aligned_nv12_stride(frame.size().width);
+        let bytes = yuv::nv12(frame, stride)?;
         let start = video_time(index, fps);
         let sample = sample_from(&bytes, start, video_time(index + 1, fps) - start)?;
         write_sample(&self.writer.0, self.video_stream, &sample, &self.stop)
@@ -500,7 +510,7 @@ struct Api {
     shutdown: unsafe extern "system" fn() -> HRESULT,
     create_attributes: unsafe extern "system" fn(*mut *mut c_void, u32) -> HRESULT,
     create_media_type: unsafe extern "system" fn(*mut *mut c_void) -> HRESULT,
-    create_memory_buffer: unsafe extern "system" fn(u32, *mut *mut c_void) -> HRESULT,
+    create_aligned_memory_buffer: unsafe extern "system" fn(u32, u32, *mut *mut c_void) -> HRESULT,
     create_sample: unsafe extern "system" fn(*mut *mut c_void) -> HRESULT,
     create_sink_writer: unsafe extern "system" fn(PCWSTR, *mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT,
     enum_encoders: unsafe extern "system" fn(
@@ -528,7 +538,7 @@ fn load_api() -> Result<Api, String> {
         shutdown: symbol(mfplat, "MFShutdown")?,
         create_attributes: symbol(mfplat, "MFCreateAttributes")?,
         create_media_type: symbol(mfplat, "MFCreateMediaType")?,
-        create_memory_buffer: symbol(mfplat, "MFCreateMemoryBuffer")?,
+        create_aligned_memory_buffer: symbol(mfplat, "MFCreateAlignedMemoryBuffer")?,
         create_sample: symbol(mfplat, "MFCreateSample")?,
         create_sink_writer: symbol(mfreadwrite, "MFCreateSinkWriterFromURL")?,
         enum_encoders: symbol(mfplat, "MFTEnumEx")?,
@@ -599,16 +609,18 @@ fn encoder_installed(codec: Codec, hardware: Hardware) -> Result<bool, MediaErro
     })
 }
 
-/// The sink writer's attributes: hardware transforms as the Hardware option asks, and throttling on.
 fn sink_attributes(api: &Api, config: &EncoderConfig) -> Result<IMFAttributes, MediaError> {
-    let attributes = attributes(api, 2)?;
+    let attributes = attributes(api, 4)?;
     set_u32(&attributes, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, u32::from(config.hardware != Hardware::Software))?;
-    // Throttling stays on: WriteSample waits while the encoder is behind, so frames are never queued without bound.
-    set_u32(&attributes, &MF_SINK_WRITER_DISABLE_THROTTLING, 0)?;
+    // why: Media Foundation's built-in throttler sleeps on Windows' coarse 15.6 ms timer; write_sample bounds queues instead.
+    set_u32(&attributes, &MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+    if config.draft {
+        let _ = set_u32(&attributes, &MF_LOW_LATENCY, 1);
+    }
+    let _ = set_u32(&attributes, &MF_MPEG4SINK_MOOV_BEFORE_MDAT, u32::from(config.faststart));
     Ok(attributes)
 }
 
-/// Adds the H.264 or HEVC output stream and sets the NV12 input for it. Returns the stream index.
 fn add_video_stream(writer: &IMFSinkWriter, config: &EncoderConfig) -> Result<u32, MediaError> {
     let subject = Some((codec_label(config.codec), Some(config.size)));
     let (subtype, profile) = match config.codec {
@@ -625,11 +637,46 @@ fn add_video_stream(writer: &IMFSinkWriter, config: &EncoderConfig) -> Result<u3
     let stream =
         unsafe { writer.AddStream(&output) }.map_err(|error| mf_error("adding the video stream", &error, subject))?;
     let input = video_type(config, &MFVideoFormat_NV12)?;
-    set_u32(&input, &MF_MT_DEFAULT_STRIDE, config.size.width)?;
+    set_u32(&input, &MF_MT_DEFAULT_STRIDE, aligned_nv12_stride(config.size.width) as u32)?;
     // SAFETY: the input type matches the NV12 frames that `write_video` writes.
     unsafe { writer.SetInputMediaType(stream, &input, None::<&IMFAttributes>) }
         .map_err(|error| mf_error("setting the NV12 input", &error, subject))?;
+    configure_codec_api(writer, stream, config);
     Ok(stream)
+}
+
+fn configure_codec_api(writer: &IMFSinkWriter, stream: u32, config: &EncoderConfig) {
+    let mut raw: *mut c_void = ptr::null_mut();
+    // SAFETY: GUIDs live for the call; `raw` receives an owned ICodecAPI reference on success.
+    if unsafe { writer.GetServiceForStream(stream, &GUID::zeroed(), &ICodecAPI::IID, &mut raw) }.is_err()
+        || raw.is_null()
+    {
+        return;
+    }
+    // SAFETY: a successful call returns a non-null owned ICodecAPI reference.
+    let codec_api = unsafe { ICodecAPI::from_raw(raw) };
+    let quality_vs_speed = if config.draft { QUALITY_VS_SPEED_DRAFT } else { QUALITY_VS_SPEED_DEFAULT };
+    set_codec_u32(&codec_api, &CODECAPI_AVEncCommonQualityVsSpeed, quality_vs_speed);
+    if config.draft {
+        set_codec_u32(&codec_api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+    }
+    if config.bitrate.is_none()
+        && let Some(crf) = config.crf
+    {
+        set_codec_u32(&codec_api, &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_Quality.0 as u32);
+        let quality = 100u32.saturating_sub(u32::from(crf).saturating_mul(2)).clamp(1, 100);
+        set_codec_u32(&codec_api, &CODECAPI_AVEncCommonQuality, quality);
+    }
+}
+
+fn set_codec_u32(codec_api: &ICodecAPI, key: &GUID, value: u32) {
+    let variant = VARIANT::from(value);
+    // SAFETY: `key` and `variant` live for the call; MFTs may reject unsupported properties.
+    let _ = unsafe { codec_api.SetValue(key, &variant) };
+}
+
+fn aligned_nv12_stride(width: u32) -> usize {
+    (width as usize).next_multiple_of(NV12_STRIDE_ALIGN)
 }
 
 /// Adds the AAC output stream and sets 16-bit stereo 48 kHz PCM input for it. Returns the stream index.
@@ -717,7 +764,11 @@ fn sample_from(bytes: &[u8], time: i64, duration: i64) -> Result<IMFSample, Medi
     let api = api()?;
     let mut buffer_raw: *mut c_void = ptr::null_mut();
     // SAFETY: the out pointer is valid for one write.
-    check(unsafe { (api.create_memory_buffer)(bytes.len() as u32, &mut buffer_raw) }, "creating a media buffer", None)?;
+    check(
+        unsafe { (api.create_aligned_memory_buffer)(bytes.len() as u32, MF_64_BYTE_ALIGNMENT, &mut buffer_raw) },
+        "creating a media buffer",
+        None,
+    )?;
     // SAFETY: a successful call returns an owned reference, which from_raw takes over.
     let buffer = unsafe { IMFMediaBuffer::from_raw(buffer_raw) };
     let mut destination: *mut u8 = ptr::null_mut();
@@ -743,12 +794,30 @@ fn sample_from(bytes: &[u8], time: i64, duration: i64) -> Result<IMFSample, Medi
 }
 
 fn write_sample(writer: &IMFSinkWriter, stream: u32, sample: &IMFSample, stop: &AtomicBool) -> Result<(), MediaError> {
-    if stop.load(Ordering::Acquire) {
-        return Err(MediaError::writer("the encode was cancelled"));
-    }
-    // SAFETY: the writer is writing and the sample matches the stream's input type. With throttling on, this waits
-    // while the encoder is behind; a stop flushes the writer, which returns it.
+    wait_for_capacity(writer, stream, stop)?;
+    // SAFETY: the writer is writing and the sample matches the stream's input type.
     unsafe { writer.WriteSample(stream, sample) }.map_err(|error| mf_error("writing a sample", &error, None))
+}
+
+fn wait_for_capacity(writer: &IMFSinkWriter, stream: u32, stop: &AtomicBool) -> Result<(), MediaError> {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(MediaError::writer("the encode was cancelled"));
+        }
+        let mut stats = MF_SINK_WRITER_STATISTICS {
+            cb: std::mem::size_of::<MF_SINK_WRITER_STATISTICS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `stats.cb` is initialized to the struct size and lives for the call.
+        if unsafe { writer.GetStatistics(stream, &mut stats) }.is_err() {
+            return Ok(());
+        }
+        let in_flight = stats.qwNumSamplesReceived.saturating_sub(stats.qwNumSamplesEncoded);
+        if in_flight < MAX_QUEUED_SAMPLES && stats.dwByteCountQueued < MAX_QUEUED_BYTES {
+            return Ok(());
+        }
+        thread::sleep(BACKPRESSURE_POLL);
+    }
 }
 
 fn attributes(api: &Api, count: u32) -> Result<IMFAttributes, MediaError> {
@@ -853,6 +922,15 @@ mod tests {
         assert_eq!(video_bitrate(&config).unwrap(), 6_000_000);
         config.bitrate = Some(8_000_000);
         assert_eq!(video_bitrate(&config).unwrap(), 8_000_000);
+    }
+
+    #[test]
+    fn aligned_nv12_stride_rounds_up_to_64_bytes() {
+        assert_eq!(aligned_nv12_stride(1920), 1920);
+        assert_eq!(aligned_nv12_stride(1280), 1280);
+        assert_eq!(aligned_nv12_stride(1000), 1024);
+        assert_eq!(aligned_nv12_stride(64), 64);
+        assert_eq!(aligned_nv12_stride(2), 64);
     }
 
     #[test]
