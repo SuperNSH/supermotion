@@ -3632,6 +3632,7 @@ mod nv12_and_segment_tests {
         assert!(has_pair(&join_args, "-c:v", "copy"));
         assert!(has_pair(&join_args, "-c:a", "copy"));
         assert!(has_pair(&join_args, "-movflags", "+faststart"));
+        assert!(!join_args.iter().any(|arg| arg == "-moov_size"), "{join_args:?}");
     }
 
     #[test]
@@ -3646,9 +3647,36 @@ mod nv12_and_segment_tests {
         assert!(has_pair(&args, "-c:v", "copy"));
         assert!(has_pair(&args, "-map", "[aout]"));
         assert!(has_pair(&args, "-t", "1.000000"));
+        assert!(has_pair(&args, "-movflags", "+faststart"));
+        assert!(!args.iter().any(|arg| arg == "-moov_size"), "{args:?}");
         assert_eq!(args.iter().filter(|arg| arg.as_str() == "-c:v").count(), 1);
         assert_eq!(args.last().map(String::as_str), Some("out.mp4"));
         assert!(audio_graph(&joined.audio, &[], f64::INFINITY, 1, None).contains("[1:a]"));
+    }
+
+    #[test]
+    fn join_arguments_respect_faststart_without_moov_size() {
+        let silent = h264("out.mp4");
+        let args = strings(silent.join_arguments(Path::new("segments.txt"), None).expect("arguments"));
+        assert!(has_pair(&args, "-movflags", "+faststart"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "-moov_size"), "{args:?}");
+
+        let mut no_faststart = h264("out.mp4");
+        no_faststart.faststart = false;
+        let args = strings(no_faststart.join_arguments(Path::new("segments.txt"), None).expect("arguments"));
+        assert!(!args.iter().any(|arg| arg == "-moov_size" || arg == "-movflags"), "{args:?}");
+        let args = strings(
+            no_faststart
+                .join_arguments_with_audio(Path::new("segments.txt"), Path::new("audio.m4a"))
+                .expect("arguments"),
+        );
+        assert!(!args.iter().any(|arg| arg == "-moov_size" || arg == "-movflags"), "{args:?}");
+
+        let mut mov = EncoderConfig::new("out.mov", FrameSize::new(320, 240), Fps::new(30, 1), 30, Codec::ProRes422);
+        mov.hardware = Hardware::Software;
+        let args = strings(mov.join_arguments(Path::new("segments.txt"), None).expect("arguments"));
+        assert!(has_pair(&args, "-movflags", "+faststart"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "-moov_size"), "{args:?}");
     }
 
     #[test]

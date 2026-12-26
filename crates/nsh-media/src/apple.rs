@@ -139,7 +139,7 @@ impl AppleEncoder {
         let writer = unsafe { AVAssetWriter::assetWriterWithURL_fileType_error(&url, file_type) }
             .map_err(|error| native_error("creating the writer", &error))?;
         // SAFETY: setters, called before startWriting as AVAssetWriter requires.
-        unsafe { writer.setShouldOptimizeForNetworkUse(true) };
+        unsafe { writer.setShouldOptimizeForNetworkUse(config.faststart) };
         unsafe { writer.setMovieTimeScale(timescale) };
 
         let pool = ApplePixelPool::new(config.size)?;
