@@ -83,6 +83,11 @@ impl LazyScene {
     }
 
     fn get_traced(&self) -> Result<Arc<[Arc<Scene>]>, String> {
+        if let Some(Ok(scenes)) = self.parsed_gpu.get()
+            && traced(scenes)
+        {
+            return Ok(scenes.clone());
+        }
         self.get(None).or_else(|error| match self.parsed_gpu.get() {
             Some(Ok(scenes)) if traced(scenes) => Ok(scenes.clone()),
             _ => Err(error),
@@ -1884,13 +1889,13 @@ mod tests {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16" fill="#000000"/><image href="{blocked}" x="0" y="0" width="16" height="16"/></svg>"##
             );
             let tex = loader.svg_texture(&svg, 16, 16, &[]).expect("renders without leaking outside file");
-            let center = tex.texels[8 * 16 + 8];
+            let center = tex.texels()[8 * 16 + 8];
             assert!(center.y < 0.1, "blocked href {blocked:?} must not load outside image: {center:?}");
         }
 
         let allowed_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16" fill="#000000"/><image href="ok.png" x="0" y="0" width="16" height="16"/></svg>"##;
         let tex = loader.svg_texture(allowed_svg, 16, 16, &[]).expect("allowed relative path renders");
-        let center = tex.texels[8 * 16 + 8];
+        let center = tex.texels()[8 * 16 + 8];
         assert!(center.y > 0.5, "confined in-root ok.png renders green: {center:?}");
     }
 

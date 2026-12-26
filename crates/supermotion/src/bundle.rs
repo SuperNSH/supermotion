@@ -120,7 +120,8 @@ impl Extensions {
 
 impl Default for Extensions {
     fn default() -> Self {
-        Self { ui_sets: vec![nsh_base::registry(), nsh_webgpu::__nsh_native_module()] }
+        static DEFAULT: OnceLock<Extensions> = OnceLock::new();
+        DEFAULT.get_or_init(|| Self { ui_sets: vec![nsh_base::registry(), nsh_webgpu::__nsh_native_module()] }).clone()
     }
 }
 
@@ -231,27 +232,33 @@ pub fn compile_with(entry: &Path, options: &CompileOptions) -> Result<Bundle, Er
     }
     write_scratch(scratch.path(), &app, &config, &entry)?;
     let wrapper = scratch.path().join("wrapper.tsx");
-    link(wrapper, scratch, entry, options)
+    link(wrapper, scratch, entry, &app, options)
 }
 
 #[doc(hidden)]
 pub fn compile_in_place(entry: &Path) -> Result<Bundle, Error> {
     let entry = resolve_entry(entry)?;
+    let app = app_root(&entry)?;
     let scratch = tempfile::Builder::new()
         .prefix("supermotion-build-")
         .tempdir_in(scratch_root())
         .map_err(|e| Error::io("creating a build directory", e))?;
-    link(entry.clone(), scratch, entry, &CompileOptions::default())
+    link(entry.clone(), scratch, entry, &app, &CompileOptions::default())
 }
 
-fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &CompileOptions) -> Result<Bundle, Error> {
+fn link(
+    root: PathBuf,
+    scratch: tempfile::TempDir,
+    entry: PathBuf,
+    app: &Path,
+    options: &CompileOptions,
+) -> Result<Bundle, Error> {
     if let Some(fps) = options.fps {
         checked_fps(fps)?;
     }
     let ui_sets: Vec<SetDescription> =
         options.extensions.ui_sets().iter().flat_map(Registry::sets).map(SetDescription::from).collect();
     let scratch_dir = canonical(scratch.path()).map_err(|e| Error::io("finding the build directory", e))?;
-    let app = app_root(&entry)?;
     let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
         entry: root,
         minify: options.minify,
@@ -262,12 +269,12 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
         ..Default::default()
     })
     .map_err(|e| {
-        let message = tsx_scan::locate_missing_exports(&e.to_string(), &app, |name| lexical_join(&scratch_dir, name));
-        let message = tsx_scan::explain_type_named_like_a_tag(message, &app);
+        let message = tsx_scan::locate_missing_exports(&e.to_string(), app, |name| lexical_join(&scratch_dir, name));
+        let message = tsx_scan::explain_type_named_like_a_tag(message, app);
         Error::bundle(&entry, with_url_import_hint(message))
     })?;
     let user_files = user_files(&bundled.watch_files, &scratch_dir);
-    if let Some(message) = tsx_scan::class_name_error(&user_files, &app) {
+    if let Some(message) = tsx_scan::class_name_error(&user_files, app) {
         return Err(Error::bundle(&entry, message));
     }
 
@@ -279,11 +286,14 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
         prelude.push_str(&format!("\nglobalThis.__superMotionFps = {fps:?};"));
     }
     let code = format!("{prelude}\n{}", bundled.code);
-    let source_map = bundled.source_map.as_deref().and_then(|map| {
-        let shifted = shift_source_map(map, prelude.lines().count())?;
-        Some(rename_sources(&shifted, |name| project_name(&scratch_dir, &app, name)).unwrap_or(shifted))
-    });
-    let bytecode = nsh_js::compile_bytecode_with(&code, false, &ui_sets).map_err(|e| Error::bundle(&entry, e))?;
+    let source_map = bundled
+        .source_map
+        .as_deref()
+        .and_then(|map| rewrite_source_map(map, prelude.lines().count(), |name| project_name(&scratch_dir, app, name)));
+    let used_ui_sets: Vec<SetDescription> =
+        ui_sets.into_iter().filter(|set| bundled.natives.iter().any(|native| native == &set.specifier)).collect();
+    let bytecode = nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &used_ui_sets)
+        .map_err(|e| Error::bundle(&entry, e))?;
     let capabilities = bundled.capabilities.as_ref().map(|c| c.to_json().to_string());
     // SAFETY: the bytecode was compiled by this build from the app's sources.
     let mut engine = unsafe { nsh_engine::Bundle::bytecode(bytecode) }
@@ -303,6 +313,7 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
         asset_root,
         seed: options.seed,
         code,
+        // why: nsh_base supplies theme token rules even when the entry imports no nsh/base component.
         extensions: options.extensions.clone(),
         studio: options.studio,
         user_files,
@@ -334,7 +345,7 @@ fn user_files(watched: &[PathBuf], scratch: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = watched
         .iter()
         .filter(|path| is_script_file(path) && !path.starts_with(scratch))
-        .filter(|path| path.iter().all(|part| part != "node_modules" && part != module_cache_name()))
+        .filter(|path| path.iter().all(|part| part != "node_modules" && !is_module_cache_part(part)))
         .cloned()
         .collect();
     files.sort();
@@ -358,7 +369,7 @@ pub(crate) fn lexical_join(base: &Path, name: &str) -> PathBuf {
 fn project_name(scratch: &Path, app: &Path, name: &str) -> String {
     let path = lexical_join(scratch, name);
     let mut parts = path.iter();
-    if parts.any(|part| part == module_cache_name()) {
+    if parts.any(is_module_cache_part) {
         return slashed(parts.as_path());
     }
     if let Ok(built) = path.strip_prefix(scratch) {
@@ -441,7 +452,9 @@ pub(crate) fn merged_config(app: &Path, entry: &Path) -> Result<Map<String, Valu
 
 fn write_scratch(scratch: &Path, app: &Path, config: &Map<String, Value>, entry: &Path) -> Result<(), Error> {
     write_config(scratch, config, entry)?;
-    link_modules(&module_cache(&scratch_root())?, scratch)?;
+    let with_gl = app_uses_gl_transitions(app, entry, config);
+    let cache = if with_gl { module_cache(&scratch_root())? } else { module_cache_no_gl(&scratch_root())? };
+    link_modules(&cache, scratch, with_gl)?;
     let wrapper = format!("import {};\n", import_literal(scratch, entry));
     std::fs::write(scratch.join("wrapper.tsx"), wrapper).map_err(|e| Error::io("writing the build's entry", e))?;
     copy_locales(app, scratch)?;
@@ -450,9 +463,8 @@ fn write_scratch(scratch: &Path, app: &Path, config: &Map<String, Value>, entry:
 
 pub(crate) fn write_config(dir: &Path, config: &Map<String, Value>, entry: &Path) -> Result<(), Error> {
     std::fs::create_dir_all(dir).map_err(|e| Error::io("creating the build directory", e))?;
-    let text = serde_json::to_string_pretty(&Value::Object(config.clone()))
-        .map_err(|e| Error::bundle(entry, format!("nsh.json: {e}")))?;
-    std::fs::write(dir.join("nsh.json"), text).map_err(|e| Error::io("writing the build's nsh.json", e))
+    let bytes = serde_json::to_vec(config).map_err(|e| Error::bundle(entry, format!("nsh.json: {e}")))?;
+    std::fs::write(dir.join("nsh.json"), bytes).map_err(|e| Error::io("writing the build's nsh.json", e))
 }
 
 type Modules = &'static [(&'static str, &'static str)];
@@ -472,9 +484,10 @@ pub(crate) fn is_internal_module_path(region: &str) -> bool {
     if stripped == "wrapper.tsx" || stripped == ".slim/supermotion/index.tsx" {
         return true;
     }
-    let cache = module_cache_name();
-    if norm.contains(&format!("/{cache}/")) || stripped.starts_with(&format!("{cache}/")) {
-        return true;
+    for cache in [module_cache_name(), module_cache_name_no_gl()] {
+        if norm.contains(&format!("/{cache}/")) || stripped.starts_with(&format!("{cache}/")) {
+            return true;
+        }
     }
     for (dir, groups) in MODULE_DIRS {
         if let Some(rest) = stripped.strip_prefix(dir).and_then(|s| s.strip_prefix('/'))
@@ -502,8 +515,29 @@ fn module_cache_name() -> &'static str {
     })
 }
 
+const GL_TRANSITIONS_FILE: &str = "gl-transitions.ts";
+const GL_TRANSITIONS_STUB: &str = "export const GL_TRANSITIONS = {};\n";
+const MAX_GL_SCAN_FILES: usize = 512;
+
+fn module_cache_name_no_gl() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| format!("{}-nogl", module_cache_name()))
+}
+
+fn is_module_cache_part(part: &std::ffi::OsStr) -> bool {
+    part == module_cache_name() || part == module_cache_name_no_gl()
+}
+
 fn module_cache(root: &Path) -> Result<PathBuf, Error> {
-    let cache = root.join(module_cache_name());
+    write_module_cache(root, module_cache_name(), true)
+}
+
+fn module_cache_no_gl(root: &Path) -> Result<PathBuf, Error> {
+    write_module_cache(root, module_cache_name_no_gl(), false)
+}
+
+fn write_module_cache(root: &Path, name: &str, with_gl: bool) -> Result<PathBuf, Error> {
+    let cache = root.join(name);
     if cache.is_dir() {
         return Ok(cache);
     }
@@ -513,7 +547,13 @@ fn module_cache(root: &Path) -> Result<PathBuf, Error> {
         .map_err(|e| Error::io("creating the module cache", e))?;
     for (dir, groups) in MODULE_DIRS {
         for files in groups {
-            write_modules(&staging.path().join(dir), files)?;
+            if with_gl {
+                write_modules(&staging.path().join(dir), files)?;
+            } else {
+                write_modules_mapped(&staging.path().join(dir), files, |file, source| {
+                    if dir == "supermotion" && file == GL_TRANSITIONS_FILE { GL_TRANSITIONS_STUB } else { source }
+                })?;
+            }
         }
     }
     // why: a concurrent build may publish the same cache first; its files are identical, so losing the rename is fine.
@@ -521,6 +561,172 @@ fn module_cache(root: &Path) -> Result<PathBuf, Error> {
         return Err(Error::io("publishing the module cache", std::io::Error::other(cache.display().to_string())));
     }
     Ok(cache)
+}
+
+fn has_user_alias(config: &Map<String, Value>) -> bool {
+    config
+        .get("resolve")
+        .and_then(Value::as_object)
+        .and_then(|resolve| resolve.get("alias"))
+        .and_then(Value::as_object)
+        .is_some_and(|alias| {
+            alias.keys().any(|key| !matches!(key.as_str(), "supermotion" | "supermotion/player" | "nsh-webgpu"))
+        })
+}
+
+fn app_uses_gl_transitions(app: &Path, entry: &Path, config: &Map<String, Value>) -> bool {
+    if has_user_alias(config) {
+        return true;
+    }
+    let mut visited = FxHashSet::default();
+    let mut queue = VecDeque::new();
+    queue.push_back(entry.to_path_buf());
+    if !collect_app_scripts(app, &mut queue, MAX_GL_SCAN_FILES) {
+        return true;
+    }
+    while let Some(file) = queue.pop_front() {
+        let key = canonical(&file).unwrap_or(file);
+        if !visited.insert(key.clone()) {
+            continue;
+        }
+        if visited.len() > MAX_GL_SCAN_FILES {
+            return true;
+        }
+        let Ok(meta) = std::fs::metadata(&key) else {
+            return true;
+        };
+        if meta.len() as usize > MAX_SCAN_FILE_BYTES {
+            return true;
+        }
+        let Ok(source) = std::fs::read_to_string(&key) else {
+            return true;
+        };
+        if source.contains("glTransition") || source.contains("GL_TRANSITIONS") {
+            return true;
+        }
+        let Some(tokens) = lex_code(&source) else {
+            return true;
+        };
+        let parent = key.parent().unwrap_or(Path::new("."));
+        if !scan_gl_specifiers(&tokens, parent, &mut queue) {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan_gl_specifiers(tokens: &[Token], dir: &Path, queue: &mut VecDeque<PathBuf>) -> bool {
+    let mut i = 0;
+    while i < tokens.len() {
+        if matches!(&tokens[i], Token::Ident(s) if s == "require")
+            && matches!(tokens.get(i + 1), Some(Token::Punct('(')))
+            && (i == 0 || !matches!(tokens.get(i - 1), Some(Token::Punct('.'))))
+        {
+            return false;
+        }
+        let is_import = matches!(&tokens[i], Token::Ident(s) if s == "import");
+        let is_export = matches!(&tokens[i], Token::Ident(s) if s == "export");
+        if !is_import && !is_export {
+            i += 1;
+            continue;
+        }
+        if is_import && matches!(tokens.get(i + 1), Some(Token::Punct('('))) {
+            return false;
+        }
+        if is_import && matches!(tokens.get(i + 1), Some(Token::Punct('.'))) {
+            i += 2;
+            continue;
+        }
+        if is_import && let Some(Token::Str(spec)) = tokens.get(i + 1) {
+            if !check_gl_specifier(spec, dir, queue) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut depth = 0usize;
+        let mut from_pos = None;
+        while j < tokens.len() {
+            match &tokens[j] {
+                Token::Punct('{') => depth += 1,
+                Token::Punct('}') => depth = depth.saturating_sub(1),
+                Token::Punct(';') if depth == 0 => break,
+                Token::Ident(s) if depth == 0 && s == "from" => {
+                    if matches!(tokens.get(j + 1), Some(Token::Str(_))) {
+                        from_pos = Some(j);
+                        break;
+                    }
+                }
+                Token::Ident(s)
+                    if depth == 0
+                        && matches!(
+                            s.as_str(),
+                            "function" | "const" | "let" | "var" | "class" | "interface" | "enum"
+                        ) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        let Some(from_idx) = from_pos else {
+            i += 1;
+            continue;
+        };
+        let Some(Token::Str(spec)) = tokens.get(from_idx + 1) else {
+            i = from_idx + 1;
+            continue;
+        };
+        if !check_gl_specifier(spec, dir, queue) {
+            return false;
+        }
+        i = from_idx + 2;
+    }
+    true
+}
+
+fn check_gl_specifier(spec: &str, dir: &Path, queue: &mut VecDeque<PathBuf>) -> bool {
+    if is_builtin_specifier(spec) {
+        return true;
+    }
+    if !(spec.starts_with("./") || spec.starts_with("../")) {
+        return false;
+    }
+    if let Some(resolved) = resolve_local_import(dir, spec)
+        && is_script_file(&resolved)
+    {
+        queue.push_back(resolved);
+    }
+    true
+}
+
+fn collect_app_scripts(dir: &Path, out: &mut VecDeque<PathBuf>, limit: usize) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for item in entries {
+        let Ok(item) = item else {
+            return false;
+        };
+        let path = item.path();
+        let name = item.file_name();
+        if path.is_dir() {
+            if matches!(name.to_str(), Some("node_modules" | ".git" | "target" | ".supermotion")) {
+                continue;
+            }
+            if !collect_app_scripts(&path, out, limit) {
+                return false;
+            }
+        } else if is_script_file(&path) {
+            if out.len() >= limit {
+                return false;
+            }
+            out.push_back(path);
+        }
+    }
+    true
 }
 
 fn link_module_dir(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -535,7 +741,7 @@ fn link_module_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-fn link_modules(cache: &Path, scratch: &Path) -> Result<(), Error> {
+fn link_modules(cache: &Path, scratch: &Path, with_gl: bool) -> Result<(), Error> {
     for (dir, groups) in MODULE_DIRS {
         let target_dir = scratch.join(dir);
         if link_module_dir(&cache.join(dir), &target_dir).is_ok() {
@@ -547,7 +753,12 @@ fn link_modules(cache: &Path, scratch: &Path) -> Result<(), Error> {
                 std::fs::create_dir_all(parent).map_err(|e| Error::io("creating the build directory", e))?;
             }
             if std::fs::hard_link(cache.join(dir).join(name), &to).is_err() {
-                std::fs::write(&to, source)
+                let text = if !with_gl && dir == "supermotion" && *name == GL_TRANSITIONS_FILE {
+                    GL_TRANSITIONS_STUB
+                } else {
+                    source
+                };
+                std::fs::write(&to, text)
                     .map_err(|e| Error::io(format!("writing the authoring module ({name})"), e))?;
             }
         }
@@ -556,13 +767,22 @@ fn link_modules(cache: &Path, scratch: &Path) -> Result<(), Error> {
 }
 
 pub(crate) fn write_modules(dir: &Path, files: &[(&str, &str)]) -> Result<(), Error> {
+    write_modules_mapped(dir, files, |_, source| source)
+}
+
+fn write_modules_mapped<'a>(
+    dir: &Path,
+    files: &[(&str, &'a str)],
+    map: impl Fn(&str, &'a str) -> &'a str,
+) -> Result<(), Error> {
     std::fs::create_dir_all(dir).map_err(|e| Error::io("creating the build directory", e))?;
     for (name, source) in files {
         let path = dir.join(name);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| Error::io("creating the build directory", e))?;
         }
-        std::fs::write(path, source).map_err(|e| Error::io(format!("writing the authoring module ({name})"), e))?;
+        std::fs::write(path, map(name, source))
+            .map_err(|e| Error::io(format!("writing the authoring module ({name})"), e))?;
     }
     Ok(())
 }
@@ -590,7 +810,7 @@ fn absolutize_paths(config: &mut Map<String, Value>, app: &Path) {
     }
 }
 
-// why: nsh-bundler reads translations from the directory of its nsh.json.
+// why: nsh-bundler reads translations from the directory of its nsh.json via cap-std, which rejects directory symlinks escaping the scratch root.
 pub(crate) fn copy_locales(app: &Path, scratch: &Path) -> Result<(), Error> {
     let from = app.join("locales");
     if !from.is_dir() {
@@ -790,6 +1010,47 @@ fn find_top_level_value(map: &str, key: &str) -> Option<usize> {
             return None;
         }
     }
+}
+
+fn rewrite_source_map(map: &str, lines: usize, rename: impl Fn(&str) -> String) -> Option<String> {
+    let mappings_at = find_top_level_value(map, "mappings").filter(|at| map.as_bytes()[*at] == b'"');
+    let sources_edit = find_top_level_value(map, "sources").and_then(|start| {
+        let mut values = serde_json::Deserializer::from_str(&map[start..]).into_iter::<Vec<Option<String>>>();
+        let names = values.next()?.ok()?;
+        let end = start + values.byte_offset();
+        let renamed: Vec<Option<String>> = names.into_iter().map(|name| name.map(|name| rename(&name))).collect();
+        let replacement = serde_json::to_string(&renamed).ok()?;
+        Some((start, end, replacement))
+    });
+    if let Some(quote) = mappings_at {
+        let insert_at = quote + 1;
+        let prefix = ";".repeat(lines);
+        let mut out = String::with_capacity(map.len() + lines + 64);
+        match sources_edit {
+            Some((start, end, replacement)) if start < insert_at => {
+                out.push_str(&map[..start]);
+                out.push_str(&replacement);
+                out.push_str(&map[end..insert_at]);
+                out.push_str(&prefix);
+                out.push_str(&map[insert_at..]);
+            }
+            Some((start, end, replacement)) => {
+                out.push_str(&map[..insert_at]);
+                out.push_str(&prefix);
+                out.push_str(&map[insert_at..start]);
+                out.push_str(&replacement);
+                out.push_str(&map[end..]);
+            }
+            None => {
+                out.push_str(&map[..insert_at]);
+                out.push_str(&prefix);
+                out.push_str(&map[insert_at..]);
+            }
+        }
+        return Some(out);
+    }
+    let shifted = shift_source_map(map, lines)?;
+    Some(rename_sources(&shifted, rename).unwrap_or(shifted))
 }
 
 fn shift_source_map(map: &str, lines: usize) -> Option<String> {
@@ -1302,14 +1563,17 @@ fn scan_module_imports(
     true
 }
 
-fn handle_specifier(spec: &str, dir: &Path, queue: &mut VecDeque<PathBuf>) -> bool {
-    if spec == "nsh"
+fn is_builtin_specifier(spec: &str) -> bool {
+    spec == "nsh"
         || spec == "supermotion"
         || spec == "supermotion/player"
         || spec == "nsh-webgpu"
         || spec.starts_with("nsh:")
         || spec.starts_with("nsh/")
-    {
+}
+
+fn handle_specifier(spec: &str, dir: &Path, queue: &mut VecDeque<PathBuf>) -> bool {
+    if is_builtin_specifier(spec) {
         return true;
     }
     if !(spec.starts_with("./") || spec.starts_with("../")) {
@@ -1438,7 +1702,7 @@ mount(() => <Composition id="main" width={32} height={18} fps={30} durationInFra
 
         std::fs::write(&index, super::TSX_FILES[0].1).unwrap();
         let scratch = tempfile::tempdir().unwrap();
-        super::link_modules(&cache, scratch.path()).unwrap();
+        super::link_modules(&cache, scratch.path(), true).unwrap();
         for (dir, groups) in super::MODULE_DIRS {
             for (name, source) in groups.iter().copied().flatten() {
                 assert_eq!(
@@ -1477,6 +1741,31 @@ mount(() => <Composition id="main" width={32} height={18} fps={30} durationInFra
         let renamed: Value = serde_json::from_str(&rename_sources(map, |name| format!("x/{name}")).unwrap()).unwrap();
         assert_eq!(renamed["sources"], json!(["x/a.tsx", null]));
         assert_eq!(renamed["mappings"], json!("AAAA"));
+    }
+
+    #[test]
+    fn app_uses_gl_transitions_conservatively_checks_aliases_and_bare_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("video.tsx");
+        std::fs::write(
+            &entry,
+            r#"import { mount } from "nsh";
+import { Composition } from "supermotion";
+export default Composition;
+mount(() => null);
+"#,
+        )
+        .unwrap();
+        let empty = Map::new();
+        assert!(!app_uses_gl_transitions(dir.path(), &entry, &empty));
+
+        let mut with_alias = Map::new();
+        with_alias.insert("resolve".to_owned(), json!({ "alias": { "@shared": "../shared/transitions.ts" } }));
+        assert!(app_uses_gl_transitions(dir.path(), &entry, &with_alias));
+
+        let bare = dir.path().join("bare.tsx");
+        std::fs::write(&bare, r#"import { transition } from "some-pkg"; export default transition;"#).unwrap();
+        assert!(app_uses_gl_transitions(dir.path(), &bare, &empty));
     }
 
     #[test]

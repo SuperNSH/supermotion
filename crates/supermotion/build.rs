@@ -69,7 +69,31 @@ fn studio_page(src: &Path) {
     println!("cargo:rerun-if-changed={}", page.display());
 }
 
+fn lock_hash(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 fn webgpu_package(manifest: &Path) -> PathBuf {
+    let lock = manifest.parent().expect("a manifest has a directory").join("../../Cargo.lock");
+    let cache = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR")).join("webgpu_package.cache");
+    let key = fs::read(&lock).ok().map(|bytes| {
+        println!("cargo:rerun-if-changed={}", lock.display());
+        format!("{:016x}:{}", lock_hash(&bytes), bytes.len())
+    });
+    if let (Some(key), Ok(saved)) = (&key, fs::read_to_string(&cache))
+        && let Some((cached_key, cached_path)) = saved.split_once('\n')
+        && cached_key == key
+    {
+        let path = PathBuf::from(cached_path);
+        if path.join("nsh.json").is_file() && path.join("tsx").is_dir() {
+            return path;
+        }
+    }
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let target = env::var("TARGET").expect("cargo sets TARGET");
     // why: without --filter-platform, cargo metadata --offline tries to fetch crates for other OS targets.
@@ -87,7 +111,11 @@ fn webgpu_package(manifest: &Path) -> PathBuf {
         .find(|package| package["name"] == "nsh-webgpu")
         .and_then(|package| package["manifest_path"].as_str())
         .expect("nsh-webgpu is a dependency");
-    Path::new(path).parent().expect("a manifest has a directory").to_path_buf()
+    let package = Path::new(path).parent().expect("a manifest has a directory").to_path_buf();
+    if let Some(key) = key {
+        let _ = fs::write(&cache, format!("{key}\n{}", package.display()));
+    }
+    package
 }
 
 fn collect(dir: &Path, extensions: &[&str], files: &mut Vec<PathBuf>) {

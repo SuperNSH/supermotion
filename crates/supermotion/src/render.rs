@@ -477,6 +477,22 @@ pub struct FramesSummary {
 }
 
 pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) -> Result<RenderSummary, Error> {
+    render_inner(job, None, progress)
+}
+
+pub(crate) fn render_with_bundle(
+    job: &RenderJob,
+    bundle: Arc<Bundle>,
+    progress: impl FnMut(Progress) + Send + 'static,
+) -> Result<RenderSummary, Error> {
+    render_inner(job, Some(bundle), progress)
+}
+
+fn render_inner(
+    job: &RenderJob,
+    bundle: Option<Arc<Bundle>>,
+    progress: impl FnMut(Progress) + Send + 'static,
+) -> Result<RenderSummary, Error> {
     if !job.null_encoder && Container::from_path(&job.output).is_ok_and(Container::is_audio_only) {
         return Err(Error::invalid(format!("{} is an audio file; render it with render_audio", job.output.display())));
     }
@@ -487,6 +503,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
     let profiler = Arc::new(Profiler::default());
     let config = RunConfig {
         entry: job.entry.clone(),
+        bundle,
         composition: job.composition.clone(),
         scale: job.scale,
         fps: job.fps,
@@ -538,6 +555,7 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
     let started = Instant::now();
     let config = RunConfig {
         entry: job.entry.clone(),
+        bundle: None,
         composition: job.composition.clone(),
         scale: job.scale,
         fps: job.fps,
@@ -565,6 +583,7 @@ pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 's
     let started = Instant::now();
     let config = RunConfig {
         entry: job.entry.clone(),
+        bundle: None,
         composition: job.composition.clone(),
         scale: job.scale,
         fps: job.fps,
@@ -701,6 +720,7 @@ fn write_timings(path: &Path, report: &Value) -> Result<(), Error> {
 #[derive(Clone, Debug)]
 struct RunConfig {
     entry: PathBuf,
+    bundle: Option<Arc<Bundle>>,
     composition: Option<String>,
     scale: f32,
     fps: Option<f64>,
@@ -1107,15 +1127,18 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
 
     let bundle_started = Instant::now();
     let use_studio_tracks = config.frames.is_some() && !matches!(&config.mode, Mode::Video { cache: Some(_), .. });
-    let bundle = Arc::new(compile_with(
-        &config.entry,
-        &CompileOptions {
-            extensions: config.extensions.clone(),
-            fps: config.fps,
-            studio: use_studio_tracks,
-            ..CompileOptions::default()
-        },
-    )?);
+    let bundle = match config.bundle {
+        Some(bundle) => bundle,
+        None => Arc::new(compile_with(
+            &config.entry,
+            &CompileOptions {
+                extensions: config.extensions.clone(),
+                fps: config.fps,
+                studio: use_studio_tracks,
+                ..CompileOptions::default()
+            },
+        )?),
+    };
     profiler.add_bundle(bundle_started.elapsed());
     let muted = matches!(&config.mode, Mode::Video { encoding, .. } if encoding.muted);
     let silent = matches!(config.mode, Mode::Video { codec: Codec::Gif | Codec::WebpAnim | Codec::Apng, .. });
@@ -2591,35 +2614,91 @@ fn whole_for_undrawable(
     Ok(kept)
 }
 
-struct SubFrames {
-    parts: Vec<(DisplayList, [u8; 32], u32)>,
-    hasher: blake3::Hasher,
+enum SubFrames {
+    Empty,
+    Single { list: DisplayList, hash: [u8; 32] },
+    Multi { parts: Vec<(DisplayList, u32)>, last_hash: [u8; 32], hasher: Box<blake3::Hasher> },
 }
 
 impl SubFrames {
     fn new() -> Self {
-        Self { parts: Vec::new(), hasher: blake3::Hasher::new() }
+        Self::Empty
     }
 
     fn push(&mut self, list: DisplayList, hash: [u8; 32], times: u32) {
-        for _ in 0..times {
-            self.hasher.update(&hash);
-        }
-        match self.parts.last_mut() {
-            Some((_, previous, weight)) if *previous == hash => *weight += times,
-            _ => self.parts.push((list, hash, times)),
+        match self {
+            Self::Empty if times == 1 => {
+                *self = Self::Single { list, hash };
+            }
+            Self::Empty => {
+                let mut hasher = Box::new(blake3::Hasher::new());
+                for _ in 0..times {
+                    hasher.update(&hash);
+                }
+                let mut parts = Vec::with_capacity(16);
+                parts.push((list, times));
+                *self = Self::Multi { parts, last_hash: hash, hasher };
+            }
+            Self::Single { .. } => {
+                let Self::Single { list: first, hash: first_hash } = std::mem::replace(self, Self::Empty) else {
+                    unreachable!()
+                };
+                let mut hasher = Box::new(blake3::Hasher::new());
+                hasher.update(&first_hash);
+                for _ in 0..times {
+                    hasher.update(&hash);
+                }
+                let mut parts = Vec::with_capacity(16);
+                if first_hash == hash {
+                    parts.push((first, 1 + times));
+                } else {
+                    parts.push((first, 1));
+                    parts.push((list, times));
+                }
+                *self = Self::Multi { parts, last_hash: hash, hasher };
+            }
+            Self::Multi { parts, last_hash, hasher } => {
+                for _ in 0..times {
+                    hasher.update(&hash);
+                }
+                if *last_hash == hash
+                    && let Some((_, weight)) = parts.last_mut()
+                {
+                    *weight += times;
+                } else {
+                    *last_hash = hash;
+                    parts.push((list, times));
+                }
+            }
         }
     }
 
     fn repeat_whole(&mut self) {
-        let (_, hash, weight) = &mut self.parts[0];
-        self.hasher.update(hash);
-        *weight += 1;
+        match self {
+            Self::Empty => {}
+            Self::Single { .. } => {
+                let Self::Single { list, hash } = std::mem::replace(self, Self::Empty) else { unreachable!() };
+                let mut hasher = Box::new(blake3::Hasher::new());
+                hasher.update(&hash);
+                hasher.update(&hash);
+                *self = Self::Multi { parts: vec![(list, 2)], last_hash: hash, hasher };
+            }
+            Self::Multi { parts, last_hash, hasher } => {
+                hasher.update(last_hash);
+                parts[0].1 += 1;
+            }
+        }
     }
 
     fn finish(self, samples: u32) -> ([u8; 32], Vec<(DisplayList, u32)>) {
-        let key = if samples == 1 { self.parts[0].1 } else { *self.hasher.finalize().as_bytes() };
-        (key, self.parts.into_iter().map(|(list, _, weight)| (list, weight)).collect())
+        match self {
+            Self::Empty => ([0; 32], Vec::new()),
+            Self::Single { list, hash } => (hash, vec![(list, 1)]),
+            Self::Multi { parts, last_hash, hasher } => {
+                let key = if samples == 1 { last_hash } else { *hasher.finalize().as_bytes() };
+                (key, parts)
+            }
+        }
     }
 }
 
@@ -3426,7 +3505,10 @@ fn drain_ordered_frames(
             match kind {
                 FrameKind::Paint(frame) => {
                     let frame = if flatten { flatten_over_black(&frame)? } else { frame };
-                    last = Some(frame.clone());
+                    let is_last = next.saturating_sub(first).saturating_add(1) == total;
+                    if !is_last {
+                        last = Some(frame.clone());
+                    }
                     emit(next, frame, false)?;
                 }
                 FrameKind::Duplicate => {
@@ -3439,6 +3521,9 @@ fn drain_ordered_frames(
                 }
             }
             next = next.saturating_add(1);
+            if next.saturating_sub(first) == total {
+                return Ok(true);
+            }
         }
     }
     Ok(next.saturating_sub(first) == total)

@@ -95,13 +95,13 @@ pub(crate) fn file_beats(path: &std::path::Path) -> Result<FileBeats, nsh_media:
 }
 
 fn analyse_beats(pcm: &Pcm) -> FileBeats {
-    let tracked = beats::track(&pcm.samples, pcm.sample_rate);
+    let (tracked, found_onsets) = beats::analyse(&pcm.samples, pcm.sample_rate);
     let times = |found: &[f64]| found.iter().map(|&time| round(time, 1000.0)).collect();
     FileBeats {
         seconds: pcm.seconds(),
         bpm: round(tracked.bpm, 100.0),
         beats: times(&tracked.times),
-        onsets: times(&beats::onsets(&pcm.samples, pcm.sample_rate)),
+        onsets: times(&found_onsets),
     }
 }
 

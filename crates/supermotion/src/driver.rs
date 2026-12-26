@@ -295,7 +295,9 @@ fn uniform_value(value: &Value) -> Option<UniformValue> {
 #[derive(Clone, Default)]
 struct Sink {
     batches: Arc<Mutex<Vec<MountBatch>>>,
+    has_batches: Arc<AtomicBool>,
     errors: Arc<Mutex<Vec<String>>>,
+    has_errors: Arc<AtomicBool>,
     frame_requests: Arc<AtomicU64>,
     frame_wanted: Arc<AtomicBool>,
 }
@@ -303,6 +305,7 @@ struct Sink {
 impl MountSink for Sink {
     fn submit(&self, batch: MountBatch) {
         lock(&self.batches).push(batch);
+        self.has_batches.store(true, Ordering::Release);
     }
 
     fn request_frame(&self) {
@@ -312,6 +315,7 @@ impl MountSink for Sink {
 
     fn report_error(&self, message: &str) {
         lock(&self.errors).push(message.to_owned());
+        self.has_errors.store(true, Ordering::Release);
     }
 }
 
@@ -354,6 +358,12 @@ pub struct Driver<M: TextEngine + 'static> {
     bake_reports: Vec<crate::review::BakeReport>,
     sink: Sink,
     shared: Arc<Mutex<Shared>>,
+    has_shared_error: Arc<AtomicBool>,
+    has_delays: Arc<AtomicBool>,
+    animated_inline_svg: Arc<AtomicBool>,
+    events_queued: AtomicBool,
+    next_due: Option<Instant>,
+    due_known: bool,
     animator: Animator,
     pending: Vec<MountBatch>,
     options: DriverOptions,
@@ -403,12 +413,16 @@ impl<M: TextEngine + 'static> Driver<M> {
         let sink = Sink::default();
         let host = HostChannel::new();
         let shared = Arc::new(Mutex::new(Shared::default()));
-        register_handlers(&host, &shared);
+        let has_shared_error = Arc::new(AtomicBool::new(false));
+        let has_delays = Arc::new(AtomicBool::new(false));
+        let animated_inline_svg = Arc::new(AtomicBool::new(false));
+        register_handlers(&host, &shared, &has_shared_error, &has_delays, &animated_inline_svg);
         let assets = Arc::new(AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?);
         let kit = Kit::register(&host, assets.clone());
         let three = kit.three.clone();
         let three_kit = kit.clone();
         let three_state = shared.clone();
+        let three_err = has_shared_error.clone();
         host.handle(THREE_SCENE_POST, move |call| {
             if three_kit.is_audio_pass() {
                 return;
@@ -416,6 +430,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             let data = call.data();
             let Some(id) = data.get("id").and_then(Value::as_str) else {
                 lock(&three_state).errors.push("Scene3D: missing scene id".to_owned());
+                three_err.store(true, Ordering::Release);
                 return;
             };
             if let Some(scenes_val) = data.get("scenes") {
@@ -423,6 +438,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                     lock(&three_state)
                         .errors
                         .push("Scene3D: motionBlur scenes must be an array of JSON strings".to_owned());
+                    three_err.store(true, Ordering::Release);
                     return;
                 };
                 let mut scenes = Vec::with_capacity(array.len());
@@ -431,21 +447,25 @@ impl<M: TextEngine + 'static> Driver<M> {
                         lock(&three_state)
                             .errors
                             .push("Scene3D: the scene must be the JSON text of a scene".to_owned());
+                        three_err.store(true, Ordering::Release);
                         return;
                     };
                     scenes.push(scene);
                 }
                 if let Err(error) = three.store_blurred_slot(id, &scenes) {
                     lock(&three_state).errors.push(error.to_string());
+                    three_err.store(true, Ordering::Release);
                 }
                 return;
             }
             let Some(scene) = data.get("scene").and_then(Value::as_str) else {
                 lock(&three_state).errors.push("Scene3D: the scene must be the JSON text of a scene".to_owned());
+                three_err.store(true, Ordering::Release);
                 return;
             };
             if let Err(error) = three.store_slot(id, scene) {
                 lock(&three_state).errors.push(error.to_string());
+                three_err.store(true, Ordering::Release);
             }
         });
         let three_drop = kit.three.clone();
@@ -457,6 +477,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         let sksl = kit.sksl.clone();
         let sksl_kit = kit.clone();
         let sksl_state = shared.clone();
+        let sksl_err = has_shared_error.clone();
         host.handle(RUNTIME_SHADER_POST, move |call| {
             if sksl_kit.is_audio_pass() {
                 return;
@@ -464,14 +485,17 @@ impl<M: TextEngine + 'static> Driver<M> {
             let data = call.data();
             let Some(id) = data.get("id").and_then(Value::as_str) else {
                 lock(&sksl_state).errors.push("RuntimeShader: missing shader slot id".to_owned());
+                sksl_err.store(true, Ordering::Release);
                 return;
             };
             let Some(shader) = data.get("shader").and_then(Value::as_str) else {
                 lock(&sksl_state).errors.push("RuntimeShader: missing shader payload".to_owned());
+                sksl_err.store(true, Ordering::Release);
                 return;
             };
             if let Err(error) = sksl.store_slot(id, shader) {
                 lock(&sksl_state).errors.push(error.to_string());
+                sksl_err.store(true, Ordering::Release);
             }
         });
         let sksl_drop = kit.sksl.clone();
@@ -482,23 +506,27 @@ impl<M: TextEngine + 'static> Driver<M> {
         });
         let wgsl_kit = kit.clone();
         let wgsl_state = shared.clone();
+        let wgsl_err = has_shared_error.clone();
         host.handle(WGSL_CHECK_POST, move |call| {
             if wgsl_kit.is_audio_pass() {
                 return;
             }
             if let Some(problem) = wgsl_problem(call.data()) {
                 lock(&wgsl_state).errors.push(problem);
+                wgsl_err.store(true, Ordering::Release);
             }
         });
         let lottie = kit.lottie.clone();
         let lottie_kit = kit.clone();
         let lottie_state = shared.clone();
+        let lottie_err = has_shared_error.clone();
         host.handle(LOTTIE_POST, move |call| {
             if lottie_kit.is_audio_pass() {
                 return;
             }
             if let Err(error) = lottie.update(call.data()) {
                 lock(&lottie_state).errors.push(error);
+                lottie_err.store(true, Ordering::Release);
             }
         });
         let lottie_drop = kit.lottie.clone();
@@ -544,6 +572,12 @@ impl<M: TextEngine + 'static> Driver<M> {
             bake_reports: Vec::new(),
             sink,
             shared,
+            has_shared_error,
+            has_delays,
+            animated_inline_svg,
+            events_queued: AtomicBool::new(false),
+            next_due: None,
+            due_known: false,
             animator: Animator::default(),
             pending: Vec::new(),
             options,
@@ -642,7 +676,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     pub(crate) fn drew_animated_inline_svg(&self) -> bool {
-        lock(&self.shared).animated_inline_svg
+        self.animated_inline_svg.load(Ordering::Acquire)
     }
 
     pub(crate) fn caption_pages(&self) -> Vec<CaptionPage> {
@@ -846,6 +880,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
         let event = if offset == 0.0 { json!(frame) } else { json!(position) };
         self.host.send(FRAME_EVENT, event).map_err(Error::engine)?;
+        self.due_known = false;
         self.control.frame();
         self.sink.frame_wanted.store(false, Ordering::Relaxed);
         self.settle_ready()?;
@@ -899,10 +934,12 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     pub fn report_shader_ready(&self, id: u32, source_revision: u64) {
+        self.events_queued.store(true, Ordering::Release);
         self.control.shader_first_frame(id, source_revision);
     }
 
     pub fn report_gpu_event(&self, id: u32, name: Arc<str>, data: JsonValue) {
+        self.events_queued.store(true, Ordering::Release);
         self.control.dispatch_event(id, EventKind::NativeEvent, EventPayload::Native { name, data });
     }
 
@@ -910,11 +947,13 @@ impl<M: TextEngine + 'static> Driver<M> {
         if finished.is_empty() {
             return Ok(());
         }
+        self.due_known = false;
         self.control.animations_finished(finished);
         self.settle_ready()
     }
 
     pub fn report_scroll(&mut self, id: u32, offset: Point<Points>, applied: u32) {
+        self.events_queued.store(true, Ordering::Release);
         self.control.scroll(id, offset, applied);
     }
 
@@ -964,11 +1003,20 @@ impl<M: TextEngine + 'static> Driver<M> {
     fn advance_to(&mut self, position: f64) -> Result<(), Error> {
         let meta = self.selected.as_ref().expect("selected");
         let target = self.epoch + frame_duration(position, meta.fps);
+        if self.due_known
+            && !self.events_queued.load(Ordering::Acquire)
+            && self.next_due.is_none_or(|due| due > target)
+            && self.clock.next_alarm().is_none_or(|alarm| alarm > target)
+        {
+            self.clock.advance_to(target);
+            return Ok(());
+        }
         let by = target.saturating_duration_since(self.clock.now());
         self.advance_clock(by)
     }
 
     fn advance_clock(&mut self, by: Duration) -> Result<(), Error> {
+        self.due_known = false;
         self.settling.reset();
         let state = Arc::clone(&self.settling);
         self.control.advance_clock(by, move || state.advanced.store(true, Ordering::SeqCst));
@@ -984,7 +1032,9 @@ impl<M: TextEngine + 'static> Driver<M> {
         loop {
             self.check_cancel()?;
             self.report_errors()?;
+            self.events_queued.store(false, Ordering::Release);
             self.settling.reset();
+            self.due_known = false;
             let state = Arc::clone(&self.settling);
             self.control.flush_until_due(move |is_idle, next, _reading| {
                 state.answered.store(true, Ordering::SeqCst);
@@ -998,7 +1048,10 @@ impl<M: TextEngine + 'static> Driver<M> {
             }
             if self.settling.idle.load(Ordering::SeqCst) {
                 self.report_errors()?;
-                return Ok(*lock(&self.settling.due));
+                let due = *lock(&self.settling.due);
+                self.next_due = due;
+                self.due_known = true;
+                return Ok(due);
             }
             if Instant::now() >= deadline {
                 return Err(Error::engine("the engine did not go idle"));
@@ -1013,7 +1066,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.check_cancel()?;
             let due = self.settle()?;
             self.drain()?;
-            let busy = !lock(&self.shared).delays.is_empty();
+            let busy = self.has_delays.load(Ordering::Acquire);
             let hook_ready = self.ready_hook.as_ref().is_none_or(|hook| hook());
             if !busy && hook_ready {
                 return Ok(());
@@ -1024,6 +1077,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 return Err(Error::DelayRenderTimeout { labels, waited: elapsed });
             }
             if busy && self.sink.frame_wanted.swap(false, Ordering::Relaxed) {
+                self.due_known = false;
                 self.control.frame();
                 continue;
             }
@@ -1055,29 +1109,35 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     fn drain(&mut self) -> Result<(), Error> {
-        let mut batches = std::mem::take(&mut *lock(&self.sink.batches));
-        if self.options.track_animations {
-            for batch in &batches {
-                for item in &batch.items {
-                    self.animator.apply(item);
+        if self.sink.has_batches.swap(false, Ordering::AcqRel) {
+            let mut batches = std::mem::take(&mut *lock(&self.sink.batches));
+            if self.options.track_animations {
+                for batch in &batches {
+                    for item in &batch.items {
+                        self.animator.apply(item);
+                    }
                 }
             }
+            self.pending.append(&mut batches);
         }
-        self.pending.append(&mut batches);
         self.report_errors()
     }
 
     fn report_errors(&self) -> Result<(), Error> {
-        if let Some(message) = lock(&self.sink.errors).first() {
+        if self.sink.has_errors.load(Ordering::Acquire)
+            && let Some(message) = lock(&self.sink.errors).first()
+        {
             crate::app_log::uncaught_reported(message);
             return Err(Error::engine(format!("the app failed: {message}")));
         }
-        let shared = lock(&self.shared);
-        if let Some(message) = shared.metadata_failure.as_ref() {
-            return Err(Error::Metadata(message.clone()));
-        }
-        if let Some(message) = shared.errors.first() {
-            return Err(Error::composition(message.clone()));
+        if self.has_shared_error.load(Ordering::Acquire) {
+            let shared = lock(&self.shared);
+            if let Some(message) = shared.metadata_failure.as_ref() {
+                return Err(Error::Metadata(message.clone()));
+            }
+            if let Some(message) = shared.errors.first() {
+                return Err(Error::composition(message.clone()));
+            }
         }
         Ok(())
     }
@@ -1109,8 +1169,15 @@ fn frame_duration(position: f64, fps: f64) -> Duration {
     Duration::from_nanos(((position / fps) * 1_000_000_000.0).round() as u64)
 }
 
-fn register_handlers(host: &HostChannel, shared: &Arc<Mutex<Shared>>) {
+fn register_handlers(
+    host: &HostChannel,
+    shared: &Arc<Mutex<Shared>>,
+    has_shared_error: &Arc<AtomicBool>,
+    has_delays: &Arc<AtomicBool>,
+    animated_inline_svg: &Arc<AtomicBool>,
+) {
     let state = shared.clone();
+    let err = has_shared_error.clone();
     host.handle(COMPOSITION_POST, move |call| {
         let mut shared = lock(&state);
         if call.data().get("bakes").and_then(Value::as_bool) == Some(true)
@@ -1122,10 +1189,14 @@ fn register_handlers(host: &HostChannel, shared: &Arc<Mutex<Shared>>) {
             Ok(post) => apply_post(&mut shared, post),
             Err(message) => shared.errors.push(message),
         }
+        if shared.metadata_failure.is_some() || !shared.errors.is_empty() {
+            err.store(true, Ordering::Release);
+        }
     });
     let state = shared.clone();
     host.handle(BAKE_SPEC, move |call| lock(&state).bake_reply = Some(call.data().clone()));
     let state = shared.clone();
+    let err = has_shared_error.clone();
     host.handle(AUDIO_POST, move |call| {
         match parse_audio(call.data())
             .and_then(|(clip, key)| parse_clip_mix(call.data()).map(|mix| (MixClip { clip, mix }, key)))
@@ -1137,10 +1208,14 @@ fn register_handlers(host: &HostChannel, shared: &Arc<Mutex<Shared>>) {
                     state.audio.push(mixed);
                 }
             }
-            Err(message) => lock(&state).errors.push(message),
+            Err(message) => {
+                lock(&state).errors.push(message);
+                err.store(true, Ordering::Release);
+            }
         }
     });
     let state = shared.clone();
+    let err = has_shared_error.clone();
     host.handle(STUDIO_POST, move |call| match parse_studio(call.data()) {
         Ok(StudioPost::Defaults { id, defaults }) => {
             lock(&state).studio.defaults.insert(id, defaults);
@@ -1151,10 +1226,17 @@ fn register_handlers(host: &HostChannel, shared: &Arc<Mutex<Shared>>) {
                 shared.studio.tracks.push(track);
             }
         }
-        Err(message) => lock(&state).errors.push(message),
+        Err(message) => {
+            lock(&state).errors.push(message);
+            err.store(true, Ordering::Release);
+        }
     });
     let state = shared.clone();
-    host.handle(ANIMATED_SVG_POST, move |_| lock(&state).animated_inline_svg = true);
+    let svg_flag = animated_inline_svg.clone();
+    host.handle(ANIMATED_SVG_POST, move |_| {
+        lock(&state).animated_inline_svg = true;
+        svg_flag.store(true, Ordering::Release);
+    });
     let state = shared.clone();
     host.handle(CAPTIONS_POST, move |call| {
         let mut state = lock(&state);
@@ -1165,24 +1247,33 @@ fn register_handlers(host: &HostChannel, shared: &Arc<Mutex<Shared>>) {
         }
     });
     let state = shared.clone();
+    let err = has_shared_error.clone();
+    let delays = has_delays.clone();
     host.handle(DELAY_POST, move |call| {
         let data = call.data();
         let Some(id) = data.get("id").and_then(Value::as_u64) else {
             lock(&state).errors.push("delayRender posted no handle id".to_owned());
+            err.store(true, Ordering::Release);
             return;
         };
         let label = data.get("label").and_then(Value::as_str).unwrap_or("delayRender").to_owned();
         lock(&state).delays.insert(id, label);
+        delays.store(true, Ordering::Release);
     });
     let state = shared.clone();
+    let err = has_shared_error.clone();
     host.handle(CANCEL_POST, move |call| {
         let message = call.data().get("message").and_then(Value::as_str).unwrap_or("cancelRender").to_owned();
         lock(&state).errors.push(message);
+        err.store(true, Ordering::Release);
     });
     let state = shared.clone();
+    let delays = has_delays.clone();
     host.handle(CONTINUE_POST, move |call| {
         if let Some(id) = call.data().get("id").and_then(Value::as_u64) {
-            lock(&state).delays.remove(&id);
+            let mut shared = lock(&state);
+            shared.delays.remove(&id);
+            delays.store(!shared.delays.is_empty(), Ordering::Release);
         }
     });
 }

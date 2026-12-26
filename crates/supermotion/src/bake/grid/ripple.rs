@@ -8,6 +8,34 @@ pub(super) const FIELDS: &[&str] = &["speed", "damping", "drops"];
 
 const DROP_RADIUS: f32 = 2.5;
 const PUSH: f32 = 0.25;
+const PARALLEL_CELLS: usize = 131_072;
+const MAX_WORKERS: usize = 8;
+
+fn worker_count(width: usize, height: usize) -> usize {
+    if width * height < PARALLEL_CELLS {
+        return 1;
+    }
+    std::thread::available_parallelism().map_or(1, |count| count.get()).min(MAX_WORKERS).min(height)
+}
+
+fn spread_band(now: &[f32], last: &mut [f32], width: usize, height: usize, start_row: usize, pull: f32, keep: f32) {
+    let rows = last.len() / width;
+    for local_row in 0..rows {
+        let row = start_row + local_row;
+        let (up, down) = (row.saturating_sub(1) * width, (row + 1).min(height - 1) * width);
+        let middle = row * width;
+        let dst = local_row * width;
+        for column in 0..width {
+            let at = middle + column;
+            let sides = now[up + column]
+                + now[down + column]
+                + now[middle + column.saturating_sub(1)]
+                + now[middle + (column + 1).min(width - 1)];
+            let centre = now[at];
+            last[dst + column] = (centre + (centre - last[dst + column]) + pull * (sides - 4.0 * centre)) * keep;
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Drops {
@@ -63,17 +91,20 @@ impl Ripple {
     fn spread(&mut self, scene: &Scene) {
         let (width, height) = (scene.width, scene.height);
         let now = &self.now;
-        for row in 0..height {
-            let (up, down) = (row.saturating_sub(1) * width, (row + 1).min(height - 1) * width);
-            for column in 0..width {
-                let at = row * width + column;
-                let sides = now[up + column]
-                    + now[down + column]
-                    + now[row * width + column.saturating_sub(1)]
-                    + now[row * width + (column + 1).min(width - 1)];
-                let centre = now[at];
-                self.last[at] = (centre + (centre - self.last[at]) + self.pull * (sides - 4.0 * centre)) * self.keep;
-            }
+        let last = &mut self.last;
+        let workers = worker_count(width, height);
+        let (pull, keep) = (self.pull, self.keep);
+        if workers <= 1 {
+            spread_band(now, last, width, height, 0, pull, keep);
+        } else {
+            let band_rows = height.div_ceil(workers);
+            let band_len = band_rows * width;
+            std::thread::scope(|scope| {
+                for (index, dst) in last.chunks_mut(band_len).enumerate() {
+                    let start_row = index * band_rows;
+                    scope.spawn(move || spread_band(now, dst, width, height, start_row, pull, keep));
+                }
+            });
         }
         std::mem::swap(&mut self.now, &mut self.last);
     }
