@@ -22,7 +22,7 @@ use crate::refraction::{Refraction, attenuation_ratio};
 use crate::render::{
     BLOOM_TAPS, DOF_TAPS, Image, MAX_SIDE, aperture_taps, bloom_weights, camera_basis, camera_up, check_material,
     face_normal, halation_steps, line_material, line_quads, point_quads, points_material, reflection_matrix,
-    reflector_plane, reflector_quad, render, render_scenes, sprite_material, sprite_quad,
+    reflector_plane, reflector_quad, render_path_with, render_scenes, sprite_material, sprite_quad,
 };
 use crate::scene::{
     AlphaMode, Blending, Dof, Environment, Fog, Instance, LensBend, LightKind, MAX_GOBOS, MAX_LIGHTS,
@@ -36,6 +36,7 @@ use crate::surface_maps::SurfaceMap;
 use crate::world::distance_in_front;
 
 mod lens;
+mod path;
 mod rays;
 mod volume;
 
@@ -185,6 +186,7 @@ pub struct GpuRenderer {
     ray_passes: OnceLock<rays::RayPasses>,
     lens_pass: OnceLock<lens::LensPass>,
     volume_pass: OnceLock<volume::VolumePass>,
+    path_tracer: OnceLock<Option<path::GpuPathTracer>>,
     post_pipeline: OnceLock<wgpu::RenderPipeline>,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_instanced_pipeline: wgpu::RenderPipeline,
@@ -1308,6 +1310,7 @@ impl GpuRenderer {
             ray_passes: OnceLock::new(),
             lens_pass: OnceLock::new(),
             volume_pass: OnceLock::new(),
+            path_tracer: OnceLock::new(),
             post_pipeline: OnceLock::new(),
             shadow_pipeline,
             shadow_instanced_pipeline,
@@ -1791,7 +1794,23 @@ impl GpuRenderer {
             return Ok(self.upload(&joined));
         }
         if scene.traced_path().is_some() {
-            return Ok(self.upload(&render(scene, width, height, 0)?));
+            let image =
+                render_path_with(scene, (width, height), 0, &mut |world, materials, scene, lens, size, settings| {
+                    if !path::can_trace(scene, materials, settings) || !path::frame_fits(&self.device, size) {
+                        return Ok(None);
+                    }
+                    let Some(tracer) = self
+                        .path_tracer
+                        .get_or_init(|| {
+                            path::device_supports(&self.device).then(|| path::GpuPathTracer::new(&self.device))
+                        })
+                        .as_ref()
+                    else {
+                        return Ok(None);
+                    };
+                    tracer.render(&self.device, &self.queue, world, materials, scene, lens, size, settings).map(Some)
+                })?;
+            return Ok(self.upload(&image));
         }
         if let Some(bend) = scene.lens {
             return self.encode_and_submit_bent(&[scene], bend, (width, height));

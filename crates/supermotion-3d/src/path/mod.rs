@@ -1,4 +1,4 @@
-mod bvh;
+pub(crate) mod bvh;
 mod denoise;
 mod photons;
 
@@ -863,17 +863,17 @@ fn power(chosen: f32, other: f32) -> f32 {
 }
 
 pub(crate) struct Lens {
-    eye: Vec3,
-    forward: Vec3,
-    right: Vec3,
-    up: Vec3,
-    spread: Vec2,
-    ortho: bool,
-    near: f32,
-    far: f32,
-    focus: f32,
-    radius: f32,
-    aperture: f32,
+    pub(crate) eye: Vec3,
+    pub(crate) forward: Vec3,
+    pub(crate) right: Vec3,
+    pub(crate) up: Vec3,
+    pub(crate) spread: Vec2,
+    pub(crate) ortho: bool,
+    pub(crate) near: f32,
+    pub(crate) far: f32,
+    pub(crate) focus: f32,
+    pub(crate) radius: f32,
+    pub(crate) aperture: f32,
 }
 
 impl Lens {
@@ -931,14 +931,14 @@ impl Lens {
     }
 }
 
-struct Random(u64);
+pub(crate) struct Random(u64);
 
 impl Random {
-    fn new(seed: u32, pixel: u32, sample: u32) -> Self {
+    pub(crate) fn new(seed: u32, pixel: u32, sample: u32) -> Self {
         Self(mix(mix(u64::from(seed)) ^ (u64::from(pixel) << 32 | u64::from(sample))))
     }
 
-    fn next(&mut self) -> f32 {
+    pub(crate) fn next(&mut self) -> f32 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         (mix(self.0) >> 40) as f32 / (1u64 << 24) as f32
     }

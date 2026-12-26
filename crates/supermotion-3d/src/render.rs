@@ -17,9 +17,9 @@ use crate::raster::{
 use crate::rays::Beam;
 use crate::refraction::{Mip, Refraction};
 use crate::scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Fog, LensBend, Light, Material, Mesh, Object, Output, PostFx, Scene, Ssao,
-    Texture, ToneMapping, check_clip_plane, check_contact_shadows, check_lights, check_points, check_reflector,
-    check_sprite, check_transform, linear_to_srgb,
+    AlphaMode, Blending, Bloom, Camera, Dof, Fog, LensBend, Light, Material, Mesh, Object, Output, PathTrace, PostFx,
+    Scene, Ssao, Texture, ToneMapping, check_clip_plane, check_contact_shadows, check_lights, check_points,
+    check_reflector, check_sprite, check_transform, linear_to_srgb,
 };
 use crate::shade::Lighting;
 use crate::shadow::{self, CasterPart, Casters, LightShadow};
@@ -87,6 +87,28 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     render_one(scene, (width, height), None, threads)
 }
 
+pub(crate) type PathHook<'a> =
+    &'a mut dyn FnMut(&World, &[Material], &Scene, &Lens, (u32, u32), PathTrace) -> Result<Option<Vec<[f32; 4]>>>;
+
+pub(crate) fn render_path_with(
+    scene: &Scene,
+    (width, height): (u32, u32),
+    threads: usize,
+    path_hook: PathHook<'_>,
+) -> Result<Image> {
+    let data = data_scene(scene, height, false)?;
+    let scene = data.as_ref().unwrap_or(scene);
+    let (radiance, look, active_post) = render_radiance(scene, (width, height), None, threads, Some(path_hook))?;
+    if scene.output != Output::Color {
+        return Ok(data::encode(&radiance, (width, height), &scene.output));
+    }
+    let image = finish(&radiance, (width, height), look, scene.bloom, threads);
+    Ok(match active_post {
+        Some(post) => apply_post(&image, &post, threads),
+        None => image,
+    })
+}
+
 fn render_one(scene: &Scene, (width, height): (u32, u32), window: Option<Window>, threads: usize) -> Result<Image> {
     if scene.camera.equirect {
         return equirect::render(scene, width, height, |face, side| render(face, side, side, threads));
@@ -96,7 +118,7 @@ fn render_one(scene: &Scene, (width, height): (u32, u32), window: Option<Window>
     }
     let data = data_scene(scene, height, false)?;
     let scene = data.as_ref().unwrap_or(scene);
-    let (radiance, look, active_post) = render_radiance(scene, (width, height), window, threads)?;
+    let (radiance, look, active_post) = render_radiance(scene, (width, height), window, threads, None)?;
     if scene.output != Output::Color {
         return Ok(data::encode(&radiance, (width, height), &scene.output));
     }
@@ -138,7 +160,8 @@ pub fn render_window(
     let mut accum = vec![[0.0f32; 4]; width as usize * height as usize];
     for &scene in scenes {
         let data = data_scene(scene, height, false)?;
-        let (radiance, look, _) = render_radiance(data.as_ref().unwrap_or(scene), (width, height), window, threads)?;
+        let (radiance, look, _) =
+            render_radiance(data.as_ref().unwrap_or(scene), (width, height), window, threads, None)?;
         if look.sky.is_some() {
             let folded = snapshot(&radiance, &look, (width, height));
             for (dst, src) in accum.iter_mut().zip(&folded) {
@@ -174,6 +197,7 @@ fn render_radiance(
     (width, height): (u32, u32),
     window: Option<Window>,
     threads: usize,
+    path_hook: Option<PathHook<'_>>,
 ) -> Result<(Vec<[f32; 4]>, Look, Option<PostFx>)> {
     check_image_size(width, height)?;
     let traced = scene.traced_path();
@@ -256,6 +280,13 @@ fn render_radiance(
             .flatten(),
     };
     if let Some(settings) = traced {
+        let lens = Lens::new(&camera, (width, height), active_dof);
+        if window.is_none()
+            && let Some(hook) = path_hook
+            && let Some(radiance) = hook(&world, &materials, scene, &lens, (width, height), settings)?
+        {
+            return Ok((radiance, look, active_post.cloned()));
+        }
         let lighting = Lighting::new(
             &scene.lights,
             scene.environment,
@@ -265,7 +296,6 @@ fn render_radiance(
             Vec::new(),
             scene.gobos.clone(),
         )?;
-        let lens = Lens::new(&camera, (width, height), active_dof);
         let backdrop = |direction: Vec3| match (&look.sky, look.background) {
             (Some(sky), _) => Some((sky.toward(direction), 1.0)),
             (None, Some(color)) => Some((color.truncate() * color.w, color.w)),
