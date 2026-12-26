@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use nsh_scene::display::Pixels;
+use rustc_hash::FxHashMap;
 use skia_safe::{
     AlphaType, ColorType, Image, ImageInfo, PixelGeometry, Surface, SurfaceProps, SurfacePropsFlags,
     gpu::{self, BackendTexture, Budgeted, FlushInfo, Mipmapped, SurfaceOrigin},
@@ -30,7 +31,60 @@ pub(crate) struct GpuLane {
     yuv: Option<YuvBuffers>,
     blend: Option<BlendBuffers>,
     filter_atlas: Option<FilterAtlas>,
+    #[cfg(target_os = "macos")]
+    io_surface: Option<IoSurfaceCache>,
     pub(crate) unflushed: usize,
+    layouts: LayoutTracker,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImageLayout {
+    ColorAttachment,
+    General,
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
+    ShaderReadOnly,
+}
+
+#[derive(Default)]
+struct LayoutTracker {
+    entries: FxHashMap<u64, ImageLayout>,
+}
+
+impl LayoutTracker {
+    fn get(&self, key: u64) -> ImageLayout {
+        self.entries.get(&key).copied().unwrap_or(ImageLayout::ColorAttachment)
+    }
+
+    fn set(&mut self, key: u64, layout: ImageLayout) {
+        if layout == ImageLayout::ColorAttachment {
+            self.entries.remove(&key);
+        } else {
+            self.entries.insert(key, layout);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, PartialEq)]
+pub(crate) struct IoSurfaceKey {
+    size: (i32, i32),
+    color_type: ColorType,
+    origin: SurfaceOrigin,
+    color_space: Option<skia_safe::ColorSpace>,
+    sample_count: Option<usize>,
+}
+
+#[cfg(target_os = "macos")]
+struct IoSurfaceCache {
+    surface: Surface,
+    key: IoSurfaceKey,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) struct IoSurfaceTarget {
+    pub(crate) surface: Surface,
+    pub(crate) key: IoSurfaceKey,
+    pub(crate) _texture: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>,
 }
 
 // why: one BackendTexture per image keeps Skia's layout tracking in one MutableTextureState and restores it once.
@@ -38,6 +92,7 @@ struct Borrowed {
     texture: wgpu::Texture,
     backend: BackendTexture,
     images: [Option<Image>; 2],
+    layout: ImageLayout,
 }
 
 struct Texture {
@@ -65,7 +120,10 @@ impl GpuLane {
             yuv: None,
             blend: None,
             filter_atlas: None,
+            #[cfg(target_os = "macos")]
+            io_surface: None,
             unflushed: 0,
+            layouts: LayoutTracker::default(),
         })
     }
 
@@ -94,9 +152,12 @@ impl GpuLane {
         io_surface: &objc2_io_surface::IOSurfaceRef,
         (width, height): (i32, i32),
         color_space: Option<skia_safe::ColorSpace>,
-    ) -> Option<(Surface, objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>)> {
+    ) -> Option<IoSurfaceTarget> {
         use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTextureDescriptor, MTLTextureUsage};
-        use skia_safe::gpu::{backend_textures, mtl};
+        use skia_safe::{
+            gpu::{backend_textures, mtl},
+            surface::ContentChangeMode,
+        };
         let device = self.shared.metal_device()?;
         // SAFETY: a plain descriptor for a 2D BGRA texture of a positive size, without mipmaps.
         let descriptor = unsafe {
@@ -113,17 +174,37 @@ impl GpuLane {
         let info = unsafe { mtl::TextureInfo::new(objc2::rc::Retained::as_ptr(&texture).cast()) };
         // SAFETY: the info names a live 2D texture of this size without mipmaps.
         let target = unsafe { backend_textures::make_mtl((width, height), Mipmapped::No, &info, "nsh video frame") };
+        let key = IoSurfaceKey {
+            size: (width, height),
+            color_type: ColorType::BGRA8888,
+            origin: SurfaceOrigin::TopLeft,
+            color_space: color_space.clone(),
+            sample_count: None,
+        };
+        if let Some(mut cached) = self.io_surface.take().filter(|cached| cached.key == key)
+            && cached.surface.replace_backend_texture_with_mode(&target, key.origin, ContentChangeMode::Discard)
+        {
+            // why: replace_backend_texture_with_mode preserves canvas state from the previous frame.
+            cached.surface.canvas().restore_to_count(1);
+            cached.surface.canvas().reset_matrix();
+            return Some(IoSurfaceTarget { surface: cached.surface, key, _texture: texture });
+        }
         let props = surface_props();
         let surface = gpu::surfaces::wrap_backend_texture(
             &mut self.context,
             &target,
-            SurfaceOrigin::TopLeft,
-            None,
-            ColorType::BGRA8888,
+            key.origin,
+            key.sample_count,
+            key.color_type,
             color_space,
             Some(&props),
         )?;
-        Some((surface, texture))
+        Some(IoSurfaceTarget { surface, key, _texture: texture })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn return_io_surface_target(&mut self, surface: Surface, key: IoSurfaceKey) {
+        self.io_surface = Some(IoSurfaceCache { surface, key });
     }
 
     #[cfg(target_os = "macos")]
@@ -184,7 +265,8 @@ impl GpuLane {
     }
 
     pub(crate) fn texture_surface(&mut self, texture: &wgpu::Texture) -> Option<Surface> {
-        let backend = backend_texture(self.shared, texture)?;
+        let layout = self.texture_layout(texture);
+        let backend = backend_texture(self.shared, texture, layout)?;
         let props = surface_props();
         let surface = gpu::surfaces::wrap_backend_texture(
             &mut self.context,
@@ -209,8 +291,9 @@ impl GpuLane {
     }
 
     pub(crate) fn hand_back_all(&mut self, surfaces: &mut [Surface]) -> bool {
-        let state = handed_back_state(self.shared);
+        let state = handed_back_state(self.shared, ImageLayout::ColorAttachment);
         self.unflushed = self.unflushed.saturating_sub(surfaces.len());
+        let _queue = self.shared.lock_queue();
         surfaces.iter_mut().all(|surface| {
             self.context.flush_surface_with_texture_state(surface, &FlushInfo::default(), state.as_ref()).is_ok()
         }) && self.context.submit(None)
@@ -224,9 +307,20 @@ impl GpuLane {
     }
 
     // why: wgpu tracks a reused texture as last sampled; a clear pass returns the Vulkan image to a color attachment.
-    pub(crate) fn recycle(&self, texture: &wgpu::Texture) {
+    pub(crate) fn recycle(&mut self, texture: &wgpu::Texture) {
         if self.shared.backend() != wgpu::Backend::Metal {
             self.clear(texture);
+            self.set_texture_layout(texture, ImageLayout::ColorAttachment);
+        }
+    }
+
+    fn texture_layout(&self, texture: &wgpu::Texture) -> ImageLayout {
+        texture_layout_key(texture).map_or(ImageLayout::ColorAttachment, |key| self.layouts.get(key))
+    }
+
+    fn set_texture_layout(&mut self, texture: &wgpu::Texture, layout: ImageLayout) {
+        if let Some(key) = texture_layout_key(texture) {
+            self.layouts.set(key, layout);
         }
     }
 
@@ -234,9 +328,10 @@ impl GpuLane {
         let index = match self.borrowed.iter().position(|borrowed| borrowed.texture == *texture) {
             Some(index) => index,
             None => {
-                let backend = backend_texture(self.shared, texture)?;
+                let layout = self.texture_layout(texture);
+                let backend = backend_texture(self.shared, texture, layout)?;
                 self.held.push(texture.clone());
-                self.borrowed.push(Borrowed { texture: texture.clone(), backend, images: [None, None] });
+                self.borrowed.push(Borrowed { texture: texture.clone(), backend, images: [None, None], layout });
                 self.borrowed.len() - 1
             }
         };
@@ -269,16 +364,18 @@ impl GpuLane {
         let _ = self.shared.device().poll(wgpu::PollType::Poll);
     }
 
-    // why: Skia leaves a sampled Vulkan image in SHADER_READ_ONLY_OPTIMAL, while wgpu and the next borrow expect a color attachment.
+    // why: Skia leaves a sampled Vulkan image in SHADER_READ_ONLY_OPTIMAL, while wgpu expects the tracked layout on next use.
     fn restore_borrowed(&mut self) {
         let borrowed = std::mem::take(&mut self.borrowed);
-        let Some(state) = handed_back_state(self.shared).filter(|_| !borrowed.is_empty()) else {
+        if borrowed.is_empty() || self.shared.backend() != wgpu::Backend::Vulkan {
             return;
-        };
+        }
         let _queue = self.shared.lock_queue();
         let _ = self.context.flush_and_submit();
         for borrowed in &borrowed {
-            self.context.set_backend_texture_state(&borrowed.backend, &state);
+            if let Some(state) = handed_back_state(self.shared, borrowed.layout) {
+                self.context.set_backend_texture_state(&borrowed.backend, &state);
+            }
         }
         self.context.submit(None);
     }
@@ -335,7 +432,9 @@ impl GpuLane {
 
     pub(crate) fn run_filter_atlas(&mut self, tiles: &[FilterTile]) -> Option<wgpu::Texture> {
         let atlas = self.filter_atlas.as_mut()?;
-        Some(gpu_filter::run(self.shared, atlas, tiles))
+        let (texture, layout) = gpu_filter::run_with_layout(self.shared, atlas, tiles);
+        self.set_texture_layout(&texture, layout);
+        Some(texture)
     }
 }
 
@@ -344,7 +443,11 @@ fn surface_props() -> SurfaceProps {
 }
 
 #[cfg(target_os = "macos")]
-fn backend_texture(_shared: &SharedGpuContext, texture: &wgpu::Texture) -> Option<BackendTexture> {
+fn backend_texture(
+    _shared: &SharedGpuContext,
+    texture: &wgpu::Texture,
+    _layout: ImageLayout,
+) -> Option<BackendTexture> {
     use skia_safe::gpu::{backend_textures, mtl};
     // SAFETY: the raw texture is only read; wgpu keeps it alive while the caller holds `texture`.
     let hal = unsafe { texture.as_hal::<wgpu::hal::api::Metal>() }?;
@@ -356,12 +459,37 @@ fn backend_texture(_shared: &SharedGpuContext, texture: &wgpu::Texture) -> Optio
 }
 
 #[cfg(target_os = "macos")]
-fn handed_back_state(_shared: &SharedGpuContext) -> Option<gpu::MutableTextureState> {
+fn handed_back_state(_shared: &SharedGpuContext, _layout: ImageLayout) -> Option<gpu::MutableTextureState> {
     None
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-fn backend_texture(shared: &SharedGpuContext, texture: &wgpu::Texture) -> Option<BackendTexture> {
+impl ImageLayout {
+    fn to_vk(self) -> skia_safe::gpu::vk::ImageLayout {
+        match self {
+            Self::ColorAttachment => skia_safe::gpu::vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            Self::General => skia_safe::gpu::vk::ImageLayout::GENERAL,
+            Self::ShaderReadOnly => skia_safe::gpu::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn texture_layout_key(texture: &wgpu::Texture) -> Option<u64> {
+    use ash::vk::Handle;
+    // SAFETY: the raw image handle is only read for lookup; wgpu keeps the texture alive during the call.
+    let hal = unsafe { texture.as_hal::<wgpu::hal::api::Vulkan>() }?;
+    // SAFETY: as above.
+    Some(unsafe { hal.raw_handle() }.as_raw())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn texture_layout_key(_texture: &wgpu::Texture) -> Option<u64> {
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn backend_texture(shared: &SharedGpuContext, texture: &wgpu::Texture, layout: ImageLayout) -> Option<BackendTexture> {
     use ash::vk::{Handle, ImageUsageFlags};
     use skia_safe::gpu::{backend_textures, vk};
     let family = shared.queue_family()?;
@@ -375,7 +503,7 @@ fn backend_texture(shared: &SharedGpuContext, texture: &wgpu::Texture) -> Option
             image.as_raw() as _,
             vk::Alloc::default(),
             vk::ImageTiling::OPTIMAL,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            layout.to_vk(),
             vk::Format::R8G8B8A8_UNORM,
             1,
             family,
@@ -395,19 +523,23 @@ fn backend_texture(shared: &SharedGpuContext, texture: &wgpu::Texture) -> Option
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-fn handed_back_state(shared: &SharedGpuContext) -> Option<gpu::MutableTextureState> {
-    // why: wgpu tracks the image as a color attachment after its clear pass and transitions from that layout next.
+fn handed_back_state(shared: &SharedGpuContext, layout: ImageLayout) -> Option<gpu::MutableTextureState> {
+    // why: wgpu tracks each image in its last-used layout and transitions from that layout on the next pass.
     let family = shared.queue_family()?;
-    Some(gpu::vk::mutable_texture_states::new_vulkan(gpu::vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, family))
+    Some(gpu::vk::mutable_texture_states::new_vulkan(layout.to_vk(), family))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn backend_texture(_shared: &SharedGpuContext, _texture: &wgpu::Texture) -> Option<BackendTexture> {
+fn backend_texture(
+    _shared: &SharedGpuContext,
+    _texture: &wgpu::Texture,
+    _layout: ImageLayout,
+) -> Option<BackendTexture> {
     None
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn handed_back_state(_shared: &SharedGpuContext) -> Option<gpu::MutableTextureState> {
+fn handed_back_state(_shared: &SharedGpuContext, _layout: ImageLayout) -> Option<gpu::MutableTextureState> {
     None
 }
 
@@ -415,8 +547,22 @@ fn handed_back_state(_shared: &SharedGpuContext) -> Option<gpu::MutableTextureSt
 mod tests {
     use std::{sync::mpsc, time::Duration};
 
-    use super::GpuLane;
+    use super::{GpuLane, ImageLayout, LayoutTracker};
     use crate::SharedGpuContext;
+
+    #[test]
+    fn layout_tracker_defaults_tracks_general_and_shader_read_only_and_resets_to_color_attachment() {
+        let mut tracker = LayoutTracker::default();
+        assert_eq!(tracker.get(1), ImageLayout::ColorAttachment);
+        tracker.set(1, ImageLayout::General);
+        assert_eq!(tracker.get(1), ImageLayout::General);
+        tracker.set(2, ImageLayout::ShaderReadOnly);
+        assert_eq!(tracker.get(2), ImageLayout::ShaderReadOnly);
+        assert_eq!(tracker.entries.len(), 2);
+        tracker.set(1, ImageLayout::ColorAttachment);
+        assert_eq!(tracker.get(1), ImageLayout::ColorAttachment);
+        assert_eq!(tracker.entries.len(), 1);
+    }
 
     #[test]
     fn a_lane_closes_only_when_no_other_thread_uses_the_vulkan_queue() {

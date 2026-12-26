@@ -51,6 +51,7 @@ pub use ffmpeg::{
 pub use frame::{BufferPool, Frame, FrameLayout};
 #[cfg(target_os = "linux")]
 pub use gstreamer::GStreamerEncoder;
+pub use mp4::splice_mp4;
 pub use pcm::{MAX_DECODE_SECONDS, Pcm, decode_mono};
 pub use picture::{Picture, View};
 pub use probe::{MediaInfo, ProbeInfo, ffprobe_binary, media_info, probe};

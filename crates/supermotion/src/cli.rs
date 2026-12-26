@@ -400,7 +400,7 @@ struct RenderArgs {
         long,
         value_name = "N|auto",
         value_parser = parse_segments,
-        help = "Encodes N segments at once, each by its own ffmpeg, then joins them with a stream copy: 1 is off; auto cuts segments of at least two seconds, at most 128, and runs --concurrency at a time. Software H.264, HEVC, VP9 and AV1 only"
+        help = "Encodes N segments at once, each by its own ffmpeg, then joins them with a stream copy: 1 is off; auto cuts segments by duration (at least two seconds) and pixel budget, at most 128, and runs --concurrency at a time. H.264, HEVC, VP9 and AV1 via ffmpeg (including VideoToolbox)"
     )]
     segments: Option<Segments>,
     /// Suppress the progress line.

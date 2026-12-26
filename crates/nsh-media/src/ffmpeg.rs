@@ -533,6 +533,9 @@ pub struct EncoderConfig {
     pub draft: bool,
     pub threads: Option<u32>,
     pub faststart: bool,
+    pub frames_before: bool,
+    pub frames_after: bool,
+    pub subtitles: Vec<SubtitleTrack>,
 }
 
 impl EncoderConfig {
@@ -563,6 +566,9 @@ impl EncoderConfig {
             draft: false,
             threads: None,
             faststart: true,
+            frames_before: false,
+            frames_after: false,
+            subtitles: Vec::new(),
         }
     }
 
@@ -594,6 +600,8 @@ impl EncoderConfig {
             Some("--loop-count")
         } else if self.pix_fmt.is_some_and(|format| format != self.codec.default_pix_fmt()) && !vp9_alpha {
             Some("--pixel-format")
+        } else if !self.subtitles.is_empty() {
+            Some("--subtitles")
         } else {
             None
         }
@@ -757,6 +765,9 @@ impl EncoderConfig {
             )));
         }
         validate_audio_inputs(&self.audio)?;
+        if !self.subtitles.is_empty() {
+            subtitle_codec(container)?;
+        }
         self.loudness.as_ref().map_or(Ok(()), Loudness::validate)?;
         self.effective_hardware()?;
         Ok(())
@@ -795,6 +806,7 @@ impl EncoderConfig {
         pair(&mut args, "-r", self.fps.as_arg());
         pair(&mut args, "-i", "pipe:0");
         push_audio_inputs(&mut args, &self.audio);
+        push_subtitle_inputs(&mut args, &self.subtitles);
         if self.audio.is_empty() {
             flag(&mut args, "-an");
         }
@@ -831,9 +843,13 @@ impl EncoderConfig {
                 self.audio_bitrate.map_or_else(|| container.audio_bitrate().to_owned(), |rate| rate.to_string()),
             );
             pair(&mut args, "-t", seconds(self.duration_s()));
+        } else if !self.subtitles.is_empty() {
+            pair(&mut args, "-map", "0:v:0");
         }
+        let first_subtitle_input = 1 + audio_files(&self.audio).0.len();
+        push_subtitle_args(&mut args, &self.subtitles, first_subtitle_input, container)?;
         if self.faststart && container.supports_faststart() {
-            if container == Container::Mp4 && self.frames > 0 {
+            if container == Container::Mp4 && self.frames > 0 && self.subtitles.is_empty() {
                 // why: movenc.c silently ignores -moov_size alongside -movflags +faststart and aborts if reserved - actual < 8.
                 pair(
                     &mut args,
@@ -858,10 +874,12 @@ impl EncoderConfig {
         pair(&mut args, "-safe", "0");
         pair(&mut args, "-i", list.as_os_str().to_owned());
         pair(&mut args, "-i", audio.as_os_str().to_owned());
+        push_subtitle_inputs(&mut args, &self.subtitles);
         pair(&mut args, "-map", "0:v:0");
         pair(&mut args, "-map", "1:a:0");
         pair(&mut args, "-c:v", "copy");
         pair(&mut args, "-c:a", "copy");
+        push_subtitle_args(&mut args, &self.subtitles, 2, container)?;
         if self.faststart && container.supports_faststart() {
             pair(&mut args, "-movflags", "+faststart");
         }
@@ -879,6 +897,7 @@ impl EncoderConfig {
         pair(&mut args, "-safe", "0");
         pair(&mut args, "-i", list.as_os_str().to_owned());
         push_audio_inputs(&mut args, &self.audio);
+        push_subtitle_inputs(&mut args, &self.subtitles);
         pair(&mut args, "-c:v", "copy");
         if let Some(filter) = filter {
             filter.push(&mut args);
@@ -891,7 +910,11 @@ impl EncoderConfig {
                 self.audio_bitrate.map_or_else(|| container.audio_bitrate().to_owned(), |rate| rate.to_string()),
             );
             pair(&mut args, "-t", seconds(self.duration_s()));
+        } else if !self.subtitles.is_empty() {
+            pair(&mut args, "-map", "0:v:0");
         }
+        let first_subtitle_input = 1 + audio_files(&self.audio).0.len();
+        push_subtitle_args(&mut args, &self.subtitles, first_subtitle_input, container)?;
         if self.faststart && container.supports_faststart() {
             pair(&mut args, "-movflags", "+faststart");
         }
@@ -958,11 +981,12 @@ impl EncoderConfig {
             Codec::H264 if videotoolbox => {
                 pair(args, "-c:v", "h264_videotoolbox");
                 pair(args, "-b:v", self.videotoolbox_bitrate());
+                self.push_videotoolbox_args(args);
             }
             Codec::H264 => {
                 pair(args, "-c:v", "libx264");
                 pair(args, "-preset", self.preset_or(Preset::VeryFast).name());
-                self.push_threads(args);
+                pair(args, "-threads", self.threads.unwrap_or_else(x264_default_threads).to_string());
                 self.push_tune(args);
                 self.push_gop(args);
                 self.push_rate_args(args);
@@ -970,6 +994,7 @@ impl EncoderConfig {
             Codec::Hevc if videotoolbox => {
                 pair(args, "-c:v", "hevc_videotoolbox");
                 pair(args, "-b:v", self.videotoolbox_bitrate());
+                self.push_videotoolbox_args(args);
                 pair(args, "-tag:v", "hvc1");
             }
             Codec::Hevc => {
@@ -994,6 +1019,7 @@ impl EncoderConfig {
                 pair(args, "-c:v", "hevc_videotoolbox");
                 pair(args, "-alpha_quality", "1");
                 pair(args, "-b:v", self.videotoolbox_bitrate());
+                pair(args, "-power_efficient", "0");
                 pair(args, "-tag:v", "hvc1");
             }
             Codec::ProResProxy => push_prores(args, "0", hardware),
@@ -1086,6 +1112,16 @@ impl EncoderConfig {
     fn videotoolbox_bitrate(&self) -> String {
         self.bitrate.unwrap_or(12_000_000).to_string()
     }
+
+    fn push_videotoolbox_args(&self, args: &mut Vec<OsString>) {
+        pair(args, "-power_efficient", "0");
+        if self.frames_before {
+            pair(args, "-frames_before", "1");
+        }
+        if self.frames_after {
+            pair(args, "-frames_after", "1");
+        }
+    }
 }
 
 fn push_prores(args: &mut Vec<OsString>, profile: &str, hardware: Hardware) {
@@ -1139,6 +1175,54 @@ fn requested_hardware(codec: Codec, hardware: Hardware) -> Result<Hardware, Medi
             }
         }
     }
+}
+
+fn clamp_x264_threads(p_cores: Option<u32>, fallback_cores: usize) -> u32 {
+    let fallback = u32::try_from(fallback_cores).unwrap_or(u32::MAX).max(1);
+    match p_cores {
+        Some(cores) if cores > 0 => cores.min(fallback),
+        _ => fallback,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn perflevel0_physicalcpu() -> Option<u32> {
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *mut std::ffi::c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+
+    let mut value: i32 = 0;
+    let mut len = std::mem::size_of::<i32>();
+    // SAFETY: name is a valid NUL-terminated C string, and oldp/oldlenp point to live stack storage of size len.
+    let status = unsafe {
+        sysctlbyname(
+            c"hw.perflevel0.physicalcpu".as_ptr(),
+            (&raw mut value).cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status == 0 && len == std::mem::size_of::<i32>() && value > 0 { u32::try_from(value).ok() } else { None }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn perflevel0_physicalcpu() -> Option<u32> {
+    None
+}
+
+fn x264_default_threads() -> u32 {
+    static THREADS: OnceLock<u32> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let fallback = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        clamp_x264_threads(perflevel0_physicalcpu(), fallback)
+    })
 }
 
 const X264_OUTRUNS_HARDWARE_CORES: usize = 8;
@@ -1728,31 +1812,49 @@ pub fn add_subtitles(
     run_cancellable(&ffmpeg_binary(), &args, "nsh-media-ffmpeg-subtitles", cancelled)
 }
 
+fn push_subtitle_inputs(args: &mut Vec<OsString>, tracks: &[SubtitleTrack]) {
+    for track in tracks {
+        pair(args, "-i", &track.path);
+    }
+}
+
+fn push_subtitle_args(
+    args: &mut Vec<OsString>,
+    tracks: &[SubtitleTrack],
+    first_input: usize,
+    container: Container,
+) -> Result<(), MediaError> {
+    if tracks.is_empty() {
+        return Ok(());
+    }
+    let codec = subtitle_codec(container)?;
+    for (index, track) in tracks.iter().enumerate() {
+        pair(args, "-map", format!("{}:s", first_input + index));
+        pair(args, &format!("-metadata:s:s:{index}"), format!("language={}", track.language));
+    }
+    pair(args, "-c:s", codec);
+    pair(args, "-fflags", "+bitexact");
+    pair(args, "-flags:s", "+bitexact");
+    Ok(())
+}
+
 fn subtitle_arguments(
     video: &Path,
     output: &Path,
     tracks: &[SubtitleTrack],
     container: Container,
 ) -> Result<Vec<OsString>, MediaError> {
-    let codec = subtitle_codec(container)?;
+    subtitle_codec(container)?;
     let mut args = Vec::new();
     for name in ["-hide_banner", "-loglevel", "error", "-y"] {
         flag(&mut args, name);
     }
     pair(&mut args, "-i", video);
-    for track in tracks {
-        pair(&mut args, "-i", &track.path);
-    }
+    push_subtitle_inputs(&mut args, tracks);
     pair(&mut args, "-map", "0:v");
     pair(&mut args, "-map", "0:a?");
-    for (index, track) in tracks.iter().enumerate() {
-        pair(&mut args, "-map", format!("{}:s", index + 1));
-        pair(&mut args, &format!("-metadata:s:s:{index}"), format!("language={}", track.language));
-    }
     pair(&mut args, "-c", "copy");
-    pair(&mut args, "-c:s", codec);
-    pair(&mut args, "-fflags", "+bitexact");
-    pair(&mut args, "-flags:s", "+bitexact");
+    push_subtitle_args(&mut args, tracks, 1, container)?;
     if container.supports_faststart() {
         pair(&mut args, "-movflags", "+faststart");
     }
@@ -2449,6 +2551,24 @@ mod tests {
         assert!(args.contains(&"-an".to_string()));
         assert!(has_pair(&args, "-pix_fmt", "rgba"));
         assert_eq!(args.last().unwrap(), "out.mp4");
+    }
+
+    #[test]
+    fn x264_thread_cap_clamps_to_p_cores_and_emits_threads() {
+        assert_eq!(clamp_x264_threads(Some(8), 14), 8);
+        assert_eq!(clamp_x264_threads(Some(16), 8), 8);
+        assert_eq!(clamp_x264_threads(Some(0), 6), 6);
+        assert_eq!(clamp_x264_threads(None, 6), 6);
+        assert_eq!(clamp_x264_threads(None, 0), 1);
+
+        let default_args = args(&config(Codec::H264, "out.mp4"));
+        assert!(has_pair(&default_args, "-c:v", "libx264"));
+        assert!(has_pair(&default_args, "-threads", &x264_default_threads().to_string()));
+
+        let mut explicit = config(Codec::H264, "out.mp4");
+        explicit.threads = Some(3);
+        let explicit_args = args(&explicit);
+        assert!(has_pair(&explicit_args, "-threads", "3"));
     }
 
     #[test]
@@ -3485,6 +3605,59 @@ mod tests {
         assert_eq!(Container::from_path("a.m4a").unwrap(), Container::M4a);
         assert!(Container::Wav.is_audio_only() && !Container::Mp4.is_audio_only());
     }
+
+    #[test]
+    fn inline_subtitles_mux_into_encode_pass_without_moov_size() {
+        let mut cfg = config(Codec::H264, "out.mp4");
+        cfg.hardware = Hardware::Software;
+        cfg.audio = vec![AudioInput::new("/tmp/a.wav"), AudioInput::new("/tmp/a.wav")];
+        cfg.subtitles = vec![
+            "eng=/tmp/en.srt".parse().expect("valid english subtitle"),
+            "spa=/tmp/es.vtt".parse().expect("valid spanish subtitle"),
+        ];
+        assert_eq!(cfg.ffmpeg_only_option(), Some("--subtitles"));
+        let args = args(&cfg);
+        assert!(has_pair(&args, "-i", "/tmp/a.wav"));
+        assert!(has_pair(&args, "-i", "/tmp/en.srt"));
+        assert!(has_pair(&args, "-i", "/tmp/es.vtt"));
+        assert!(has_pair(&args, "-map", "0:v:0"));
+        assert!(has_pair(&args, "-map", "[aout]"));
+        assert!(has_pair(&args, "-map", "2:s"));
+        assert!(has_pair(&args, "-metadata:s:s:0", "language=eng"));
+        assert!(has_pair(&args, "-map", "3:s"));
+        assert!(has_pair(&args, "-metadata:s:s:1", "language=spa"));
+        assert!(has_pair(&args, "-c:s", "mov_text"));
+        assert!(has_pair(&args, "-fflags", "+bitexact"));
+        assert!(has_pair(&args, "-flags:s", "+bitexact"));
+        assert!(has_pair(&args, "-movflags", "+faststart"));
+        assert!(!args.iter().any(|arg| arg == "-moov_size"));
+        assert!(value_of(&args, "-vf").contains("format=yuv420p"));
+    }
+
+    #[test]
+    fn inline_subtitles_without_audio_map_video_stream_explicitly() {
+        let mut cfg = config(Codec::H264, "out.mkv");
+        cfg.hardware = Hardware::Software;
+        cfg.subtitles = vec!["eng=/tmp/en.srt".parse().expect("valid subtitle")];
+        let args = args(&cfg);
+        assert!(has_pair(&args, "-i", "/tmp/en.srt"));
+        assert!(has_pair(&args, "-map", "0:v:0"));
+        assert!(has_pair(&args, "-map", "1:s"));
+        assert!(has_pair(&args, "-metadata:s:s:0", "language=eng"));
+        assert!(has_pair(&args, "-c:s", "srt"));
+        assert!(has_pair(&args, "-fflags", "+bitexact"));
+        assert!(has_pair(&args, "-flags:s", "+bitexact"));
+        assert!(!args.iter().any(|arg| arg == "-moov_size"));
+        assert!(!args.iter().any(|arg| arg == "-movflags"));
+    }
+
+    #[test]
+    fn inline_subtitles_refuse_unsupported_container() {
+        let mut cfg = config(Codec::Gif, "out.gif");
+        cfg.subtitles = vec!["eng=/tmp/en.srt".parse().expect("valid subtitle")];
+        let error = cfg.validate().expect_err("gif does not support subtitle tracks");
+        assert!(error.to_string().contains("subtitle tracks"), "{error}");
+    }
 }
 
 #[cfg(test)]
@@ -3662,6 +3835,45 @@ mod nv12_and_segment_tests {
         assert!(has_pair(&join_args, "-c:a", "copy"));
         assert!(has_pair(&join_args, "-movflags", "+faststart"));
         assert!(!join_args.iter().any(|arg| arg == "-moov_size"), "{join_args:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_segment_flags_and_power_efficient() {
+        for codec in [Codec::H264, Codec::Hevc] {
+            let mut single = EncoderConfig::new("single.mp4", FrameSize::new(320, 240), Fps::new(30, 1), 30, codec);
+            single.hardware = Hardware::VideoToolbox;
+            let single_args = strings(single.arguments().expect("arguments"));
+            assert!(has_pair(&single_args, "-power_efficient", "0"), "{single_args:?}");
+            assert!(!single_args.iter().any(|arg| arg == "-frames_before"), "{single_args:?}");
+            assert!(!single_args.iter().any(|arg| arg == "-frames_after"), "{single_args:?}");
+            assert!(
+                !(single_args.iter().any(|arg| arg == "-moov_size")
+                    && single_args.iter().any(|arg| arg == "-movflags")),
+                "{single_args:?}"
+            );
+
+            let mut middle = EncoderConfig::new("seg.mp4", FrameSize::new(320, 240), Fps::new(30, 1), 30, codec);
+            middle.hardware = Hardware::VideoToolbox;
+            middle.faststart = false;
+            middle.frames_before = true;
+            middle.frames_after = true;
+            let middle_args = strings(middle.arguments().expect("arguments"));
+            assert!(has_pair(&middle_args, "-power_efficient", "0"), "{middle_args:?}");
+            assert!(has_pair(&middle_args, "-frames_before", "1"), "{middle_args:?}");
+            assert!(has_pair(&middle_args, "-frames_after", "1"), "{middle_args:?}");
+            assert!(!middle_args.iter().any(|arg| arg == "-movflags"), "{middle_args:?}");
+            assert!(!middle_args.iter().any(|arg| arg == "-moov_size"), "{middle_args:?}");
+        }
+
+        let mut software = h264("sw.mp4");
+        software.frames_before = true;
+        software.frames_after = true;
+        let sw_args = strings(software.arguments().expect("arguments"));
+        assert!(has_pair(&sw_args, "-pix_fmt", "yuv420p"), "{sw_args:?}");
+        assert!(!sw_args.iter().any(|arg| arg == "-frames_before"), "{sw_args:?}");
+        assert!(!sw_args.iter().any(|arg| arg == "-frames_after"), "{sw_args:?}");
+        assert!(!sw_args.iter().any(|arg| arg == "-power_efficient"), "{sw_args:?}");
     }
 
     #[test]

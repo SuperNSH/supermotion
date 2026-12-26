@@ -26,7 +26,7 @@ use skia_safe::{
     gradient::{Colors as GradientColors, Gradient, Interpolation, interpolation::InPremul, shaders},
     image_filters, images,
     runtime_effect::ChildPtr,
-    surfaces::raster_n32_premul,
+    surfaces::{self, raster_n32_premul},
     textlayout::{Paragraph, RectHeightStyle, RectWidthStyle},
 };
 
@@ -371,6 +371,14 @@ impl Painter {
         self.paint_as(list, out, AlphaType::Premul)
     }
 
+    pub fn begin_blend(&mut self, parts: &[(DisplayList, u32)]) {
+        self.blend_cacheable = (parts.len() > 1).then(|| repeated_filter_layers(parts));
+    }
+
+    pub fn end_blend(&mut self) {
+        self.blend_cacheable = None;
+    }
+
     pub fn paint_blended(
         &mut self,
         parts: &[(DisplayList, u32)],
@@ -421,12 +429,17 @@ impl Painter {
         self.blend_parts(parts, total, (width, height), Resolve::Target, |lane, _| {
             let image = lane.blend_target().and_then(|target| lane.texture_image(&target, true)).ok_or(failed)?;
             let size = (width as i32, height as i32);
-            let (mut target, _texture) =
+            let mut target =
                 lane.io_surface_target(io_surface, size, None).ok_or_else(|| RenderError::surface(width, height))?;
             let mut paint = SkPaint::default();
             paint.set_blend_mode(BlendMode::Src);
-            target.canvas().draw_image(&image, (0, 0), Some(&paint));
-            if lane.finish_on_gpu() { Ok(()) } else { Err(RenderError::readback(width, height)) }
+            target.surface.canvas().draw_image(&image, (0, 0), Some(&paint));
+            if lane.finish_on_gpu() {
+                lane.return_io_surface_target(target.surface, target.key);
+                Ok(())
+            } else {
+                Err(RenderError::readback(width, height))
+            }
         })
     }
 
@@ -540,10 +553,18 @@ impl Painter {
         let Some(lane) = self.lane.as_mut() else {
             return Err(RenderError::gpu_renderer("a CPU painter cannot draw into an IOSurface"));
         };
-        let (target, _texture) = lane
+        let target = lane
             .io_surface_target(io_surface, (width, height), None)
             .ok_or_else(|| RenderError::surface(width as u32, height as u32))?;
-        let finished = self.draw_list_on(list, true, Some(target)).map(|_surface| self.lane_mut().finish_on_gpu());
+        let finished = self.draw_list_on(list, true, Some(target.surface)).map(|surface| {
+            let lane = self.lane_mut();
+            let ok = lane.finish_on_gpu();
+            if ok {
+                lane.return_io_surface_target(surface, target.key);
+            }
+            ok
+        });
+        drop(target._texture);
         self.end_lane_frame();
         if !finished? {
             self.invalidate_prefix_cache();
@@ -913,6 +934,14 @@ impl Painter {
                     Some(_) if let Some(end) = self.cached_layer(canvas, 1.0, filters, after)? => {
                         rest = &after[end + 1..];
                     }
+                    Some(_)
+                        if self.lane.is_none()
+                            && let Some(simple) = cpu_simple_filter(filters)
+                            && let Some(end) = bounds::restore_of(after)
+                            && self.draw_cpu_filtered(canvas, 1.0, simple, filters, &after[..end])? =>
+                    {
+                        rest = &after[end + 1..];
+                    }
                     Some(filter) => {
                         let mut paint = SkPaint::default();
                         paint.set_image_filter(filter);
@@ -1106,6 +1135,24 @@ impl Painter {
         if let Some(cacheable) = &self.blend_cacheable
             && !cacheable.contains(&filter_layer_hash(filters, content))
         {
+            if self.lane.is_none()
+                && let Some(simple) = cpu_simple_filter(filters)
+            {
+                let (x, y) = if soft { shift } else { (shift.0.floor(), shift.1.floor()) };
+                let sampling = if soft {
+                    SamplingOptions::new(FilterMode::Linear, MipmapMode::None)
+                } else {
+                    SamplingOptions::new(FilterMode::Nearest, MipmapMode::None)
+                };
+                let drawn = self.render_cpu_filtered_parts(simple, content, scale, phase, origin, size)?;
+                let mut paint = SkPaint::default();
+                paint.set_alpha_f(alpha);
+                canvas.save();
+                canvas.reset_matrix();
+                draw_cpu_filtered_parts(canvas, &drawn, (x + origin.0, y + origin.1), alpha, sampling, &paint);
+                canvas.restore();
+                return Ok(Some(end));
+            }
             let clip = SkRect::from_xywh(shift.0.floor() + origin.0, shift.1.floor() + origin.1, size.0, size.1);
             let mut paint = SkPaint::default();
             paint.set_alpha_f(alpha);
@@ -1339,7 +1386,12 @@ impl Painter {
         let Some(mut surface) = self.lane_mut().texture_surface(&src_tex) else {
             return Ok(None);
         };
-        surface.canvas().clear(Color::TRANSPARENT);
+        let used_rect = SkRect::from_xywh(0.0, 0.0, used_w as f32, used_h as f32);
+        let canvas = surface.canvas();
+        canvas.save();
+        canvas.clip_rect(used_rect, ClipOp::Intersect, false);
+        canvas.clear(Color::TRANSPARENT);
+        canvas.restore();
         let mut placements: HashMap<(usize, usize), AtlasTilePlacement> = HashMap::default();
         let mut filter_tiles: Vec<FilterTile> = Vec::with_capacity(packed.len());
         let saved_ratio = self.pixel_ratio;
@@ -1413,6 +1465,20 @@ impl Painter {
         origin: (f32, f32),
         size: (f32, f32),
     ) -> Result<Cached, RenderError> {
+        if self.lane.is_none()
+            && let Some(simple) = cpu_simple_filter(filters)
+        {
+            let pixels = (size.0 as i32, size.1 as i32);
+            let parts = self.render_cpu_filtered_parts(simple, content, scale, phase, origin, size)?;
+            let mut surface =
+                raster_n32_premul(pixels).ok_or_else(|| RenderError::surface(pixels.0 as u32, pixels.1 as u32))?;
+            let canvas = surface.canvas();
+            canvas.clear(Color::TRANSPARENT);
+            let sampling = SamplingOptions::new(FilterMode::Nearest, MipmapMode::None);
+            let paint = SkPaint::default();
+            draw_cpu_filtered_parts(canvas, &parts, (0.0, 0.0), 1.0, sampling, &paint);
+            return Ok(Cached { image: surface.image_snapshot(), origin, skipped: parts.skipped });
+        }
         let pixels = (size.0 as i32, size.1 as i32);
         let made = match &mut self.lane {
             Some(lane) => lane.surface(pixels),
@@ -1436,6 +1502,121 @@ impl Painter {
         let skipped = self.skipped - skipped;
         self.skipped -= skipped;
         Ok(Cached { image: surface.image_snapshot(), origin, skipped })
+    }
+
+    fn draw_cpu_filtered(
+        &mut self,
+        canvas: &Canvas,
+        alpha: f32,
+        simple: CpuSimpleFilter,
+        filters: &[LayerFilter],
+        content: &[DisplayItem],
+    ) -> Result<bool, RenderError> {
+        let matrix = canvas.local_to_device_as_3x3();
+        let (scale, shift) = ((matrix.scale_x(), matrix.scale_y()), (matrix.translate_x(), matrix.translate_y()));
+        if !matrix.is_scale_translate()
+            || !(scale.0 > 0.0 && scale.1 > 0.0)
+            || !shift.0.is_finite()
+            || !shift.1.is_finite()
+        {
+            return Ok(false);
+        }
+        let Some(extent) = bounds::filtered_extent(filters, content, scale) else {
+            return Ok(false);
+        };
+        let soft = soft_filters(filters, scale.0.min(scale.1));
+        let phase = if soft { (0.0, 0.0) } else { (shift.0 - shift.0.floor(), shift.1 - shift.1.floor()) };
+        let origin = ((extent[0] + phase.0).floor(), (extent[1] + phase.1).floor());
+        let size = ((extent[2] + phase.0).ceil() - origin.0, (extent[3] + phase.1).ceil() - origin.1);
+        let side = 1.0..=layer_cache::MAX_SIDE as f32;
+        if !side.contains(&size.0) || !side.contains(&size.1) {
+            return Ok(false);
+        }
+        let parts = self.render_cpu_filtered_parts(simple, content, scale, phase, origin, size)?;
+        let (x, y) = if soft { shift } else { (shift.0.floor(), shift.1.floor()) };
+        let sampling = if soft {
+            SamplingOptions::new(FilterMode::Linear, MipmapMode::None)
+        } else {
+            SamplingOptions::new(FilterMode::Nearest, MipmapMode::None)
+        };
+        let mut paint = SkPaint::default();
+        paint.set_alpha_f(alpha);
+        canvas.save();
+        canvas.reset_matrix();
+        draw_cpu_filtered_parts(canvas, &parts, (x + origin.0, y + origin.1), alpha, sampling, &paint);
+        canvas.restore();
+        Ok(true)
+    }
+
+    fn render_cpu_filtered_parts(
+        &mut self,
+        simple: CpuSimpleFilter,
+        content: &[DisplayItem],
+        scale: (f32, f32),
+        phase: (f32, f32),
+        origin: (f32, f32),
+        size: (f32, f32),
+    ) -> Result<CpuFilteredParts, RenderError> {
+        let w = size.0 as usize;
+        let h = size.1 as usize;
+        let info = ImageInfo::new((w as i32, h as i32), ColorType::RGBA8888, AlphaType::Premul, None);
+        let mut surface =
+            surfaces::raster(&info, None, None).ok_or_else(|| RenderError::surface(w as u32, h as u32))?;
+        let canvas = surface.canvas();
+        canvas.clear(Color::TRANSPARENT);
+        canvas.translate((phase.0 - origin.0, phase.1 - origin.1));
+        canvas.scale(scale);
+        let skipped = self.skipped;
+        let was_in = self.in_cached_layer;
+        self.in_cached_layer = true;
+        let inner = unwrap_redundant_normal_layer(content);
+        let drawn = self.draw_isolated_layer_content(canvas, inner);
+        self.in_cached_layer = was_in;
+        drawn?;
+        let skipped = self.skipped - skipped;
+        self.skipped -= skipped;
+
+        let row_bytes = w * 4;
+        let mut rgba = vec![0u8; row_bytes * h];
+        if !surface.read_pixels(&info, &mut rgba, row_bytes, (0, 0)) {
+            return Err(RenderError::readback(w as u32, h as u32));
+        }
+
+        match simple {
+            CpuSimpleFilter::Blur { sigma } => {
+                let (sx, sy) = (sigma * scale.0, sigma * scale.1);
+                let (blurred, bw, bh, ds) = cpu_blur_rgba_downscaled(&rgba, w, h, sx, sy);
+                let b_info = ImageInfo::new((bw as i32, bh as i32), ColorType::RGBA8888, AlphaType::Premul, None);
+                let image = images::raster_from_data(&b_info, Data::new_copy(&blurred), bw * 4)
+                    .ok_or_else(|| RenderError::surface(bw as u32, bh as u32))?;
+                Ok(CpuFilteredParts {
+                    shadow: None,
+                    foreground: image,
+                    dst_size: (w as f32, h as f32),
+                    fg_src_scale: ds,
+                    skipped,
+                })
+            }
+            CpuSimpleFilter::DropShadow { offset_x, offset_y, sigma, color } => {
+                let (sx, sy) = (sigma * scale.0, sigma * scale.1);
+                let mut alpha = vec![0u8; w * h];
+                extract_alpha(&rgba, &mut alpha);
+                let (blurred_a, bw, bh, ds) = cpu_blur_alpha_downscaled(&alpha, w, h, sx, sy);
+                let mut tinted = vec![0u8; bw * bh * 4];
+                tint_shadow_rgba(&blurred_a, color, &mut tinted);
+                let s_info = ImageInfo::new((bw as i32, bh as i32), ColorType::RGBA8888, AlphaType::Premul, None);
+                let shadow_img = images::raster_from_data(&s_info, Data::new_copy(&tinted), bw * 4)
+                    .ok_or_else(|| RenderError::surface(bw as u32, bh as u32))?;
+                let fg_img = surface.image_snapshot();
+                Ok(CpuFilteredParts {
+                    shadow: Some((shadow_img, (offset_x * scale.0, offset_y * scale.1), ds)),
+                    foreground: fg_img,
+                    dst_size: (w as f32, h as f32),
+                    fg_src_scale: 1,
+                    skipped,
+                })
+            }
+        }
     }
 
     fn draw_shader_fill(
@@ -2653,6 +2834,533 @@ fn filter_chain(filters: &[LayerFilter], tile: Option<TileMode>) -> Option<skia_
     }
     flush_color(&mut image, &mut pending_color);
     image
+}
+
+#[derive(Clone, Copy)]
+enum CpuSimpleFilter {
+    Blur { sigma: f32 },
+    DropShadow { offset_x: f32, offset_y: f32, sigma: f32, color: scene::Rgba },
+}
+
+struct CpuFilteredParts {
+    shadow: Option<(Image, (f32, f32), usize)>,
+    foreground: Image,
+    dst_size: (f32, f32),
+    fg_src_scale: usize,
+    skipped: usize,
+}
+
+fn cpu_simple_filter(filters: &[LayerFilter]) -> Option<CpuSimpleFilter> {
+    let mut found = None;
+    for filter in filters {
+        match *filter {
+            LayerFilter::Blur { sigma } if sigma <= 0.01 => {}
+            LayerFilter::Blur { sigma } if found.is_none() => {
+                found = Some(CpuSimpleFilter::Blur { sigma });
+            }
+            LayerFilter::DropShadow { offset_x, offset_y, sigma, color } if found.is_none() => {
+                found = Some(CpuSimpleFilter::DropShadow { offset_x, offset_y, sigma, color });
+            }
+            _ => return None,
+        }
+    }
+    found
+}
+
+fn draw_cpu_filtered_parts(
+    canvas: &Canvas,
+    parts: &CpuFilteredParts,
+    at: (f32, f32),
+    alpha: f32,
+    sampling: SamplingOptions,
+    paint: &SkPaint,
+) {
+    let (w, h) = parts.dst_size;
+    let draw_img = |canvas: &Canvas, img: &Image, dst_x: f32, dst_y: f32, scale: usize, p: &SkPaint| {
+        if scale > 1 {
+            let src = SkRect::from_xywh(0.0, 0.0, w / scale as f32, h / scale as f32);
+            let dst = SkRect::from_xywh(dst_x, dst_y, w, h);
+            let linear = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
+            canvas.draw_image_rect_with_sampling_options(
+                img,
+                Some((&src, skia_safe::canvas::SrcRectConstraint::Strict)),
+                dst,
+                linear,
+                p,
+            );
+        } else {
+            canvas.draw_image_with_sampling_options(img, (dst_x, dst_y), sampling, Some(p));
+        }
+    };
+    if let Some((shadow_img, (ox, oy), ds)) = &parts.shadow {
+        if alpha < 1.0 {
+            let bounds = SkRect::from_xywh(at.0 + ox.min(0.0), at.1 + oy.min(0.0), w + ox.abs(), h + oy.abs());
+            let opaque = SkPaint::default();
+            canvas.save_layer_alpha_f(Some(bounds), alpha);
+            draw_img(canvas, shadow_img, at.0 + ox, at.1 + oy, *ds, &opaque);
+            draw_img(canvas, &parts.foreground, at.0, at.1, parts.fg_src_scale, &opaque);
+            canvas.restore();
+        } else {
+            draw_img(canvas, shadow_img, at.0 + ox, at.1 + oy, *ds, paint);
+            draw_img(canvas, &parts.foreground, at.0, at.1, parts.fg_src_scale, paint);
+        }
+    } else {
+        draw_img(canvas, &parts.foreground, at.0, at.1, parts.fg_src_scale, paint);
+    }
+}
+
+fn cpu_blur_scale(sigma_x: f32, sigma_y: f32) -> usize {
+    let min_sigma = sigma_x.min(sigma_y);
+    let mut scale = 1usize;
+    while scale < 16 && min_sigma / (scale as f32 * 2.0) >= 4.0 {
+        scale *= 2;
+    }
+    scale
+}
+
+fn gauss_box_radii(sigma: f32) -> [usize; 3] {
+    if sigma <= 0.01 {
+        return [0, 0, 0];
+    }
+    let w_ideal = (12.0 * sigma * sigma / 3.0 + 1.0).sqrt();
+    let mut wl = w_ideal.floor() as usize;
+    if wl.is_multiple_of(2) {
+        wl = wl.saturating_sub(1);
+    }
+    wl = wl.max(1);
+    let wu = wl + 2;
+    let m_ideal = (12.0 * sigma * sigma - 3.0 * (wl * wl) as f32 - 12.0 * wl as f32 - 9.0) / (-4.0 * wl as f32 - 4.0);
+    let m = m_ideal.round().clamp(0.0, 3.0) as usize;
+    let mut radii = [0usize; 3];
+    for (i, r) in radii.iter_mut().enumerate() {
+        let w = if i < m { wl } else { wu };
+        *r = (w - 1) / 2;
+    }
+    radii
+}
+
+#[inline(always)]
+fn div_round_window(sum: u32, w: u32, half: u32, recip: u64, exact_recip: bool) -> u8 {
+    if exact_recip {
+        (((sum as u64 + half as u64) * recip) >> 32).min(255) as u8
+    } else {
+        ((sum + half) / w).min(255) as u8
+    }
+}
+
+fn extract_alpha(rgba: &[u8], alpha: &mut [u8]) {
+    let n = alpha.len().min(rgba.len() / 4);
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vld4q_u8, vst1q_u8};
+        while i + 16 <= n {
+            // SAFETY: i + 16 <= n guarantees rgba[i*4..i*4+64] and alpha[i..i+16] are in bounds.
+            unsafe {
+                let px = vld4q_u8(rgba.as_ptr().add(i * 4));
+                vst1q_u8(alpha.as_mut_ptr().add(i), px.3);
+            }
+            i += 16;
+        }
+    }
+    for k in i..n {
+        alpha[k] = rgba[k * 4 + 3];
+    }
+}
+
+fn downsample_2x_alpha(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], dw: usize, dh: usize) {
+    for y in 0..dh {
+        let y0 = y * 2;
+        let y1 = y0 + 1;
+        let row0 = &src[y0 * sw..(y0 + 1) * sw];
+        let has_row1 = y1 < sh;
+        let row1 = if has_row1 { &src[y1 * sw..(y1 + 1) * sw] } else { &[] };
+        let dst_row = &mut dst[y * dw..(y + 1) * dw];
+        let mut x = 0usize;
+        #[cfg(target_arch = "aarch64")]
+        if has_row1 {
+            use std::arch::aarch64::{vaddq_u16, vld1q_u8, vpaddlq_u8, vrshrn_n_u16, vst1_u8};
+            while x + 8 <= dw && x * 2 + 16 <= sw {
+                let sx = x * 2;
+                // SAFETY: sx + 16 <= sw and x + 8 <= dw keep both loads and the store in bounds.
+                unsafe {
+                    let a0 = vld1q_u8(row0.as_ptr().add(sx));
+                    let a1 = vld1q_u8(row1.as_ptr().add(sx));
+                    let sum = vaddq_u16(vpaddlq_u8(a0), vpaddlq_u8(a1));
+                    let avg = vrshrn_n_u16::<2>(sum);
+                    vst1_u8(dst_row.as_mut_ptr().add(x), avg);
+                }
+                x += 8;
+            }
+        }
+        while x < dw {
+            let sx = x * 2;
+            let p00 = row0[sx] as u16;
+            let p01 = if sx + 1 < sw { row0[sx + 1] as u16 } else { 0 };
+            let p10 = if has_row1 { row1[sx] as u16 } else { 0 };
+            let p11 = if has_row1 && sx + 1 < sw { row1[sx + 1] as u16 } else { 0 };
+            dst_row[x] = ((p00 + p01 + p10 + p11 + 2) >> 2) as u8;
+            x += 1;
+        }
+    }
+}
+
+fn downsample_2x_rgba(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], dw: usize, dh: usize) {
+    let s_stride = sw * 4;
+    let d_stride = dw * 4;
+    for y in 0..dh {
+        let y0 = y * 2;
+        let y1 = y0 + 1;
+        let row0 = &src[y0 * s_stride..(y0 + 1) * s_stride];
+        let has_row1 = y1 < sh;
+        let row1 = if has_row1 { &src[y1 * s_stride..(y1 + 1) * s_stride] } else { &[] };
+        let dst_row = &mut dst[y * d_stride..(y + 1) * d_stride];
+        let mut x = 0usize;
+        #[cfg(target_arch = "aarch64")]
+        if has_row1 {
+            use std::arch::aarch64::{
+                vaddl_u8, vaddq_u16, vcombine_u8, vget_high_u8, vget_low_u8, vld1q_u8, vreinterpretq_u8_u32,
+                vreinterpretq_u32_u8, vrshrn_n_u16, vst1q_u8, vuzpq_u32,
+            };
+            while x + 4 <= dw && x * 2 + 8 <= sw {
+                let sx = x * 8;
+                // SAFETY: sx + 32 <= s_stride and x * 4 + 16 <= d_stride keep all loads and the store in bounds.
+                unsafe {
+                    let a0 = vreinterpretq_u32_u8(vld1q_u8(row0.as_ptr().add(sx)));
+                    let b0 = vreinterpretq_u32_u8(vld1q_u8(row0.as_ptr().add(sx + 16)));
+                    let a1 = vreinterpretq_u32_u8(vld1q_u8(row1.as_ptr().add(sx)));
+                    let b1 = vreinterpretq_u32_u8(vld1q_u8(row1.as_ptr().add(sx + 16)));
+                    let p0 = vuzpq_u32(a0, b0);
+                    let p1 = vuzpq_u32(a1, b1);
+                    let e0 = vreinterpretq_u8_u32(p0.0);
+                    let o0 = vreinterpretq_u8_u32(p0.1);
+                    let e1 = vreinterpretq_u8_u32(p1.0);
+                    let o1 = vreinterpretq_u8_u32(p1.1);
+                    let sum_lo = vaddq_u16(
+                        vaddl_u8(vget_low_u8(e0), vget_low_u8(o0)),
+                        vaddl_u8(vget_low_u8(e1), vget_low_u8(o1)),
+                    );
+                    let sum_hi = vaddq_u16(
+                        vaddl_u8(vget_high_u8(e0), vget_high_u8(o0)),
+                        vaddl_u8(vget_high_u8(e1), vget_high_u8(o1)),
+                    );
+                    let avg = vcombine_u8(vrshrn_n_u16::<2>(sum_lo), vrshrn_n_u16::<2>(sum_hi));
+                    vst1q_u8(dst_row.as_mut_ptr().add(x * 4), avg);
+                }
+                x += 4;
+            }
+        }
+        while x < dw {
+            let sx = x * 2;
+            let has_x1 = sx + 1 < sw;
+            let dx = x * 4;
+            for c in 0..4 {
+                let p00 = row0[sx * 4 + c] as u16;
+                let p01 = if has_x1 { row0[(sx + 1) * 4 + c] as u16 } else { 0 };
+                let p10 = if has_row1 { row1[sx * 4 + c] as u16 } else { 0 };
+                let p11 = if has_row1 && has_x1 { row1[(sx + 1) * 4 + c] as u16 } else { 0 };
+                dst_row[dx + c] = ((p00 + p01 + p10 + p11 + 2) >> 2) as u8;
+            }
+            x += 1;
+        }
+    }
+}
+
+fn box_blur_h_alpha(src: &[u8], dst: &mut [u8], width: usize, height: usize, r: usize) {
+    if r == 0 || width == 0 || height == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let w = (2 * r + 1) as u32;
+    let half = r as u32;
+    let exact_recip = w <= 4095;
+    let recip = if exact_recip { (1u64 << 32).div_ceil(w as u64) } else { 0 };
+    for y in 0..height {
+        let srow = &src[y * width..(y + 1) * width];
+        let drow = &mut dst[y * width..(y + 1) * width];
+        let mut sum = 0u32;
+        for &v in &srow[..=r.min(width - 1)] {
+            sum += v as u32;
+        }
+        if width > 2 * r + 1 {
+            for x in 0..r {
+                drow[x] = div_round_window(sum, w, half, recip, exact_recip);
+                sum += srow[x + r + 1] as u32;
+            }
+            let mid_end = width - r - 1;
+            for x in r..mid_end {
+                drow[x] = div_round_window(sum, w, half, recip, exact_recip);
+                sum = sum + srow[x + r + 1] as u32 - srow[x - r] as u32;
+            }
+            for x in mid_end..width {
+                drow[x] = div_round_window(sum, w, half, recip, exact_recip);
+                sum -= srow[x - r] as u32;
+            }
+        } else {
+            for x in 0..width {
+                drow[x] = div_round_window(sum, w, half, recip, exact_recip);
+                if x >= r {
+                    sum -= srow[x - r] as u32;
+                }
+                if x + r + 1 < width {
+                    sum += srow[x + r + 1] as u32;
+                }
+            }
+        }
+    }
+}
+
+fn box_blur_h_rgba(src: &[u8], dst: &mut [u8], width: usize, height: usize, r: usize) {
+    if r == 0 || width == 0 || height == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let stride = width * 4;
+    let w = (2 * r + 1) as u32;
+    let half = r as u32;
+    let exact_recip = w <= 4095;
+    let recip = if exact_recip { (1u64 << 32).div_ceil(w as u64) } else { 0 };
+    for y in 0..height {
+        let srow = &src[y * stride..(y + 1) * stride];
+        let drow = &mut dst[y * stride..(y + 1) * stride];
+        let mut sum = [0u32; 4];
+        for k in 0..=r.min(width - 1) {
+            let off = k * 4;
+            for c in 0..4 {
+                sum[c] += srow[off + c] as u32;
+            }
+        }
+        if width > 2 * r + 1 {
+            for x in 0..r {
+                let d = x * 4;
+                let add = (x + r + 1) * 4;
+                for c in 0..4 {
+                    drow[d + c] = div_round_window(sum[c], w, half, recip, exact_recip);
+                    sum[c] += srow[add + c] as u32;
+                }
+            }
+            let mid_end = width - r - 1;
+            for x in r..mid_end {
+                let d = x * 4;
+                let add = (x + r + 1) * 4;
+                let sub = (x - r) * 4;
+                for c in 0..4 {
+                    drow[d + c] = div_round_window(sum[c], w, half, recip, exact_recip);
+                    sum[c] = sum[c] + srow[add + c] as u32 - srow[sub + c] as u32;
+                }
+            }
+            for x in mid_end..width {
+                let d = x * 4;
+                let sub = (x - r) * 4;
+                for c in 0..4 {
+                    drow[d + c] = div_round_window(sum[c], w, half, recip, exact_recip);
+                    sum[c] -= srow[sub + c] as u32;
+                }
+            }
+        } else {
+            for x in 0..width {
+                let d = x * 4;
+                for c in 0..4 {
+                    drow[d + c] = div_round_window(sum[c], w, half, recip, exact_recip);
+                }
+                if x >= r {
+                    let sub = (x - r) * 4;
+                    for c in 0..4 {
+                        sum[c] -= srow[sub + c] as u32;
+                    }
+                }
+                if x + r + 1 < width {
+                    let add = (x + r + 1) * 4;
+                    for c in 0..4 {
+                        sum[c] += srow[add + c] as u32;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn box_blur_v_stride(src: &[u8], dst: &mut [u8], stride: usize, height: usize, r: usize) {
+    if r == 0 || stride == 0 || height == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let w = (2 * r + 1) as u32;
+    let half = r as u32;
+    let exact_recip = w <= 4095;
+    let recip = if exact_recip { (1u64 << 32).div_ceil(w as u64) } else { 0 };
+    let mut col = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    if exact_recip && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: neon support was checked above and exact_recip guarantees w <= 4095.
+        unsafe {
+            col = box_blur_v_neon(src, dst, stride, height, r, w);
+        }
+    }
+    for c in col..stride {
+        let mut sum = 0u32;
+        for k in 0..=r.min(height - 1) {
+            sum += src[k * stride + c] as u32;
+        }
+        for y in 0..height {
+            dst[y * stride + c] = div_round_window(sum, w, half, recip, exact_recip);
+            if y >= r {
+                sum -= src[(y - r) * stride + c] as u32;
+            }
+            if y + r + 1 < height {
+                sum += src[(y + r + 1) * stride + c] as u32;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn box_blur_v_neon(src: &[u8], dst: &mut [u8], stride: usize, height: usize, r: usize, w: u32) -> usize {
+    use std::arch::aarch64::{
+        vaddq_f32, vaddq_u32, vcombine_u8, vcombine_u16, vcvtq_f32_u32, vcvtq_u32_f32, vdupq_n_f32, vdupq_n_u32,
+        vget_high_u8, vget_high_u16, vget_low_u8, vget_low_u16, vld1q_u8, vminq_u32, vmovl_u8, vmovl_u16, vmovn_u16,
+        vmovn_u32, vmulq_f32, vst1q_u8, vsubq_u32,
+    };
+    let inv_v = vdupq_n_f32(1.0 / w as f32);
+    let half_v = vdupq_n_f32(0.5);
+    let max_v = vdupq_n_u32(255);
+    let mut col = 0usize;
+    while col + 16 <= stride {
+        let mut s0 = vdupq_n_u32(0);
+        let mut s1 = vdupq_n_u32(0);
+        let mut s2 = vdupq_n_u32(0);
+        let mut s3 = vdupq_n_u32(0);
+        for k in 0..=r.min(height - 1) {
+            // SAFETY: k < height and col + 16 <= stride keep the load in bounds.
+            unsafe {
+                let v = vld1q_u8(src.as_ptr().add(k * stride + col));
+                let lo = vmovl_u8(vget_low_u8(v));
+                let hi = vmovl_u8(vget_high_u8(v));
+                s0 = vaddq_u32(s0, vmovl_u16(vget_low_u16(lo)));
+                s1 = vaddq_u32(s1, vmovl_u16(vget_high_u16(lo)));
+                s2 = vaddq_u32(s2, vmovl_u16(vget_low_u16(hi)));
+                s3 = vaddq_u32(s3, vmovl_u16(vget_high_u16(hi)));
+            }
+        }
+        for y in 0..height {
+            // SAFETY: y < height and col + 16 <= stride keep store and optional loads in bounds.
+            unsafe {
+                let q0 = vminq_u32(vcvtq_u32_f32(vaddq_f32(vmulq_f32(vcvtq_f32_u32(s0), inv_v), half_v)), max_v);
+                let q1 = vminq_u32(vcvtq_u32_f32(vaddq_f32(vmulq_f32(vcvtq_f32_u32(s1), inv_v), half_v)), max_v);
+                let q2 = vminq_u32(vcvtq_u32_f32(vaddq_f32(vmulq_f32(vcvtq_f32_u32(s2), inv_v), half_v)), max_v);
+                let q3 = vminq_u32(vcvtq_u32_f32(vaddq_f32(vmulq_f32(vcvtq_f32_u32(s3), inv_v), half_v)), max_v);
+                let lo16 = vcombine_u16(vmovn_u32(q0), vmovn_u32(q1));
+                let hi16 = vcombine_u16(vmovn_u32(q2), vmovn_u32(q3));
+                let out8 = vcombine_u8(vmovn_u16(lo16), vmovn_u16(hi16));
+                vst1q_u8(dst.as_mut_ptr().add(y * stride + col), out8);
+                if y >= r {
+                    let v = vld1q_u8(src.as_ptr().add((y - r) * stride + col));
+                    let lo = vmovl_u8(vget_low_u8(v));
+                    let hi = vmovl_u8(vget_high_u8(v));
+                    s0 = vsubq_u32(s0, vmovl_u16(vget_low_u16(lo)));
+                    s1 = vsubq_u32(s1, vmovl_u16(vget_high_u16(lo)));
+                    s2 = vsubq_u32(s2, vmovl_u16(vget_low_u16(hi)));
+                    s3 = vsubq_u32(s3, vmovl_u16(vget_high_u16(hi)));
+                }
+                if y + r + 1 < height {
+                    let v = vld1q_u8(src.as_ptr().add((y + r + 1) * stride + col));
+                    let lo = vmovl_u8(vget_low_u8(v));
+                    let hi = vmovl_u8(vget_high_u8(v));
+                    s0 = vaddq_u32(s0, vmovl_u16(vget_low_u16(lo)));
+                    s1 = vaddq_u32(s1, vmovl_u16(vget_high_u16(lo)));
+                    s2 = vaddq_u32(s2, vmovl_u16(vget_low_u16(hi)));
+                    s3 = vaddq_u32(s3, vmovl_u16(vget_high_u16(hi)));
+                }
+            }
+        }
+        col += 16;
+    }
+    col
+}
+
+fn cpu_blur_alpha_downscaled(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    sigma_x: f32,
+    sigma_y: f32,
+) -> (Vec<u8>, usize, usize, usize) {
+    let scale = cpu_blur_scale(sigma_x, sigma_y);
+    let (mut cur, mut cw, mut ch) = (src.to_vec(), w, h);
+    let mut step = 1usize;
+    while step < scale {
+        let nw = cw.div_ceil(2);
+        let nh = ch.div_ceil(2);
+        let mut next = vec![0u8; nw * nh];
+        downsample_2x_alpha(&cur, cw, ch, &mut next, nw, nh);
+        cur = next;
+        cw = nw;
+        ch = nh;
+        step *= 2;
+    }
+    let ds_var = if scale > 1 { (scale * scale - 1) as f32 / 12.0 } else { 0.0 };
+    let sx = (sigma_x * sigma_x - ds_var).max(0.0).sqrt() / scale as f32;
+    let sy = (sigma_y * sigma_y - ds_var).max(0.0).sqrt() / scale as f32;
+    let rx = gauss_box_radii(sx);
+    let ry = gauss_box_radii(sy);
+    if rx != [0, 0, 0] || ry != [0, 0, 0] {
+        let mut tmp = vec![0u8; cw * ch];
+        for i in 0..3 {
+            box_blur_h_alpha(&cur, &mut tmp, cw, ch, rx[i]);
+            box_blur_v_stride(&tmp, &mut cur, cw, ch, ry[i]);
+        }
+    }
+    (cur, cw, ch, scale)
+}
+
+fn cpu_blur_rgba_downscaled(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    sigma_x: f32,
+    sigma_y: f32,
+) -> (Vec<u8>, usize, usize, usize) {
+    let scale = cpu_blur_scale(sigma_x, sigma_y);
+    let (mut cur, mut cw, mut ch) = (src.to_vec(), w, h);
+    let mut step = 1usize;
+    while step < scale {
+        let nw = cw.div_ceil(2);
+        let nh = ch.div_ceil(2);
+        let mut next = vec![0u8; nw * nh * 4];
+        downsample_2x_rgba(&cur, cw, ch, &mut next, nw, nh);
+        cur = next;
+        cw = nw;
+        ch = nh;
+        step *= 2;
+    }
+    let ds_var = if scale > 1 { (scale * scale - 1) as f32 / 12.0 } else { 0.0 };
+    let sx = (sigma_x * sigma_x - ds_var).max(0.0).sqrt() / scale as f32;
+    let sy = (sigma_y * sigma_y - ds_var).max(0.0).sqrt() / scale as f32;
+    let rx = gauss_box_radii(sx);
+    let ry = gauss_box_radii(sy);
+    if rx != [0, 0, 0] || ry != [0, 0, 0] {
+        let mut tmp = vec![0u8; cw * ch * 4];
+        for i in 0..3 {
+            box_blur_h_rgba(&cur, &mut tmp, cw, ch, rx[i]);
+            box_blur_v_stride(&tmp, &mut cur, cw * 4, ch, ry[i]);
+        }
+    }
+    (cur, cw, ch, scale)
+}
+
+fn tint_shadow_rgba(alpha: &[u8], color: scene::Rgba, out: &mut [u8]) {
+    let pa = color.a as u32;
+    let pr = (color.r as u32 * pa + 127) / 255;
+    let pg = (color.g as u32 * pa + 127) / 255;
+    let pb = (color.b as u32 * pa + 127) / 255;
+    for (&a, px) in alpha.iter().zip(out.as_chunks_mut::<4>().0) {
+        let a = a as u32;
+        px[0] = ((pr * a + 127) / 255) as u8;
+        px[1] = ((pg * a + 127) / 255) as u8;
+        px[2] = ((pb * a + 127) / 255) as u8;
+        px[3] = ((pa * a + 127) / 255) as u8;
+    }
 }
 
 fn pack_atlas_shelves(sizes: &[(u32, u32)], max_w: u32, max_h: u32) -> (Vec<(usize, u32, u32)>, u32, u32) {
@@ -4972,5 +5680,224 @@ mod tests {
             }
             list
         });
+    }
+
+    #[test]
+    fn cpu_begin_blend_caches_only_repeated_filter_layers_and_matches_uncached() {
+        let parts: Vec<(DisplayList, u32)> = (0..4)
+            .map(|i| {
+                let mut list = DisplayList::new(SceneSize::new(200.0, 140.0), 1.0, Rgba::BLACK);
+                list.push(DisplayItem::FillRect {
+                    rect: SceneRect::new(0.0, 0.0, 200.0, 140.0),
+                    paint: Fill::Solid(Rgba::new(4, 7, 16, 255)),
+                });
+                list.push(DisplayItem::Save);
+                list.push(DisplayItem::Translate { x: 20.0 + i as f32 * 6.5, y: 20.0 });
+                list.push(DisplayItem::SaveLayerAlpha { alpha: 0.5 });
+                list.push(DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 10.0 }] });
+                list.push(DisplayItem::FillRRect {
+                    rect: SceneRect::new(0.0, 0.0, 40.0, 40.0),
+                    radii: Radii::uniform(20.0),
+                    paint: Fill::Solid(Rgba::new(14, 165, 233, 255)),
+                });
+                list.push(DisplayItem::Restore);
+                list.push(DisplayItem::Restore);
+                list.push(DisplayItem::Restore);
+                list.push(DisplayItem::Save);
+                list.push(DisplayItem::Translate { x: 80.5 + i as f32 * 3.25, y: 30.0 });
+                list.push(DisplayItem::SaveLayerFilter {
+                    filters: vec![LayerFilter::DropShadow {
+                        offset_x: -4.0 + i as f32 * 2.0,
+                        offset_y: 6.0,
+                        sigma: 5.0,
+                        color: Rgba::new(0, 0, 0, 180),
+                    }],
+                });
+                list.push(DisplayItem::FillRect {
+                    rect: SceneRect::new(0.0, 0.0, 60.0, 60.0),
+                    paint: Fill::Solid(Rgba::new(240, 100, 60, 255)),
+                });
+                list.push(DisplayItem::Restore);
+                list.push(DisplayItem::Restore);
+                (list, 1)
+            })
+            .collect();
+
+        let mut cpu = Painter::new();
+        let mut frame = vec![0u8; 200 * 140 * 4];
+        let mut cached_sums = vec![0u32; frame.len()];
+        cpu.begin_blend(&parts);
+        for (list, _) in &parts {
+            cpu.paint(list, &mut frame).expect("cpu blend paint");
+            for (sum, &b) in cached_sums.iter_mut().zip(&frame) {
+                *sum += b as u32;
+            }
+        }
+        cpu.end_blend();
+        assert!(cpu.blend_cacheable.is_none());
+        assert_eq!(cpu.layers.len(), 1, "only the repeated orb layer enters LayerCache");
+        assert_eq!(cpu.layers.hits, 3, "the repeated orb hits on subframes 1..4");
+
+        let mut baseline = Painter::new();
+        baseline.set_layer_caching(false);
+        let mut base_sums = vec![0u32; frame.len()];
+        for (list, _) in &parts {
+            baseline.paint(list, &mut frame).expect("cpu uncached paint");
+            for (sum, &b) in base_sums.iter_mut().zip(&frame) {
+                *sum += b as u32;
+            }
+        }
+        let cached_avg: Vec<u8> = cached_sums.iter().map(|&s| (s / 4) as u8).collect();
+        let base_avg: Vec<u8> = base_sums.iter().map(|&s| (s / 4) as u8).collect();
+        let db = psnr(&cached_avg, &base_avg);
+        let worst = cached_avg.iter().zip(&base_avg).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(db >= 50.0 && worst <= 4, "cpu blend_cacheable vs uncached: {db:.2} dB, max diff {worst}");
+    }
+
+    fn paint_skia_reference(list: &DisplayList, filters: &[LayerFilter], alpha: f32) -> Vec<u8> {
+        let width = list.size().width as i32;
+        let height = list.size().height as i32;
+        let info = ImageInfo::new((width, height), ColorType::RGBA8888, AlphaType::Premul, None);
+        let mut surface = surfaces::raster(&info, None, None).expect("reference surface");
+        let canvas = surface.canvas();
+        canvas.clear(skia_safe::Color::TRANSPARENT);
+        let mut paint = SkPaint::default();
+        paint.set_alpha_f(alpha);
+        paint.set_image_filter(filter_chain(filters, None));
+        canvas.save_layer(&SaveLayerRec::default().paint(&paint));
+        let mut rect_paint = SkPaint::default();
+        rect_paint.set_color(skia_safe::Color::from_argb(255, 240, 120, 40));
+        canvas.draw_rrect(RRect::new_rect_xy(SkRect::from_xywh(90.0, 70.0, 80.0, 60.0), 14.0, 14.0), &rect_paint);
+        canvas.restore();
+        let mut out = vec![0u8; (width * height * 4) as usize];
+        assert!(surface.read_pixels(&info, &mut out, width as usize * 4, (0, 0)));
+        out
+    }
+
+    #[test]
+    fn cpu_downscaled_blur_matches_skia_filter_chain_within_psnr_and_ssim() {
+        for sigma in [4.0f32, 9.0, 24.0, 54.0] {
+            let filters = vec![LayerFilter::Blur { sigma }];
+            let mut list = DisplayList::new(SceneSize::new(260.0, 200.0), 1.0, Rgba::TRANSPARENT);
+            list.push(DisplayItem::SaveLayerFilter { filters: filters.clone() });
+            list.push(DisplayItem::FillRRect {
+                rect: SceneRect::new(90.0, 70.0, 80.0, 60.0),
+                radii: Radii::uniform(14.0),
+                paint: Fill::Solid(Rgba::new(240, 120, 40, 255)),
+            });
+            list.push(DisplayItem::Restore);
+
+            let mut painter = Painter::new();
+            let mut actual = vec![0u8; 260 * 200 * 4];
+            painter.paint_premultiplied(&list, &mut actual).expect("cpu blur paint");
+            let expected = paint_skia_reference(&list, &filters, 1.0);
+            let (db, similar) = (psnr(&actual, &expected), ssim(&actual, &expected, 260, 200));
+            assert!(db >= 35.0 && similar >= 0.99, "blur sigma={sigma}: {db:.2} dB, SSIM {similar:.5}");
+        }
+    }
+
+    #[test]
+    fn cpu_alpha_only_drop_shadow_matches_skia_filter_chain_within_psnr_and_ssim() {
+        for (sigma, alpha) in [(2.0f32, 1.0f32), (12.0, 1.0), (4.0, 0.6)] {
+            let filters = vec![LayerFilter::DropShadow {
+                offset_x: 6.0,
+                offset_y: 8.0,
+                sigma,
+                color: Rgba::new(20, 30, 80, 180),
+            }];
+            let mut list = DisplayList::new(SceneSize::new(260.0, 200.0), 1.0, Rgba::TRANSPARENT);
+            if alpha < 1.0 {
+                list.push(DisplayItem::SaveLayerAlpha { alpha });
+            }
+            list.push(DisplayItem::SaveLayerFilter { filters: filters.clone() });
+            list.push(DisplayItem::FillRRect {
+                rect: SceneRect::new(90.0, 70.0, 80.0, 60.0),
+                radii: Radii::uniform(14.0),
+                paint: Fill::Solid(Rgba::new(240, 120, 40, 255)),
+            });
+            list.push(DisplayItem::Restore);
+            if alpha < 1.0 {
+                list.push(DisplayItem::Restore);
+            }
+
+            let mut painter = Painter::new();
+            let mut actual = vec![0u8; 260 * 200 * 4];
+            painter.paint_premultiplied(&list, &mut actual).expect("cpu drop shadow paint");
+            let expected = paint_skia_reference(&list, &filters, alpha);
+            let (db, similar) = (psnr(&actual, &expected), ssim(&actual, &expected, 260, 200));
+            assert!(
+                db >= 38.0 && similar >= 0.99,
+                "drop shadow sigma={sigma} alpha={alpha}: {db:.2} dB, SSIM {similar:.5}"
+            );
+        }
+    }
+
+    #[test]
+    fn cpu_filter_helpers_match_scalar_reference_on_odd_dimensions() {
+        let (w, h) = (19usize, 13usize);
+        let rgba: Vec<u8> = (0..w * h * 4).map(|i| ((i * 37 + 13) % 256) as u8).collect();
+        let mut alpha = vec![0u8; w * h];
+        extract_alpha(&rgba, &mut alpha);
+        let expected_alpha: Vec<u8> = rgba.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+        assert_eq!(alpha, expected_alpha);
+
+        let (dw, dh) = (w.div_ceil(2), h.div_ceil(2));
+        let mut ds_a = vec![0u8; dw * dh];
+        downsample_2x_alpha(&alpha, w, h, &mut ds_a, dw, dh);
+        let mut exp_ds_a = vec![0u8; dw * dh];
+        for y in 0..dh {
+            for x in 0..dw {
+                let get = |px: usize, py: usize| {
+                    if px < w && py < h { alpha[py * w + px] as u16 } else { 0 }
+                };
+                exp_ds_a[y * dw + x] = ((get(2 * x, 2 * y)
+                    + get(2 * x + 1, 2 * y)
+                    + get(2 * x, 2 * y + 1)
+                    + get(2 * x + 1, 2 * y + 1)
+                    + 2)
+                    >> 2) as u8;
+            }
+        }
+        assert_eq!(ds_a, exp_ds_a);
+
+        let mut ds_rgba = vec![0u8; dw * dh * 4];
+        downsample_2x_rgba(&rgba, w, h, &mut ds_rgba, dw, dh);
+        let mut exp_ds_rgba = vec![0u8; dw * dh * 4];
+        for y in 0..dh {
+            for x in 0..dw {
+                for c in 0..4 {
+                    let get = |px: usize, py: usize| {
+                        if px < w && py < h { rgba[(py * w + px) * 4 + c] as u16 } else { 0 }
+                    };
+                    exp_ds_rgba[(y * dw + x) * 4 + c] = ((get(2 * x, 2 * y)
+                        + get(2 * x + 1, 2 * y)
+                        + get(2 * x, 2 * y + 1)
+                        + get(2 * x + 1, 2 * y + 1)
+                        + 2)
+                        >> 2) as u8;
+                }
+            }
+        }
+        assert_eq!(ds_rgba, exp_ds_rgba);
+
+        for r in [1usize, 3, 7] {
+            let mut v_out = vec![0u8; w * h];
+            box_blur_v_stride(&alpha, &mut v_out, w, h, r);
+            let win = (2 * r + 1) as u32;
+            let mut exp_v = vec![0u8; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let mut sum = 0u32;
+                    for dy in -(r as isize)..=(r as isize) {
+                        let sy = y as isize + dy;
+                        if sy >= 0 && sy < h as isize {
+                            sum += alpha[sy as usize * w + x] as u32;
+                        }
+                    }
+                    exp_v[y * w + x] = ((sum + r as u32) / win).min(255) as u8;
+                }
+            }
+            assert_eq!(v_out, exp_v, "vertical box blur mismatch for r={r}");
+        }
     }
 }

@@ -1289,7 +1289,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     let audio_left_out = silent && !audio.is_empty();
     let counts = match &config.mode {
         Mode::Video { codec, backend, hardware, null_encoder, .. } => {
-            let counts = segment_frame_counts(config.segments, range.count(), meta.fps)?;
+            let counts = segment_frame_counts(config.segments, range.count(), meta.fps, size)?;
             if !*null_encoder && !matches!(config.segments, Segments::Off) {
                 check_segmenting(*codec, *backend, *hardware)?;
             }
@@ -1324,13 +1324,14 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     let mut partial: Option<PartialVideo> = None;
     let mut segment_dir: Option<PartialVideo> = None;
     let mut join: Option<JoinPlan> = None;
+    let mut subtitles_inlined = false;
     let mut pending_seg_audio: Option<PendingSegmentAudio> = None;
     let mut cached_lanes = vec![false; counts.len()];
     let mut segment_commits: Option<Arc<SegmentCommits>> = None;
     let paints_on_gpu = Arc::new(AtomicBool::new(false));
     let target = match &config.mode {
         Mode::Video { null_encoder: true, .. } => LaneTarget::Null,
-        Mode::Video { output, codec, crf, bitrate, hardware, backend, encoding, cache, .. } => {
+        Mode::Video { output, codec, crf, bitrate, hardware, backend, encoding, cache, subtitles, .. } => {
             let fps = fps_from_f64(meta.fps)?;
             check_output(output)?;
             if let Some(format) = encoding.pixel_format
@@ -1474,10 +1475,13 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 layout,
                 loudness: meta.loudness.map(Loudness::from),
                 segment_threads: seg_threads,
+                subtitles: subtitles.clone(),
             };
-            for ((file, &count), &cached) in files.iter().zip(&counts).zip(&cached_lanes) {
+            subtitles_inlined = segmented || *backend != Backend::Native;
+            for (lane, ((file, &count), &cached)) in files.iter().zip(&counts).zip(&cached_lanes).enumerate() {
                 if !cached {
-                    settings.encoder(file, count, segmented).validate().map_err(Error::Media)?;
+                    let position = segmented.then_some((lane, counts.len()));
+                    settings.encoder(file, count, position).validate().map_err(Error::Media)?;
                 }
             }
             let range_start_s = f64::from(range.start) / meta.fps;
@@ -1502,9 +1506,10 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 inputs
             };
             if let Some(directory) = directory {
-                let mut joined = settings.encoder(&temp, range.count(), true);
+                let mut joined = settings.encoder(&temp, range.count(), Some((0, 1)));
                 joined.faststart = true;
                 joined.threads = None;
+                joined.subtitles = settings.subtitles.clone();
                 joined.validate().map_err(Error::Media)?;
                 let container = Container::from_path(output).map_err(Error::Media)?;
                 let audio_path = directory.join(format!("audio.{}", container.temp_audio_extension()));
@@ -1676,7 +1681,8 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 .map_err(Error::Media)?;
             profiler.add_encode(encode_started.elapsed());
         }
-        if let Mode::Video { subtitles, .. } = &config.mode
+        if !subtitles_inlined
+            && let Mode::Video { subtitles, .. } = &config.mode
             && !subtitles.is_empty()
         {
             let temp = partial_path(&output)
@@ -2106,15 +2112,17 @@ struct VideoSettings {
     layout: FrameLayout,
     loudness: Option<Loudness>,
     segment_threads: Option<u32>,
+    subtitles: Vec<SubtitleTrack>,
 }
 
 impl VideoSettings {
-    fn encoder(&self, file: &Path, frames: u32, segment: bool) -> EncoderConfig {
+    fn encoder(&self, file: &Path, frames: u32, segment: Option<(usize, usize)>) -> EncoderConfig {
+        let is_segment = segment.is_some();
         let mut config = EncoderConfig::new(file, self.size, self.fps, u64::from(frames), self.codec);
         config.crf = self.crf;
         config.bitrate = self.bitrate;
-        config.hardware = if segment { Hardware::Software } else { self.hardware };
-        config.backend = if segment { Backend::Ffmpeg } else { self.backend };
+        config.hardware = self.hardware;
+        config.backend = if is_segment { Backend::Ffmpeg } else { self.backend };
         if self.codec == Codec::Vp9 && self.alpha_background {
             config.pix_fmt = Some(PixelFormat::Yuva420p);
         }
@@ -2129,9 +2137,15 @@ impl VideoSettings {
             config.pix_fmt = Some(format);
         }
         config.input = self.layout;
-        config.loudness = if segment { None } else { self.loudness.clone() };
-        config.faststart = !segment;
-        config.threads = if segment { self.segment_threads } else { None };
+        config.loudness = if is_segment { None } else { self.loudness.clone() };
+        config.faststart = !is_segment;
+        config.threads = if is_segment { self.segment_threads } else { None };
+        config.subtitles =
+            if is_segment || self.backend == Backend::Native { Vec::new() } else { self.subtitles.clone() };
+        if let Some((lane, count)) = segment {
+            config.frames_before = lane > 0;
+            config.frames_after = lane + 1 < count;
+        }
         config
     }
 }
@@ -2317,7 +2331,8 @@ impl Lanes {
         let (sink, pump) = match &mut self.target {
             LaneTarget::Video { settings, files, inputs, segmented, deferred_audio } => {
                 let segmented = *segmented;
-                let mut encoder = settings.encoder(&files[lane], total, segmented);
+                let position = segmented.then_some((lane, self.total.len()));
+                let mut encoder = settings.encoder(&files[lane], total, position);
                 let deferred = if !segmented { deferred_audio.take() } else { None };
                 let (job_sender, jobs) = mpsc::sync_channel::<FrameJob>(self.painters.len() * 2);
                 let done = LaneDone { lane, sender: self.done_sender.clone() };
@@ -2486,7 +2501,16 @@ fn segment_threads(window: usize, cores: usize) -> Option<u32> {
     Some(((cores * 3 / 2) / window).clamp(2, cores.max(2)) as u32)
 }
 
-fn segment_frame_counts(segments: Segments, total: u32, fps: f64) -> Result<Vec<u32>, Error> {
+const AUTO_SEGMENT_PIXEL_BUDGET: u64 = 300_000_000;
+
+fn auto_segment_length(total: u32, fps: f64, size: FrameSize) -> u32 {
+    let by_time = (2.0 * fps).ceil() as u32;
+    let pixels_per_frame = u64::from(size.width).saturating_mul(u64::from(size.height)).max(1);
+    let by_pixels = (AUTO_SEGMENT_PIXEL_BUDGET / pixels_per_frame).clamp(1, u64::from(u32::MAX)) as u32;
+    by_time.min(by_pixels).max(total.div_ceil(MAX_SEGMENTS)).clamp(1, total.max(1))
+}
+
+fn segment_frame_counts(segments: Segments, total: u32, fps: f64, size: FrameSize) -> Result<Vec<u32>, Error> {
     let counts = match segments {
         Segments::Off => vec![total],
         Segments::Count(count) => {
@@ -2498,7 +2522,7 @@ fn segment_frame_counts(segments: Segments, total: u32, fps: f64) -> Result<Vec<
             (0..count).map(|index| each + u32::from(index < extra)).collect()
         }
         Segments::Auto => {
-            let length = ((2.0 * fps).ceil() as u32).max(total.div_ceil(MAX_SEGMENTS)).clamp(1, total.max(1));
+            let length = auto_segment_length(total, fps, size);
             let mut counts = Vec::new();
             let mut left = total;
             while left > 0 {
@@ -2526,8 +2550,8 @@ fn check_segmenting(codec: Codec, backend: Backend, hardware: Hardware) -> Resul
     if backend == Backend::Native {
         return Err(Error::invalid("--segments needs the ffmpeg encoder; use --encoder ffmpeg or drop --segments"));
     }
-    if nsh_media::resolve_hardware(codec, hardware).map_err(Error::Media)? == Hardware::VideoToolbox {
-        return Err(Error::invalid("--segments needs a software encoder; use --hardware software or drop --segments"));
+    if hardware == Hardware::VideoToolbox && !matches!(codec, Codec::H264 | Codec::Hevc) {
+        return Err(Error::invalid(format!("VideoToolbox cannot encode {codec}; use --hardware software")));
     }
     Ok(())
 }
@@ -2573,10 +2597,16 @@ fn blend(
         buffers.sums.clear();
         buffers.sums.resize(len, 0);
         buffers.scratch.resize(len, 0);
-        for (list, weight) in parts {
-            painter.paint(list, &mut buffers.scratch)?;
-            accumulate(&buffers.scratch, *weight, &mut buffers.sums, output.opaque);
-        }
+        painter.begin_blend(parts);
+        let painted = (|| -> Result<(), Error> {
+            for (list, weight) in parts {
+                painter.paint(list, &mut buffers.scratch)?;
+                accumulate(&buffers.scratch, *weight, &mut buffers.sums, output.opaque);
+            }
+            Ok(())
+        })();
+        painter.end_blend();
+        painted?;
         resolve(&buffers.sums, total, &mut straight);
     }
     let straight = Frame::pooled(size, FrameLayout::Rgba, straight, &output.pool)?;
@@ -5807,27 +5837,74 @@ mod plane_tests {
     }
 
     #[test]
-    fn segments_cut_at_lengths_that_depend_on_the_frame_count_only() {
-        assert_eq!(segment_frame_counts(Segments::Off, 10, 30.0).unwrap(), vec![10]);
-        assert_eq!(segment_frame_counts(Segments::Count(3), 10, 30.0).unwrap(), vec![4, 3, 3]);
-        assert_eq!(segment_frame_counts(Segments::Count(4), 10, 30.0).unwrap(), vec![3, 3, 2, 2]);
-        assert_eq!(segment_frame_counts(Segments::Count(3), 2, 30.0).unwrap(), vec![1, 1]);
-        assert_eq!(segment_frame_counts(Segments::Count(3), 1, 30.0).unwrap(), vec![1]);
-        assert_eq!(segment_frame_counts(Segments::Auto, 1800, 30.0).unwrap().len(), 30);
-        assert_eq!(segment_frame_counts(Segments::Auto, 60, 30.0).unwrap(), vec![60]);
-        assert_eq!(segment_frame_counts(Segments::Auto, 18_000, 30.0).unwrap().len(), 128);
-        assert!(segment_frame_counts(Segments::Count(0), 10, 30.0).is_err());
-        assert!(segment_frame_counts(Segments::Count(129), 1000, 30.0).is_err());
+    fn segments_cut_at_lengths_that_depend_on_the_frame_count_and_size() {
+        let hd = FrameSize::new(1920, 1080);
+        let uhd = FrameSize::new(3840, 2160);
+        assert_eq!(segment_frame_counts(Segments::Off, 10, 30.0, hd).unwrap(), vec![10]);
+        assert_eq!(segment_frame_counts(Segments::Count(3), 10, 30.0, hd).unwrap(), vec![4, 3, 3]);
+        assert_eq!(segment_frame_counts(Segments::Count(4), 10, 30.0, hd).unwrap(), vec![3, 3, 2, 2]);
+        assert_eq!(segment_frame_counts(Segments::Count(3), 2, 30.0, hd).unwrap(), vec![1, 1]);
+        assert_eq!(segment_frame_counts(Segments::Count(3), 1, 30.0, hd).unwrap(), vec![1]);
+        assert_eq!(segment_frame_counts(Segments::Auto, 1800, 30.0, hd).unwrap().len(), 30);
+        assert_eq!(segment_frame_counts(Segments::Auto, 60, 30.0, hd).unwrap(), vec![60]);
+        assert_eq!(segment_frame_counts(Segments::Auto, 60, 30.0, uhd).unwrap(), vec![36, 24]);
+        assert_eq!(segment_frame_counts(Segments::Auto, 18_000, 30.0, hd).unwrap().len(), 128);
+        assert!(segment_frame_counts(Segments::Count(0), 10, 30.0, hd).is_err());
+        assert!(segment_frame_counts(Segments::Count(129), 1000, 30.0, hd).is_err());
     }
 
     #[test]
-    fn segments_need_a_software_h264_hevc_vp9_or_av1_encoder_from_ffmpeg() {
+    fn segments_need_h264_hevc_vp9_or_av1_from_ffmpeg() {
         assert!(check_segmenting(Codec::H264, Backend::Auto, Hardware::Software).is_ok());
+        assert!(check_segmenting(Codec::H264, Backend::Auto, Hardware::VideoToolbox).is_ok());
+        assert!(check_segmenting(Codec::Hevc, Backend::Ffmpeg, Hardware::VideoToolbox).is_ok());
         assert!(check_segmenting(Codec::Av1, Backend::Ffmpeg, Hardware::Auto).is_ok());
+        assert!(check_segmenting(Codec::Av1, Backend::Auto, Hardware::VideoToolbox).is_err());
         assert!(check_segmenting(Codec::ProRes422, Backend::Auto, Hardware::Software).is_err());
         assert!(check_segmenting(Codec::Gif, Backend::Auto, Hardware::Software).is_err());
         assert!(check_segmenting(Codec::H264, Backend::Native, Hardware::Software).is_err());
-        assert!(check_segmenting(Codec::H264, Backend::Auto, Hardware::VideoToolbox).is_err());
+    }
+
+    #[test]
+    fn video_settings_preserves_hardware_and_sets_segment_neighbor_flags() {
+        let settings = VideoSettings {
+            codec: Codec::H264,
+            crf: Some(18),
+            bitrate: None,
+            hardware: Hardware::VideoToolbox,
+            backend: Backend::Auto,
+            encoding: Encoding::default(),
+            size: FrameSize::new(1920, 1080),
+            fps: Fps::new(30, 1),
+            alpha_background: false,
+            layout: FrameLayout::Nv12,
+            loudness: None,
+            segment_threads: Some(6),
+            subtitles: vec!["eng=/tmp/en.srt".parse().expect("valid subtitle")],
+        };
+        let single = settings.encoder(Path::new("out.mp4"), 30, None);
+        assert_eq!(single.subtitles.len(), 1);
+        assert_eq!(single.subtitles[0].language, "eng");
+
+        let first = settings.encoder(Path::new("0.mp4"), 30, Some((0, 3)));
+        assert_eq!(first.hardware, Hardware::VideoToolbox);
+        assert_eq!(first.backend, Backend::Ffmpeg);
+        assert!(!first.faststart);
+        assert!(!first.frames_before);
+        assert!(first.frames_after);
+        assert!(first.subtitles.is_empty());
+
+        let middle = settings.encoder(Path::new("1.mp4"), 30, Some((1, 3)));
+        assert!(middle.frames_before);
+        assert!(middle.frames_after);
+
+        let last = settings.encoder(Path::new("2.mp4"), 30, Some((2, 3)));
+        assert!(last.frames_before);
+        assert!(!last.frames_after);
+
+        let mut settings = settings;
+        settings.backend = Backend::Native;
+        assert!(settings.encoder(Path::new("out.mp4"), 30, None).subtitles.is_empty());
     }
 
     #[test]
