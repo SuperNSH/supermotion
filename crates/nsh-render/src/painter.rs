@@ -6065,11 +6065,11 @@ mod tests {
                 list.push(DisplayItem::Translate { x: 20.0 + i as f32 * 6.5, y: 20.0 });
                 list.push(DisplayItem::SaveLayerAlpha { alpha: 0.5 });
                 list.push(DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 10.0 }] });
-                list.push(DisplayItem::FillRRect {
+                list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
                     rect: SceneRect::new(0.0, 0.0, 40.0, 40.0),
                     radii: Radii::uniform(20.0),
                     paint: Fill::Solid(Rgba::new(14, 165, 233, 255)),
-                });
+                })));
                 list.push(DisplayItem::Restore);
                 list.push(DisplayItem::Restore);
                 list.push(DisplayItem::Restore);
@@ -6150,11 +6150,11 @@ mod tests {
             let filters = vec![LayerFilter::Blur { sigma }];
             let mut list = DisplayList::new(SceneSize::new(260.0, 200.0), 1.0, Rgba::TRANSPARENT);
             list.push(DisplayItem::SaveLayerFilter { filters: filters.clone() });
-            list.push(DisplayItem::FillRRect {
+            list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
                 rect: SceneRect::new(90.0, 70.0, 80.0, 60.0),
                 radii: Radii::uniform(14.0),
                 paint: Fill::Solid(Rgba::new(240, 120, 40, 255)),
-            });
+            })));
             list.push(DisplayItem::Restore);
 
             let mut painter = Painter::new();
@@ -6180,11 +6180,11 @@ mod tests {
                 list.push(DisplayItem::SaveLayerAlpha { alpha });
             }
             list.push(DisplayItem::SaveLayerFilter { filters: filters.clone() });
-            list.push(DisplayItem::FillRRect {
+            list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
                 rect: SceneRect::new(90.0, 70.0, 80.0, 60.0),
                 radii: Radii::uniform(14.0),
                 paint: Fill::Solid(Rgba::new(240, 120, 40, 255)),
-            });
+            })));
             list.push(DisplayItem::Restore);
             if alpha < 1.0 {
                 list.push(DisplayItem::Restore);
