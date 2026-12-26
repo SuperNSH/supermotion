@@ -166,10 +166,26 @@ jobs:
             exit "$status"
           elif [ "$RUNNER_OS_NAME" = "Windows" ]; then
             status=0
-            cargo test --workspace --exclude supermotion-3d --exclude nsh-render --no-fail-fast || status=$?
+            # why: Cargo 1.101 puts test binaries in target/debug/build/<pkg>/<hash>/out instead of target/debug/deps, so d3d10warp.dll must be copied beside each exe to override System32.
+            copy_warp() {
+              local copied=0
+              for out_dir in target/debug/build/*/*/out; do
+                if [ -d "$out_dir" ] && compgen -G "$out_dir/*.exe" > /dev/null && [ ! -f "$out_dir/d3d10warp.dll" ]; then
+                  cp target/debug/d3d10warp.dll "$out_dir/d3d10warp.dll"
+                  copied=$((copied + 1))
+                fi
+              done
+              echo "Copied d3d10warp.dll to $copied out directories"
+              [ "$copied" -gt 0 ] || [ "$1" = "allow-zero" ]
+            }
             # why: a Windows runner has no Vulkan, which the 2D graphics card tests of the other crates need.
             # why: DX12 WARP hits concurrent FXC ID3DBlob heap corruption (0xc0000374) when test threads compile shaders in parallel.
+            cargo test -p supermotion-3d -p nsh-render --no-run || status=$?
+            copy_warp required || status=$?
             NSH_REQUIRE_GPU=1 cargo test -p supermotion-3d -p nsh-render --no-fail-fast -- --test-threads=1 || status=$?
+            cargo test --workspace --exclude supermotion-3d --exclude nsh-render --no-run || status=$?
+            copy_warp allow-zero || status=$?
+            cargo test --workspace --exclude supermotion-3d --exclude nsh-render --no-fail-fast || status=$?
             exit "$status"
           else
             cargo test --workspace --no-fail-fast
