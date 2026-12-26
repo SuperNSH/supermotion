@@ -5386,7 +5386,7 @@ pub fn scale_to(
 
 pub(crate) fn size_scale(width: u32, height: u32, meta: &CompositionMeta) -> Option<f32> {
     (u64::from(width) * u64::from(meta.height) == u64::from(height) * u64::from(meta.width))
-        .then(|| width as f32 / meta.width as f32)
+        .then_some(width as f32 / meta.width as f32)
 }
 
 pub(crate) fn draft_scale(

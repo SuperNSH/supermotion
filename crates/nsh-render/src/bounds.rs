@@ -79,7 +79,7 @@ impl Map {
     }
 
     fn inverse_scale_translate(self) -> Option<Self> {
-        (self.is_scale_translate() && self.a != 0.0 && self.d != 0.0).then(|| Self {
+        (self.is_scale_translate() && self.a != 0.0 && self.d != 0.0).then_some(Self {
             a: 1.0 / self.a,
             b: 0.0,
             c: 0.0,

@@ -117,7 +117,7 @@ fn integrated(blocks: &[f64]) -> Option<f64> {
             .iter()
             .filter(|energy| lufs(**energy) > gate)
             .fold((0.0, 0usize), |(sum, count), energy| (sum + energy, count + 1));
-        (count > 0).then(|| sum / count as f64)
+        (count > 0).then_some(sum / count as f64)
     };
     let ungated = lufs(mean_above(ABSOLUTE_GATE_LUFS)?);
     mean_above(ABSOLUTE_GATE_LUFS.max(ungated + RELATIVE_GATE_LU)).map(lufs)
