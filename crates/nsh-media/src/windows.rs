@@ -37,7 +37,7 @@ use windows::{
         System::{
             Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
             LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
-            Variant::VARIANT,
+            Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_UI4},
         },
     },
     core::{GUID, HRESULT, Interface, PCSTR, PCWSTR},
@@ -670,7 +670,17 @@ fn configure_codec_api(writer: &IMFSinkWriter, stream: u32, config: &EncoderConf
 }
 
 fn set_codec_u32(codec_api: &ICodecAPI, key: &GUID, value: u32) {
-    let variant = VARIANT::from(value);
+    let variant = VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_UI4,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: VARIANT_0_0_0 { ulVal: value },
+            }),
+        },
+    };
     // SAFETY: `key` and `variant` live for the call; MFTs may reject unsupported properties.
     let _ = unsafe { codec_api.SetValue(key, &variant) };
 }
