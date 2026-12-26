@@ -821,7 +821,14 @@ function reactive<T>(build: () => T): () => T {
 }
 
 function current<T extends object>(props: Reactive3D<T>): T {
-  return new Proxy({} as T, { get: (_, key) => read(props[key as keyof T]) });
+  const out = Object.create(null) as T;
+  for (const key of Object.keys(props)) {
+    Object.defineProperty(out, key, {
+      enumerable: true,
+      get: () => read(props[key as keyof T]),
+    });
+  }
+  return out;
 }
 
 function finite(component: string, prop: string, value: number): number {
