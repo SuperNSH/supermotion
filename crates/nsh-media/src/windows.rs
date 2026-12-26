@@ -21,18 +21,17 @@ use windows::{
         Media::MediaFoundation::{
             CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
             CODECAPI_AVEncMPVDefaultBPictureCount, ICodecAPI, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaType,
-            IMFSample, IMFSinkWriter, MF_LOW_LATENCY, MF_MPEG4SINK_MOOV_BEFORE_MDAT,
-            MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-            MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
-            MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-            MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-            MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
-            MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_ALL_STREAMS, MF_SINK_WRITER_DISABLE_THROTTLING,
-            MF_SINK_WRITER_STATISTICS, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM, MFMediaType_Audio,
-            MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER,
-            MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-            MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
-            eAVEncCommonRateControlMode_Quality,
+            IMFSample, IMFSinkWriter, MF_LOW_LATENCY, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
+            MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
+            MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
+            MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
+            MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
+            MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+            MF_SINK_WRITER_ALL_STREAMS, MF_SINK_WRITER_DISABLE_THROTTLING, MF_SINK_WRITER_STATISTICS, MF_VERSION,
+            MFAudioFormat_AAC, MFAudioFormat_PCM, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
+            MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER, MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_HEVC,
+            MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+            MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_Quality,
         },
         System::{
             Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
@@ -610,14 +609,14 @@ fn encoder_installed(codec: Codec, hardware: Hardware) -> Result<bool, MediaErro
 }
 
 fn sink_attributes(api: &Api, config: &EncoderConfig) -> Result<IMFAttributes, MediaError> {
-    let attributes = attributes(api, 4)?;
+    let attributes = attributes(api, 3)?;
     set_u32(&attributes, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, u32::from(config.hardware != Hardware::Software))?;
     // why: Media Foundation's built-in throttler sleeps on Windows' coarse 15.6 ms timer; write_sample bounds queues instead.
     set_u32(&attributes, &MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
     if config.draft {
         let _ = set_u32(&attributes, &MF_LOW_LATENCY, 1);
     }
-    let _ = set_u32(&attributes, &MF_MPEG4SINK_MOOV_BEFORE_MDAT, u32::from(config.faststart));
+    // why: MF_MPEG4SINK_MOOV_BEFORE_MDAT fails Finalize() with E_ACCESSDENIED (0x80070005) on MFCreateSinkWriterFromURL's byte stream.
     Ok(attributes)
 }
 
