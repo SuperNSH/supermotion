@@ -533,6 +533,8 @@ pub struct EncoderConfig {
     pub draft: bool,
     pub threads: Option<u32>,
     pub faststart: bool,
+    pub frames_before: bool,
+    pub frames_after: bool,
 }
 
 impl EncoderConfig {
@@ -563,6 +565,8 @@ impl EncoderConfig {
             draft: false,
             threads: None,
             faststart: true,
+            frames_before: false,
+            frames_after: false,
         }
     }
 
@@ -958,6 +962,7 @@ impl EncoderConfig {
             Codec::H264 if videotoolbox => {
                 pair(args, "-c:v", "h264_videotoolbox");
                 pair(args, "-b:v", self.videotoolbox_bitrate());
+                self.push_videotoolbox_args(args);
             }
             Codec::H264 => {
                 pair(args, "-c:v", "libx264");
@@ -970,6 +975,7 @@ impl EncoderConfig {
             Codec::Hevc if videotoolbox => {
                 pair(args, "-c:v", "hevc_videotoolbox");
                 pair(args, "-b:v", self.videotoolbox_bitrate());
+                self.push_videotoolbox_args(args);
                 pair(args, "-tag:v", "hvc1");
             }
             Codec::Hevc => {
@@ -994,6 +1000,7 @@ impl EncoderConfig {
                 pair(args, "-c:v", "hevc_videotoolbox");
                 pair(args, "-alpha_quality", "1");
                 pair(args, "-b:v", self.videotoolbox_bitrate());
+                pair(args, "-power_efficient", "0");
                 pair(args, "-tag:v", "hvc1");
             }
             Codec::ProResProxy => push_prores(args, "0", hardware),
@@ -1085,6 +1092,16 @@ impl EncoderConfig {
 
     fn videotoolbox_bitrate(&self) -> String {
         self.bitrate.unwrap_or(12_000_000).to_string()
+    }
+
+    fn push_videotoolbox_args(&self, args: &mut Vec<OsString>) {
+        pair(args, "-power_efficient", "0");
+        if self.frames_before {
+            pair(args, "-frames_before", "1");
+        }
+        if self.frames_after {
+            pair(args, "-frames_after", "1");
+        }
     }
 }
 
@@ -3728,6 +3745,45 @@ mod nv12_and_segment_tests {
         assert!(has_pair(&join_args, "-c:a", "copy"));
         assert!(has_pair(&join_args, "-movflags", "+faststart"));
         assert!(!join_args.iter().any(|arg| arg == "-moov_size"), "{join_args:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_segment_flags_and_power_efficient() {
+        for codec in [Codec::H264, Codec::Hevc] {
+            let mut single = EncoderConfig::new("single.mp4", FrameSize::new(320, 240), Fps::new(30, 1), 30, codec);
+            single.hardware = Hardware::VideoToolbox;
+            let single_args = strings(single.arguments().expect("arguments"));
+            assert!(has_pair(&single_args, "-power_efficient", "0"), "{single_args:?}");
+            assert!(!single_args.iter().any(|arg| arg == "-frames_before"), "{single_args:?}");
+            assert!(!single_args.iter().any(|arg| arg == "-frames_after"), "{single_args:?}");
+            assert!(
+                !(single_args.iter().any(|arg| arg == "-moov_size")
+                    && single_args.iter().any(|arg| arg == "-movflags")),
+                "{single_args:?}"
+            );
+
+            let mut middle = EncoderConfig::new("seg.mp4", FrameSize::new(320, 240), Fps::new(30, 1), 30, codec);
+            middle.hardware = Hardware::VideoToolbox;
+            middle.faststart = false;
+            middle.frames_before = true;
+            middle.frames_after = true;
+            let middle_args = strings(middle.arguments().expect("arguments"));
+            assert!(has_pair(&middle_args, "-power_efficient", "0"), "{middle_args:?}");
+            assert!(has_pair(&middle_args, "-frames_before", "1"), "{middle_args:?}");
+            assert!(has_pair(&middle_args, "-frames_after", "1"), "{middle_args:?}");
+            assert!(!middle_args.iter().any(|arg| arg == "-movflags"), "{middle_args:?}");
+            assert!(!middle_args.iter().any(|arg| arg == "-moov_size"), "{middle_args:?}");
+        }
+
+        let mut software = h264("sw.mp4");
+        software.frames_before = true;
+        software.frames_after = true;
+        let sw_args = strings(software.arguments().expect("arguments"));
+        assert!(has_pair(&sw_args, "-pix_fmt", "yuv420p"), "{sw_args:?}");
+        assert!(!sw_args.iter().any(|arg| arg == "-frames_before"), "{sw_args:?}");
+        assert!(!sw_args.iter().any(|arg| arg == "-frames_after"), "{sw_args:?}");
+        assert!(!sw_args.iter().any(|arg| arg == "-power_efficient"), "{sw_args:?}");
     }
 
     #[test]
