@@ -54,4 +54,4 @@ When a release also compares the width a text was typeset at, delete `typeset_af
 ## nsh-webgpu from a git commit (done)
 
 `nsh-webgpu = "=0.4.0"` comes from crates.io in `[workspace.dependencies]`, and requires `nsh-core ^0.11.0`
-and `wgpu ^30`. `cargo tree -i nsh-core` shows one copy (`0.11.0`) and `cargo tree -i wgpu@29` finds nothing.
+and `wgpu ^30`. `cargo tree -i nsh-core` shows one copy (`0.11.0`).
