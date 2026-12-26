@@ -2902,9 +2902,26 @@ function packCorners(points: readonly number[]): number[][] {
   return corners;
 }
 
-const clipSource = (points: number, fields: string, following: string): string => String.raw`
+function bboxOf(points: readonly number[]): [number, number, number, number] {
+  let minX = points[0];
+  let minY = points[1];
+  let maxX = points[0];
+  let maxY = points[1];
+  for (let i = 2; i < points.length; i += 2) {
+    const x = points[i];
+    const y = points[i + 1];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  return [minX, minY, maxX, maxY];
+}
+
+const clipSource = (points: number, fields: string, following: string, reuse = false): string => String.raw`
 struct Uniforms {
   points: array<vec4f, ${points}>,${fields}
+  bbox: vec4f,
   box: vec2f,
   count: u32,
 }
@@ -2920,30 +2937,38 @@ fn corner(j: u32) -> vec2f {
 fn shade(uv: vec2f) -> vec4f {
   let p = uv * uniforms.box;
   let scale = nsh.size.x / uniforms.box.x * nsh.scale;
+  let pad = 1.0 / max(scale, 1.0e-6);
+  if (p.x < uniforms.bbox.x - pad || p.x > uniforms.bbox.z + pad || p.y < uniforms.bbox.y - pad || p.y > uniforms.bbox.w + pad) {
+    return vec4f(0.0);
+  }
   var inside = false;
-  var nearest = 1.0e9;
-  for (var j = 0u; j < uniforms.count; j++) {
-    let a = corner(j);
+  var nearest_sq = 1.0e18;${reuse ? "\n  var a = corner(0u);" : ""}
+  for (var j = 0u; j < uniforms.count; j++) {${reuse ? "" : "\n    let a = corner(j);"}
     let b = corner(${following});
     let e = b - a;
     let w = p - a;
     let t = clamp(dot(w, e) / max(dot(e, e), 1.0e-12), 0.0, 1.0);
-    nearest = min(nearest, length(w - e * t));
+    let d = w - e * t;
+    nearest_sq = min(nearest_sq, dot(d, d));
     if ((a.y > p.y) != (b.y > p.y)) {
       let crossing = a.x + (p.y - a.y) * e.x / e.y;
       if (p.x < crossing) {
         inside = !inside;
       }
-    }
+    }${reuse ? "\n    a = b;" : ""}
   }
+  let nearest = sqrt(nearest_sq);
   let sd = select(-nearest, nearest, inside);
   let coverage = clamp(0.5 + sd * scale, 0.0, 1.0);
+  if (coverage <= 0.0) {
+    return vec4f(0.0);
+  }
   let c = sample_content(uv);
   return vec4f(c.rgb, c.a * coverage);
 }
 `;
 
-const CLIP_RING = clipSource(RING_CLIP_POINTS / 2, "", "(j + 1u) % uniforms.count");
+const CLIP_RING = clipSource(RING_CLIP_POINTS / 2, "", "(j + 1u) % uniforms.count", true);
 
 const CLIP_RINGS = clipSource(
   MAX_CLIP_POINTS / 2,
@@ -2998,7 +3023,12 @@ export function ClipTo(props: ClipToProps) {
   const isOneRing = (): boolean => rings().length === 1 && rings()[0].length <= 2 * RING_CLIP_POINTS;
   const shape = (): Uniforms => {
     const outline = rings().flat();
-    const uniforms = { points: packCorners(outline), box: boxOf(props.box), count: outline.length / 2 };
+    const uniforms = {
+      points: packCorners(outline),
+      bbox: bboxOf(outline),
+      box: boxOf(props.box),
+      count: outline.length / 2,
+    };
     return isOneRing() ? uniforms : { ...uniforms, following: packCorners(followingCorners(rings())) };
   };
   return (
