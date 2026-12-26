@@ -636,6 +636,10 @@ impl<M: TextEngine + 'static> Driver<M> {
         lock(&self.shared).studio.clone()
     }
 
+    pub(crate) fn declares_bakes(&self, id: &str) -> bool {
+        lock(&self.shared).declares_bakes.contains(id)
+    }
+
     pub fn pending_delays(&self) -> Vec<String> {
         lock(&self.shared).delays.values().cloned().collect()
     }

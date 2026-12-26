@@ -1145,7 +1145,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     };
 
     let bundle_started = Instant::now();
-    let use_studio_tracks = config.frames.is_some() && !matches!(&config.mode, Mode::Video { cache: Some(_), .. });
+    let use_studio_tracks = !matches!(&config.mode, Mode::Video { cache: Some(_), .. });
     let bundle = match config.bundle {
         Some(bundle) => bundle,
         None => Arc::new(compile_with(
@@ -1217,6 +1217,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     let _ = events.send(Event::Decoders(decoders_killer.clone()));
     let cancel = config.cancel.clone();
     let step_start_started = Instant::now();
+    let shared_fonts_arc = shared_fonts.get().clone();
     let mut stepper = Stepper::start_sharing(
         &bundle,
         StepSetup {
@@ -1232,8 +1233,8 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             delay_timeout: config.delay_timeout,
             images: images.clone(),
         },
-        answers,
-        Some(shared_fonts.get().clone()),
+        answers.clone(),
+        Some(shared_fonts_arc.clone()),
         false,
         config.frames,
         move || cancel.is_cancelled(),
@@ -1588,66 +1589,122 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             #[cfg(target_os = "macos")]
             apple_pool: Arc::new(OnceLock::new()),
         };
+        let lane_starts = first.clone();
         let mut lanes = Lanes::start(concurrency, gpu_concurrency, window, first, counts, target, shared)?;
 
         let mut last_painted: Option<([u8; 32], u32)> = None;
-        let stepped = (|| -> Result<(), Error> {
-            for frame in stepper.start_frame()..=last_step_frame {
-                if config.cancel.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                if failures.failed.load(Ordering::Acquire)
-                    || pending_seg_audio.as_ref().is_some_and(PendingSegmentAudio::has_failed)
-                {
-                    return Err(Error::engine(PAINTERS_STOPPED));
-                }
-                let in_range = frame >= range.start && frame % every == 0;
-                let lane = in_range.then(|| lanes.lane_of(frame));
-                let should_paint = lane.is_some_and(|lane| !cached_lanes[lane]);
-                let step_started = Instant::now();
-                let stepped = stepper.step(frame, should_paint)?;
-                profiler.add_step(step_started.elapsed());
-                let (Some(lane), Some(Stepped { mut key, mut parts, total })) = (lane, stepped) else {
-                    continue;
-                };
-                if let Some(studio) = &mut studio {
-                    let overlay = studio.frame(frame)?;
-                    if !overlay.is_empty() {
-                        for (list, _) in parts.iter_mut() {
-                            *list = studio_edits::composite(list, &overlay);
-                        }
-                        key = parts_key(parts.iter().map(|(list, _)| list.hash()), total);
+        let driver_count = parallel_driver_count(
+            &bundle,
+            range.count(),
+            stepper.samples(),
+            cores,
+            studio.is_some(),
+            stepper.declares_bakes(),
+        );
+        let mut emit_frame = |frame: u32, stepped: Option<Stepped>| -> Result<(), Error> {
+            let in_range = frame >= range.start && frame.is_multiple_of(every);
+            let lane = in_range.then(|| lanes.lane_of(frame));
+            let (Some(lane), Some(Stepped { mut key, mut parts, total })) = (lane, stepped) else {
+                return Ok(());
+            };
+            if let Some(studio) = &mut studio {
+                let overlay = studio.frame(frame)?;
+                if !overlay.is_empty() {
+                    for (list, _) in parts.iter_mut() {
+                        *list = studio_edits::composite(list, &overlay);
                     }
+                    key = parts_key(parts.iter().map(|(list, _)| list.hash()), total);
                 }
-                let on_gpu = should_use_gpu(config.renderer, &parts, total)?;
-                if on_gpu || gains_from_gpu(&parts, total) {
-                    paints_on_gpu.store(true, Ordering::Release);
-                }
-                let opening = !lanes.is_open(lane);
-                if opening {
-                    lanes.open(lane, &failures, &config.cancel)?;
-                }
-                let duplicate = video && !opening && last_painted.is_some_and(|(previous, _)| previous == key);
-                let sink = lanes.sink(lane)?;
-                let task = if duplicate {
-                    Task::Duplicate { sink, index: frame }
-                } else {
-                    if video {
-                        last_painted = Some((key, frame));
-                    }
-                    if parts.len() == 1 {
-                        let (list, _) = parts.swap_remove(0);
-                        Task::Paint { sink, index: frame, key, list, on_gpu }
-                    } else {
-                        Task::Blend { sink, index: frame, key, parts, total, on_gpu }
-                    }
-                };
-                // why: a lane may report its frame written at once, so the total is announced before the frame is dispatched.
-                let _ = events.send(Event::Stepped { frame, total: total_to_paint });
-                lanes.dispatch(lane, task, &failures, &config.cancel)?;
             }
-            Ok(())
-        })();
+            let on_gpu = should_use_gpu(config.renderer, &parts, total)?;
+            if on_gpu || gains_from_gpu(&parts, total) {
+                paints_on_gpu.store(true, Ordering::Release);
+            }
+            let opening = !lanes.is_open(lane);
+            if opening {
+                lanes.open(lane, &failures, &config.cancel)?;
+            }
+            let duplicate = video && !opening && last_painted.is_some_and(|(previous, _)| previous == key);
+            let sink = lanes.sink(lane)?;
+            let task = if duplicate {
+                Task::Duplicate { sink, index: frame }
+            } else {
+                if video {
+                    last_painted = Some((key, frame));
+                }
+                if parts.len() == 1 {
+                    let (list, _) = parts.swap_remove(0);
+                    Task::Paint { sink, index: frame, key, list, on_gpu }
+                } else {
+                    Task::Blend { sink, index: frame, key, parts, total, on_gpu }
+                }
+            };
+            // why: a lane may report its frame written at once, so the total is announced before the frame is dispatched.
+            let _ = events.send(Event::Stepped { frame, total: total_to_paint });
+            lanes.dispatch(lane, task, &failures, &config.cancel)
+        };
+        let stepped = if driver_count > 1 {
+            let chunk_size = if stepper.samples() >= 4 { 6 } else { 8 };
+            let should_paint = |frame: u32| {
+                let lane = lane_starts.partition_point(|&first| first <= frame).saturating_sub(1);
+                frame >= range.start && frame.is_multiple_of(every) && !cached_lanes[lane]
+            };
+            let aborted = || {
+                config.cancel.is_cancelled()
+                    || failures.failed.load(Ordering::Acquire)
+                    || pending_seg_audio.as_ref().is_some_and(PendingSegmentAudio::has_failed)
+            };
+            let extra = ParallelDriverSetup {
+                bundle: bundle.clone(),
+                scale: config.scale,
+                props: config.props.clone(),
+                composition: config.composition.clone(),
+                motion_blur: config.motion_blur,
+                system_fonts: config.system_fonts,
+                decoders: decoders_killer.clone(),
+                gpu: Some(gpu.clone()),
+                delay_timeout: config.delay_timeout,
+                images: images.clone(),
+                answers: answers.clone(),
+                shared_fonts: shared_fonts_arc.clone(),
+                frames: config.frames,
+                cancel: config.cancel.clone(),
+            };
+            let start_frame = stepper.start_frame();
+            run_parallel_stepping(
+                driver_count,
+                &mut stepper,
+                extra,
+                start_frame,
+                last_step_frame,
+                chunk_size,
+                &should_paint,
+                &aborted,
+                &profiler,
+                &mut emit_frame,
+            )
+        } else {
+            (|| -> Result<(), Error> {
+                for frame in stepper.start_frame()..=last_step_frame {
+                    if config.cancel.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    if failures.failed.load(Ordering::Acquire)
+                        || pending_seg_audio.as_ref().is_some_and(PendingSegmentAudio::has_failed)
+                    {
+                        return Err(Error::engine(PAINTERS_STOPPED));
+                    }
+                    let in_range = frame >= range.start && frame % every == 0;
+                    let lane = in_range.then(|| lane_starts.partition_point(|&first| first <= frame).saturating_sub(1));
+                    let should_paint = lane.is_some_and(|lane| !cached_lanes[lane]);
+                    let step_started = Instant::now();
+                    let stepped = stepper.step(frame, should_paint)?;
+                    profiler.add_step(step_started.elapsed());
+                    emit_frame(frame, stepped)?;
+                }
+                Ok(())
+            })()
+        };
         if stepped.is_err() || failures.failed.load(Ordering::Acquire) {
             lanes.abort_audio();
             if let Some(audio_job) = pending_seg_audio.as_ref() {
@@ -2917,6 +2974,25 @@ impl Stepper {
         self.start_frame
     }
 
+    pub(crate) fn samples(&self) -> u32 {
+        self.samples
+    }
+
+    pub(crate) fn declares_bakes(&self) -> bool {
+        self.driver.declares_bakes(&self.meta.id)
+    }
+
+    fn seek_for_parallel(&mut self, prev_end: u32, target: u32) -> Result<(), Error> {
+        let mut cursor = prev_end;
+        while let Some(boundary) = next_overlapping_sequence_start(&self.driver.studio().tracks, cursor, target) {
+            self.driver.seek_to(boundary);
+            self.step(boundary, false)?;
+            cursor = boundary;
+        }
+        self.driver.seek_to(target);
+        Ok(())
+    }
+
     pub(crate) fn meta(&self) -> &CompositionMeta {
         &self.meta
     }
@@ -3768,6 +3844,571 @@ fn bundle_can_direct_seek(bundle: &Bundle) -> bool {
             || line.contains("postmountFor")
             || line.contains("_$cond(")
     })
+}
+
+const MULTI_DRIVER_MAX: usize = 4;
+const MULTI_DRIVER_MIN_STEPS: u32 = 96;
+
+fn parallel_driver_count(
+    bundle: &Bundle,
+    total_frames: u32,
+    samples: u32,
+    cores: usize,
+    has_studio: bool,
+    has_bakes: bool,
+) -> usize {
+    if has_studio || has_bakes || !bundle.studio || !bundle_can_parallel_step(bundle) {
+        return 1;
+    }
+    if bundle.code().contains(crate::video::CARRIER) {
+        return 1;
+    }
+    let total_steps = total_frames.saturating_mul(samples);
+    if total_steps < MULTI_DRIVER_MIN_STEPS {
+        return 1;
+    }
+    ((total_steps / 64) as usize).min((cores / 3).max(1)).clamp(1, MULTI_DRIVER_MAX)
+}
+
+fn bundle_can_parallel_step(bundle: &Bundle) -> bool {
+    if !bundle_can_direct_seek(bundle) {
+        return false;
+    }
+    let code = bundle.code();
+    if crate::webgpu_views::uses_webgpu(code)
+        || code.contains("gpuView")
+        || code.contains("GpuView")
+        || code.contains("function Loop(")
+        || code.contains("function SeamlessLoop(")
+        || code.contains("function Freeze(")
+    {
+        return false;
+    }
+    if any_user_line(bundle, |line| {
+        line.contains("premountFor")
+            || line.contains("postmountFor")
+            || line.contains("playbackRate")
+            || line.contains("onLayout")
+    }) {
+        return false;
+    }
+    user_code_regions(bundle).into_iter().all(|region| user_region_is_pure(&region))
+}
+
+fn user_code_regions(bundle: &Bundle) -> Vec<String> {
+    let code = bundle.code();
+    let mut regions = Vec::new();
+    let mut current = String::new();
+    let mut in_internal = code.contains("//#region ");
+    for line in code.lines() {
+        if let Some(region) = line.strip_prefix("//#region ") {
+            if !in_internal && !current.trim().is_empty() {
+                regions.push(std::mem::take(&mut current));
+            }
+            in_internal = crate::bundle::is_internal_module_path(region.trim());
+            continue;
+        }
+        if line == "//#endregion" {
+            if !in_internal && !current.trim().is_empty() {
+                regions.push(std::mem::take(&mut current));
+            }
+            in_internal = false;
+            continue;
+        }
+        if !in_internal {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    if !in_internal && !current.trim().is_empty() {
+        regions.push(current);
+    }
+    regions
+}
+
+fn is_forbidden_parallel_ident(name: &str) -> bool {
+    matches!(
+        name,
+        "Loop"
+            | "SeamlessLoop"
+            | "Freeze"
+            | "premountFor"
+            | "postmountFor"
+            | "playbackRate"
+            | "onLayout"
+            | "signal"
+            | "createSignal"
+            | "effect"
+            | "onCleanup"
+            | "cleanup"
+            | "setTimeout"
+            | "setInterval"
+            | "requestAnimationFrame"
+            | "registerFont"
+            | "queueMicrotask"
+            | "delayRender"
+            | "kitCall"
+            | "useKit"
+            | "createAnimatedValue"
+    )
+}
+
+fn user_region_is_pure(source: &str) -> bool {
+    let allocator = oxc::allocator::Allocator::default();
+    let parsed = oxc::parser::Parser::new(&allocator, source, oxc::span::SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return false;
+    }
+    let mut scan = PurityScan { fn_depth: 0, scopes: vec![Vec::new()], forbidden: false };
+    oxc::ast_visit::Visit::visit_program(&mut scan, &parsed.program);
+    !scan.forbidden
+}
+
+struct PurityScan {
+    fn_depth: usize,
+    scopes: Vec<Vec<(String, usize)>>,
+    forbidden: bool,
+}
+
+impl PurityScan {
+    fn declare(&mut self, name: &str) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.push((name.to_owned(), self.fn_depth));
+        }
+    }
+
+    fn declare_params(&mut self, params: &oxc::ast::ast::FormalParameters<'_>) {
+        for item in &params.items {
+            for ident in item.pattern.get_binding_identifiers() {
+                self.declare(ident.name.as_str());
+            }
+        }
+        if let Some(rest) = &params.rest {
+            for ident in rest.rest.argument.get_binding_identifiers() {
+                self.declare(ident.name.as_str());
+            }
+        }
+    }
+
+    fn check_mutation(&mut self, root: &str) {
+        for scope in self.scopes.iter().rev() {
+            if let Some(&(_, depth)) = scope.iter().rev().find(|(name, _)| name == root) {
+                if depth < self.fn_depth {
+                    self.forbidden = true;
+                }
+                return;
+            }
+        }
+        if self.fn_depth > 0 {
+            self.forbidden = true;
+        }
+    }
+}
+
+fn expression_root<'a>(expr: &'a oxc::ast::ast::Expression<'a>) -> Option<&'a str> {
+    use oxc::ast::ast::Expression;
+    match expr {
+        Expression::Identifier(id) => Some(id.name.as_str()),
+        Expression::StaticMemberExpression(member) => expression_root(&member.object),
+        Expression::ComputedMemberExpression(member) => expression_root(&member.object),
+        Expression::PrivateFieldExpression(member) => expression_root(&member.object),
+        Expression::ParenthesizedExpression(paren) => expression_root(&paren.expression),
+        _ => None,
+    }
+}
+
+fn assignment_target_root<'a>(target: &'a oxc::ast::ast::AssignmentTarget<'a>) -> Option<&'a str> {
+    use oxc::ast::ast::AssignmentTarget;
+    match target {
+        AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.as_str()),
+        AssignmentTarget::StaticMemberExpression(member) => expression_root(&member.object),
+        AssignmentTarget::ComputedMemberExpression(member) => expression_root(&member.object),
+        AssignmentTarget::PrivateFieldExpression(member) => expression_root(&member.object),
+        _ => None,
+    }
+}
+
+fn simple_target_root<'a>(target: &'a oxc::ast::ast::SimpleAssignmentTarget<'a>) -> Option<&'a str> {
+    use oxc::ast::ast::SimpleAssignmentTarget;
+    match target {
+        SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.as_str()),
+        SimpleAssignmentTarget::StaticMemberExpression(member) => expression_root(&member.object),
+        SimpleAssignmentTarget::ComputedMemberExpression(member) => expression_root(&member.object),
+        SimpleAssignmentTarget::PrivateFieldExpression(member) => expression_root(&member.object),
+        _ => None,
+    }
+}
+
+impl<'a> oxc::ast_visit::Visit<'a> for PurityScan {
+    fn visit_identifier_reference(&mut self, it: &oxc::ast::ast::IdentifierReference<'a>) {
+        if is_forbidden_parallel_ident(it.name.as_str()) {
+            self.forbidden = true;
+        }
+    }
+
+    fn visit_property_key(&mut self, it: &oxc::ast::ast::PropertyKey<'a>) {
+        if let oxc::ast::ast::PropertyKey::StaticIdentifier(id) = it
+            && is_forbidden_parallel_ident(id.name.as_str())
+        {
+            self.forbidden = true;
+        }
+        oxc::ast_visit::walk::walk_property_key(self, it);
+    }
+
+    fn visit_variable_declaration(&mut self, it: &oxc::ast::ast::VariableDeclaration<'a>) {
+        for declarator in &it.declarations {
+            for ident in declarator.id.get_binding_identifiers() {
+                self.declare(ident.name.as_str());
+            }
+        }
+        oxc::ast_visit::walk::walk_variable_declaration(self, it);
+    }
+
+    fn visit_function(&mut self, it: &oxc::ast::ast::Function<'a>, flags: oxc::syntax::scope::ScopeFlags) {
+        if let Some(id) = &it.id {
+            self.declare(id.name.as_str());
+        }
+        self.fn_depth += 1;
+        self.scopes.push(Vec::new());
+        self.declare_params(&it.params);
+        oxc::ast_visit::walk::walk_function(self, it, flags);
+        self.scopes.pop();
+        self.fn_depth -= 1;
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &oxc::ast::ast::ArrowFunctionExpression<'a>) {
+        self.fn_depth += 1;
+        self.scopes.push(Vec::new());
+        self.declare_params(&it.params);
+        oxc::ast_visit::walk::walk_arrow_function_expression(self, it);
+        self.scopes.pop();
+        self.fn_depth -= 1;
+    }
+
+    fn visit_block_statement(&mut self, it: &oxc::ast::ast::BlockStatement<'a>) {
+        self.scopes.push(Vec::new());
+        oxc::ast_visit::walk::walk_block_statement(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_assignment_expression(&mut self, it: &oxc::ast::ast::AssignmentExpression<'a>) {
+        if let Some(root) = assignment_target_root(&it.left) {
+            self.check_mutation(root);
+        }
+        oxc::ast_visit::walk::walk_assignment_expression(self, it);
+    }
+
+    fn visit_update_expression(&mut self, it: &oxc::ast::ast::UpdateExpression<'a>) {
+        if let Some(root) = simple_target_root(&it.argument) {
+            self.check_mutation(root);
+        }
+        oxc::ast_visit::walk::walk_update_expression(self, it);
+    }
+}
+
+#[derive(Clone)]
+struct ParallelDriverSetup {
+    bundle: Arc<Bundle>,
+    scale: f32,
+    props: Option<Value>,
+    composition: Option<String>,
+    motion_blur: Option<MotionBlur>,
+    system_fonts: bool,
+    decoders: DecoderKill,
+    gpu: Option<Arc<nsh_render::Gpu>>,
+    delay_timeout: Duration,
+    images: ImageStore,
+    answers: KitAnswers,
+    shared_fonts: Arc<FontRegistry>,
+    frames: Option<FrameSpan>,
+    cancel: Cancel,
+}
+
+struct StepWindowState {
+    next_chunk: u32,
+    oldest_unemitted: u32,
+    ready: BTreeMap<u32, Option<Stepped>>,
+    error: Option<Error>,
+    abort: bool,
+}
+
+struct StepWindow {
+    state: Mutex<StepWindowState>,
+    cv: Condvar,
+}
+
+impl StepWindow {
+    fn new(start: u32) -> Self {
+        Self {
+            state: Mutex::new(StepWindowState {
+                next_chunk: start,
+                oldest_unemitted: start,
+                ready: BTreeMap::new(),
+                error: None,
+                abort: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn claim_chunk(
+        &self,
+        end: u32,
+        chunk_size: u32,
+        max_step_ahead: u32,
+        aborted: &dyn Fn() -> bool,
+    ) -> Option<(u32, u32)> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if state.abort || aborted() {
+                state.abort = true;
+                self.cv.notify_all();
+                return None;
+            }
+            if state.next_chunk > end {
+                return None;
+            }
+            if state.next_chunk == state.oldest_unemitted
+                || state.next_chunk < state.oldest_unemitted.saturating_add(max_step_ahead)
+            {
+                let chunk_start = state.next_chunk;
+                let chunk_end = chunk_start.saturating_add(chunk_size.saturating_sub(1)).min(end);
+                state.next_chunk = chunk_end.saturating_add(1);
+                return Some((chunk_start, chunk_end));
+            }
+            let (guard, _) = self.cv.wait_timeout(state, CANCEL_POLL).unwrap_or_else(PoisonError::into_inner);
+            state = guard;
+        }
+    }
+
+    fn publish(&self, frame: u32, stepped: Option<Stepped>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.ready.insert(frame, stepped);
+        self.cv.notify_all();
+    }
+
+    fn try_take(&self, frame: u32) -> Option<Option<Stepped>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).ready.remove(&frame)
+    }
+
+    fn set_oldest(&self, frame: u32) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.oldest_unemitted = frame;
+        self.cv.notify_all();
+    }
+
+    fn fail(&self, error: Error) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.error.is_none() {
+            state.error = Some(error);
+        }
+        state.abort = true;
+        self.cv.notify_all();
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).abort
+    }
+
+    fn take_error(&self) -> Option<Error> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).error.take()
+    }
+
+    fn wait_for_ready(&self, frame: u32, aborted: &dyn Fn() -> bool) -> Option<Option<Stepped>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(stepped) = state.ready.remove(&frame) {
+                return Some(stepped);
+            }
+            if state.abort || aborted() {
+                state.abort = true;
+                self.cv.notify_all();
+                return None;
+            }
+            let (guard, _) = self.cv.wait_timeout(state, CANCEL_POLL).unwrap_or_else(PoisonError::into_inner);
+            state = guard;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_parallel_stepping(
+    driver_count: usize,
+    primary: &mut Stepper,
+    extra: ParallelDriverSetup,
+    start: u32,
+    end: u32,
+    chunk_size: u32,
+    should_paint: &(dyn Fn(u32) -> bool + Sync),
+    aborted: &(dyn Fn() -> bool + Sync),
+    profiler: &Profiler,
+    emit: &mut dyn FnMut(u32, Option<Stepped>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if start > end {
+        return Ok(());
+    }
+    let window = StepWindow::new(start);
+    let max_step_ahead = (driver_count as u32).saturating_mul(chunk_size).saturating_mul(2);
+    let chunk_size = chunk_size.max(1);
+    let mut primary_cursor = primary.start_frame();
+    let mut next_emit = start;
+
+    let drain_ready = |next_emit: &mut u32, emit: &mut dyn FnMut(u32, Option<Stepped>) -> Result<(), Error>| {
+        while *next_emit <= end {
+            let Some(stepped) = window.try_take(*next_emit) else { break };
+            if let Err(error) = emit(*next_emit, stepped) {
+                window.fail(error);
+                return false;
+            }
+            *next_emit = next_emit.saturating_add(1);
+            window.set_oldest(*next_emit);
+        }
+        true
+    };
+
+    thread::scope(|scope| {
+        for index in 1..driver_count {
+            let extra = extra.clone();
+            let window = &window;
+            let spawn = thread::Builder::new()
+                .name(format!("supermotion-driver-{index}"))
+                .stack_size(ENGINE_STACK_BYTES)
+                .spawn_scoped(scope, move || {
+                    let cancel = extra.cancel.clone();
+                    let mut stepper = match Stepper::start_sharing(
+                        &extra.bundle,
+                        StepSetup {
+                            scale: extra.scale,
+                            props: extra.props.as_ref(),
+                            composition: extra.composition.as_deref(),
+                            motion_blur: extra.motion_blur,
+                            system_fonts: extra.system_fonts,
+                            decoders: extra.decoders.clone(),
+                            gpu: extra.gpu.clone(),
+                            gpu_views: true,
+                            warnings: false,
+                            delay_timeout: extra.delay_timeout,
+                            images: extra.images.clone(),
+                        },
+                        extra.answers.clone(),
+                        Some(extra.shared_fonts.clone()),
+                        false,
+                        extra.frames,
+                        move || cancel.is_cancelled(),
+                    ) {
+                        Ok(stepper) => stepper,
+                        Err(error) => {
+                            window.fail(error);
+                            return;
+                        }
+                    };
+                    let mut cursor = stepper.start_frame();
+                    while let Some((chunk_start, chunk_end)) =
+                        window.claim_chunk(end, chunk_size, max_step_ahead, aborted)
+                    {
+                        if let Err(error) = stepper.seek_for_parallel(cursor, chunk_start) {
+                            window.fail(error);
+                            return;
+                        }
+                        for frame in chunk_start..=chunk_end {
+                            if window.is_aborted() || aborted() {
+                                return;
+                            }
+                            let step_started = Instant::now();
+                            let stepped = match stepper.step(frame, should_paint(frame)) {
+                                Ok(stepped) => stepped,
+                                Err(error) => {
+                                    window.fail(error);
+                                    return;
+                                }
+                            };
+                            profiler.add_step(step_started.elapsed());
+                            window.publish(frame, stepped);
+                        }
+                        cursor = chunk_end;
+                    }
+                });
+            if let Err(error) = spawn {
+                window.fail(Error::io("spawning parallel stepper thread", error));
+                break;
+            }
+        }
+
+        while next_emit <= end && !window.is_aborted() {
+            if !drain_ready(&mut next_emit, emit) || next_emit > end || window.is_aborted() {
+                break;
+            }
+            if aborted() {
+                window.fail(if extra.cancel.is_cancelled() {
+                    Error::Cancelled
+                } else {
+                    Error::engine(PAINTERS_STOPPED)
+                });
+                break;
+            }
+            let next_unclaimed = window.state.lock().unwrap_or_else(PoisonError::into_inner).next_chunk;
+            if next_unclaimed > end {
+                let Some(stepped) = window.wait_for_ready(next_emit, aborted) else { break };
+                if let Err(error) = emit(next_emit, stepped) {
+                    window.fail(error);
+                    break;
+                }
+                next_emit = next_emit.saturating_add(1);
+                window.set_oldest(next_emit);
+                continue;
+            }
+            let Some((chunk_start, chunk_end)) = window.claim_chunk(end, chunk_size, max_step_ahead, aborted) else {
+                break;
+            };
+            if let Err(error) = primary.seek_for_parallel(primary_cursor, chunk_start) {
+                window.fail(error);
+                break;
+            }
+            for frame in chunk_start..=chunk_end {
+                if window.is_aborted() || aborted() {
+                    if !window.is_aborted() {
+                        window.fail(if extra.cancel.is_cancelled() {
+                            Error::Cancelled
+                        } else {
+                            Error::engine(PAINTERS_STOPPED)
+                        });
+                    }
+                    break;
+                }
+                let step_started = Instant::now();
+                let stepped = match primary.step(frame, should_paint(frame)) {
+                    Ok(stepped) => stepped,
+                    Err(error) => {
+                        window.fail(error);
+                        break;
+                    }
+                };
+                profiler.add_step(step_started.elapsed());
+                if frame == next_emit {
+                    if let Err(error) = emit(frame, stepped) {
+                        window.fail(error);
+                        break;
+                    }
+                    next_emit = next_emit.saturating_add(1);
+                    window.set_oldest(next_emit);
+                    if !drain_ready(&mut next_emit, emit) {
+                        break;
+                    }
+                } else {
+                    window.publish(frame, stepped);
+                }
+            }
+            primary_cursor = chunk_end;
+        }
+    });
+
+    if let Some(error) = window.take_error() {
+        return Err(if extra.cancel.is_cancelled() { Error::Cancelled } else { error });
+    }
+    if next_emit <= end {
+        return Err(if extra.cancel.is_cancelled() { Error::Cancelled } else { Error::engine(PAINTERS_STOPPED) });
+    }
+    Ok(())
 }
 
 struct AudioPass<'a> {
@@ -6920,5 +7561,278 @@ mount(() => <Composition id="bad-angle" width={64} height={64} fps={30} duration
         let angle_err = render_still(&StillJob::new(&bad_angle, dir.path().join("bad-angle.png")))
             .expect_err("NaN light angle fails cleanly");
         assert!(angle_err.to_string().contains("Light") && angle_err.to_string().contains("angle"), "{angle_err}");
+    }
+
+    #[test]
+    fn bundle_can_parallel_step_rejects_every_g22_construct() {
+        let dir = tempfile::tempdir().unwrap();
+        let compile_case = |name: &str, body: &str| {
+            let path = dir.path().join(format!("{name}.tsx"));
+            std::fs::write(&path, body).unwrap();
+            crate::bundle::compile_with(&path, &CompileOptions { studio: true, ..CompileOptions::default() }).unwrap()
+        };
+
+        let pure = compile_case(
+            "pure",
+            r##"
+import { mount, View } from "nsh";
+import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "supermotion";
+function Scene() {
+  const frame = useCurrentFrame();
+  let sum = 0;
+  for (let i = 0; i < 4; i++) {
+    sum += i;
+  }
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#111827" }}>
+      <Sequence from={4} durationInFrames={12}>
+        <View style={{ width: 20 + frame() + sum, height: 20, backgroundColor: "#38bdf8" }} />
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+mount(() => <Composition id="pure" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+        );
+        assert!(bundle_can_parallel_step(&pure), "pure declarative composition allows parallel stepping");
+
+        let rejected: [(&str, &str); 11] = [
+            (
+                "loop",
+                r##"
+import { mount, View } from "nsh";
+import { Composition, Loop } from "supermotion";
+function Scene() { return <Loop durationInFrames={5}><View /></Loop>; }
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "seamless-loop",
+                r##"
+import { mount, View } from "nsh";
+import { Composition, SeamlessLoop } from "supermotion";
+function Scene() { return <SeamlessLoop durationInFrames={10} overlap={2}><View /></SeamlessLoop>; }
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "freeze",
+                r##"
+import { mount, View } from "nsh";
+import { Composition, Freeze } from "supermotion";
+function Scene() { return <Freeze frame={3}><View /></Freeze>; }
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "premount-for",
+                r##"
+import { mount, View } from "nsh";
+import { Composition, Sequence } from "supermotion";
+function Scene() { return <Sequence from={5} premountFor={2}><View /></Sequence>; }
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "postmount-for",
+                r##"
+import { mount, View } from "nsh";
+import { Composition, Sequence } from "supermotion";
+function Scene() { return <Sequence from={5} durationInFrames={8} postmountFor={2}><View /></Sequence>; }
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "playback-rate",
+                r##"
+import { mount, View } from "nsh";
+import { Composition, Sequence } from "supermotion";
+function Scene() { return <Sequence from={0} playbackRate={2}><View /></Sequence>; }
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "webgpu",
+                r##"
+import { mount, View } from "nsh";
+import { Composition } from "supermotion";
+const marker = "supermotion:webgpu-device";
+function Scene() { return <View accessibilityLabel={marker} />; }
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "gpu-views",
+                r##"
+import { mount, View } from "nsh";
+import { Composition } from "supermotion";
+const marker = "gpuView";
+function Scene() { return <View accessibilityLabel={marker} />; }
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "module-mutation",
+                r##"
+import { mount, View } from "nsh";
+import { Composition } from "supermotion";
+let counter = 0;
+function Scene() {
+  counter += 1;
+  return <View style={{ width: counter, height: 10 }} />;
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "closure-mutation",
+                r##"
+import { mount, View } from "nsh";
+import { Composition } from "supermotion";
+function Scene() {
+  let counter = 0;
+  const bump = () => ++counter;
+  return <View style={{ width: bump(), height: 10 }} />;
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "on-layout",
+                r##"
+import { mount, View } from "nsh";
+import { Composition } from "supermotion";
+function Scene() { return <View onLayout={() => {}} />; }
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+        ];
+
+        for (name, source) in rejected {
+            let bundle = compile_case(name, source);
+            assert!(!bundle_can_parallel_step(&bundle), "{name} must be rejected by bundle_can_parallel_step");
+        }
+    }
+
+    #[test]
+    fn parallel_stepping_matches_single_driver_bit_for_bit() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("parallel-determinism.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount, View } from "nsh";
+import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "supermotion";
+
+function LateAct() {
+  const frame = useCurrentFrame();
+  const mountedAt = frame();
+  return (
+    <AbsoluteFill>
+      <View style={{ position: "absolute", left: 8 + mountedAt * 3, top: 10, width: 16, height: 16, backgroundColor: "#38bdf8" }} />
+    </AbsoluteFill>
+  );
+}
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#0f172a" }}>
+      <View style={{ position: "absolute", left: frame() * 2, top: 4, width: 12, height: 12, backgroundColor: "#ef4444" }} />
+      <Sequence from={6} durationInFrames={18}>
+        <LateAct />
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="det" width={128} height={64} fps={30} durationInFrames={24} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = Arc::new(
+            crate::bundle::compile_with(&entry, &CompileOptions { studio: true, ..CompileOptions::default() }).unwrap(),
+        );
+        assert!(bundle_can_parallel_step(&bundle), "test scene must support parallel stepping");
+
+        let collect = |driver_count: usize| -> Vec<(u32, [u8; 32])> {
+            let answers = KitAnswers::default();
+            let shared_fonts = Arc::new(FontRegistry::new(false));
+            let images = ImageStore::default();
+            let decoders = DecoderKill::default();
+            let cancel = Cancel::new();
+            let frames = Some(FrameRange::new(0, 23).unwrap().into());
+            let mut primary = Stepper::start_sharing(
+                &bundle,
+                StepSetup {
+                    scale: 1.0,
+                    props: None,
+                    composition: None,
+                    motion_blur: None,
+                    system_fonts: false,
+                    decoders: decoders.clone(),
+                    gpu: None,
+                    gpu_views: false,
+                    warnings: false,
+                    delay_timeout: Duration::from_secs(10),
+                    images: images.clone(),
+                },
+                answers.clone(),
+                Some(shared_fonts.clone()),
+                false,
+                frames,
+                || false,
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            if driver_count == 1 {
+                for frame in 0..=23 {
+                    let stepped = primary.step(frame, true).unwrap().unwrap();
+                    out.push((frame, stepped.key));
+                }
+            } else {
+                let extra = ParallelDriverSetup {
+                    bundle: bundle.clone(),
+                    scale: 1.0,
+                    props: None,
+                    composition: None,
+                    motion_blur: None,
+                    system_fonts: false,
+                    decoders,
+                    gpu: None,
+                    delay_timeout: Duration::from_secs(10),
+                    images,
+                    answers,
+                    shared_fonts,
+                    frames,
+                    cancel,
+                };
+                let profiler = Profiler::default();
+                run_parallel_stepping(
+                    driver_count,
+                    &mut primary,
+                    extra,
+                    0,
+                    23,
+                    4,
+                    &|_| true,
+                    &|| false,
+                    &profiler,
+                    &mut |frame, stepped| {
+                        out.push((frame, stepped.expect("painted frame").key));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            }
+            out
+        };
+
+        let baseline = collect(1);
+        assert_eq!(baseline.len(), 24);
+        for drivers in [2, 3, 4] {
+            let actual = collect(drivers);
+            assert_eq!(actual, baseline, "K={drivers} must produce bit-identical frame keys to K=1");
+        }
     }
 }
