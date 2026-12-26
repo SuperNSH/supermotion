@@ -57,23 +57,34 @@ function rowsAt(data: TrackNumbers, at: number): (number[] | null)[] {
   const frame = Math.floor(held);
   const next = Math.min(frame + 1, frames - 1);
   const t = held - frame;
-  return Array.from({ length: items }, (_, item) => {
-    if (start !== null && frame < start[item]) return null;
+  const rows: (number[] | null)[] = new Array(items);
+  for (let item = 0; item < items; item++) {
+    if (start !== null && frame < start[item]) {
+      rows[item] = null;
+      continue;
+    }
     const from = (frame * items + item) * channels;
     const row = values.slice(from, from + channels);
-    if (t === 0) return row;
-    const to = (next * items + item) * channels;
-    const turned = pose && row.slice(3).reduce((dot, value, i) => dot + value * values[to + 3 + i], 0) < 0;
-    for (let i = 0; i < channels; i++) {
-      const goal = turned && i >= 3 ? -values[to + i] : values[to + i];
-      row[i] += (goal - row[i]) * t;
+    if (t !== 0) {
+      const to = (next * items + item) * channels;
+      let turned = false;
+      if (pose) {
+        let dot = 0;
+        for (let i = 3; i < channels; i++) dot += row[i] * values[to + i];
+        turned = dot < 0;
+      }
+      for (let i = 0; i < channels; i++) {
+        const goal = turned && i >= 3 ? -values[to + i] : values[to + i];
+        row[i] += (goal - row[i]) * t;
+      }
+      if (pose) {
+        const length = Math.hypot(row[3], row[4], row[5], row[6]);
+        if (length > 0) for (let i = 3; i < 7; i++) row[i] /= length;
+      }
     }
-    if (pose) {
-      const length = Math.hypot(row[3], row[4], row[5], row[6]);
-      if (length > 0) for (let i = 3; i < 7; i++) row[i] /= length;
-    }
-    return row;
-  });
+    rows[item] = row;
+  }
+  return rows;
 }
 
 function quoted(names: string[]): string {

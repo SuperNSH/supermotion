@@ -42,10 +42,7 @@ fn audio_data(args: &Value, kit: &Kit) -> Result<Value, String> {
     let covers = args["covers"]
         .as_u64()
         .ok_or_else(|| format!("{NAME}: `covers` must be a whole number of frames, got {}", args["covers"]))?;
-    if covers > FRAMES_MAX {
-        return Err(format!("{NAME}: {covers} frames is more than one call reads ({FRAMES_MAX})"));
-    }
-    let to = covers.max(total);
+    let to = frame_span(covers, total, NAME)?;
     let frames = analyse(&pcm, fps, 0, to, bands);
     Ok(json!({
         "frames": to,
@@ -134,6 +131,16 @@ fn number(args: &Value, key: &str, name: &str) -> Result<f64, String> {
         .as_f64()
         .filter(|value| value.is_finite())
         .ok_or_else(|| format!("{name} needs a finite `{key}`, got {}", args[key]))
+}
+
+fn frame_span(covers: u64, total: u64, name: &str) -> Result<u64, String> {
+    if covers > FRAMES_MAX {
+        return Err(format!("{name}: {covers} frames is more than one call reads ({FRAMES_MAX})"));
+    }
+    if total > FRAMES_MAX {
+        return Err(format!("{name}: {total} frames is more than one call reads ({FRAMES_MAX})"));
+    }
+    Ok(covers.max(total))
 }
 
 fn count(args: &Value, key: &str, name: &str, min: usize, max: usize) -> Result<usize, String> {
@@ -318,5 +325,20 @@ mod tests {
         assert_eq!(spans.len(), 1, "{spans:?}");
         assert!((spans[0].0 - 0.0).abs() < 0.01 && (spans[0].1 - 1.0).abs() < 0.02, "{spans:?}");
         assert!(silences(&pcm, -50.0, 2.0).is_empty());
+    }
+
+    #[test]
+    fn frame_span_rejects_total_above_max() {
+        let over = FRAMES_MAX + 1;
+        assert_eq!(
+            frame_span(10, over, "audio-data"),
+            Err(format!("audio-data: {over} frames is more than one call reads ({FRAMES_MAX})"))
+        );
+        assert_eq!(
+            frame_span(over, 10, "audio-data"),
+            Err(format!("audio-data: {over} frames is more than one call reads ({FRAMES_MAX})"))
+        );
+        assert_eq!(frame_span(10, FRAMES_MAX, "audio-data"), Ok(FRAMES_MAX));
+        assert_eq!(frame_span(FRAMES_MAX, 10, "audio-data"), Ok(FRAMES_MAX));
     }
 }

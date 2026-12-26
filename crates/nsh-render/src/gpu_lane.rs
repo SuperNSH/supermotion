@@ -49,7 +49,7 @@ struct Texture {
 
 impl GpuLane {
     pub(crate) fn open() -> Result<Self, RenderError> {
-        let error = |message: String| RenderError::GpuRenderer { message };
+        let error = RenderError::gpu_renderer;
         let shared = SharedGpuContext::get().map_err(error)?;
         let mut context = shared.direct_context().map_err(error)?;
         context.set_resource_cache_limit(RESOURCE_CACHE_BYTES);

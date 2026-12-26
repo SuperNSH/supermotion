@@ -3,7 +3,7 @@ mod support;
 
 use std::sync::Arc;
 
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Vec3, Vec4};
 use supermotion_3d::{Image, Object, Result, Scene, parse_scene, render};
 use support::{Stock, caustics, striped_floor, triplanar_box};
 
@@ -16,8 +16,10 @@ fn paint(scene: &Scene) -> Result<Image> {
 }
 
 fn seen(image: &Image, eye: Vec3, target: Vec3, at: Vec3) -> [u8; 3] {
-    let view = Mat4::look_at_rh(eye, target, Vec3::Y);
-    let clip = Mat4::perspective_rh(45.0_f32.to_radians(), 1.0, 0.1, 100.0) * view * Vec4::from((at, 1.0));
+    let view = glam::camera::rh::view::look_at_mat4(eye, target, Vec3::Y);
+    let clip = glam::camera::rh::proj::directx::perspective(45.0_f32.to_radians(), 1.0, 0.1, 100.0)
+        * view
+        * Vec4::from((at, 1.0));
     let ndc = clip.truncate() / clip.w;
     let x = ((ndc.x * 0.5 + 0.5) * SIDE as f32) as u32;
     let y = ((0.5 - ndc.y * 0.5) * SIDE as f32) as u32;

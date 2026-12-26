@@ -1898,7 +1898,7 @@ impl GpuRenderer {
     fn prepare(&self, scene: &Scene, (width, height): (u32, u32), samples: u32, factor: u32) -> Result<PreparedFrame> {
         let camera = scene.camera;
         let layout_height = scene.layout_height.unwrap_or(height as f32);
-        let view = Mat4::look_at_rh(camera.position, camera.target, camera_up(&camera));
+        let view = glam::camera::rh::view::look_at_mat4(camera.position, camera.target, camera_up(&camera));
         let projection = camera.projection(width as f32 / height as f32);
         let view_projection = projection * view;
         if !view_projection.is_finite() {

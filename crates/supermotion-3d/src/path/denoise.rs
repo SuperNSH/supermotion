@@ -119,7 +119,7 @@ impl Guide {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Pixel {
     pub(super) color: [f32; 4],
     pub(super) guide: Guide,
@@ -132,7 +132,7 @@ struct Surface {
     slope: f32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Value {
     light: Vec3,
     light_variance: f32,
@@ -140,11 +140,41 @@ struct Value {
     alpha_variance: f32,
 }
 
+fn fill_bands<T: Send, R: Send>(
+    rows: &mut [T],
+    width: usize,
+    rows_per_band: usize,
+    workers: usize,
+    work: impl Fn(usize, &mut [T]) -> R + Sync,
+) -> Vec<R> {
+    if workers == 1 {
+        return vec![work(0, rows)];
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = rows
+            .chunks_mut(rows_per_band * width)
+            .enumerate()
+            .map(|(band, chunk)| {
+                let y_start = band * rows_per_band;
+                let work = &work;
+                scope.spawn(move || work(y_start, chunk))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    })
+}
+
 pub(super) fn filter(pixels: &[Pixel], size: (u32, u32), samples: u32, threads: usize) -> Vec<[f32; 4]> {
     let (width, height) = (size.0 as usize, size.1 as usize);
     if width == 0 || height == 0 {
         return pixels.iter().map(|pixel| pixel.color).collect();
     }
+    let total = width * height;
+    let workers = threads.clamp(1, height);
+    let rows_per_band = height.div_ceil(workers);
     let inside = |x: isize, y: isize| {
         (x >= 0 && y >= 0 && (x as usize) < width && (y as usize) < height).then(|| y as usize * width + x as usize)
     };
@@ -160,57 +190,99 @@ pub(super) fn filter(pixels: &[Pixel], size: (u32, u32), samples: u32, threads: 
         }
         balance > 0
     };
-    let seen: Vec<Seen> = (pixels.iter().enumerate())
-        .map(|(index, Pixel { guide, .. })| match (guide.veil.count, guide.solid.count) {
-            (0, _) => guide.solid,
-            (_, 0) => guide.veil,
-            _ if veiled(index) => guide.veil,
-            _ => guide.solid,
-        })
-        .collect();
-    let albedo: Vec<Vec3> =
-        seen.iter().map(|seen| (seen.albedo / seen.count.max(1) as f32).max(Vec3::splat(0.02))).collect();
-    let depth_at = |near: usize| (seen[near].count > 0).then(|| seen[near].depth / seen[near].count as f32);
-    let surfaces: Vec<Option<Surface>> = seen
-        .iter()
-        .enumerate()
-        .map(|(index, seen)| {
-            if seen.count == 0 {
-                return None;
+    let mut seen = vec![Seen::default(); total];
+    let mut albedo = vec![Vec3::ZERO; total];
+    let mut values = vec![Value::default(); total];
+    let samples_f32 = samples as f32;
+    let setup_band = |y_start: usize, seen_chunk: &mut [Seen], albedo_chunk: &mut [Vec3], value_chunk: &mut [Value]| {
+        let mut band_opaque = true;
+        for (local_y, ((seen_row, albedo_row), value_row)) in seen_chunk
+            .chunks_exact_mut(width)
+            .zip(albedo_chunk.chunks_exact_mut(width))
+            .zip(value_chunk.chunks_exact_mut(width))
+            .enumerate()
+        {
+            let row_base = (y_start + local_y) * width;
+            for x in 0..width {
+                let index = row_base + x;
+                let pixel = &pixels[index];
+                let guide = &pixel.guide;
+                let chosen = match (guide.veil.count, guide.solid.count) {
+                    (0, _) => guide.solid,
+                    (_, 0) => guide.veil,
+                    _ if veiled(index) => guide.veil,
+                    _ => guide.solid,
+                };
+                let color = (chosen.albedo / chosen.count.max(1) as f32).max(Vec3::splat(0.02));
+                let [red, green, blue, alpha] = pixel.color;
+                let shade = luminance(color);
+                seen_row[x] = chosen;
+                albedo_row[x] = color;
+                value_row[x] = Value {
+                    light: if alpha > 0.0 { Vec3::new(red, green, blue) / (color * alpha) } else { Vec3::ZERO },
+                    light_variance: guide.light_variance() / (shade * shade),
+                    alpha,
+                    alpha_variance: guide.alpha_variance(samples_f32),
+                };
+                band_opaque &= alpha == 1.0;
             }
-            let depth = seen.depth / seen.count as f32;
-            let (x, y) = ((index % width) as isize, (index / width) as isize);
-            let step =
-                |dx: isize, dy: isize| inside(x + dx, y + dy).and_then(depth_at).map(|other| (other - depth).abs());
-            let smallest = |a: Option<f32>, b: Option<f32>| match (a, b) {
-                (Some(a), Some(b)) => a.min(b),
-                (a, b) => a.or(b).unwrap_or(0.0),
-            };
-            Some(Surface {
-                normal: unpack_normal(seen.normal),
-                depth,
-                slope: smallest(step(-1, 0), step(1, 0)).max(smallest(step(0, -1), step(0, 1))),
-            })
-        })
-        .collect();
-    let mut values: Vec<Value> = pixels
-        .iter()
-        .zip(&albedo)
-        .map(|(pixel, &albedo)| {
-            let [red, green, blue, alpha] = pixel.color;
-            let shade = luminance(albedo);
-            Value {
-                light: if alpha > 0.0 { Vec3::new(red, green, blue) / (albedo * alpha) } else { Vec3::ZERO },
-                light_variance: pixel.guide.light_variance() / (shade * shade),
-                alpha,
-                alpha_variance: pixel.guide.alpha_variance(samples as f32),
+        }
+        band_opaque
+    };
+    let opaque = if workers == 1 {
+        setup_band(0, &mut seen, &mut albedo, &mut values)
+    } else {
+        let band_len = rows_per_band * width;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = seen
+                .chunks_mut(band_len)
+                .zip(albedo.chunks_mut(band_len))
+                .zip(values.chunks_mut(band_len))
+                .enumerate()
+                .map(|(band, ((seen_chunk, albedo_chunk), value_chunk))| {
+                    let y_start = band * rows_per_band;
+                    let setup_band = &setup_band;
+                    scope.spawn(move || setup_band(y_start, seen_chunk, albedo_chunk, value_chunk))
+                })
+                .collect();
+            let mut ok = true;
+            for handle in handles {
+                ok &= handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             }
+            ok
         })
-        .collect();
-    let opaque = pixels.iter().all(|pixel| pixel.color[3] == 1.0);
+    };
+    let seen_ref = seen.as_slice();
+    let depth_at = |near: usize| (seen_ref[near].count > 0).then(|| seen_ref[near].depth / seen_ref[near].count as f32);
+    let mut surfaces: Vec<Option<Surface>> = vec![None; total];
+    fill_bands(&mut surfaces, width, rows_per_band, workers, |y_start, chunk| {
+        for (local_y, row) in chunk.chunks_exact_mut(width).enumerate() {
+            let y_usize = y_start + local_y;
+            let y = y_usize as isize;
+            let row_base = y_usize * width;
+            for (x_usize, slot) in row.iter_mut().enumerate() {
+                let entry = seen_ref[row_base + x_usize];
+                if entry.count == 0 {
+                    continue;
+                }
+                let depth = entry.depth / entry.count as f32;
+                let x = x_usize as isize;
+                let step =
+                    |dx: isize, dy: isize| inside(x + dx, y + dy).and_then(depth_at).map(|other| (other - depth).abs());
+                let smallest = |a: Option<f32>, b: Option<f32>| match (a, b) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (a, b) => a.or(b).unwrap_or(0.0),
+                };
+                *slot = Some(Surface {
+                    normal: unpack_normal(entry.normal),
+                    depth,
+                    slope: smallest(step(-1, 0), step(1, 0)).max(smallest(step(0, -1), step(0, 1))),
+                });
+            }
+        }
+    });
     let dist = distances();
     let mut next = values.clone();
-    let rows_per_band = height.div_ceil(threads.clamp(1, height));
     for pass in 0..PASSES {
         let reach = 1isize << pass;
         let current = values.as_slice();
@@ -354,16 +426,103 @@ pub(super) fn filter(pixels: &[Pixel], size: (u32, u32), samples: u32, threads: 
         });
         std::mem::swap(&mut values, &mut next);
     }
-    pixels
-        .iter()
-        .zip(values)
-        .zip(surfaces.iter().zip(albedo))
-        .map(|((pixel, value), (surface, albedo))| {
-            if surface.is_none() {
-                return pixel.color;
+    let mut output = vec![[0.0f32; 4]; total];
+    fill_bands(&mut output, width, rows_per_band, workers, |y_start, chunk| {
+        for (local_y, row) in chunk.chunks_exact_mut(width).enumerate() {
+            let row_base = (y_start + local_y) * width;
+            for (x, slot) in row.iter_mut().enumerate() {
+                let index = row_base + x;
+                if surfaces[index].is_none() {
+                    *slot = pixels[index].color;
+                    continue;
+                }
+                let value = values[index];
+                let light = value.light * albedo[index] * value.alpha;
+                *slot = [light.x, light.y, light.z, value.alpha];
             }
-            let light = value.light * albedo * value.alpha;
-            [light.x, light.y, light.z, value.alpha]
-        })
-        .collect()
+        }
+    });
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_pixels(width: usize, height: usize, opaque: bool) -> Vec<Pixel> {
+        let mut pixels = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                let idx = y * width + x;
+                let mut guide = Guide::default();
+                let normal = Vec3::new((x as f32 - 5.0) * 0.1, (y as f32 - 5.0) * 0.1, 1.0).normalize();
+                let albedo = Vec3::new(0.2 + (x % 5) as f32 * 0.15, 0.3 + (y % 4) as f32 * 0.15, 0.4);
+                let depth = 1.0 + (x as f32 * 0.05) + (y as f32 * 0.03);
+                let seen = Seen { normal: pack_normal(normal), albedo, depth, count: 1 };
+                if !idx.is_multiple_of(13) {
+                    if idx.is_multiple_of(5) {
+                        guide.veil = seen;
+                    } else {
+                        guide.solid = seen;
+                    }
+                    if idx.is_multiple_of(7) {
+                        guide.veil = Seen { depth: depth + 0.2, ..seen };
+                        guide.solid = seen;
+                    }
+                }
+                let alpha = if opaque {
+                    1.0
+                } else if idx.is_multiple_of(11) {
+                    0.0
+                } else if idx.is_multiple_of(3) {
+                    0.6
+                } else {
+                    1.0
+                };
+                let color = [albedo.x * alpha * 1.3, albedo.y * alpha * 1.1, albedo.z * alpha * 0.9, alpha];
+                guide.observe(Vec3::new(color[0], color[1], color[2]), alpha);
+                pixels.push(Pixel { color, guide });
+            }
+        }
+        pixels
+    }
+
+    fn assert_bit_identical(a: &[[f32; 4]], b: &[[f32; 4]]) {
+        assert_eq!(a.len(), b.len());
+        for (i, (pa, pb)) in a.iter().zip(b).enumerate() {
+            let ba = pa.map(f32::to_bits);
+            let bb = pb.map(f32::to_bits);
+            assert_eq!(ba, bb, "mismatch at pixel {i}: {pa:?} vs {pb:?}");
+        }
+    }
+
+    #[test]
+    fn filter_is_bit_identical_across_thread_counts() {
+        let (width, height) = (17, 19);
+        let pixels = sample_pixels(width, height, false);
+        let reference = filter(&pixels, (width as u32, height as u32), 8, 1);
+        for threads in [2, 3, 4, 8] {
+            let result = filter(&pixels, (width as u32, height as u32), 8, threads);
+            assert_bit_identical(&reference, &result);
+        }
+    }
+
+    #[test]
+    fn filter_opaque_is_bit_identical_across_thread_counts() {
+        let (width, height) = (17, 19);
+        let pixels = sample_pixels(width, height, true);
+        let reference = filter(&pixels, (width as u32, height as u32), 8, 1);
+        for threads in [2, 3, 4, 8] {
+            let result = filter(&pixels, (width as u32, height as u32), 8, threads);
+            assert_bit_identical(&reference, &result);
+        }
+    }
+
+    #[test]
+    fn filter_empty_dimensions_returns_input_colors() {
+        let pixels = sample_pixels(3, 1, true);
+        let expected: Vec<[f32; 4]> = pixels.iter().map(|pixel| pixel.color).collect();
+        assert_eq!(filter(&pixels, (0, 3), 4, 4), expected);
+        assert_eq!(filter(&pixels, (3, 0), 4, 4), expected);
+    }
 }

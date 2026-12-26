@@ -140,10 +140,10 @@ impl WindowsEncoder {
     /// Writes one video frame. The audio is written by its own thread.
     pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
         if self.finished {
-            return Err(MediaError::Writer("the encoder is already finishing".into()));
+            return Err(MediaError::writer("the encoder is already finishing"));
         }
         if self.frames_written >= self.config.frames {
-            return Err(MediaError::Writer(format!(
+            return Err(MediaError::writer(format!(
                 "frame {} exceeds the configured {} frames",
                 self.frames_written, self.config.frames
             )));
@@ -159,7 +159,7 @@ impl WindowsEncoder {
             self.sink = Some(Sink::open(&self.config, mixer, Arc::clone(&self.stop), Arc::clone(&self.audio_error))?);
         }
         let Some(sink) = self.sink.as_ref() else {
-            return Err(MediaError::Writer("the sink is missing".into()));
+            return Err(MediaError::writer("the sink is missing"));
         };
         if let Err(error) = sink.write_video(self.frames_written, frame, self.config.fps) {
             return Err(if self.stop.load(Ordering::Acquire) { self.stopped() } else { error });
@@ -172,13 +172,13 @@ impl WindowsEncoder {
     pub fn finish(mut self) -> Result<EncodeSummary, MediaError> {
         self.finished = true;
         if self.frames_written != self.config.frames {
-            return Err(MediaError::Writer(format!(
+            return Err(MediaError::writer(format!(
                 "the encoder received {} of {} frames",
                 self.frames_written, self.config.frames
             )));
         }
         let Some(sink) = self.sink.take() else {
-            return Err(MediaError::Writer("the encoder received no frames".into()));
+            return Err(MediaError::writer("the encoder received no frames"));
         };
         sink.finish()?;
         colour_tags::tag_bt709(&self.config.output)
@@ -196,7 +196,7 @@ impl WindowsEncoder {
 
     /// The error that ended the encode: the audio thread's, if it failed, else a cancel.
     fn stopped(&self) -> MediaError {
-        lock(&self.audio_error).take().unwrap_or_else(|| MediaError::Writer("the encode was cancelled".into()))
+        lock(&self.audio_error).take().unwrap_or_else(|| MediaError::writer("the encode was cancelled"))
     }
 }
 
@@ -316,7 +316,7 @@ impl Sink {
         }
         joined?;
         if self.stop.load(Ordering::Acquire) {
-            return Err(MediaError::Writer("the encode was cancelled".into()));
+            return Err(MediaError::writer("the encode was cancelled"));
         }
         // SAFETY: every stream has ended, and the writer is not used after this call.
         unsafe { self.writer.0.Finalize() }.map_err(|error| mf_error("finishing the file", &error, None))
@@ -329,7 +329,7 @@ impl Sink {
         let mut flushed = false;
         loop {
             if audio.is_finished() {
-                return audio.join().map_err(|_| MediaError::Writer("the audio thread panicked".into()));
+                return audio.join().map_err(|_| MediaError::writer("the audio thread panicked"));
             }
             if self.stop.load(Ordering::Acquire) && !flushed {
                 flush_all(&self.writer.0);
@@ -343,7 +343,7 @@ impl Sink {
             if changed.elapsed() > AUDIO_STALL_LIMIT {
                 self.stop.store(true, Ordering::Release);
                 flush_all(&self.writer.0);
-                return Err(MediaError::Writer(format!(
+                return Err(MediaError::writer(format!(
                     "the audio stalled: no audio was written for {} s",
                     AUDIO_STALL_LIMIT.as_secs()
                 )));
@@ -517,7 +517,7 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 
 /// The Media Foundation entry points, loaded on first use. Missing ones are a typed error.
 fn api() -> Result<&'static Api, MediaError> {
-    API.get_or_init(load_api).as_ref().map_err(|message| MediaError::Native { message: message.clone() })
+    API.get_or_init(load_api).as_ref().map_err(|message| MediaError::native(message.clone()))
 }
 
 fn load_api() -> Result<Api, String> {
@@ -595,7 +595,7 @@ fn encoder_installed(codec: Codec, hardware: Hardware) -> Result<bool, MediaErro
                 Ok(count > 0)
             })
             .join()
-            .unwrap_or_else(|_| Err(MediaError::Writer("the encoder probe thread panicked".into())))
+            .unwrap_or_else(|_| Err(MediaError::writer("the encoder probe thread panicked")))
     })
 }
 
@@ -744,7 +744,7 @@ fn sample_from(bytes: &[u8], time: i64, duration: i64) -> Result<IMFSample, Medi
 
 fn write_sample(writer: &IMFSinkWriter, stream: u32, sample: &IMFSample, stop: &AtomicBool) -> Result<(), MediaError> {
     if stop.load(Ordering::Acquire) {
-        return Err(MediaError::Writer("the encode was cancelled".into()));
+        return Err(MediaError::writer("the encode was cancelled"));
     }
     // SAFETY: the writer is writing and the sample matches the stream's input type. With throttling on, this waits
     // while the encoder is behind; a stop flushes the writer, which returns it.
@@ -813,15 +813,13 @@ fn mf_error(context: &str, error: &windows::core::Error, subject: Subject<'_>) -
         }
         if code == INVALID_MEDIA_TYPE {
             let at = size.map(|size| format!(" at {size}")).unwrap_or_default();
-            return MediaError::Native {
-                message: format!(
-                    "Media Foundation refused {codec}{at} (HRESULT 0x{:08X}); use --encoder ffmpeg",
-                    code as u32
-                ),
-            };
+            return MediaError::native(format!(
+                "Media Foundation refused {codec}{at} (HRESULT 0x{:08X}); use --encoder ffmpeg",
+                code as u32
+            ));
         }
     }
-    MediaError::Native { message: format!("{context}: {error} (HRESULT 0x{:08X})", code as u32) }
+    MediaError::native(format!("{context}: {error} (HRESULT 0x{:08X})", code as u32))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

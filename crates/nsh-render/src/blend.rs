@@ -186,7 +186,7 @@ unsafe fn accumulate_opaque_avx2(pixels: &[[u8; 4]], weight: u32, sums: &mut [[u
             _mm256_storeu_si256(sum_ptr, acc);
         }
     }
-    if len % 2 != 0 {
+    if !len.is_multiple_of(2) {
         accumulate_opaque_scalar(&pixels[pairs * 2..len], weight, &mut sums[pairs * 2..len]);
     }
 }
@@ -230,14 +230,14 @@ unsafe fn accumulate_general_avx2(pixels: &[[u8; 4]], weight: u32, sums: &mut [[
             let lin = _mm256_loadu_si256(vals.as_ptr() as *const std::arch::x86_64::__m256i);
             let prod = _mm256_add_epi32(_mm256_mullo_epi32(lin, alphas), round);
             let even = _mm256_srli_epi64::<32>(_mm256_mul_epu32(prod, m_vec));
-            let odd = _mm256_mul_epu32(_mm256_srli_epi64::<32>(prod, 32), m_vec);
+            let odd = _mm256_mul_epu32(_mm256_srli_epi64::<32>(prod), m_vec);
             let div = _mm256_blend_epi32::<0xAA>(even, odd);
             let premul = _mm256_blend_epi32::<0x88>(div, alphas);
             let cur = _mm256_loadu_si256(sum_ptr);
             _mm256_storeu_si256(sum_ptr, _mm256_add_epi32(cur, _mm256_mullo_epi32(premul, w_vec)));
         }
     }
-    if len % 2 != 0 {
+    if !len.is_multiple_of(2) {
         accumulate_general_scalar(&pixels[pairs * 2..len], weight, &mut sums[pairs * 2..len]);
     }
 }

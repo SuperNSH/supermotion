@@ -29,7 +29,7 @@ hyphenation = { workspace = true }
 flate2 = { workspace = true }
 mimalloc = { workspace = true }
 clap = { version = "4", features = ["derive"] }
-glam = "0.30"
+glam = { workspace = true }
 ctrlc = { workspace = true }
 log = { workspace = true }
 nsh-base = { workspace = true, features = ["math"] }

@@ -45,6 +45,12 @@ use crate::{
 
 pub(crate) const MAX_CONCURRENCY: usize = 256;
 
+const MAX_AUTO_GPU_CONCURRENCY: usize = 4;
+
+const MAX_CPU_SW_CONCURRENCY: usize = 12;
+
+const MAX_CPU_LIGHT_CONCURRENCY: usize = 16;
+
 const PAINTERS_STOPPED: &str = "the paint workers stopped";
 
 const PUMP_STOPPED: &str = "the frame pump stopped";
@@ -808,7 +814,7 @@ fn report_shaders(
             continue;
         };
         if let Err(message) = gpu.prepare(&shader) {
-            return Err(Error::Render(nsh_render::RenderError::Shader { message }));
+            return Err(Error::Render(nsh_render::RenderError::shader(message)));
         }
         driver.report_shader_ready(id, revision);
     }
@@ -820,7 +826,7 @@ fn require_gpu(gpu: &nsh_render::Gpu, checked: &mut bool) -> Result<(), Error> {
         return Ok(());
     }
     if !gpu.available() {
-        return Err(Error::Render(nsh_render::RenderError::Shader { message: nsh_render::NO_ADAPTER.to_owned() }));
+        return Err(Error::Render(nsh_render::RenderError::shader(nsh_render::NO_ADAPTER)));
     }
     *checked = true;
     Ok(())
@@ -916,7 +922,7 @@ impl Sink {
         match self {
             Self::Pump(sender) => sender
                 .send(FrameJob { index, kind: FrameKind::Paint(frame), _in_flight: in_flight })
-                .map_err(|_| Error::Media(nsh_media::MediaError::Writer(PUMP_STOPPED.into()))),
+                .map_err(|_| Error::Media(nsh_media::MediaError::writer(PUMP_STOPPED))),
             Self::Sequence { sequence, flatten } => {
                 let frame = if *flatten { flatten_over_black(&frame)? } else { frame };
                 sequence.write(u64::from(index), &frame)?;
@@ -955,7 +961,7 @@ impl Sink {
         };
         sender
             .send(FrameJob { index, kind: FrameKind::Duplicate, _in_flight: in_flight })
-            .map_err(|_| Error::Media(nsh_media::MediaError::Writer(PUMP_STOPPED.into())))
+            .map_err(|_| Error::Media(nsh_media::MediaError::writer(PUMP_STOPPED)))
     }
 }
 
@@ -1100,10 +1106,13 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     if !config.scale.is_finite() || config.scale <= 0.0 {
         return Err(Error::invalid(format!("scale must be positive, got {}", config.scale)));
     }
-    let concurrency = config.concurrency.unwrap_or_else(|| default_concurrency(config.renderer));
+    let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let concurrency =
+        config.concurrency.unwrap_or_else(|| default_concurrency_for(config.renderer, &config.mode, cores));
     if !(1..=MAX_CONCURRENCY).contains(&concurrency) {
         return Err(Error::invalid(format!("concurrency must be between 1 and {MAX_CONCURRENCY}, got {concurrency}")));
     }
+    let gpu_concurrency = gpu_concurrency_for(config.renderer, config.concurrency, concurrency, cores);
     if let Some(blur) = config.motion_blur {
         MotionBlur::new(blur.samples, blur.shutter_angle)?;
     }
@@ -1309,7 +1318,6 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
         Mode::Video { codec, hardware, .. } if planar_wanted => yuv_layout(*codec, *hardware),
         _ => FrameLayout::Rgba,
     };
-    let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let window = segment_window(config.segments, counts.len(), concurrency, cores);
     let seg_threads = segment_threads(window, cores);
     let failures: FailureSlot = Arc::default();
@@ -1489,8 +1497,9 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 Vec::new()
             } else {
                 let (assets, videos) = (assets.unrecorded(), stepper.videos());
-                settings.loudness = span_loudness(&audio, &assets, videos, &meta, range_start_s, range_duration_s)?;
-                audio_inputs(&audio, &assets, videos, range_start_s, range_duration_s)?
+                let (inputs, loudness) = span_audio(&audio, &assets, videos, &meta, range_start_s, range_duration_s)?;
+                settings.loudness = loudness;
+                inputs
             };
             if let Some(directory) = directory {
                 let mut joined = settings.encoder(&temp, range.count(), true);
@@ -1564,7 +1573,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             #[cfg(target_os = "macos")]
             apple_pool: Arc::new(OnceLock::new()),
         };
-        let mut lanes = Lanes::start(concurrency, window, first, counts, target, shared)?;
+        let mut lanes = Lanes::start(concurrency, gpu_concurrency, window, first, counts, target, shared)?;
 
         let mut last_painted: Option<([u8; 32], u32)> = None;
         let stepped = (|| -> Result<(), Error> {
@@ -1786,18 +1795,23 @@ impl SegmentQueue {
         if state.closed {
             return Err(Error::engine(PAINTERS_STOPPED));
         }
+        let is_gpu = task.is_gpu();
         state.lanes[lane].push_back(task);
         state.total_queued += 1;
-        self.not_empty.notify_one();
+        if is_gpu {
+            self.not_empty.notify_all();
+        } else {
+            self.not_empty.notify_one();
+        }
         Ok(())
     }
 
-    fn pop(self: &Arc<Self>) -> Option<(Task, InFlightGuard)> {
+    fn pop(self: &Arc<Self>, can_paint_gpu: bool) -> Option<(Task, InFlightGuard)> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
             let count = state.lanes.len();
             if count > 0 {
-                let mut best: Option<(usize, usize, usize)> = None;
+                let mut best: Option<(usize, usize, usize, usize)> = None;
                 let start = state.cursor;
                 for offset in 0..count {
                     let lane = (start + offset) % count;
@@ -1806,18 +1820,21 @@ impl SegmentQueue {
                     if queued == 0 || flying >= state.max_in_flight {
                         continue;
                     }
+                    let Some(pos) = state.lanes[lane].iter().position(|task| can_paint_gpu || !task.is_gpu()) else {
+                        continue;
+                    };
                     let better = match best {
                         None => true,
-                        Some((_, best_flying, best_queued)) => {
+                        Some((_, _, best_flying, best_queued)) => {
                             flying < best_flying || (flying == best_flying && queued > best_queued)
                         }
                     };
                     if better {
-                        best = Some((lane, flying, queued));
+                        best = Some((lane, pos, flying, queued));
                     }
                 }
-                if let Some((lane, _, _)) = best {
-                    let task = state.lanes[lane].pop_front().expect("checked non-empty");
+                if let Some((lane, pos, _, _)) = best {
+                    let task = state.lanes[lane].remove(pos).expect("checked eligible task");
                     state.total_queued -= 1;
                     state.in_flight[lane] += 1;
                     state.cursor = (lane + 1) % count;
@@ -1835,7 +1852,7 @@ impl SegmentQueue {
     fn release(&self, lane: usize) {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.in_flight[lane] = state.in_flight[lane].saturating_sub(1);
-        self.not_empty.notify_one();
+        self.not_empty.notify_all();
     }
 
     fn close(&self) {
@@ -1865,30 +1882,16 @@ fn task_has_eager_pixels(task: &Task) -> bool {
     }
 }
 
-#[derive(Clone)]
-enum WorkPool {
-    Channel(Arc<Mutex<Receiver<Task>>>),
-    Segmented(Arc<SegmentQueue>),
-}
-
-impl WorkPool {
-    fn next(&self) -> Option<(Task, Option<InFlightGuard>)> {
+impl Task {
+    fn is_gpu(&self) -> bool {
         match self {
-            Self::Channel(rx) => {
-                let receiver = rx.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                receiver.recv().ok().map(|task| (task, None))
-            }
-            Self::Segmented(queue) => queue.pop().map(|(task, guard)| (task, Some(guard))),
+            Self::Paint { on_gpu, .. } | Self::Blend { on_gpu, .. } => *on_gpu,
+            Self::Duplicate { .. } => false,
         }
     }
 }
 
-enum WorkSender {
-    Channel(SyncSender<Task>),
-    Segmented(Arc<SegmentQueue>),
-}
-
-fn paint(work: WorkPool, shared: LaneShared) -> Result<(), Error> {
+fn paint(work: Arc<SegmentQueue>, shared: LaneShared, can_paint_gpu: bool) -> Result<(), Error> {
     let output = FrameOutput {
         layout: shared.layout,
         pool: shared.pool.clone(),
@@ -1901,7 +1904,7 @@ fn paint(work: WorkPool, shared: LaneShared) -> Result<(), Error> {
     let mut painters = LanePainters::default();
     let mut blur = BlurBuffers::default();
     let mut scratch = Vec::new();
-    while let Some((task, in_flight)) = work.next() {
+    while let Some((task, in_flight)) = work.pop(can_paint_gpu) {
         if shared.cancel.is_cancelled() || shared.failures.failed.load(Ordering::Acquire) {
             continue;
         }
@@ -1910,14 +1913,14 @@ fn paint(work: WorkPool, shared: LaneShared) -> Result<(), Error> {
                 injected_failure(index)?;
                 let painter = painters.get(on_gpu, &shared.assets, &shared.fonts, &shared.gpu, &shared.images)?;
                 cached_frame(&output, key, || paint_list(painter, &list, &output, &mut scratch))
-                    .and_then(|frame| sink.store(index, frame, &shared.events, in_flight))
+                    .and_then(|frame| sink.store(index, frame, &shared.events, Some(in_flight)))
             }
             Task::Blend { sink, index, key, parts, total, on_gpu } => {
                 let painter = painters.get(on_gpu, &shared.assets, &shared.fonts, &shared.gpu, &shared.images)?;
                 cached_frame(&output, key, || blend(painter, &mut blur, &parts, total, &output))
-                    .and_then(|frame| sink.store(index, frame, &shared.events, in_flight))
+                    .and_then(|frame| sink.store(index, frame, &shared.events, Some(in_flight)))
             }
-            Task::Duplicate { sink, index } => sink.duplicate(index, in_flight),
+            Task::Duplicate { sink, index } => sink.duplicate(index, Some(in_flight)),
         };
         if let Err(error) = outcome {
             return if writer_stopped(&error, PUMP_STOPPED) { Ok(()) } else { Err(error) };
@@ -2211,7 +2214,7 @@ struct Lanes {
     window: usize,
     target: LaneTarget,
     shared: LaneShared,
-    queue: Option<WorkSender>,
+    queue: Option<Arc<SegmentQueue>>,
     painters: Vec<thread::JoinHandle<()>>,
     audio_abort: Option<Arc<AtomicBool>>,
 }
@@ -2219,6 +2222,7 @@ struct Lanes {
 impl Lanes {
     fn start(
         threads: usize,
+        gpu_workers: usize,
         window: usize,
         first: Vec<u32>,
         total: Vec<u32>,
@@ -2227,25 +2231,24 @@ impl Lanes {
     ) -> Result<Self, Error> {
         let (done_sender, done_receiver) = mpsc::channel();
         let segmented = first.len() > 1;
-        let (queue, work) = if segmented {
-            let max_in_flight = (threads * 2).max(4);
+        let (max_in_flight, max_queued) = if segmented {
+            let in_flight = (threads * 2).max(4);
             let window_frames: usize = total.iter().take(window).map(|&n| n as usize).sum();
-            let max_queued = window_frames.clamp(max_in_flight * 2, 1024);
-            let seg_queue = SegmentQueue::new(first.len(), max_in_flight, max_queued);
-            (WorkSender::Segmented(seg_queue.clone()), WorkPool::Segmented(seg_queue))
+            (in_flight, window_frames.clamp(in_flight * 2, 1024))
         } else {
-            let (tx, rx) = mpsc::sync_channel::<Task>(threads * 2);
-            (WorkSender::Channel(tx), WorkPool::Channel(Arc::new(Mutex::new(rx))))
+            (threads.max(1), (threads * 2).max(4))
         };
+        let queue = SegmentQueue::new(first.len(), max_in_flight, max_queued);
         let mut painters = Vec::with_capacity(threads);
         for index in 0..threads {
-            let work = work.clone();
+            let work = Arc::clone(&queue);
             let shared = shared.clone();
+            let can_paint_gpu = index < gpu_workers;
             let handle = thread::Builder::new()
                 .name(format!("supermotion-paint-{index}"))
                 .spawn(move || {
                     let failures = shared.failures.clone();
-                    if let Err(error) = paint(work, shared) {
+                    if let Err(error) = paint(work, shared, can_paint_gpu) {
                         record_failure(&failures, error);
                     }
                 })
@@ -2343,14 +2346,7 @@ impl Lanes {
                                     )));
                                 }
                                 let mut videos = VideoFrames::new(deferred.assets.clone(), deferred.decoders);
-                                encoder.audio = audio_inputs(
-                                    &clips,
-                                    &deferred.assets,
-                                    &mut videos,
-                                    deferred.range_start_s,
-                                    deferred.range_duration_s,
-                                )?;
-                                encoder.loudness = span_loudness(
+                                let (inputs, loudness) = span_audio(
                                     &clips,
                                     &deferred.assets,
                                     &mut videos,
@@ -2358,6 +2354,8 @@ impl Lanes {
                                     deferred.range_start_s,
                                     deferred.range_duration_s,
                                 )?;
+                                encoder.audio = inputs;
+                                encoder.loudness = loudness;
                                 encoder.validate().map_err(Error::Media)?;
                                 let spawned = Encoder::spawn(encoder)?;
                                 #[cfg(target_os = "macos")]
@@ -2441,10 +2439,7 @@ impl Lanes {
     }
 
     fn dispatch(&self, lane: usize, task: Task, failures: &FailureSlot, cancel: &Cancel) -> Result<(), Error> {
-        match self.queue.as_ref().ok_or_else(|| Error::engine(PAINTERS_STOPPED))? {
-            WorkSender::Channel(queue) => queue.send(task).map_err(|_| Error::engine(PAINTERS_STOPPED)),
-            WorkSender::Segmented(queue) => queue.push(lane, task, failures, cancel),
-        }
+        self.queue.as_ref().ok_or_else(|| Error::engine(PAINTERS_STOPPED))?.push(lane, task, failures, cancel)
     }
 
     fn abort_audio(&self) {
@@ -2454,7 +2449,7 @@ impl Lanes {
     }
 
     fn finish(&mut self, failures: &FailureSlot) {
-        if let Some(WorkSender::Segmented(queue)) = self.queue.take() {
+        if let Some(queue) = self.queue.take() {
             queue.close();
         }
         for handle in self.painters.drain(..) {
@@ -3108,7 +3103,7 @@ fn gains_from_gpu(parts: &[(DisplayList, u32)], total: u32) -> bool {
 fn gpu_ready() -> Result<(), Error> {
     nsh_render::SharedGpuContext::get()
         .and_then(|shared| shared.ganesh_available())
-        .map_err(|message| Error::Render(nsh_render::RenderError::GpuRenderer { message }))
+        .map_err(|message| Error::Render(nsh_render::RenderError::gpu_renderer(message)))
 }
 
 #[derive(Default)]
@@ -3249,10 +3244,10 @@ fn check_output(output: &Path) -> Result<(), Error> {
         && !parent.is_dir()
     {
         // why: ffmpeg exits with this code when it cannot open the output, so a missing directory gets the same error.
-        return Err(Error::Media(nsh_media::MediaError::FfmpegFailed {
-            status: format!("the output directory {} does not exist", parent.display()),
-            stderr_tail: String::new(),
-        }));
+        return Err(Error::Media(nsh_media::MediaError::ffmpeg_failed(
+            format!("the output directory {} does not exist", parent.display()),
+            String::new(),
+        )));
     }
     Ok(())
 }
@@ -3513,7 +3508,7 @@ fn drain_ordered_frames(
                 }
                 FrameKind::Duplicate => {
                     let Some(pixels) = last.as_ref() else {
-                        return Err(Error::Media(nsh_media::MediaError::Writer(format!(
+                        return Err(Error::Media(nsh_media::MediaError::writer(format!(
                             "frame {next} is held but no earlier frame was painted"
                         ))));
                     };
@@ -3585,7 +3580,7 @@ fn pump_null(
 }
 
 fn writer_stopped(error: &Error, message: &str) -> bool {
-    matches!(error, Error::Media(nsh_media::MediaError::Writer(text)) if text == message)
+    matches!(error, Error::Media(media) if media.writer_message() == Some(message))
 }
 
 fn write_frame(
@@ -3826,18 +3821,12 @@ fn spawn_segment_audio_from_deferred(
                     )));
                 }
                 let mut videos = VideoFrames::new(deferred.assets.clone(), deferred.decoders);
-                let inputs = audio_inputs(
-                    &clips,
-                    &deferred.assets,
-                    &mut videos,
-                    deferred.range_start_s,
-                    deferred.range_duration_s,
-                )?;
+                let (start_s, duration_s) = (deferred.range_start_s, deferred.range_duration_s);
+                let (inputs, loudness) =
+                    span_audio(&clips, &deferred.assets, &mut videos, &audio_meta, start_s, duration_s)?;
                 if inputs.is_empty() {
                     return Ok(None);
                 }
-                let (start_s, duration_s) = (deferred.range_start_s, deferred.range_duration_s);
-                let loudness = span_loudness(&clips, &deferred.assets, &mut videos, &audio_meta, start_s, duration_s)?;
                 encode_segment_audio(&output, container, &inputs, duration_s, bitrate, loudness.as_ref(), || {
                     cancel.is_cancelled() || thread_abort.load(Ordering::Acquire)
                 })
@@ -4224,8 +4213,7 @@ pub(crate) fn mix_plan(request: MixRequest<'_>, cancel: &Cancel) -> Result<MixPl
     let duration_s = f64::from(range.end - range.start + 1) / meta.fps;
     let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
     let mut videos = VideoFrames::new(assets.clone(), DecoderKill::default());
-    let inputs = audio_inputs(&clips, &assets, &mut videos, start_s, duration_s)?;
-    let loudness = span_loudness(&clips, &assets, &mut videos, &meta, start_s, duration_s)?;
+    let (inputs, loudness) = span_audio(&clips, &assets, &mut videos, &meta, start_s, duration_s)?;
     Ok(MixPlan { inputs, loudness, meta, range, studio })
 }
 
@@ -4272,11 +4260,10 @@ fn write_audio(
     let duration_s = f64::from(frames) / meta.fps;
     let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
     let mut videos = VideoFrames::new(assets.clone(), DecoderKill::default());
-    let inputs = audio_inputs(&clips, &assets, &mut videos, start_s, duration_s)?;
+    let (inputs, loudness) = span_audio(&clips, &assets, &mut videos, &meta, start_s, duration_s)?;
     if inputs.is_empty() {
         return Ok(None);
     }
-    let loudness = span_loudness(&clips, &assets, &mut videos, &meta, start_s, duration_s)?;
     let encoded = nsh_media::encode_audio(output, &inputs, duration_s, options.bitrate, loudness.as_ref(), || {
         cancel.is_cancelled()
     });
@@ -4417,32 +4404,42 @@ fn check_crop(crop: Crop, size: FrameSize) -> Result<(), Error> {
     }
 }
 
-fn span_loudness(
+type ResolvedClip = Option<Option<(PathBuf, usize)>>;
+
+fn span_audio(
     clips: &[crate::MixClip],
     assets: &AssetResolver,
     videos: &mut VideoFrames,
     meta: &CompositionMeta,
     range_start_s: f64,
     range_duration_s: f64,
-) -> Result<Option<Loudness>, Error> {
-    let Some(target) = meta.loudness else { return Ok(None) };
+) -> Result<(Vec<AudioInput>, Option<Loudness>), Error> {
+    let mut resolved = vec![None; clips.len()];
+    let inputs = audio_inputs_with(clips, assets, videos, range_start_s, range_duration_s, &mut resolved)?;
+    let Some(target) = meta.loudness else {
+        return Ok((inputs, None));
+    };
     let duration_s = f64::from(meta.duration_in_frames) / meta.fps;
     if range_start_s == 0.0 && range_duration_s == duration_s {
-        return Ok(Some(target.into()));
+        return Ok((inputs, Some(target.into())));
     }
-    let audio = audio_inputs(clips, assets, videos, 0.0, duration_s)?;
-    Ok(Some(Loudness { target, cut_from: Some(WholeMix { audio, duration_s }) }))
+    if inputs.is_empty() {
+        return Ok((inputs, Some(target.into())));
+    }
+    let audio = audio_inputs_with(clips, assets, videos, 0.0, duration_s, &mut resolved)?;
+    Ok((inputs, Some(Loudness { target, cut_from: Some(WholeMix { audio, duration_s }) })))
 }
 
-fn audio_inputs(
+fn audio_inputs_with(
     clips: &[crate::MixClip],
     assets: &AssetResolver,
     videos: &mut VideoFrames,
     range_start_s: f64,
     range_duration_s: f64,
+    resolved: &mut [ResolvedClip],
 ) -> Result<Vec<AudioInput>, Error> {
     let mut inputs = Vec::with_capacity(clips.len());
-    for crate::MixClip { clip, mix } in clips {
+    for (index, crate::MixClip { clip, mix }) in clips.iter().enumerate() {
         let source_start = clip.trim_start_s.max(0.0);
         let source_end = match (clip.trim_end_s, clip.end_s) {
             _ if clip.looped => clip.trim_end_s,
@@ -4468,16 +4465,25 @@ fn audio_inputs(
         if source_end.is_some_and(|end| end <= trim_start_s) {
             continue;
         }
-        let what = if clip.from_video { "video" } else { "audio" };
-        let path = resolve_media(&clip.src, assets, what)?;
-        if clip.from_video && !videos.has_audio(&clip.src)? {
-            continue;
-        }
-        let (path, stream_index) = match &clip.effects {
-            None => (path, mix.stream_index),
-            Some(effects) => {
-                let made = crate::materialized::effected_file(&path, mix.stream_index, effects, !clip.looped);
-                (made.map_err(Error::invalid)?, 0)
+        let (path, stream_index) = match &resolved[index] {
+            Some(Some(cached)) => cached.clone(),
+            Some(None) => continue,
+            None => {
+                let what = if clip.from_video { "video" } else { "audio" };
+                let path = resolve_media(&clip.src, assets, what)?;
+                if clip.from_video && !videos.has_audio(&clip.src)? {
+                    resolved[index] = Some(None);
+                    continue;
+                }
+                let entry = match &clip.effects {
+                    None => (path, mix.stream_index),
+                    Some(effects) => {
+                        let made = crate::materialized::effected_file(&path, mix.stream_index, effects, !clip.looped);
+                        (made.map_err(Error::invalid)?, 0)
+                    }
+                };
+                resolved[index] = Some(Some(entry.clone()));
+                entry
             }
         };
         let mut input = AudioInput::new(path);
@@ -4581,12 +4587,27 @@ fn resolve_range(frames: Option<FrameSpan>, meta: &CompositionMeta) -> Result<Fr
     }
 }
 
-fn default_concurrency(renderer: Renderer) -> usize {
-    let cap = match renderer {
-        Renderer::Gpu => 4,
-        Renderer::Auto | Renderer::Cpu => 8,
-    };
-    thread::available_parallelism().map(|cores| cores.get()).unwrap_or(1).clamp(1, cap)
+fn default_concurrency_for(renderer: Renderer, mode: &Mode, cores: usize) -> usize {
+    match renderer {
+        Renderer::Gpu => cores.clamp(1, MAX_AUTO_GPU_CONCURRENCY),
+        Renderer::Auto | Renderer::Cpu => match mode {
+            Mode::Still { .. } => 1,
+            Mode::Sequence { .. } => cores.saturating_sub(2).clamp(1, MAX_CPU_LIGHT_CONCURRENCY),
+            Mode::Video { null_encoder: true, .. } => cores.saturating_sub(2).clamp(1, MAX_CPU_LIGHT_CONCURRENCY),
+            Mode::Video { hardware: Hardware::VideoToolbox, .. } | Mode::Video { backend: Backend::Native, .. } => {
+                cores.saturating_sub(2).clamp(1, MAX_CPU_LIGHT_CONCURRENCY)
+            }
+            Mode::Video { .. } => (cores * 3 / 4).clamp(1, MAX_CPU_SW_CONCURRENCY),
+        },
+    }
+}
+
+fn gpu_concurrency_for(renderer: Renderer, explicit: Option<usize>, concurrency: usize, cores: usize) -> usize {
+    match (renderer, explicit) {
+        (Renderer::Cpu, _) => 0,
+        (Renderer::Auto, None) => concurrency.min(cores.clamp(1, MAX_AUTO_GPU_CONCURRENCY)),
+        (Renderer::Auto, Some(_)) | (Renderer::Gpu, _) => concurrency,
+    }
 }
 
 fn fps_from_f64(fps: f64) -> Result<Fps, Error> {
@@ -4665,7 +4686,7 @@ mod tests {
     ) -> Result<Vec<AudioInput>, Error> {
         let mixed: Vec<crate::MixClip> =
             clips.iter().map(|clip| crate::MixClip { clip: clip.clone(), mix: crate::ClipMix::default() }).collect();
-        super::audio_inputs(&mixed, assets, videos, range_start_s, range_duration_s)
+        super::audio_inputs_with(&mixed, assets, videos, range_start_s, range_duration_s, &mut vec![None; mixed.len()])
     }
 
     #[test]
@@ -4697,11 +4718,111 @@ mod tests {
             duck: Some(nsh_media::Duck::default()),
         };
         let mixed = [crate::MixClip { clip, mix }];
-        let inputs = super::audio_inputs(&mixed, &assets_at(dir.path()), &mut videos(dir.path()), 1.5, 2.0).unwrap();
+        let inputs =
+            super::audio_inputs_with(&mixed, &assets_at(dir.path()), &mut videos(dir.path()), 1.5, 2.0, &mut [None])
+                .unwrap();
         let input = &inputs[0];
         assert!(!input.preserve_pitch && input.voice && input.stream_index == 2, "{input:?}");
         assert_eq!((input.loop_curve, input.duck), (nsh_media::LoopCurve::Repeat, Some(nsh_media::Duck::default())));
         assert_eq!(input.envelope, [(0.0, 0.0), (0.5, 1.0)], "a repeating curve keeps its pass time");
+    }
+
+    #[test]
+    fn span_audio_reuses_resolved_clips_for_whole_mix_loudness() {
+        let dir = tempfile::tempdir().unwrap();
+        let tone_path = dir.path().join("tone.wav");
+        let tail_path = dir.path().join("tail.wav");
+        std::fs::write(&tone_path, b"RIFF").unwrap();
+        std::fs::write(&tail_path, b"RIFF").unwrap();
+        let clips = vec![
+            crate::MixClip {
+                clip: crate::AudioClip {
+                    src: "tone.wav".into(),
+                    start_s: 0.0,
+                    end_s: Some(4.0),
+                    trim_start_s: 0.0,
+                    trim_end_s: Some(4.0),
+                    volume: 1.0,
+                    envelope: vec![],
+                    looped: false,
+                    from_video: false,
+                    pan: 0.0,
+                    playback_rate: 1.0,
+                    pitch_semitones: 0.0,
+                    lowpass_hz: None,
+                    highpass_hz: None,
+                    effects: None,
+                },
+                mix: crate::ClipMix::default(),
+            },
+            crate::MixClip {
+                clip: crate::AudioClip {
+                    src: "tail.wav".into(),
+                    start_s: 3.0,
+                    end_s: Some(4.0),
+                    trim_start_s: 0.0,
+                    trim_end_s: Some(1.0),
+                    volume: 0.5,
+                    envelope: vec![],
+                    looped: false,
+                    from_video: false,
+                    pan: 0.0,
+                    playback_rate: 1.0,
+                    pitch_semitones: 0.0,
+                    lowpass_hz: None,
+                    highpass_hz: None,
+                    effects: None,
+                },
+                mix: crate::ClipMix::default(),
+            },
+        ];
+        let meta = CompositionMeta {
+            id: "test".into(),
+            width: 100,
+            height: 100,
+            fps: 10.0,
+            duration_in_frames: 40,
+            seed: None,
+            background: nsh_core::Color::BLACK,
+            motion_blur: None,
+            loudness: Some(-16.0),
+            schema: None,
+        };
+        let assets = assets_at(dir.path());
+        let mut video_frames = videos(dir.path());
+
+        let (full_inputs, full_loudness) = span_audio(&clips, &assets, &mut video_frames, &meta, 0.0, 4.0).unwrap();
+        assert_eq!(full_inputs.len(), 2);
+        assert_eq!(full_loudness, Some(Loudness { target: -16.0, cut_from: None }));
+
+        let (span_inputs, span_loudness) = span_audio(&clips, &assets, &mut video_frames, &meta, 1.5, 1.0).unwrap();
+        assert_eq!(span_inputs.len(), 1);
+        assert_eq!(span_inputs[0].trim_start_s, 1.5);
+        assert_eq!(
+            span_loudness,
+            Some(Loudness { target: -16.0, cut_from: Some(WholeMix { audio: full_inputs, duration_s: 4.0 }) })
+        );
+
+        let mut no_loudness_meta = meta.clone();
+        no_loudness_meta.loudness = None;
+        let (plain_inputs, plain_loudness) =
+            span_audio(&clips, &assets, &mut video_frames, &no_loudness_meta, 1.5, 1.0).unwrap();
+        assert_eq!(plain_inputs, span_inputs);
+        assert_eq!(plain_loudness, None);
+
+        let (empty_inputs, empty_loudness) = span_audio(&clips, &assets, &mut video_frames, &meta, 4.5, 1.0).unwrap();
+        assert!(empty_inputs.is_empty());
+        assert_eq!(empty_loudness, Some(Loudness { target: -16.0, cut_from: None }));
+
+        let mut resolved = vec![None; clips.len()];
+        let cached_span =
+            super::audio_inputs_with(&clips, &assets, &mut video_frames, 1.5, 1.0, &mut resolved).unwrap();
+        assert_eq!(cached_span, span_inputs);
+        std::fs::remove_file(&tone_path).unwrap();
+        let cached_whole =
+            super::audio_inputs_with(&clips, &assets, &mut video_frames, 0.0, 4.0, &mut resolved).unwrap();
+        assert_eq!(cached_whole.len(), 2);
+        assert_eq!(cached_whole[0].path, cached_span[0].path);
     }
     use crate::bundle::verbatim_text;
 
@@ -5139,9 +5260,16 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
     fn a_painter_treats_a_stopped_pump_as_a_consequence() {
         let (pump, jobs) = mpsc::sync_channel(1);
         drop(jobs);
-        let (work, tasks) = mpsc::sync_channel(1);
-        work.send(Task::Duplicate { sink: Arc::new(Sink::Pump(pump)), index: 3 }).unwrap();
-        drop(work);
+        let queue = SegmentQueue::new(1, 1, 1);
+        queue
+            .push(
+                0,
+                Task::Duplicate { sink: Arc::new(Sink::Pump(pump)), index: 3 },
+                &FailureSlot::default(),
+                &Cancel::new(),
+            )
+            .unwrap();
+        queue.close();
         let (events, _received) = mpsc::channel();
         let shared = LaneShared {
             events,
@@ -5162,7 +5290,7 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
             #[cfg(target_os = "macos")]
             apple_pool: Arc::default(),
         };
-        let result = paint(WorkPool::Channel(Arc::new(Mutex::new(tasks))), shared);
+        let result = paint(queue, shared, false);
         assert!(result.is_ok(), "the pump records the encoder failure: {result:?}");
     }
 
@@ -5790,6 +5918,105 @@ mod plane_tests {
     #[test]
     fn the_cpu_renderer_never_asks_for_a_gpu() {
         assert!(!should_use_gpu(Renderer::Cpu, &one_list(3840.0, 2160.0, Vec::new()), 16).expect("no GPU needed"));
+    }
+
+    fn video_mode(hardware: Hardware, backend: Backend, null_encoder: bool) -> Mode {
+        Mode::Video {
+            output: PathBuf::from("out.mp4"),
+            codec: Codec::H264,
+            crf: None,
+            bitrate: None,
+            hardware,
+            backend,
+            encoding: Encoding::default(),
+            null_encoder,
+            cache: None,
+            subtitles: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn default_concurrency_caps_cpu_and_gpu_by_workload_and_cores() {
+        let sw_video = video_mode(Hardware::Software, Backend::Ffmpeg, false);
+        let auto_video = video_mode(Hardware::Auto, Backend::Auto, false);
+        let vt_video = video_mode(Hardware::VideoToolbox, Backend::Ffmpeg, false);
+        let native_video = video_mode(Hardware::Auto, Backend::Native, false);
+        let null_video = video_mode(Hardware::Software, Backend::Ffmpeg, true);
+        let sequence =
+            Mode::Sequence { dir: PathBuf::from("frames"), format: ImageFormat::Png, every: 1, pattern: None };
+        let still = Mode::Still { path: PathBuf::from("still.png"), format: ImageFormat::Png, crop: None, scope: None };
+
+        for (cores, expected) in [(1, 1), (2, 2), (4, 4), (8, 4), (16, 4), (32, 4)] {
+            assert_eq!(default_concurrency_for(Renderer::Gpu, &sw_video, cores), expected);
+            assert_eq!(default_concurrency_for(Renderer::Gpu, &sequence, cores), expected);
+        }
+
+        for (cores, expected) in [(1, 1), (2, 1), (4, 3), (8, 6), (12, 9), (16, 12), (24, 12), (32, 12)] {
+            for mode in [&sw_video, &auto_video] {
+                assert_eq!(default_concurrency_for(Renderer::Cpu, mode, cores), expected);
+                assert_eq!(default_concurrency_for(Renderer::Auto, mode, cores), expected);
+            }
+        }
+
+        for (cores, expected) in [(1, 1), (2, 1), (4, 2), (8, 6), (16, 14), (18, 16), (32, 16)] {
+            for mode in [&vt_video, &native_video, &null_video, &sequence] {
+                assert_eq!(default_concurrency_for(Renderer::Cpu, mode, cores), expected);
+                assert_eq!(default_concurrency_for(Renderer::Auto, mode, cores), expected);
+            }
+        }
+
+        assert_eq!(default_concurrency_for(Renderer::Cpu, &still, 16), 1);
+        assert_eq!(default_concurrency_for(Renderer::Auto, &still, 16), 1);
+    }
+
+    #[test]
+    fn gpu_concurrency_caps_auto_without_changing_explicit_concurrency() {
+        for cores in [1, 2, 4, 8, 16, 32] {
+            assert_eq!(gpu_concurrency_for(Renderer::Cpu, None, 12, cores), 0);
+            assert_eq!(gpu_concurrency_for(Renderer::Cpu, Some(8), 8, cores), 0);
+        }
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 1, 1), 1);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 1, 2), 1);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 3, 4), 3);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 6, 8), 4);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 12, 16), 4);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 16, 32), 4);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, Some(8), 8, 16), 8);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, Some(2), 2, 16), 2);
+        assert_eq!(gpu_concurrency_for(Renderer::Gpu, Some(8), 8, 16), 8);
+        assert_eq!(gpu_concurrency_for(Renderer::Gpu, None, 4, 16), 4);
+    }
+
+    #[test]
+    fn segment_queue_keeps_gpu_tasks_on_gpu_workers() {
+        let (pump, _jobs) = mpsc::sync_channel(4);
+        let sink = Arc::new(Sink::Pump(pump));
+        let queue = SegmentQueue::new(1, 2, 4);
+        let failures = FailureSlot::default();
+        let cancel = Cancel::new();
+        let list = DisplayList::new(nsh_scene::display::Size::new(64.0, 64.0), 1.0, nsh_scene::display::Rgba::BLACK);
+        queue
+            .push(
+                0,
+                Task::Paint { sink: Arc::clone(&sink), index: 10, key: [0; 32], list, on_gpu: true },
+                &failures,
+                &cancel,
+            )
+            .unwrap();
+        queue.push(0, Task::Duplicate { sink: Arc::clone(&sink), index: 11 }, &failures, &cancel).unwrap();
+
+        let (cpu_task, cpu_guard) = queue.pop(false).unwrap();
+        assert!(!cpu_task.is_gpu());
+        assert!(matches!(cpu_task, Task::Duplicate { index: 11, .. }));
+
+        let (gpu_task, gpu_guard) = queue.pop(true).unwrap();
+        assert!(gpu_task.is_gpu());
+        assert!(matches!(gpu_task, Task::Paint { index: 10, on_gpu: true, .. }));
+
+        drop(cpu_guard);
+        drop(gpu_guard);
+        queue.close();
+        assert!(queue.pop(true).is_none());
     }
 
     #[test]

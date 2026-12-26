@@ -35,7 +35,7 @@ ctrlc = { version = "3", features = ["termination"] }
 log = { version = "0.4", features = ["release_max_level_info"] }
 libc = "0.2"
 libm = "0.2"
-toml = "0.8"
+toml = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 png = { version = "0.18", features = ["zlib-rs"] }
@@ -66,7 +66,7 @@ ratex-font = "0.1.15"
 ratex-layout = "0.1.15"
 ratex-parser = "0.1.15"
 ratex-types = "0.1.15"
-skrifa = "0.44"
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
 zstd = "0.14"
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "vorbis", "ogg", "wav", "pcm", "adpcm", "alac"] }
 # why: windows must be the version nsh-engine already uses.
@@ -76,8 +76,9 @@ rustc-hash = "2"
 unicode-properties = { version = "0.1.5", default-features = false, features = ["emoji"] }
 unicode-segmentation = "1.14"
 roxmltree = "0.21"
-mimalloc = { version = "0.1.52", default-features = false }
+mimalloc = { version = "0.1.52", default-features = false, features = ["override"] }
 bytemuck = "1"
+glam = "0.33"
 # why: exact, because a new version of the solver moves bodies differently.
 rapier3d = { version = "=0.36.1", features = ["enhanced-determinism"] }
 

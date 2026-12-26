@@ -809,16 +809,9 @@ impl EncoderConfig {
                 pair(&mut args, "-pix_fmt", pix_fmt.as_str());
             }
             _ => {
-                pair(&mut args, "-vf", video_filter(self.codec, pix_fmt, self.input, hardware));
+                let out_pix_fmt = out_pix_fmt(self.codec, pix_fmt, self.input, hardware);
+                pair(&mut args, "-vf", video_filter(self.codec, out_pix_fmt, self.input, hardware));
                 self.push_codec_args(&mut args, hardware);
-                let out_pix_fmt = if hardware == Hardware::VideoToolbox
-                    && self.input == FrameLayout::Nv12
-                    && pix_fmt == PixelFormat::Yuv420p
-                {
-                    "nv12"
-                } else {
-                    pix_fmt.as_str()
-                };
                 pair(&mut args, "-pix_fmt", out_pix_fmt);
                 pair(&mut args, "-colorspace", "bt709");
                 pair(&mut args, "-color_primaries", "bt709");
@@ -1003,11 +996,11 @@ impl EncoderConfig {
                 pair(args, "-b:v", self.videotoolbox_bitrate());
                 pair(args, "-tag:v", "hvc1");
             }
-            Codec::ProResProxy => push_prores(args, "0"),
-            Codec::ProResLt => push_prores(args, "1"),
-            Codec::ProRes422Standard => push_prores(args, "2"),
-            Codec::ProRes422 => push_prores(args, "3"),
-            Codec::ProRes4444 => push_prores(args, "4"),
+            Codec::ProResProxy => push_prores(args, "0", hardware),
+            Codec::ProResLt => push_prores(args, "1", hardware),
+            Codec::ProRes422Standard => push_prores(args, "2", hardware),
+            Codec::ProRes422 => push_prores(args, "3", hardware),
+            Codec::ProRes4444 => push_prores(args, "4", hardware),
             Codec::Vp9 => {
                 pair(args, "-c:v", "libvpx-vp9");
                 pair(args, "-row-mt", "1");
@@ -1095,8 +1088,9 @@ impl EncoderConfig {
     }
 }
 
-fn push_prores(args: &mut Vec<OsString>, profile: &str) {
-    pair(args, "-c:v", "prores_ks");
+fn push_prores(args: &mut Vec<OsString>, profile: &str, hardware: Hardware) {
+    let encoder = if hardware == Hardware::VideoToolbox { "prores_videotoolbox" } else { "prores_ks" };
+    pair(args, "-c:v", encoder);
     pair(args, "-profile:v", profile);
 }
 
@@ -1132,13 +1126,13 @@ fn requested_hardware(codec: Codec, hardware: Hardware) -> Result<Hardware, Medi
             if !cfg!(target_os = "macos") {
                 return Err(MediaError::invalid_config("VideoToolbox is only available on macOS"));
             }
-            if !matches!(codec, Codec::H264 | Codec::Hevc) {
+            if videotoolbox_encoder(codec).is_none() {
                 return Err(MediaError::invalid_config(format!("VideoToolbox cannot encode {codec}; use software")));
             }
             Ok(Hardware::VideoToolbox)
         }
         Hardware::Auto => {
-            if cfg!(target_os = "macos") && matches!(codec, Codec::H264 | Codec::Hevc) {
+            if cfg!(target_os = "macos") && videotoolbox_encoder(codec).is_some() {
                 Ok(Hardware::VideoToolbox)
             } else {
                 Ok(Hardware::Software)
@@ -1173,16 +1167,10 @@ fn videotoolbox_encoder(codec: Codec) -> Option<&'static str> {
     match codec {
         Codec::H264 => Some("h264_videotoolbox"),
         Codec::Hevc | Codec::HevcAlpha => Some("hevc_videotoolbox"),
-        Codec::ProRes422
-        | Codec::ProRes422Standard
-        | Codec::ProResLt
-        | Codec::ProResProxy
-        | Codec::ProRes4444
-        | Codec::Vp9
-        | Codec::Av1
-        | Codec::WebpAnim
-        | Codec::Apng
-        | Codec::Gif => None,
+        Codec::ProRes422 | Codec::ProRes422Standard | Codec::ProResLt | Codec::ProResProxy | Codec::ProRes4444 => {
+            Some("prores_videotoolbox")
+        }
+        Codec::Vp9 | Codec::Av1 | Codec::WebpAnim | Codec::Apng | Codec::Gif => None,
     }
 }
 
@@ -1423,7 +1411,7 @@ impl FfmpegEncoder {
 
     pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
         if self.frames_written >= self.config.frames {
-            return Err(MediaError::Writer(format!(
+            return Err(MediaError::writer(format!(
                 "frame {} exceeds the configured {} frames",
                 self.frames_written, self.config.frames
             )));
@@ -1439,7 +1427,7 @@ impl FfmpegEncoder {
             )));
         }
         let Some(stdin) = self.stdin.as_mut() else {
-            return Err(MediaError::Writer("the encoder is already finishing".into()));
+            return Err(MediaError::writer("the encoder is already finishing"));
         };
         match stdin.write_all(frame.data()) {
             Ok(()) => {
@@ -1459,7 +1447,7 @@ impl FfmpegEncoder {
             return Err(self.failure(status, &stderr));
         }
         if self.frames_written != self.config.frames {
-            return Err(MediaError::Writer(format!(
+            return Err(MediaError::writer(format!(
                 "the encoder received {} of {} frames",
                 self.frames_written, self.config.frames
             )));
@@ -1491,7 +1479,7 @@ impl FfmpegEncoder {
         if refused_the_encoder && let Err(missing) = self.config.ensure_software_encoder() {
             return missing;
         }
-        MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(stderr) }
+        MediaError::ffmpeg_failed(status.to_string(), stderr_tail(stderr))
     }
 
     fn take_stderr(&mut self) -> String {
@@ -1600,10 +1588,10 @@ pub fn join_segments_with_audio(
             }
         })?;
     if !output.status.success() {
-        return Err(MediaError::FfmpegFailed {
-            status: output.status.to_string(),
-            stderr_tail: stderr_tail(&String::from_utf8_lossy(&output.stderr)),
-        });
+        return Err(MediaError::ffmpeg_failed(
+            output.status.to_string(),
+            stderr_tail(&String::from_utf8_lossy(&output.stderr)),
+        ));
     }
     Ok(())
 }
@@ -1675,7 +1663,7 @@ fn run_cancellable(
             process.kill();
             let _ = process.wait(None);
             let _ = stderr.join();
-            return Err(MediaError::FfmpegFailed { status: "cancelled".into(), stderr_tail: String::new() });
+            return Err(MediaError::ffmpeg_failed("cancelled", String::new()));
         }
         let polled = process.lock().try_wait().map_err(|error| MediaError::io("wait for ffmpeg", error))?;
         if let Some(status) = polled {
@@ -1687,7 +1675,7 @@ fn run_cancellable(
     if status.success() {
         return Ok(());
     }
-    Err(MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(&stderr) })
+    Err(MediaError::ffmpeg_failed(status.to_string(), stderr_tail(&stderr)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1772,19 +1760,32 @@ fn subtitle_arguments(
     Ok(args)
 }
 
-fn video_filter(codec: Codec, pix_fmt: PixelFormat, input: FrameLayout, hardware: Hardware) -> String {
+fn out_pix_fmt(codec: Codec, pix_fmt: PixelFormat, input: FrameLayout, hardware: Hardware) -> &'static str {
+    if hardware == Hardware::VideoToolbox {
+        // why: prores_videotoolbox expects p210le for 422 and bgra for 4444, never yuv422p10le.
+        match codec {
+            Codec::ProRes422 | Codec::ProRes422Standard | Codec::ProResLt | Codec::ProResProxy => return "p210le",
+            Codec::ProRes4444 => return "bgra",
+            _ if input == FrameLayout::Nv12 && pix_fmt == PixelFormat::Yuv420p => return "nv12",
+            _ => {}
+        }
+    }
+    pix_fmt.as_str()
+}
+
+fn video_filter(codec: Codec, out_pix_fmt: &str, input: FrameLayout, hardware: Hardware) -> String {
+    // why: output -colorspace/-color_range flags do not tag rawvideo input frames, so setparams is required to avoid BT.601 mismatch.
     const TAGS: &str = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
     match input {
         FrameLayout::Yuv420p => return TAGS.to_owned(),
-        FrameLayout::Nv12 if hardware == Hardware::VideoToolbox && pix_fmt == PixelFormat::Yuv420p => {
+        FrameLayout::Nv12 if hardware == Hardware::VideoToolbox && out_pix_fmt == "nv12" => {
             return TAGS.to_owned();
         }
-        FrameLayout::Nv12 => return format!("{TAGS},format={}", pix_fmt.as_str()),
+        FrameLayout::Nv12 => return format!("{TAGS},format={out_pix_fmt}"),
         FrameLayout::Rgba => {}
     }
     let chain = format!(
-        "scale=out_color_matrix=bt709:out_range=tv,format={},setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
-        pix_fmt.as_str()
+        "scale=out_color_matrix=bt709:out_range=tv,format={out_pix_fmt},setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
     );
     if codec == Codec::HevcAlpha {
         return format!("premultiply=inplace=1,{chain}");
@@ -2238,14 +2239,13 @@ fn run_loudness_measure(
         })?;
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() {
-        return Err(MediaError::FfmpegFailed { status: output.status.to_string(), stderr_tail: stderr_tail(&stderr) });
+        return Err(MediaError::ffmpeg_failed(output.status.to_string(), stderr_tail(&stderr)));
     }
     parse_loudness(&stderr)
 }
 
 fn parse_loudness(stderr: &str) -> Result<Option<LoudnessMeasure>, MediaError> {
-    let unreadable =
-        || MediaError::FfmpegFailed { status: "the loudness measurement".into(), stderr_tail: stderr_tail(stderr) };
+    let unreadable = || MediaError::ffmpeg_failed("the loudness measurement", stderr_tail(stderr));
     let block = stderr
         .rfind('{')
         .and_then(|open| stderr[open..].find('}').map(|close| &stderr[open..=open + close]))
@@ -2401,7 +2401,7 @@ pub fn encode_webp(frame: &Frame, quality: u8) -> Result<Vec<u8>, MediaError> {
     let output = child.wait_with_output().map_err(|error| MediaError::io("wait for ffmpeg", error))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        return Err(MediaError::FfmpegFailed { status: output.status.to_string(), stderr_tail: stderr_tail(&stderr) });
+        return Err(MediaError::ffmpeg_failed(output.status.to_string(), stderr_tail(&stderr)));
     }
     written.map_err(|error| MediaError::io("write to ffmpeg's stdin", error))?;
     Ok(output.stdout)
@@ -2474,6 +2474,35 @@ mod tests {
         let args = args(&config(Codec::ProRes4444, "out.mov"));
         assert!(has_pair(&args, "-profile:v", "4"));
         assert!(has_pair(&args, "-pix_fmt", "yuva444p10le"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prores_videotoolbox_uses_p210le_for_422_and_bgra_for_4444() {
+        for (codec, profile) in [
+            (Codec::ProResProxy, "0"),
+            (Codec::ProResLt, "1"),
+            (Codec::ProRes422Standard, "2"),
+            (Codec::ProRes422, "3"),
+        ] {
+            let mut config = EncoderConfig::new("out.mov", FrameSize::new(320, 240), Fps::new(30, 1), 30, codec);
+            config.hardware = Hardware::VideoToolbox;
+            let args = args(&config);
+            assert!(has_pair(&args, "-c:v", "prores_videotoolbox"), "{codec}: {args:?}");
+            assert!(has_pair(&args, "-profile:v", profile), "{codec}: {args:?}");
+            assert!(has_pair(&args, "-pix_fmt", "p210le"), "{codec}: {args:?}");
+            assert!(value_of(&args, "-vf").contains("format=p210le"), "{codec}: {args:?}");
+            assert!(!args.iter().any(|arg| arg.contains("yuv422p10le")), "{codec}: {args:?}");
+        }
+        let mut prores_4444 =
+            EncoderConfig::new("out.mov", FrameSize::new(320, 240), Fps::new(30, 1), 30, Codec::ProRes4444);
+        prores_4444.hardware = Hardware::VideoToolbox;
+        let args = args(&prores_4444);
+        assert!(has_pair(&args, "-c:v", "prores_videotoolbox"), "{args:?}");
+        assert!(has_pair(&args, "-profile:v", "4"), "{args:?}");
+        assert!(has_pair(&args, "-pix_fmt", "bgra"), "{args:?}");
+        assert!(value_of(&args, "-vf").contains("format=bgra"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg.contains("yuva444p10le")), "{args:?}");
     }
 
     #[test]
@@ -3632,6 +3661,7 @@ mod nv12_and_segment_tests {
         assert!(has_pair(&join_args, "-c:v", "copy"));
         assert!(has_pair(&join_args, "-c:a", "copy"));
         assert!(has_pair(&join_args, "-movflags", "+faststart"));
+        assert!(!join_args.iter().any(|arg| arg == "-moov_size"), "{join_args:?}");
     }
 
     #[test]
@@ -3646,9 +3676,36 @@ mod nv12_and_segment_tests {
         assert!(has_pair(&args, "-c:v", "copy"));
         assert!(has_pair(&args, "-map", "[aout]"));
         assert!(has_pair(&args, "-t", "1.000000"));
+        assert!(has_pair(&args, "-movflags", "+faststart"));
+        assert!(!args.iter().any(|arg| arg == "-moov_size"), "{args:?}");
         assert_eq!(args.iter().filter(|arg| arg.as_str() == "-c:v").count(), 1);
         assert_eq!(args.last().map(String::as_str), Some("out.mp4"));
         assert!(audio_graph(&joined.audio, &[], f64::INFINITY, 1, None).contains("[1:a]"));
+    }
+
+    #[test]
+    fn join_arguments_respect_faststart_without_moov_size() {
+        let silent = h264("out.mp4");
+        let args = strings(silent.join_arguments(Path::new("segments.txt"), None).expect("arguments"));
+        assert!(has_pair(&args, "-movflags", "+faststart"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "-moov_size"), "{args:?}");
+
+        let mut no_faststart = h264("out.mp4");
+        no_faststart.faststart = false;
+        let args = strings(no_faststart.join_arguments(Path::new("segments.txt"), None).expect("arguments"));
+        assert!(!args.iter().any(|arg| arg == "-moov_size" || arg == "-movflags"), "{args:?}");
+        let args = strings(
+            no_faststart
+                .join_arguments_with_audio(Path::new("segments.txt"), Path::new("audio.m4a"))
+                .expect("arguments"),
+        );
+        assert!(!args.iter().any(|arg| arg == "-moov_size" || arg == "-movflags"), "{args:?}");
+
+        let mut mov = EncoderConfig::new("out.mov", FrameSize::new(320, 240), Fps::new(30, 1), 30, Codec::ProRes422);
+        mov.hardware = Hardware::Software;
+        let args = strings(mov.join_arguments(Path::new("segments.txt"), None).expect("arguments"));
+        assert!(has_pair(&args, "-movflags", "+faststart"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "-moov_size"), "{args:?}");
     }
 
     #[test]

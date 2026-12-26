@@ -216,6 +216,7 @@ function springValue(zeta: number, omega: number, seconds: number, velocity: num
 const SETTLE_THRESHOLD = 0.001;
 const SETTLE_LIMIT_SECONDS = 60;
 const SETTLE_STEP = 1 / 240;
+const SETTLE_CACHE_CAP = 256;
 const settleCache = new Map<string, number>();
 
 function springSettleSeconds(omega: number, zeta: number, threshold: number, velocity: number): number {
@@ -226,6 +227,10 @@ function springSettleSeconds(omega: number, zeta: number, threshold: number, vel
   let settle = 0;
   for (let t = 0; t < SETTLE_LIMIT_SECONDS; t += step) {
     if (!(Math.abs(1 - springValue(zeta, omega, t, velocity)) <= threshold)) settle = t + step;
+  }
+  if (settleCache.size >= SETTLE_CACHE_CAP) {
+    const oldest = settleCache.keys().next().value;
+    if (oldest !== undefined) settleCache.delete(oldest);
   }
   settleCache.set(key, settle);
   return settle;

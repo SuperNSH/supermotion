@@ -226,9 +226,10 @@ impl FrameReader {
             return Ok(Some(false));
         }
         if time > expected + TIME_TOLERANCE_S {
-            return Err(MediaError::Native {
-                message: format!("{} has no decodable frame at {expected} s: the next one is at {time} s", self.name),
-            });
+            return Err(MediaError::native(format!(
+                "{} has no decodable frame at {expected} s: the next one is at {time} s",
+                self.name
+            )));
         }
         copy_picture(&picture, self.pixel_format, self.planes, self.turn, frame)?;
         Ok(Some(true))
@@ -242,12 +243,12 @@ fn copy_picture(
     turn: Turn,
     out: &mut [u8],
 ) -> Result<(), MediaError> {
-    let failed = |what: &str| MediaError::Native { message: format!("{what} a decoded picture failed") };
+    let failed = |what: &str| MediaError::native(format!("{what} a decoded picture failed"));
     let (width, height) = (CVPixelBufferGetWidth(picture), CVPixelBufferGetHeight(picture));
     if CVPixelBufferGetPixelFormatType(picture) != pixel_format || out.len() != planes.frame_len(width, height) {
-        return Err(MediaError::Native {
-            message: format!("AVFoundation decoded a {width}x{height} picture in a layout that was not asked for"),
-        });
+        return Err(MediaError::native(format!(
+            "AVFoundation decoded a {width}x{height} picture in a layout that was not asked for"
+        )));
     }
     // SAFETY: a live buffer, locked for reading and unlocked below.
     if unsafe { CVPixelBufferLockBaseAddress(picture, CVPixelBufferLockFlags::ReadOnly) } != 0 {
@@ -321,9 +322,10 @@ fn pixel_format(planes: PlaneFormat, full_range: bool) -> Result<u32, MediaError
         (Chroma::Yuv444, 10, false, false) => kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange,
         (Chroma::Yuv444, 10, false, true) => kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
         _ => {
-            return Err(MediaError::Native {
-                message: format!("AVFoundation gives no {} pictures; install ffmpeg to read this clip", planes.name()),
-            });
+            return Err(MediaError::native(format!(
+                "AVFoundation gives no {} pictures; install ffmpeg to read this clip",
+                planes.name()
+            )));
         }
     };
     Ok(format)
@@ -357,7 +359,7 @@ fn stream_of(track: &AVAssetTrack) -> u64 {
 }
 
 fn unreadable(path: &Path) -> MediaError {
-    MediaError::Native { message: format!("AVFoundation cannot read {}; install ffmpeg to read it", path.display()) }
+    MediaError::native(format!("AVFoundation cannot read {}; install ffmpeg to read it", path.display()))
 }
 
 fn track_reader(
@@ -375,9 +377,7 @@ fn track_reader(
     unsafe { output.setAlwaysCopiesSampleData(false) };
     // SAFETY: a read of whether the reader accepts the output; it has not started.
     if !unsafe { reader.canAddOutput(&output) } {
-        return Err(MediaError::Native {
-            message: format!("AVAssetReader refuses the video track of {}", path.display()),
-        });
+        return Err(MediaError::native(format!("AVAssetReader refuses the video track of {}", path.display())));
     }
     // SAFETY: canAddOutput was checked above, and the reader has not started.
     unsafe { reader.addOutput(&output) };
@@ -391,11 +391,12 @@ impl Clip {
         let Some(track) = video_track(&asset)? else {
             let has_audio = !tracks(&asset, constant!(AVMediaTypeAudio)).is_empty();
             return Err(if has_audio {
-                MediaError::NoVideoStream { path: path.display().to_string() }
+                MediaError::no_video_stream(path.display().to_string())
             } else {
-                MediaError::Native {
-                    message: format!("AVFoundation finds no video in {}; install ffmpeg to read it", path.display()),
-                }
+                MediaError::native(format!(
+                    "AVFoundation finds no video in {}; install ffmpeg to read it",
+                    path.display()
+                ))
             });
         };
         let format = Format::of(&track, path)?;
@@ -438,9 +439,10 @@ impl Clip {
                 continue;
             }
             if count != 1 {
-                return Err(MediaError::Native {
-                    message: format!("AVFoundation packs {count} frames of {} together", path.display()),
-                });
+                return Err(MediaError::native(format!(
+                    "AVFoundation packs {count} frames of {} together",
+                    path.display()
+                )));
             }
             let (stored, key) = (seconds(time), is_sync(&sample));
             samples.extend(edits.iter().filter_map(|edit| edit.shown_at(stored)).map(|time| Sample {
@@ -455,7 +457,7 @@ impl Clip {
         }
         samples.sort_by(|a, b| a.time.total_cmp(&b.time));
         if samples.is_empty() {
-            return Err(MediaError::Native { message: format!("{} has no frames", path.display()) });
+            return Err(MediaError::native(format!("{} has no frames", path.display())));
         }
         Ok(samples)
     }
@@ -509,9 +511,9 @@ impl Format {
     fn of(track: &AVAssetTrack, path: &Path) -> Result<Self, MediaError> {
         // SAFETY: a read of the track's format descriptions, which are CMFormatDescription objects.
         let formats = unsafe { track.formatDescriptions() };
-        let first = formats.firstObject().ok_or_else(|| MediaError::Native {
-            message: format!("AVFoundation gives no video format for {}", path.display()),
-        })?;
+        let first = formats
+            .firstObject()
+            .ok_or_else(|| MediaError::native(format!("AVFoundation gives no video format for {}", path.display())))?;
         // SAFETY: a video track's format descriptions are CMFormatDescription objects, toll-free as AnyObject.
         let description =
             unsafe { CFRetained::retain(core::ptr::NonNull::from(&*first).cast::<CMFormatDescription>()) };
@@ -538,21 +540,19 @@ impl Format {
             b"apco" | b"apcs" | b"apcn" | b"apch" => ("prores", Some((Chroma::Yuv422, 10))),
             b"ap4h" | b"ap4x" => ("prores", Some((Chroma::Yuv444, 12))),
             other => {
-                return Err(MediaError::Native {
-                    message: format!(
-                        "{} is {} video; without ffmpeg only H.264, HEVC and ProRes are read, so install ffmpeg",
-                        path.display(),
-                        String::from_utf8_lossy(other)
-                    ),
-                });
+                return Err(MediaError::native(format!(
+                    "{} is {} video; without ffmpeg only H.264, HEVC and ProRes are read, so install ffmpeg",
+                    path.display(),
+                    String::from_utf8_lossy(other)
+                )));
             }
         };
-        let (chroma, depth) = planes.ok_or_else(|| MediaError::Native {
-            message: format!("{} has an unusual pixel format; install ffmpeg to read it", path.display()),
+        let (chroma, depth) = planes.ok_or_else(|| {
+            MediaError::native(format!("{} has an unusual pixel format; install ffmpeg to read it", path.display()))
         })?;
         // SAFETY: a read of the track's transform.
-        let turn = Turn::from_transform(unsafe { track.preferredTransform() }).ok_or_else(|| MediaError::Native {
-            message: format!("{} is rotated by an odd angle; install ffmpeg to read it", path.display()),
+        let turn = Turn::from_transform(unsafe { track.preferredTransform() }).ok_or_else(|| {
+            MediaError::native(format!("{} is rotated by an odd angle; install ffmpeg to read it", path.display()))
         })?;
         // why: a quarter turn makes 4:2:2 into 4:4:0, which nothing reads, so the chroma is asked for in full.
         let chroma = if turn.swap && chroma == Chroma::Yuv422 { Chroma::Yuv444 } else { chroma };
@@ -685,7 +685,7 @@ fn failure(reader: &AVAssetReader, path: &Path) -> MediaError {
     // SAFETY: a read of the reader's error.
     match unsafe { reader.error() } {
         Some(error) => native_error(&context, &error),
-        None => MediaError::Native { message: format!("{context} failed") },
+        None => MediaError::native(format!("{context} failed")),
     }
 }
 
@@ -744,8 +744,8 @@ fn video_shape(track: &AVAssetTrack, format: &Format, path: &Path) -> Result<Vid
         quarter_turn: format.turn.swap,
     }
     .colour(untagged_hd)
-    .ok_or_else(|| MediaError::Native {
-        message: format!("{} has a colour matrix that is not read without ffmpeg", path.display()),
+    .ok_or_else(|| {
+        MediaError::native(format!("{} has a colour matrix that is not read without ffmpeg", path.display()))
     })?;
     // SAFETY: a read of the track's frame rate.
     let fps = standard_rate(f64::from(unsafe { track.nominalFrameRate() }));

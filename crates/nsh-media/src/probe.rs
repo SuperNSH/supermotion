@@ -42,10 +42,10 @@ pub fn probe(path: impl AsRef<std::path::Path>) -> Result<ProbeInfo, MediaError>
         })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(MediaError::FfprobeFailed {
-            message: format!("{binary} exited with {}", output.status),
-            stderr_tail: stderr_tail(&stderr),
-        });
+        return Err(MediaError::ffprobe_failed(
+            format!("{binary} exited with {}", output.status),
+            stderr_tail(&stderr),
+        ));
     }
     parse(&output.stdout)
 }
@@ -84,10 +84,10 @@ pub fn media_info(path: impl AsRef<std::path::Path>) -> Result<MediaInfo, MediaE
             _ => MediaError::io(format!("run {binary}"), error),
         })?;
     if !output.status.success() {
-        return Err(MediaError::FfprobeFailed {
-            message: format!("{binary} exited with {}", output.status),
-            stderr_tail: stderr_tail(&String::from_utf8_lossy(&output.stderr)),
-        });
+        return Err(MediaError::ffprobe_failed(
+            format!("{binary} exited with {}", output.status),
+            stderr_tail(&String::from_utf8_lossy(&output.stderr)),
+        ));
     }
     parse_info(&output.stdout, || {
         crate::probe_source(path.as_ref(), &crate::DecoderKill::default())?.duration().ok_or_else(|| {
@@ -182,7 +182,7 @@ fn parse_stream_shape(json: &[u8]) -> StreamShape {
 }
 
 pub(crate) fn ffprobe_error(message: impl Into<String>) -> MediaError {
-    MediaError::FfprobeFailed { message: message.into(), stderr_tail: String::new() }
+    MediaError::ffprobe_failed(message, String::new())
 }
 
 pub(crate) fn text(value: &serde_json::Value, key: &str) -> Option<String> {

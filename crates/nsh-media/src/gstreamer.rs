@@ -31,6 +31,7 @@ const OPUS_ENCODERS: &[&str] = &["opusenc"];
 
 const DEFAULT_BITS_PER_SECOND: u64 = 12_000_000;
 const VP9_CEILING_BITS_PER_SECOND: u64 = 50_000_000;
+const MAX_VP9_THREADS: usize = 8;
 #[cfg(target_os = "linux")]
 const AAC_BITS_PER_SECOND: u64 = 192_000;
 #[cfg(target_os = "linux")]
@@ -66,6 +67,10 @@ pub(crate) fn choose_element(candidates: &[&'static str], exists: impl Fn(&str) 
     candidates.iter().copied().find(|name| exists(name))
 }
 
+fn vp9_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(MAX_VP9_THREADS)
+}
+
 pub(crate) fn video_element(element: &str, crf: Option<u8>, bitrate: Option<u64>) -> String {
     let crf = crf.unwrap_or(18);
     let kilobits = bitrate.unwrap_or(DEFAULT_BITS_PER_SECOND).div_ceil(1000);
@@ -78,14 +83,17 @@ pub(crate) fn video_element(element: &str, crf: Option<u8>, bitrate: Option<u64>
             Some(_) => format!("x265enc bitrate={kilobits} speed-preset=veryfast"),
             None => format!("x265enc speed-preset=veryfast option-string={}", quote(&format!("crf={crf}"))),
         },
-        "vp9enc" => match bitrate {
-            Some(bits) => format!("vp9enc end-usage=vbr target-bitrate={bits} deadline=1000000 row-mt=true"),
-            None => {
-                format!(
-                    "vp9enc end-usage=cq cq-level={crf} target-bitrate={VP9_CEILING_BITS_PER_SECOND} deadline=1000000 row-mt=true"
-                )
+        "vp9enc" => {
+            let threads = vp9_threads();
+            match bitrate {
+                Some(bits) => {
+                    format!("vp9enc end-usage=vbr target-bitrate={bits} deadline=1000000 row-mt=true threads={threads}")
+                }
+                None => format!(
+                    "vp9enc end-usage=cq cq-level={crf} target-bitrate={VP9_CEILING_BITS_PER_SECOND} deadline=1000000 row-mt=true threads={threads}"
+                ),
             }
-        },
+        }
         "openh264enc" => format!("openh264enc bitrate={}", bitrate.unwrap_or(DEFAULT_BITS_PER_SECOND)),
         other => format!("{other} bitrate={kilobits}"),
     }
@@ -376,7 +384,7 @@ impl GStreamerEncoder {
 
     pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
         if self.frames_written >= self.config.frames {
-            return Err(MediaError::Writer(format!(
+            return Err(MediaError::writer(format!(
                 "frame {} exceeds the configured {} frames",
                 self.frames_written, self.config.frames
             )));
@@ -386,7 +394,7 @@ impl GStreamerEncoder {
         }
         let bytes = yuv::nv12(frame, self.stride)?;
         let Some(stdin) = self.stdin.as_mut() else {
-            return Err(MediaError::Writer("the encoder is already finishing".into()));
+            return Err(MediaError::writer("the encoder is already finishing"));
         };
         match stdin.write_all(&bytes) {
             Ok(()) => {
@@ -406,7 +414,7 @@ impl GStreamerEncoder {
             return Err(pipeline_failure(&status.to_string(), &stderr));
         }
         if self.frames_written != self.config.frames {
-            return Err(MediaError::Writer(format!(
+            return Err(MediaError::writer(format!(
                 "the encoder received {} of {} frames",
                 self.frames_written, self.config.frames
             )));
@@ -442,12 +450,10 @@ impl GStreamerEncoder {
             if changed.elapsed() > FINISH_LIMIT {
                 self.process.kill();
                 let _ = self.process.wait(None);
-                return Err(MediaError::Native {
-                    message: format!(
-                        "gst-launch-1.0 showed no progress for {} s and was stopped",
-                        FINISH_LIMIT.as_secs()
-                    ),
-                });
+                return Err(MediaError::native(format!(
+                    "gst-launch-1.0 showed no progress for {} s and was stopped",
+                    FINISH_LIMIT.as_secs()
+                )));
             }
             std::thread::sleep(FINISH_POLL);
         }
@@ -494,7 +500,7 @@ fn output_signal(path: &Path) -> Option<(u64, Option<SystemTime>)> {
 
 #[cfg(target_os = "linux")]
 fn pipeline_failure(status: &str, stderr: &str) -> MediaError {
-    MediaError::Native { message: format!("gst-launch-1.0 failed ({status})\n{}", stderr_tail(stderr)) }
+    MediaError::native(format!("gst-launch-1.0 failed ({status})\n{}", stderr_tail(stderr)))
 }
 
 #[cfg(target_os = "linux")]
@@ -533,22 +539,19 @@ fn element_exists(name: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 fn missing_tool() -> MediaError {
-    MediaError::Native {
-        message: "gst-launch-1.0 was not found; install gstreamer1.0-tools (Debian/Ubuntu: sudo apt-get install \
-                  gstreamer1.0-tools gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
-                  gstreamer1.0-libav), or use --encoder ffmpeg"
-            .into(),
-    }
+    MediaError::native(
+        "gst-launch-1.0 was not found; install gstreamer1.0-tools (Debian/Ubuntu: sudo apt-get install \
+         gstreamer1.0-tools gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
+         gstreamer1.0-libav), or use --encoder ffmpeg",
+    )
 }
 
 #[cfg(target_os = "linux")]
 fn missing_element(role: &str) -> MediaError {
-    MediaError::Native {
-        message: format!(
-            "GStreamer has no element for {role}; install gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, \
-             gstreamer1.0-plugins-ugly and gstreamer1.0-libav (Debian/Ubuntu), or use --encoder ffmpeg"
-        ),
-    }
+    MediaError::native(format!(
+        "GStreamer has no element for {role}; install gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, \
+         gstreamer1.0-plugins-ugly and gstreamer1.0-libav (Debian/Ubuntu), or use --encoder ffmpeg"
+    ))
 }
 
 #[cfg(test)]
@@ -708,13 +711,17 @@ mod tests {
 
     #[test]
     fn vp9_uses_constant_quality_with_a_high_ceiling() {
+        let threads = vp9_threads();
+        assert!((1..=MAX_VP9_THREADS).contains(&threads));
         assert_eq!(
             video_element("vp9enc", Some(32), None),
-            "vp9enc end-usage=cq cq-level=32 target-bitrate=50000000 deadline=1000000 row-mt=true"
+            format!(
+                "vp9enc end-usage=cq cq-level=32 target-bitrate=50000000 deadline=1000000 row-mt=true threads={threads}"
+            )
         );
         assert_eq!(
             video_element("vp9enc", None, Some(4_000_000)),
-            "vp9enc end-usage=vbr target-bitrate=4000000 deadline=1000000 row-mt=true"
+            format!("vp9enc end-usage=vbr target-bitrate=4000000 deadline=1000000 row-mt=true threads={threads}")
         );
         assert_eq!(video_element("openh264enc", None, None), "openh264enc bitrate=12000000");
     }

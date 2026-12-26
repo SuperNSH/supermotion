@@ -561,7 +561,7 @@ fn frame_too_large_is_a_frame_size_error_not_an_overflow() {
     let mut frame = Vec::new();
     let error = painter.paint(&list, &mut frame).unwrap_err();
     assert_eq!(error.code(), code::FRAME_SIZE);
-    assert_eq!(error, RenderError::FrameSize { expected: 40_000_000_000, actual: 0 });
+    assert_eq!(error, RenderError::frame_size(40_000_000_000, 0));
 }
 
 #[test]
@@ -578,7 +578,7 @@ fn images_load_from_the_asset_root_and_file_uris() {
     let errors = without_root.preload(&asset_list);
     assert_eq!(errors.len(), 1);
     assert!(
-        matches!(&errors[0], RenderError::ImageDecode { message, .. } if message.contains("set_asset_root")),
+        errors[0].code() == code::IMAGE_DECODE && errors[0].to_string().contains("set_asset_root"),
         "a missing root names the fix: {errors:?}"
     );
     painter.set_asset_root(Some(root.clone()));
@@ -603,7 +603,7 @@ fn images_load_from_the_asset_root_and_file_uris() {
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].code(), code::IMAGE_DECODE);
     assert!(
-        matches!(&errors[0], RenderError::ImageDecode { message, .. } if message.contains("not supported in v1")),
+        errors[0].code() == code::IMAGE_DECODE && errors[0].to_string().contains("not supported in v1"),
         "{errors:?}"
     );
 }
@@ -1401,7 +1401,7 @@ fn a_list_built_with_fonts_its_painter_lacks_is_refused() {
     list.set_fonts(2);
     let mut frame = vec![0; 8 * 8 * 4];
     let error = Painter::new().paint(&list, &mut frame).expect_err("the registry is empty");
-    assert_eq!(error, RenderError::Fonts { version: 2, registered: 0 });
+    assert_eq!(error, RenderError::fonts(2, 0));
     assert_eq!(error.code(), code::FONTS);
 }
 

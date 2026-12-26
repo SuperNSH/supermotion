@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+use glam::camera::rh::proj::directx::{orthographic, perspective};
+use glam::camera::rh::view::look_at_mat4;
 use glam::{Mat4, Vec3, Vec4};
 
 use crate::error::{Error, Result};
@@ -163,17 +165,17 @@ pub(crate) fn plan(lights: &[Light], center: Vec3, radius: f32) -> Result<Vec<Pl
             Shape::Directional => {
                 let to_light = direction(light.position - light.target, &name)?;
                 let eye = center + to_light * radius * 2.0;
-                let view = Mat4::look_at_rh(eye, center, stable_up(to_light));
-                let projection = Mat4::orthographic_rh(-radius, radius, -radius, radius, 0.0, radius * 4.0);
+                let view = look_at_mat4(eye, center, stable_up(to_light));
+                let projection = orthographic(-radius, radius, -radius, radius, 0.0, radius * 4.0);
                 (vec![projection * view], 2.0 * radius / size as f32, DepthBias::Orthographic, None)
             }
             Shape::Spot { cone_degrees } => {
                 let axis = direction(light.target - light.position, &name)?;
                 let fov = (2.0 * cone_degrees.to_radians()).clamp(MIN_FOV, MAX_FOV);
                 let (near, far) = depth_range(light.position, center, radius);
-                let view = Mat4::look_at_rh(light.position, light.position + axis, stable_up(axis));
+                let view = look_at_mat4(light.position, light.position + axis, stable_up(axis));
                 (
-                    vec![Mat4::perspective_rh(fov, 1.0, near, far) * view],
+                    vec![perspective(fov, 1.0, near, far) * view],
                     2.0 * (0.5 * fov).tan() / size as f32,
                     DepthBias::perspective(near, far, radius),
                     None,
@@ -185,8 +187,8 @@ pub(crate) fn plan(lights: &[Light], center: Vec3, radius: f32) -> Result<Vec<Pl
                 }
                 let (near, far) = depth_range(light.position, center, radius);
                 let views = CUBE_FACES.iter().map(|axis| {
-                    Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1.0, near, far)
-                        * Mat4::look_at_rh(light.position, light.position + *axis, stable_up(*axis))
+                    perspective(std::f32::consts::FRAC_PI_2, 1.0, near, far)
+                        * look_at_mat4(light.position, light.position + *axis, stable_up(*axis))
                 });
                 (views.collect(), 2.0 / size as f32, DepthBias::perspective(near, far, radius), Some(light.position))
             }
@@ -202,7 +204,7 @@ pub(crate) fn plan(lights: &[Light], center: Vec3, radius: f32) -> Result<Vec<Pl
                     let [u, v] = area_sample(index, samples);
                     let eye = light.position + right * (u * half_width) + up * (v * half_height);
                     let axis = if fits { (center - eye).normalize_or(forward) } else { forward };
-                    Mat4::perspective_rh(fov, 1.0, near, far) * Mat4::look_at_rh(eye, eye + axis, stable_up(axis))
+                    perspective(fov, 1.0, near, far) * look_at_mat4(eye, eye + axis, stable_up(axis))
                 });
                 (
                     views.collect(),

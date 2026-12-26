@@ -186,7 +186,7 @@ fn render_radiance(
     let threads =
         if threads == 0 { std::thread::available_parallelism().map_or(1, |count| count.get()) } else { threads };
     let camera = scene.camera;
-    let view = Mat4::look_at_rh(camera.position, camera.target, camera_up(&camera));
+    let view = glam::camera::rh::view::look_at_mat4(camera.position, camera.target, camera_up(&camera));
     let aspect = width as f32 / height as f32;
     let projection = camera.projection(aspect);
     let view_projection = projection * view;
