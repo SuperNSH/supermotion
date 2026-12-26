@@ -228,7 +228,7 @@ pub struct AudioShape {
 pub fn probe_shape(path: &Path, killer: &DecoderKill) -> Result<MediaShape, MediaError> {
     #[cfg(target_os = "macos")]
     if reads_natively() {
-        return crate::apple::video::shape(path);
+        return crate::apple::guarded("reading a video", || crate::apple::video::shape(path));
     }
     probe_shape_in(path, killer, killer.generation())
 }
@@ -402,7 +402,7 @@ fn holds_alpha(pixel_format: &str) -> bool {
 pub fn probe_source(path: &Path, killer: &DecoderKill) -> Result<SourceInfo, MediaError> {
     #[cfg(target_os = "macos")]
     if reads_natively() {
-        return crate::apple::video::probe(path);
+        return crate::apple::guarded("reading a video", || crate::apple::video::probe(path));
     }
     let generation = killer.generation();
     let shape = probe_shape_in(path, killer, generation)?;
@@ -703,7 +703,8 @@ impl VideoSource {
 
     #[cfg(target_os = "macos")]
     pub fn open_native(path: &Path) -> Result<Self, MediaError> {
-        Ok(Self::with_info(path, crate::apple::video::probe(path)?))
+        let info = crate::apple::guarded("reading a video", || crate::apple::video::probe(path))?;
+        Ok(Self::with_info(path, info))
     }
 
     fn with_info(path: &Path, info: SourceInfo) -> Self {
@@ -1001,7 +1002,9 @@ impl Frames {
     fn open(source: &VideoSource, start: usize, killer: &DecoderKill, generation: u64) -> Result<Self, MediaError> {
         #[cfg(target_os = "macos")]
         if source.info.native {
-            let reader = crate::apple::video::FrameReader::open(&source.path, &source.info, start)?;
+            let reader = crate::apple::guarded("reading a video", || {
+                crate::apple::video::FrameReader::open(&source.path, &source.info, start)
+            })?;
             return Ok(Self::Apple(Box::new(reader)));
         }
         Ok(Self::Ffmpeg(Decoder::open(source, start, killer, generation)?))

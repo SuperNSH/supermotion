@@ -1,11 +1,5 @@
-//! The native macOS encoder. AVAssetWriter drives VideoToolbox for H.264, HEVC and HEVC with alpha, and its ProRes
-//! encoders for ProRes; audio goes through an AAC input.
-//!
-//! Frames are written into pixel buffers from the adaptor's pool and appended with exact presentation
-//! times. Audio is read from a composition and appended between video frames, so neither input waits
-//! on the other for longer than one frame.
-
 use std::{
+    panic::AssertUnwindSafe,
     ptr::NonNull,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -17,7 +11,7 @@ use std::{
 
 use block2::RcBlock;
 use objc2::{
-    Message,
+    Message, exception,
     rc::{Retained, autoreleasepool},
     runtime::AnyObject,
 };
@@ -50,7 +44,7 @@ use objc2_io_surface::IOSurfaceRef;
 
 use crate::{Codec, Container, EncodeSummary, EncoderConfig, Fps, Frame, FrameSize, MediaError};
 
-/// Reads an AVFoundation constant. These are weakly linked, so a missing one is an error, not a crash.
+// why: these constants are weakly linked, so an older macOS can lack one.
 macro_rules! constant {
     ($name:ident) => {{
         // SAFETY: reads a framework global that is never written after load; the Option is the weak-link check.
@@ -65,28 +59,20 @@ mod audio;
 pub(crate) mod pcm;
 pub(crate) mod video;
 
-/// Average bit rate used when neither a bit rate nor a CRF is set; the same as the ffmpeg VideoToolbox backend.
 const DEFAULT_BITRATE: i64 = 12_000_000;
 
-/// How long a wait sleeps between checks of the writer status, the cancel flag and the readiness flags.
 const POLL: Duration = Duration::from_millis(1);
 
-/// How long `finish` sleeps between checks of the cancel flag while AVAssetWriter flushes.
 const FINISH_POLL: Duration = Duration::from_millis(10);
 
-/// How long the writer may wait with no input accepting data before the encode fails as stalled.
 const STALL_LIMIT: Duration = Duration::from_secs(120);
 
-/// How long a cancelled finish waits for AVFoundation's completion handler before it returns. The render
-/// removes its partial file after a cancel; the handler removes the output if AVFoundation writes it after that.
 const CANCEL_FINISH_WAIT: Duration = Duration::from_secs(3);
 
-/// Cancels an [`AppleEncoder`] from another thread. See [`EncoderCancel`](crate::EncoderCancel).
 #[derive(Clone, Debug, Default)]
 pub struct AppleCancel(Arc<AtomicBool>);
 
 impl AppleCancel {
-    /// Asks the writer thread to stop. The next wait or write returns an error and AVAssetWriter is cancelled.
     pub fn kill(&self) {
         self.0.store(true, Ordering::Release);
     }
@@ -96,26 +82,17 @@ impl AppleCancel {
     }
 }
 
-/// A video encode through AVAssetWriter, with an optional AAC audio input.
-///
-/// Available on macOS only. Frames are straight RGBA like the ffmpeg path. H.264, HEVC and ProRes 422 composite over
-/// black, ProRes 4444 keeps straight colour, and HEVC with alpha keeps alpha with premultiplied colour. The YCbCr
-/// conversion is tagged BT.709.
 pub struct AppleEncoder {
     config: EncoderConfig,
     writer: Retained<AVAssetWriter>,
     video: Retained<AVAssetWriterInput>,
     adaptor: Retained<AVAssetWriterInputPixelBufferAdaptor>,
     audio: Option<audio::AudioFeed>,
-    /// How the frame's alpha reaches the codec; see `Alpha`.
     alpha: Alpha,
-    /// The media time scale of the video and the movie; see `media_timescale`.
     timescale: i32,
     cancel: AppleCancel,
     frames_written: u64,
-    /// Set once the writer is finished, cancelled or failed; nothing more may be appended after it.
     finished: bool,
-    /// Set once the video input has been marked finished, so that it is marked only once.
     video_finished: bool,
 }
 
@@ -124,9 +101,11 @@ pub struct AppleEncoder {
 unsafe impl Send for AppleEncoder {}
 
 impl AppleEncoder {
-    /// Opens the output and its inputs. Everything that the native encoder cannot do fails here, before
-    /// the file is written: the codec, the container, the pixel format, an audio file it cannot read.
     pub fn new(config: EncoderConfig) -> Result<Self, MediaError> {
+        guarded("opening the encoder", || Self::open(config))
+    }
+
+    fn open(config: EncoderConfig) -> Result<Self, MediaError> {
         config.validate()?;
         check_support(&config)?;
         let timescale = media_timescale(config.fps)?;
@@ -167,7 +146,10 @@ impl AppleEncoder {
         // SAFETY: canApply is asked first, so a rejected setting is an error, not an exception.
         if !unsafe { writer.canApplyOutputSettings_forMediaType(Some(&settings), video_type) } {
             return Err(MediaError::Native {
-                message: format!("AVAssetWriter refuses the {} video settings", config.codec),
+                message: format!(
+                    "AVAssetWriter refuses the {} video settings; if other videos are being encoded, wait for them, or use --encoder ffmpeg",
+                    config.codec
+                ),
             });
         }
         // SAFETY: the media type and settings were just checked.
@@ -231,8 +213,6 @@ impl AppleEncoder {
         unsafe { self.adaptor.pixelBufferPool() }.map(ApplePixelPool)
     }
 
-    /// Writes one frame. Audio is appended while the video input is busy, so neither input waits for the other
-    /// for longer than the writer allows. Fails on cancel, on a writer failure, or after `STALL_LIMIT` of no progress.
     pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
         if self.finished {
             return Err(MediaError::Writer("the encoder is already finishing".into()));
@@ -247,13 +227,11 @@ impl AppleEncoder {
             return Err(MediaError::invalid_frame(format!("frame is {}, expected {}", frame.size(), self.config.size)));
         }
         let time = self.frame_time(self.frames_written)?;
-        // One pool per frame: the Objective-C objects it creates are released before the next frame.
-        autoreleasepool(|_| self.write_frame_body(frame, time))?;
+        guarded("writing a video frame", || self.write_frame_body(frame, time))?;
         self.frames_written += 1;
         Ok(())
     }
 
-    /// Feeds audio, then appends the frame as soon as the video input is ready.
     fn write_frame_body(&mut self, frame: &Frame, time: CMTime) -> Result<(), MediaError> {
         let mut quiet_since = Instant::now();
         loop {
@@ -272,7 +250,6 @@ impl AppleEncoder {
         }
     }
 
-    /// Appends the audio the input accepts now. Returns whether any was appended.
     fn feed_audio(&mut self) -> Result<bool, MediaError> {
         match self.audio.as_mut() {
             Some(feed) => feed.feed(&self.writer),
@@ -280,9 +257,8 @@ impl AppleEncoder {
         }
     }
 
-    /// Ends the video and the audio, waits for AVAssetWriter to finish the file and checks its status.
     pub fn finish(mut self) -> Result<EncodeSummary, MediaError> {
-        autoreleasepool(|_| self.finish_body())?;
+        guarded("finishing the video", || self.finish_body())?;
         let bytes = std::fs::metadata(&self.config.output)
             .map_err(|error| MediaError::io(format!("stat {}", self.config.output.display()), error))?
             .len();
@@ -308,7 +284,6 @@ impl AppleEncoder {
         self.finish_writing()
     }
 
-    /// Marks the video input finished, once, after checking that the writer is still writing.
     fn mark_video_finished(&mut self) -> Result<(), MediaError> {
         if self.video_finished {
             return Ok(());
@@ -320,7 +295,6 @@ impl AppleEncoder {
         Ok(())
     }
 
-    /// Appends the remaining audio and marks its input finished. The video input is already finished.
     fn drain_audio(&mut self) -> Result<(), MediaError> {
         let mut quiet_since = Instant::now();
         while !self.audio.as_ref().is_none_or(audio::AudioFeed::is_done) {
@@ -336,9 +310,7 @@ impl AppleEncoder {
         Ok(())
     }
 
-    /// The time of frame `index`, in ticks of the media time scale.
     fn frame_time(&self, index: u64) -> Result<CMTime, MediaError> {
-        // The time scale is a multiple of the numerator (see media_timescale), so this is exact.
         let ticks_per_frame =
             i64::from(self.config.fps.den()) * (i64::from(self.timescale) / i64::from(self.config.fps.num()));
         let value = i64::try_from(index)
@@ -349,8 +321,6 @@ impl AppleEncoder {
         Ok(unsafe { CMTime::new(value, self.timescale) })
     }
 
-    /// Fails with the writer's error unless AVAssetWriter is still writing and nothing cancelled it.
-    /// A failure or cancel marks the encoder finished, so that Drop does not touch the writer again.
     fn check_running(&mut self, context: &str) -> Result<(), MediaError> {
         if self.cancel.is_cancelled() {
             self.abandon();
@@ -365,7 +335,6 @@ impl AppleEncoder {
         Ok(())
     }
 
-    /// Cancels the writer if it is still writing. Idempotent: the first call wins.
     fn abandon(&mut self) {
         if self.finished {
             return;
@@ -378,8 +347,6 @@ impl AppleEncoder {
         }
     }
 
-    /// Calls finishWriting and waits for its completion handler. A cancel makes the wait end after
-    /// `CANCEL_FINISH_WAIT`. The handler keeps the writer alive and, once cancelled, removes the output.
     fn finish_writing(&mut self) -> Result<(), MediaError> {
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let abandoned = Arc::new(AtomicBool::new(false));
@@ -388,10 +355,9 @@ impl AppleEncoder {
         let writer = self.writer.clone();
         let output = self.config.output.clone();
         let handler = RcBlock::new(move || {
-            // Holding the writer here keeps it alive until AVFoundation has called this handler.
+            // why: AVAssetWriter must stay alive until it has called this handler.
             let _writer: &AVAssetWriter = &writer;
             if gave_up.load(Ordering::Acquire) {
-                // Best effort: the file may be gone already.
                 let _ = std::fs::remove_file(&output);
             }
             let (flag, changed) = &*signal;
@@ -410,7 +376,6 @@ impl AppleEncoder {
                 abandoned.store(true, Ordering::Release);
             }
             if cancelled_at.is_some_and(|at| at.elapsed() >= CANCEL_FINISH_WAIT) {
-                // AVFoundation is still writing; the handler removes the output when it has finished.
                 return Err(MediaError::Writer("the encode was cancelled while the file was finishing".into()));
             }
             let (guard, _) = changed.wait_timeout(complete, FINISH_POLL).unwrap_or_else(PoisonError::into_inner);
@@ -418,7 +383,6 @@ impl AppleEncoder {
         }
         drop(complete);
         if cancelled_at.is_some() {
-            // The handler ran within the wait and removed the output.
             return Err(MediaError::Writer("the encode was cancelled while the file was finishing".into()));
         }
         // SAFETY: a read of the writer's final state, after its completion handler has run.
@@ -429,7 +393,6 @@ impl AppleEncoder {
         }
     }
 
-    /// Appends one frame to the video input, after checking that the writer is writing.
     fn append(&mut self, frame: &Frame, time: CMTime) -> Result<(), MediaError> {
         self.check_running("appending a video frame")?;
         // SAFETY: a read of the adaptor's pool, which exists once the session has started.
@@ -459,7 +422,10 @@ impl AppleEncoder {
 
 impl Drop for AppleEncoder {
     fn drop(&mut self) {
-        self.abandon();
+        let _ = guarded("closing the encoder", || {
+            self.abandon();
+            Ok(())
+        });
     }
 }
 
@@ -467,8 +433,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The media time scale: the numerator, or 100 times a numerator below 600. AVFoundation's default of 600 would
-/// round 1001/30000 s, so the scale must be a multiple of the numerator.
+// why: AVFoundation's default scale of 600 rounds 1001/30000 s, so ours is a multiple of the numerator.
 fn media_timescale(fps: Fps) -> Result<i32, MediaError> {
     let numerator = fps.num();
     let scale = if numerator < 600 { numerator.checked_mul(100) } else { Some(numerator) };
@@ -477,7 +442,6 @@ fn media_timescale(fps: Fps) -> Result<i32, MediaError> {
         .ok_or_else(|| MediaError::invalid_config(format!("fps {} has no usable media time scale", fps.as_arg())))
 }
 
-/// Fails when no input has taken data since `quiet_since`, so that a stuck writer cannot loop forever.
 fn check_stall(quiet_since: Instant, waiting_for: &str) -> Result<(), MediaError> {
     if quiet_since.elapsed() < STALL_LIMIT {
         return Ok(());
@@ -490,7 +454,6 @@ fn check_stall(quiet_since: Instant, waiting_for: &str) -> Result<(), MediaError
     })
 }
 
-/// Checks what AVFoundation cannot encode, before anything is created.
 fn check_support(config: &EncoderConfig) -> Result<(), MediaError> {
     if config.codec == Codec::HevcAlpha && config.container()? == Container::Mp4 {
         return Err(MediaError::invalid_config(
@@ -509,8 +472,7 @@ fn check_support(config: &EncoderConfig) -> Result<(), MediaError> {
     Ok(())
 }
 
-/// Removes the empty partial file that the render reserved, because AVAssetWriter refuses to overwrite.
-/// A file with content is never removed.
+// why: AVAssetWriter refuses a path that exists, even the empty file a render reserves.
 fn reserve_output(output: &std::path::Path) -> Result<(), MediaError> {
     match std::fs::metadata(output) {
         Ok(metadata) if metadata.len() == 0 => std::fs::remove_file(output)
@@ -524,18 +486,13 @@ fn reserve_output(output: &std::path::Path) -> Result<(), MediaError> {
     }
 }
 
-/// How a frame's alpha reaches the codec.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Alpha {
-    /// No alpha: colour is composited over black and the alpha byte is 255.
     Opaque,
-    /// Straight colour and alpha, as ProRes 4444 takes them.
     Straight,
-    /// Colour multiplied by alpha, with the alpha kept: Apple's HEVC with alpha.
     Premultiplied,
 }
 
-/// The video output settings: codec, size, colour tags and the rate settings the codec accepts.
 fn video_settings(config: &EncoderConfig) -> Result<(Retained<NSDictionary<NSString, AnyObject>>, Alpha), MediaError> {
     let (codec_type, alpha): (&AVVideoCodecType, Alpha) = match config.codec {
         Codec::H264 => (constant!(AVVideoCodecTypeH264), Alpha::Opaque),
@@ -570,7 +527,7 @@ fn video_settings(config: &EncoderConfig) -> Result<(Retained<NSDictionary<NSStr
         (constant!(AVVideoHeightKey), number(NSNumber::numberWithUnsignedInt(config.size.height))),
         (constant!(AVVideoColorPropertiesKey), object(&*colour)),
     ];
-    // ProRes is a fixed-quality codec: the bit rate and CRF do not apply, as with the ffmpeg backend.
+    // why: ProRes is a fixed-quality codec, with no bit rate or CRF to set.
     if !matches!(config.codec, Codec::ProRes422 | Codec::ProRes4444) {
         let compression = compression_properties(config)?;
         entries.push((constant!(AVVideoCompressionPropertiesKey), object(&*compression)));
@@ -578,8 +535,6 @@ fn video_settings(config: &EncoderConfig) -> Result<(Retained<NSDictionary<NSStr
     Ok((dictionary(entries), alpha))
 }
 
-/// Rate control for H.264 and HEVC. A bit rate is an average; a CRF maps to AVVideoQualityKey, which the
-/// hardware encoder honours on Apple silicon only. With neither, the default bit rate applies.
 fn compression_properties(config: &EncoderConfig) -> Result<Retained<NSDictionary<NSString, AnyObject>>, MediaError> {
     let mut entries = Vec::new();
     match (config.bitrate, config.crf) {
@@ -589,6 +544,7 @@ fn compression_properties(config: &EncoderConfig) -> Result<Retained<NSDictionar
             entries.push((constant!(AVVideoAverageBitRateKey), number(NSNumber::numberWithLongLong(bitrate))));
         }
         (None, Some(crf)) => {
+            // why: only a hardware encoder takes a quality for H.264, so AVFoundation refuses it when all are taken.
             entries.push((constant!(AVVideoQualityKey), number(NSNumber::numberWithFloat(quality_for_crf(crf)))));
         }
         (None, None) => {
@@ -604,13 +560,10 @@ fn compression_properties(config: &EncoderConfig) -> Result<Retained<NSDictionar
     Ok(dictionary(entries))
 }
 
-/// The CRF-to-quality mapping, linear: CRF 0 is 1.0 and CRF 51 is 0.0, so CRF 18 is about 0.65.
-/// It is not calibrated against x264.
 fn quality_for_crf(crf: u8) -> f32 {
     (1.0 - f32::from(crf) / 51.0).clamp(0.0, 1.0)
 }
 
-/// Attributes of the pool: 32-bit BGRA at the frame size, backed by IOSurfaces.
 fn pixel_attributes(width: u32, height: u32) -> Retained<NSDictionary<NSString, AnyObject>> {
     // SAFETY: reads CoreVideo's key constants, which are initialised when the framework loads.
     let (format_key, width_key, height_key, surfaces_key, metal_key) = unsafe {
@@ -622,12 +575,11 @@ fn pixel_attributes(width: u32, height: u32) -> Retained<NSDictionary<NSString, 
             kCVPixelBufferMetalCompatibilityKey,
         )
     };
-    // The CoreFoundation key strings are toll-free bridged to NSString; AVFoundation takes them as NSString.
     let key = |name: &'static CFString| -> &'static NSString {
         // SAFETY: CFString and NSString are toll-free bridged, so the pointer is a valid NSString.
         unsafe { &*core::ptr::from_ref(name).cast::<NSString>() }
     };
-    // An empty dictionary: the IOSurface properties with no options set.
+    // why: an empty dictionary is how CoreVideo is asked for IOSurface-backed buffers.
     let surfaces = NSDictionary::<NSString, AnyObject>::from_retained_objects::<NSString>(&[], &[]);
     dictionary(vec![
         (key(format_key), number(NSNumber::numberWithUnsignedInt(kCVPixelFormatType_32BGRA))),
@@ -638,7 +590,6 @@ fn pixel_attributes(width: u32, height: u32) -> Retained<NSDictionary<NSString, 
     ])
 }
 
-/// Builds an immutable dictionary from keys and values.
 pub(super) fn dictionary(
     entries: Vec<(&NSString, Retained<AnyObject>)>,
 ) -> Retained<NSDictionary<NSString, AnyObject>> {
@@ -646,13 +597,11 @@ pub(super) fn dictionary(
     NSDictionary::from_retained_objects::<NSString>(&keys, &values)
 }
 
-/// A number as a dictionary value.
 pub(super) fn number(value: Retained<NSNumber>) -> Retained<AnyObject> {
     // SAFETY: every Objective-C object is an NSObject, and so an AnyObject: the cast only widens the static type.
     unsafe { Retained::cast_unchecked(value) }
 }
 
-/// A borrowed object as a dictionary value: retained, then widened to AnyObject.
 pub(super) fn object<T: Message>(value: &T) -> Retained<AnyObject> {
     // SAFETY: `value` is a live Objective-C object, so retaining it gives a valid +1 reference.
     let retained =
@@ -661,13 +610,21 @@ pub(super) fn object<T: Message>(value: &T) -> Retained<AnyObject> {
     unsafe { Retained::cast_unchecked(retained) }
 }
 
-/// An NSError as a MediaError, with its description and code.
+// why: AVFoundation throws when hardware runs out, and its temporary objects hold one of the Mac's few encoder sessions.
+pub(crate) fn guarded<T>(context: &str, body: impl FnOnce() -> Result<T, MediaError>) -> Result<T, MediaError> {
+    autoreleasepool(|_| {
+        exception::catch(AssertUnwindSafe(body)).unwrap_or_else(|thrown| {
+            let reason = thrown.map_or_else(|| "an unnamed exception".to_owned(), |thrown| thrown.to_string());
+            Err(MediaError::Native { message: format!("{context}: {reason}") })
+        })
+    })
+}
+
 pub(super) fn native_error(context: &str, error: &NSError) -> MediaError {
     let (description, domain, code) = (error.localizedDescription(), error.domain(), error.code());
     MediaError::Native { message: format!("{context}: {description} ({domain} error {code})") }
 }
 
-/// The writer's own error, or its status when it has none.
 pub(super) fn writer_failure(writer: &AVAssetWriter, context: &str) -> MediaError {
     // SAFETY: reads of the writer's state.
     let (error, status) = unsafe { (writer.error(), writer.status()) };
@@ -704,7 +661,6 @@ fn new_pixel_buffer(pool: &CVPixelBufferPool) -> Result<CFRetained<CVPixelBuffer
     Ok(unsafe { CFRetained::from_raw(buffer) })
 }
 
-/// A locked pixel buffer. The unlock runs on every path, including errors and panics.
 struct PixelLock<'a> {
     buffer: &'a CVPixelBuffer,
     flags: CVPixelBufferLockFlags,
@@ -789,7 +745,6 @@ fn straight_from_premultiplied_bgra(source: &[u8], target: &mut [u8]) {
     }
 }
 
-/// Writes straight RGBA into a locked BGRA buffer, row by row, honouring the buffer's row stride.
 fn fill(lock: &PixelLock<'_>, frame: &Frame, alpha: Alpha) -> Result<(), MediaError> {
     let buffer = lock.buffer;
     let size = frame.size();
@@ -827,8 +782,6 @@ fn fill(lock: &PixelLock<'_>, frame: &Frame, alpha: Alpha) -> Result<(), MediaEr
     Ok(())
 }
 
-/// Converts one row of straight RGBA to BGRA. Colour is multiplied by alpha, so `Opaque` composites over black
-/// and `Premultiplied` is what the codec expects; `Straight` keeps colour. The alpha byte is 255 only for `Opaque`.
 #[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
 fn convert_row(source: &[u8], target: &mut [u8], alpha: Alpha) {
     let source = source.as_chunks::<4>().0;
@@ -844,7 +797,6 @@ fn convert_row(source: &[u8], target: &mut [u8], alpha: Alpha) {
 
 fn convert_row_scalar(source: &[[u8; 4]], target: &mut [[u8; 4]], alpha: Alpha) {
     match alpha {
-        // An opaque row without a transparent pixel needs no multiply: every pixel is swizzled with alpha 255.
         Alpha::Opaque if source.iter().all(|pixel| pixel[3] == 255) => {
             swizzle(source, target, |channel, _| channel, |_| 255);
         }
@@ -967,7 +919,6 @@ mod simd_neon {
     }
 }
 
-/// Writes RGBA pixels as BGRA. `colour` maps each colour channel with its pixel's alpha, and `out_alpha` maps the alpha.
 fn swizzle(source: &[[u8; 4]], target: &mut [[u8; 4]], colour: impl Fn(u8, u8) -> u8, out_alpha: impl Fn(u8) -> u8) {
     for (pixel, out) in source.iter().zip(target.iter_mut()) {
         let [red, green, blue, alpha] = *pixel;
@@ -975,12 +926,10 @@ fn swizzle(source: &[[u8; 4]], target: &mut [[u8; 4]], colour: impl Fn(u8, u8) -
     }
 }
 
-/// `channel * alpha / 255`, rounded to nearest. The product fits in u16.
 fn premultiply(channel: u8, alpha: u8) -> u8 {
     ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8
 }
 
-/// Tags a buffer as BT.709 so the YCbCr conversion uses the same primaries, transfer and matrix as the output.
 fn attach_tags(buffer: &CVPixelBuffer, alpha: Alpha) {
     // SAFETY: the keys and values are CoreVideo's constant strings; ShouldPropagate keeps the tags with the buffer.
     unsafe {
@@ -1203,6 +1152,18 @@ mod tests {
         assert_eq!(info.color_primaries.as_deref(), Some("bt709"));
         assert_eq!(info.color_transfer.as_deref(), Some("bt709"));
         assert_eq!(info.color_space.as_deref(), Some("bt709"));
+    }
+
+    #[test]
+    fn an_exception_from_apple_is_a_typed_error() {
+        let past_the_end = || {
+            let empty = NSDictionary::<NSString, AnyObject>::from_retained_objects::<NSString>(&[], &[]).allKeys();
+            // SAFETY: an index past the end throws NSRangeException, which is what this test wants.
+            Ok(unsafe { objc2::msg_send![&*empty, objectAtIndex: 5usize] })
+        };
+        let error = guarded::<Option<Retained<AnyObject>>>("reading a list", past_the_end).unwrap_err();
+        assert_eq!(error.code(), crate::code::NATIVE);
+        assert!(error.to_string().contains("reading a list: ***"), "{error}");
     }
 
     #[test]

@@ -65,7 +65,7 @@ pub struct MediaInfo {
 pub fn media_info(path: impl AsRef<std::path::Path>) -> Result<MediaInfo, MediaError> {
     #[cfg(target_os = "macos")]
     if crate::decode::reads_natively() {
-        return crate::apple::video::describe(path.as_ref());
+        return crate::apple::guarded("reading a video", || crate::apple::video::describe(path.as_ref()));
     }
     let binary = ffprobe_binary();
     let output = Command::new(&binary)

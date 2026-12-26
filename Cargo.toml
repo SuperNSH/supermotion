@@ -44,7 +44,7 @@ pollster = "0.4"
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "dx12", "metal", "vulkan", "gles"] }
 jpeg-encoder = "0.7"
 block2 = { version = "0.6", default-features = false }
-objc2 = "0.6"
+objc2 = { version = "0.6", features = ["exception"] }
 objc2-av-foundation = { version = "0.3", default-features = false }
 objc2-avf-audio = { version = "0.3", default-features = false }
 objc2-core-audio-types = { version = "0.3", default-features = false }
