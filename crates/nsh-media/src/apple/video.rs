@@ -815,7 +815,7 @@ impl MetalTextureCache {
         // SAFETY: `device` is a live Metal device and `created` is valid for one write.
         let status = unsafe { CVMetalTextureCache::create(None, None, device, None, NonNull::from(&mut created)) };
         let Some(cache) = NonNull::new(created).filter(|_| status == kCVReturnSuccess) else {
-            return Err(MediaError::Native { message: format!("CVMetalTextureCacheCreate returned {status}") });
+            return Err(MediaError::native(format!("CVMetalTextureCacheCreate returned {status}")));
         };
         // SAFETY: `create` returns a +1 CoreFoundation reference owned by `CFRetained`.
         Ok(Self { cache: unsafe { CFRetained::from_raw(cache) } })
@@ -824,24 +824,18 @@ impl MetalTextureCache {
     pub(crate) fn wrap_420v(&self, buffer: &CVPixelBuffer) -> Result<BiPlanarMetalTextures, MediaError> {
         let pixel_format = CVPixelBufferGetPixelFormatType(buffer);
         if pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
-            return Err(MediaError::Native {
-                message: format!(
+            return Err(MediaError::native(format!(
                     "expected 420v pixel buffer ({kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:#x}), got {pixel_format:#x}"
-                ),
-            });
+                )));
         }
         let planes = CVPixelBufferGetPlaneCount(buffer);
         if planes != 2 {
-            return Err(MediaError::Native {
-                message: format!("expected biplanar 420v buffer with 2 planes, got {planes}"),
-            });
+            return Err(MediaError::native(format!("expected biplanar 420v buffer with 2 planes, got {planes}")));
         }
         let (luma_w, luma_h) = (CVPixelBufferGetWidthOfPlane(buffer, 0), CVPixelBufferGetHeightOfPlane(buffer, 0));
         let (chroma_w, chroma_h) = (CVPixelBufferGetWidthOfPlane(buffer, 1), CVPixelBufferGetHeightOfPlane(buffer, 1));
         if luma_w == 0 || luma_h == 0 || chroma_w == 0 || chroma_h == 0 {
-            return Err(MediaError::Native {
-                message: format!("invalid 420v plane dimensions: luma {luma_w}x{luma_h}, chroma {chroma_w}x{chroma_h}"),
-            });
+            return Err(MediaError::native(format!("invalid 420v plane dimensions: luma {luma_w}x{luma_h}, chroma {chroma_w}x{chroma_h}")));
         }
         // why: retaining per-frame CVMetalTexture instead of caching MTLTexture avoids pinning IOSurface memory across frames.
         let luma = self.create_plane_texture(buffer, MTLPixelFormat::R8Unorm, luma_w, luma_h, 0)?;
@@ -873,9 +867,7 @@ impl MetalTextureCache {
             )
         };
         let Some(texture) = NonNull::new(created).filter(|_| status == kCVReturnSuccess) else {
-            return Err(MediaError::Native {
-                message: format!("CVMetalTextureCacheCreateTextureFromImage failed for plane {plane} with {status}"),
-            });
+            return Err(MediaError::native(format!("CVMetalTextureCacheCreateTextureFromImage failed for plane {plane} with {status}")));
         };
         // SAFETY: `create_texture_from_image` returns a +1 CoreFoundation reference owned by `CFRetained`.
         Ok(unsafe { CFRetained::from_raw(texture) })

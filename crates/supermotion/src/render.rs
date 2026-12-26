@@ -1940,14 +1940,6 @@ fn take_from_mailbox_matching<T>(
     Some((lane, task))
 }
 
-fn take_from_mailbox<T>(
-    mailbox: &mut VecDeque<Chunk<T>>,
-    in_flight: &[usize],
-    max_in_flight: usize,
-) -> Option<(usize, T)> {
-    take_from_mailbox_matching(mailbox, in_flight, max_in_flight, &|_| true)
-}
-
 fn steal_for_worker_matching<T>(
     state: &mut ChunkSchedulerState<T>,
     worker_id: usize,
@@ -2037,10 +2029,6 @@ fn steal_for_worker_matching<T>(
         }
     }
     None
-}
-
-fn steal_for_worker<T>(state: &mut ChunkSchedulerState<T>, worker_id: usize) -> Option<(usize, T)> {
-    steal_for_worker_matching(state, worker_id, &|_| true)
 }
 
 impl<T> ChunkScheduler<T> {
@@ -2136,8 +2124,9 @@ impl<T> ChunkScheduler<T> {
     fn try_pop(self: &Arc<Self>, worker_id: usize) -> Option<(T, SchedulerGuard<T>)> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let state = &mut *state;
-        let picked = take_from_mailbox(&mut state.mailboxes[worker_id], &state.in_flight, state.max_in_flight)
-            .or_else(|| steal_for_worker(state, worker_id));
+        let picked =
+            take_from_mailbox_matching(&mut state.mailboxes[worker_id], &state.in_flight, state.max_in_flight, &|_| true)
+                .or_else(|| steal_for_worker_matching(state, worker_id, &|_| true));
         let (lane, task) = picked?;
         state.total_queued -= 1;
         state.in_flight[lane] += 1;

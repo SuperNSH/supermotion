@@ -892,7 +892,7 @@ fn build_avcc_sample_buffer(
     duration: CMTime,
 ) -> Result<CFRetained<CMSampleBuffer>, MediaError> {
     let nalu_len = u32::try_from(nalu.len())
-        .map_err(|_| MediaError::Native { message: "synthesized P_SKIP NALU exceeds u32 length".into() })?;
+        .map_err(|_| MediaError::native("synthesized P_SKIP NALU exceeds u32 length"))?;
     let mut avcc = Vec::with_capacity(4 + nalu.len());
     avcc.extend_from_slice(&nalu_len.to_be_bytes());
     avcc.extend_from_slice(nalu);
@@ -914,9 +914,7 @@ fn build_avcc_sample_buffer(
         )
     };
     let Some(block_ptr) = NonNull::new(raw_block).filter(|_| block_status == kCMBlockBufferNoErr) else {
-        return Err(MediaError::Native {
-            message: format!("CMBlockBufferCreateWithMemoryBlock returned OSStatus {block_status}"),
-        });
+        return Err(MediaError::native(format!("CMBlockBufferCreateWithMemoryBlock returned OSStatus {block_status}")));
     };
     // SAFETY: create_with_memory_block returned a +1 reference.
     let block = unsafe { CFRetained::from_raw(block_ptr) };
@@ -930,9 +928,7 @@ fn build_avcc_sample_buffer(
         )
     };
     if copy_status != kCMBlockBufferNoErr {
-        return Err(MediaError::Native {
-            message: format!("CMBlockBufferReplaceDataBytes returned OSStatus {copy_status}"),
-        });
+        return Err(MediaError::native(format!("CMBlockBufferReplaceDataBytes returned OSStatus {copy_status}")));
     }
 
     let timing = CMSampleTimingInfo {
@@ -957,9 +953,7 @@ fn build_avcc_sample_buffer(
         )
     };
     let Some(sample_ptr) = NonNull::new(raw_sample).filter(|_| sample_status == 0) else {
-        return Err(MediaError::Native {
-            message: format!("CMSampleBufferCreateReady returned OSStatus {sample_status}"),
-        });
+        return Err(MediaError::native(format!("CMSampleBufferCreateReady returned OSStatus {sample_status}")));
     };
     // SAFETY: create_ready returned a +1 reference.
     let sample = unsafe { CFRetained::from_raw(sample_ptr) };
@@ -1039,9 +1033,7 @@ unsafe extern "C-unwind" fn vt_output_callback(
     let mut state = lock(&sink.queue);
     if status != 0 {
         if state.error.is_none() {
-            state.error = Some(MediaError::Native {
-                message: format!("VTCompressionSession encode failed with OSStatus {status}"),
-            });
+            state.error = Some(MediaError::native(format!("VTCompressionSession encode failed with OSStatus {status}")));
         }
     } else if info_flags.contains(VTEncodeInfoFlags::FrameDropped) || sample_buffer.is_null() {
         state.dropped += 1;
@@ -1097,9 +1089,7 @@ impl VtSession {
             )
         };
         let Some(session_ptr) = NonNull::new(raw_session).filter(|_| status == 0) else {
-            return Err(MediaError::Native {
-                message: format!("VTCompressionSessionCreate returned OSStatus {status}"),
-            });
+            return Err(MediaError::native(format!("VTCompressionSessionCreate returned OSStatus {status}")));
         };
         // SAFETY: VTCompressionSessionCreate returned a +1 reference, which CFRetained releases on drop.
         let mut vt = Self {
@@ -1165,9 +1155,7 @@ impl VtSession {
                             "AverageBitRate",
                         )?;
                     } else if status != 0 {
-                        return Err(MediaError::Native {
-                            message: format!("VTSessionSetProperty(Quality) returned OSStatus {status}"),
-                        });
+                        return Err(MediaError::native(format!("VTSessionSetProperty(Quality) returned OSStatus {status}")));
                     }
                 }
                 (None, None) => {
@@ -1226,9 +1214,7 @@ impl VtSession {
             }
             let status = session.prepare_to_encode_frames();
             if status != 0 {
-                return Err(MediaError::Native {
-                    message: format!("VTCompressionSessionPrepareToEncodeFrames returned OSStatus {status}"),
-                });
+                return Err(MediaError::native(format!("VTCompressionSessionPrepareToEncodeFrames returned OSStatus {status}")));
             }
         }
         Ok(())
@@ -1260,9 +1246,7 @@ impl VtSession {
             self.session.encode_frame(buffer, pts, duration, props_cf, std::ptr::null_mut(), std::ptr::null_mut())
         };
         if status != 0 {
-            return Err(MediaError::Native {
-                message: format!("VTCompressionSessionEncodeFrame returned OSStatus {status}"),
-            });
+            return Err(MediaError::native(format!("VTCompressionSessionEncodeFrame returned OSStatus {status}")));
         }
         Ok(())
     }
@@ -1275,9 +1259,7 @@ impl VtSession {
         if state.dropped > 0 {
             let dropped = state.dropped;
             state.dropped = 0;
-            return Err(MediaError::Native {
-                message: format!("VTCompressionSession dropped {dropped} frame(s)"),
-            });
+            return Err(MediaError::native(format!("VTCompressionSession dropped {dropped} frame(s)")));
         }
         Ok(state.samples.drain(..).collect())
     }
@@ -1286,9 +1268,7 @@ impl VtSession {
         // SAFETY: kCMTimeInvalid tells VideoToolbox to flush every pending frame before returning.
         let status = unsafe { self.session.complete_frames(kCMTimeInvalid) };
         if status != 0 {
-            return Err(MediaError::Native {
-                message: format!("VTCompressionSessionCompleteFrames returned OSStatus {status}"),
-            });
+            return Err(MediaError::native(format!("VTCompressionSessionCompleteFrames returned OSStatus {status}")));
         }
         self.drain_ready()
     }
@@ -1335,9 +1315,7 @@ fn set_vt_property_checked(
 ) -> Result<(), MediaError> {
     let status = set_vt_property(session, key, value);
     if status != 0 {
-        return Err(MediaError::Native {
-            message: format!("VTSessionSetProperty({name}) returned OSStatus {status}"),
-        });
+        return Err(MediaError::native(format!("VTSessionSetProperty({name}) returned OSStatus {status}")));
     }
     Ok(())
 }
@@ -1427,9 +1405,7 @@ impl VtPassthroughEncoder {
         let hint_status =
             unsafe { CMVideoFormatDescriptionCreate(None, codec_type, width, height, None, NonNull::from(&mut raw_hint)) };
         let Some(hint_ptr) = NonNull::new(raw_hint.cast_mut()).filter(|_| hint_status == 0) else {
-            return Err(MediaError::Native {
-                message: format!("CMVideoFormatDescriptionCreate returned OSStatus {hint_status}"),
-            });
+            return Err(MediaError::native(format!("CMVideoFormatDescriptionCreate returned OSStatus {hint_status}")));
         };
         // SAFETY: CMVideoFormatDescriptionCreate returned a +1 reference.
         let format_hint = unsafe { CFRetained::from_raw(hint_ptr) };
@@ -1447,9 +1423,7 @@ impl VtPassthroughEncoder {
         unsafe { video.setMediaTimeScale(timescale) };
         // SAFETY: writer has not started yet.
         if !unsafe { writer.canAddInput(&video) } {
-            return Err(MediaError::Native {
-                message: "AVAssetWriter does not accept the passthrough video input".into(),
-            });
+            return Err(MediaError::native("AVAssetWriter does not accept the passthrough video input"));
         }
         // SAFETY: canAddInput returned true above.
         unsafe { writer.addInput(&video) };
@@ -1547,14 +1521,14 @@ impl VtPassthroughEncoder {
 
     pub fn append_compressed_sample(&mut self, sample: &CMSampleBuffer) -> Result<(), MediaError> {
         if self.finished {
-            return Err(MediaError::Writer("the encoder is already finishing".into()));
+            return Err(MediaError::writer("the encoder is already finishing"));
         }
         guarded("appending a compressed sample", || self.append_sample_body(sample))
     }
 
     pub fn append_pskip_if_supported(&mut self, frame_index: u64) -> Result<bool, MediaError> {
         if self.finished {
-            return Err(MediaError::Writer("the encoder is already finishing".into()));
+            return Err(MediaError::writer("the encoder is already finishing"));
         }
         guarded("appending a synthesized P_SKIP frame", || self.append_pskip_body(frame_index))
     }
@@ -1610,9 +1584,7 @@ impl VtPassthroughEncoder {
             // SAFETY: CMTime::compare only compares values.
             && unsafe { order_ts.compare(prev) } < 0
         {
-            return Err(MediaError::Native {
-                message: "compressed sample DTS stepped backward".into(),
-            });
+            return Err(MediaError::native("compressed sample DTS stepped backward"));
         }
         let mut quiet_since = Instant::now();
         loop {
@@ -1663,10 +1635,10 @@ impl VtPassthroughEncoder {
 
     pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
         if self.finished {
-            return Err(MediaError::Writer("the encoder is already finishing".into()));
+            return Err(MediaError::writer("the encoder is already finishing"));
         }
         if self.frames_submitted >= self.config.frames {
-            return Err(MediaError::Writer(format!(
+            return Err(MediaError::writer(format!(
                 "frame {} exceeds the configured {} frames",
                 self.frames_submitted, self.config.frames
             )));
@@ -1755,7 +1727,7 @@ impl VtPassthroughEncoder {
         self.check_running("finishing the passthrough video")?;
         if self.frames_submitted != self.config.frames {
             self.abandon();
-            return Err(MediaError::Writer(format!(
+            return Err(MediaError::writer(format!(
                 "the encoder received {} of {} frames",
                 self.frames_submitted, self.config.frames
             )));
@@ -1806,7 +1778,7 @@ impl VtPassthroughEncoder {
     fn check_running(&mut self, context: &str) -> Result<(), MediaError> {
         if self.cancel.is_cancelled() {
             self.abandon();
-            return Err(MediaError::Writer("the encode was cancelled".into()));
+            return Err(MediaError::writer("the encode was cancelled"));
         }
         // SAFETY: reads writer state on the owning thread.
         if unsafe { self.writer.status() } != AVAssetWriterStatus::Writing {
@@ -2225,9 +2197,7 @@ impl ApplePixelBuffer {
 
     pub(crate) fn straight_rgba(&self) -> Result<Vec<u8>, MediaError> {
         if self.is_420v() {
-            return Err(MediaError::Native {
-                message: "cannot read straight RGBA directly from a 420v biplanar pixel buffer".into(),
-            });
+            return Err(MediaError::native("cannot read straight RGBA directly from a 420v biplanar pixel buffer"));
         }
         let lock = PixelLock::new(&self.0, CVPixelBufferLockFlags::ReadOnly)?;
         let (width, height) = (CVPixelBufferGetWidth(lock.buffer), CVPixelBufferGetHeight(lock.buffer));
@@ -2247,21 +2217,19 @@ impl ApplePixelBuffer {
 
     pub(crate) fn nv12_bytes(&self) -> Result<Vec<u8>, MediaError> {
         if !self.is_420v() {
-            return Err(MediaError::Native {
-                message: "cannot read NV12 planes from a non-420v pixel buffer".into(),
-            });
+            return Err(MediaError::native("cannot read NV12 planes from a non-420v pixel buffer"));
         }
         let lock = PixelLock::new(&self.0, CVPixelBufferLockFlags::ReadOnly)?;
         let (width, height) = (CVPixelBufferGetWidth(lock.buffer), CVPixelBufferGetHeight(lock.buffer));
         if !(width.is_multiple_of(2) && height.is_multiple_of(2)) || CVPixelBufferGetPlaneCount(lock.buffer) < 2 {
-            return Err(MediaError::Native { message: "the 420v pixel buffer is missing its Y or UV plane".into() });
+            return Err(MediaError::native("the 420v pixel buffer is missing its Y or UV plane"));
         }
         let y_stride = CVPixelBufferGetBytesPerRowOfPlane(lock.buffer, 0);
         let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(lock.buffer, 1);
         let y_base = CVPixelBufferGetBaseAddressOfPlane(lock.buffer, 0);
         let uv_base = CVPixelBufferGetBaseAddressOfPlane(lock.buffer, 1);
         if y_base.is_null() || uv_base.is_null() || y_stride < width || uv_stride < width {
-            return Err(MediaError::Native { message: "the 420v pixel buffer has no readable planes".into() });
+            return Err(MediaError::native("the 420v pixel buffer has no readable planes"));
         }
         let uv_height = height / 2;
         let y_len = width * height;

@@ -595,9 +595,9 @@ impl Painter {
             return Ok(false);
         };
         self.blend_parts(parts, total, (width, height), Resolve::Target, |lane, _| {
-            let target = lane.blend_target().ok_or(RenderError::Readback { width, height })?;
+            let target = lane.blend_target().ok_or_else(|| RenderError::readback(width, height))?;
             lane.write_biplanar_io_surface(&target, y_surface, uv_surface)
-                .map_err(|message| RenderError::GpuRenderer { message })
+                .map_err(RenderError::gpu_renderer)
         })?;
         Ok(true)
     }
@@ -749,15 +749,15 @@ impl Painter {
         let shared = lane.shared();
         let _queue = shared.lock_queue();
         let texture = lane.shared_texture((width, height));
-        let target = lane.texture_surface(&texture).ok_or(RenderError::Surface { width, height })?;
+        let target = lane.texture_surface(&texture).ok_or_else(|| RenderError::surface(width, height))?;
         let written = self.draw_list_on(list, true, Some(target)).and_then(|mut surface| {
             let lane = self.lane_mut();
             if !lane.hand_back(&mut surface) {
-                return Err(RenderError::Readback { width, height });
+                return Err(RenderError::readback(width, height));
             }
             drop(surface);
             lane.write_biplanar_io_surface(&texture, y_surface, uv_surface)
-                .map_err(|message| RenderError::GpuRenderer { message })
+                .map_err(RenderError::gpu_renderer)
         });
         self.end_lane_frame();
         if written.is_err() {
