@@ -607,7 +607,6 @@ fn check_wgsl_names(names: &[(String, bool)], what: &str, reserved: &[&str]) -> 
 pub struct Texture {
     pub width: u32,
     pub height: u32,
-    pub texels: Vec<Vec4>,
     pub has_alpha: bool,
     pub wrap_u: TextureWrap,
     pub wrap_v: TextureWrap,
@@ -617,8 +616,9 @@ pub struct Texture {
     pub rotation: f32,
     pub linear: bool,
     pub uv_set: u8,
-    pub(crate) raw_rgba8: Option<Vec<u8>>,
-    unconverted_rgba8: Option<Vec<u8>>,
+    pub(crate) raw_rgba8: Option<Arc<[u8]>>,
+    unconverted_rgba8: Option<Arc<[u8]>>,
+    texels: Arc<OnceLock<Box<[Vec4]>>>,
     pixel_digest: Arc<OnceLock<[u8; 32]>>,
 }
 
@@ -627,32 +627,64 @@ pub(crate) fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
     LUT.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)))
 }
 
+fn decode_srgb_rgba8(rgba: &[u8]) -> Box<[Vec4]> {
+    let lut = srgb_u8_to_linear_lut();
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|texel| {
+            Vec4::new(
+                lut[usize::from(texel[0])],
+                lut[usize::from(texel[1])],
+                lut[usize::from(texel[2])],
+                f32::from(texel[3]) / 255.0,
+            )
+        })
+        .collect()
+}
+
+fn decode_linear_rgba8(rgba: &[u8]) -> Box<[Vec4]> {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|texel| {
+            Vec4::new(
+                f32::from(texel[0]) / 255.0,
+                f32::from(texel[1]) / 255.0,
+                f32::from(texel[2]) / 255.0,
+                f32::from(texel[3]) / 255.0,
+            )
+        })
+        .collect()
+}
+
 impl Texture {
+    pub fn texels(&self) -> &[Vec4] {
+        self.texels.get_or_init(|| {
+            let Some(raw) = &self.raw_rgba8 else {
+                return Box::new([]);
+            };
+            if self.linear { decode_linear_rgba8(raw) } else { decode_srgb_rgba8(raw) }
+        })
+    }
+
     pub fn from_srgb_rgba8(width: u32, height: u32, rgba: &[u8]) -> Result<Self> {
         let count = width as usize * height as usize;
         if width == 0 || height == 0 || rgba.len() != count * 4 {
             return Err(Error::new(format!("a texture of {width}x{height} needs {} bytes of RGBA", count * 4)));
         }
-        let lut = srgb_u8_to_linear_lut();
-        let mut has_alpha = false;
-        let texels = rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|texel| {
-                has_alpha |= texel[3] < 255;
-                Vec4::new(
-                    lut[usize::from(texel[0])],
-                    lut[usize::from(texel[1])],
-                    lut[usize::from(texel[2])],
-                    f32::from(texel[3]) / 255.0,
-                )
-            })
-            .collect();
+        Self::from_srgb_rgba8_owned(width, height, rgba.to_vec())
+    }
+
+    pub(crate) fn from_srgb_rgba8_owned(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self> {
+        let count = width as usize * height as usize;
+        if width == 0 || height == 0 || rgba.len() != count * 4 {
+            return Err(Error::new(format!("a texture of {width}x{height} needs {} bytes of RGBA", count * 4)));
+        }
+        let has_alpha = rgba.as_chunks::<4>().0.iter().any(|texel| texel[3] < 255);
         Ok(Self {
             width,
             height,
-            texels,
             has_alpha,
             wrap_u: TextureWrap::Repeat,
             wrap_v: TextureWrap::Repeat,
@@ -662,8 +694,9 @@ impl Texture {
             rotation: 0.0,
             linear: false,
             uv_set: 0,
-            raw_rgba8: Some(rgba.to_vec()),
+            raw_rgba8: Some(Arc::from(rgba)),
             unconverted_rgba8: None,
+            texels: Arc::default(),
             pixel_digest: Arc::default(),
         })
     }
@@ -673,25 +706,18 @@ impl Texture {
         if width == 0 || height == 0 || rgba.len() != count * 4 {
             return Err(Error::new(format!("a texture of {width}x{height} needs {} bytes of RGBA", count * 4)));
         }
-        let mut has_alpha = false;
-        let texels = rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|texel| {
-                has_alpha |= texel[3] < 255;
-                Vec4::new(
-                    f32::from(texel[0]) / 255.0,
-                    f32::from(texel[1]) / 255.0,
-                    f32::from(texel[2]) / 255.0,
-                    f32::from(texel[3]) / 255.0,
-                )
-            })
-            .collect();
+        Self::from_linear_rgba8_owned(width, height, rgba.to_vec())
+    }
+
+    pub(crate) fn from_linear_rgba8_owned(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self> {
+        let count = width as usize * height as usize;
+        if width == 0 || height == 0 || rgba.len() != count * 4 {
+            return Err(Error::new(format!("a texture of {width}x{height} needs {} bytes of RGBA", count * 4)));
+        }
+        let has_alpha = rgba.as_chunks::<4>().0.iter().any(|texel| texel[3] < 255);
         Ok(Self {
             width,
             height,
-            texels,
             has_alpha,
             wrap_u: TextureWrap::Repeat,
             wrap_v: TextureWrap::Repeat,
@@ -701,8 +727,9 @@ impl Texture {
             rotation: 0.0,
             linear: true,
             uv_set: 0,
-            raw_rgba8: Some(rgba.to_vec()),
+            raw_rgba8: Some(Arc::from(rgba)),
             unconverted_rgba8: None,
+            texels: Arc::default(),
             pixel_digest: Arc::default(),
         })
     }
@@ -710,42 +737,28 @@ impl Texture {
     pub fn from_encoded(bytes: &[u8]) -> Result<Self> {
         let Decoded { width, height, rgba, icc, .. } = decode_encoded(bytes, "a texture")?;
         let Some(srgb) = icc.and_then(|icc| to_srgb(&rgba, &icc)) else {
-            return Self::from_srgb_rgba8(width, height, &rgba);
+            return Self::from_srgb_rgba8_owned(width, height, rgba);
         };
-        let mut texture = Self::from_srgb_rgba8(width, height, &srgb)?;
-        texture.unconverted_rgba8 = Some(rgba);
+        let mut texture = Self::from_srgb_rgba8_owned(width, height, srgb)?;
+        texture.unconverted_rgba8 = Some(Arc::from(rgba));
         Ok(texture)
     }
 
     pub fn from_encoded_linear(bytes: &[u8]) -> Result<Self> {
         let Decoded { width, height, rgba, .. } = decode_encoded(bytes, "a texture")?;
-        Self::from_linear_rgba8(width, height, &rgba)
+        Self::from_linear_rgba8_owned(width, height, rgba)
     }
 
     pub fn as_linear_data(&self) -> Self {
         if self.linear {
             return self.clone();
         }
-        let mut out = if let Some(raw) = self.unconverted_rgba8.as_ref().or(self.raw_rgba8.as_ref()) {
-            Self::from_linear_rgba8(self.width, self.height, raw).expect("raw_rgba8 matches dimensions")
-        } else {
-            let texels = self
-                .texels
-                .iter()
-                .map(|t| {
-                    Vec4::new(
-                        linear_to_srgb(t.x.clamp(0.0, 1.0)),
-                        linear_to_srgb(t.y.clamp(0.0, 1.0)),
-                        linear_to_srgb(t.z.clamp(0.0, 1.0)),
-                        t.w.clamp(0.0, 1.0),
-                    )
-                })
-                .collect();
-            Self {
+        if let Some(raw) = self.unconverted_rgba8.as_ref().or(self.raw_rgba8.as_ref()) {
+            let has_alpha = raw.as_chunks::<4>().0.iter().any(|texel| texel[3] < 255);
+            return Self {
                 width: self.width,
                 height: self.height,
-                texels,
-                has_alpha: self.has_alpha,
+                has_alpha,
                 wrap_u: self.wrap_u,
                 wrap_v: self.wrap_v,
                 filter: self.filter,
@@ -754,19 +767,41 @@ impl Texture {
                 rotation: self.rotation,
                 linear: true,
                 uv_set: self.uv_set,
-                raw_rgba8: None,
+                raw_rgba8: Some(Arc::clone(raw)),
                 unconverted_rgba8: None,
+                texels: Arc::default(),
                 pixel_digest: Arc::default(),
-            }
-        };
-        out.wrap_u = self.wrap_u;
-        out.wrap_v = self.wrap_v;
-        out.filter = self.filter;
-        out.repeat = self.repeat;
-        out.offset = self.offset;
-        out.rotation = self.rotation;
-        out.uv_set = self.uv_set;
-        out
+            };
+        }
+        let texels: Box<[Vec4]> = self
+            .texels()
+            .iter()
+            .map(|t| {
+                Vec4::new(
+                    linear_to_srgb(t.x.clamp(0.0, 1.0)),
+                    linear_to_srgb(t.y.clamp(0.0, 1.0)),
+                    linear_to_srgb(t.z.clamp(0.0, 1.0)),
+                    t.w.clamp(0.0, 1.0),
+                )
+            })
+            .collect();
+        Self {
+            width: self.width,
+            height: self.height,
+            has_alpha: self.has_alpha,
+            wrap_u: self.wrap_u,
+            wrap_v: self.wrap_v,
+            filter: self.filter,
+            repeat: self.repeat,
+            offset: self.offset,
+            rotation: self.rotation,
+            linear: true,
+            uv_set: self.uv_set,
+            raw_rgba8: None,
+            unconverted_rgba8: None,
+            texels: Arc::new(OnceLock::from(texels)),
+            pixel_digest: Arc::default(),
+        }
     }
 
     pub fn with_sampler(mut self, wrap_u: TextureWrap, wrap_v: TextureWrap, filter: TextureFilter) -> Self {
@@ -806,7 +841,7 @@ impl Texture {
                 }
             } else {
                 let mut block = [0; 4096];
-                for texels in self.texels.chunks(block.len() / 16) {
+                for texels in self.texels().chunks(block.len() / 16) {
                     let values = texels.iter().flat_map(|texel| texel.to_array());
                     for (bytes, value) in block.as_chunks_mut::<4>().0.iter_mut().zip(values) {
                         *bytes = value.to_bits().to_le_bytes();
@@ -2094,8 +2129,8 @@ mod tests {
         let png_tex = Texture::from_encoded(&png_bytes)?;
         assert_eq!((png_tex.width, png_tex.height), (2, 1));
         assert!(png_tex.has_alpha);
-        assert!((png_tex.texels[0].x - 1.0).abs() < 1e-4);
-        assert!((png_tex.texels[1].y - 1.0).abs() < 1e-4);
+        assert!((png_tex.texels()[0].x - 1.0).abs() < 1e-4);
+        assert!((png_tex.texels()[1].y - 1.0).abs() < 1e-4);
 
         let rgb = image::RgbImage::from_raw(2, 1, vec![255, 0, 0, 0, 0, 255]).expect("rgb image");
         let mut jpeg_bytes = Vec::new();
@@ -2105,8 +2140,8 @@ mod tests {
         let jpeg_tex = Texture::from_encoded(&jpeg_bytes)?;
         assert_eq!((jpeg_tex.width, jpeg_tex.height), (2, 1));
         assert!(!jpeg_tex.has_alpha);
-        assert!(jpeg_tex.texels[0].x > 0.7);
-        assert!(jpeg_tex.texels[1].z > 0.7);
+        assert!(jpeg_tex.texels()[0].x > 0.7);
+        assert!(jpeg_tex.texels()[1].z > 0.7);
 
         let mut webp_rgba = Vec::new();
         image_webp::WebPEncoder::new(&mut webp_rgba)
@@ -2115,8 +2150,8 @@ mod tests {
         let webp_tex = Texture::from_encoded(&webp_rgba)?;
         assert_eq!((webp_tex.width, webp_tex.height), (2, 1));
         assert!(webp_tex.has_alpha);
-        assert!(webp_tex.texels[0].y > 0.9);
-        assert!(webp_tex.texels[1].w < 0.6);
+        assert!(webp_tex.texels()[0].y > 0.9);
+        assert!(webp_tex.texels()[1].w < 0.6);
 
         let mut webp_rgb = Vec::new();
         image_webp::WebPEncoder::new(&mut webp_rgb)
@@ -2124,7 +2159,7 @@ mod tests {
             .expect("webp rgb encode");
         let webp_rgb_tex = Texture::from_encoded(&webp_rgb)?;
         assert!(!webp_rgb_tex.has_alpha);
-        assert!(webp_rgb_tex.texels[0].x > 0.9 && webp_rgb_tex.texels[0].y > 0.9);
+        assert!(webp_rgb_tex.texels()[0].x > 0.9 && webp_rgb_tex.texels()[0].y > 0.9);
 
         assert!(Texture::from_encoded(b"not an image").is_err());
         Ok(())
@@ -2149,7 +2184,7 @@ mod tests {
         let tex = Texture::from_srgb_rgba8(256, 1, &rgba).expect("texture");
         for v in 0..=255u8 {
             let expected = srgb_to_linear(f32::from(v) / 255.0);
-            assert_eq!(tex.texels[usize::from(v)].x.to_bits(), expected.to_bits());
+            assert_eq!(tex.texels()[usize::from(v)].x.to_bits(), expected.to_bits());
             let back = (linear_to_srgb(expected.clamp(0.0, 1.0)) * 255.0).round() as u8;
             assert_eq!(back, v);
         }

@@ -130,33 +130,53 @@ impl<'a> Tracer<'a> {
         let whole = Window { x: 0, y: 0, width: size.0, height: size.1 };
         let reach = if settings.denoise { denoise::REACH } else { 0 };
         let area = window.map_or(whole, |window| window.grown(reach, size));
-        let rows = parallel::map(area.height as usize, threads, |row| {
-            let y = area.y as usize + row;
-            (area.x..area.x + area.width)
-                .map(|x| {
-                    let pixel = y as u32 * size.0 + x;
-                    let mut sum = [0.0f32; 4];
-                    let mut guide = Guide::default();
-                    for sample in 0..settings.samples {
-                        let mut random = Random::new(settings.seed, pixel, sample);
-                        let at = Vec2::new(x as f32 + random.next(), y as f32 + random.next());
-                        let ndc = Vec2::new(at.x / size.0 as f32 * 2.0 - 1.0, 1.0 - at.y / size.1 as f32 * 2.0);
-                        let legs = lens.legs(ndc, &mut random).into_iter().flatten();
-                        let traced = self.path(legs, settings.bounces, &mut guide, &mut random);
-                        if let Some((light, coverage)) = traced {
-                            guide.observe(light, coverage);
-                            sum = [sum[0] + light.x, sum[1] + light.y, sum[2] + light.z, sum[3] + coverage];
-                        }
-                    }
-                    Pixel { color: sum.map(|channel| channel * weight), guide }
-                })
-                .collect::<Vec<_>>()
-        });
-        let pixels = rows.concat();
         let colors: Vec<[f32; 4]> = if settings.denoise {
+            let rows = parallel::map(area.height as usize, threads, |row| {
+                let y = area.y as usize + row;
+                (area.x..area.x + area.width)
+                    .map(|x| {
+                        let pixel = y as u32 * size.0 + x;
+                        let mut sum = [0.0f32; 4];
+                        let mut guide = Guide::default();
+                        for sample in 0..settings.samples {
+                            let mut random = Random::new(settings.seed, pixel, sample);
+                            let at = Vec2::new(x as f32 + random.next(), y as f32 + random.next());
+                            let ndc = Vec2::new(at.x / size.0 as f32 * 2.0 - 1.0, 1.0 - at.y / size.1 as f32 * 2.0);
+                            let legs = lens.legs(ndc, &mut random).into_iter().flatten();
+                            let traced = self.path(legs, settings.bounces, Some(&mut guide), &mut random);
+                            if let Some((light, coverage)) = traced {
+                                guide.observe(light, coverage);
+                                sum = [sum[0] + light.x, sum[1] + light.y, sum[2] + light.z, sum[3] + coverage];
+                            }
+                        }
+                        Pixel { color: sum.map(|channel| channel * weight), guide }
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let pixels = rows.concat();
             denoise::filter(&pixels, (area.width, area.height), settings.samples, threads)
         } else {
-            pixels.into_iter().map(|pixel| pixel.color).collect()
+            let rows = parallel::map(area.height as usize, threads, |row| {
+                let y = area.y as usize + row;
+                (area.x..area.x + area.width)
+                    .map(|x| {
+                        let pixel = y as u32 * size.0 + x;
+                        let mut sum = [0.0f32; 4];
+                        for sample in 0..settings.samples {
+                            let mut random = Random::new(settings.seed, pixel, sample);
+                            let at = Vec2::new(x as f32 + random.next(), y as f32 + random.next());
+                            let ndc = Vec2::new(at.x / size.0 as f32 * 2.0 - 1.0, 1.0 - at.y / size.1 as f32 * 2.0);
+                            let legs = lens.legs(ndc, &mut random).into_iter().flatten();
+                            let traced = self.path(legs, settings.bounces, None, &mut random);
+                            if let Some((light, coverage)) = traced {
+                                sum = [sum[0] + light.x, sum[1] + light.y, sum[2] + light.z, sum[3] + coverage];
+                            }
+                        }
+                        sum.map(|channel| channel * weight)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            rows.concat()
         };
         if area == whole {
             return colors;
@@ -173,7 +193,7 @@ impl<'a> Tracer<'a> {
         &self,
         mut legs: impl Iterator<Item = Leg>,
         bounces: u32,
-        guide: &mut Guide,
+        mut guide: Option<&mut Guide>,
         random: &mut Random,
     ) -> Option<(Vec3, f32)> {
         let (mut ray, mut near, mut reach) = legs.next()?;
@@ -187,7 +207,8 @@ impl<'a> Tracer<'a> {
         let (mut focused, mut travelled) = (false, 0.0);
         let (mut veil, mut frosted) = (None, false);
         loop {
-            let hit = self.nearest(&ray, near, reach, primary, random);
+            let need_veil = guide.is_some() && veil.is_none() && transmitted;
+            let hit = self.nearest(&ray, near, reach, primary, need_veil, random);
             let far = hit.as_ref().map_or(reach, |point| point.t);
             light += throughput * self.rect_lights(&ray, near, far, arrival, focused && self.photons.is_some());
             let Some(point) = hit else {
@@ -196,7 +217,10 @@ impl<'a> Tracer<'a> {
                     continue;
                 }
                 let behind = if transmitted && interfaces > 0 { (self.backdrop)(ray.direction) } else { None };
-                if transmitted && let Some(veil) = veil {
+                if transmitted
+                    && let Some(veil) = veil
+                    && let Some(guide) = guide.as_deref_mut()
+                {
                     guide.veil(veil, behind, frosted);
                 }
                 if let Some((color, coverage)) = behind {
@@ -210,7 +234,9 @@ impl<'a> Tracer<'a> {
                 return Some((light, 1.0));
             };
             if point.faded || (point.transmission > 0.0 && transmitted) {
-                veil.get_or_insert_with(|| Seen::new(&point, travelled + point.t));
+                if guide.is_some() {
+                    veil.get_or_insert_with(|| Seen::new(&point, travelled + point.t));
+                }
                 frosted |= !point.faded && point.frost > 0.0;
             }
             if point.faded {
@@ -261,7 +287,9 @@ impl<'a> Tracer<'a> {
                     }
                 }
             } else {
-                if scattered == 0 {
+                if scattered == 0
+                    && let Some(guide) = guide.as_deref_mut()
+                {
                     guide.solid(Seen::new(&point, travelled + point.t));
                 }
                 focused = false;
@@ -365,7 +393,7 @@ impl<'a> Tracer<'a> {
 
     fn visible(&self, ray: &Ray, mut near: f32, far: f32, primary: bool, random: &mut Random) -> Option<Point<'a>> {
         loop {
-            let point = self.nearest(ray, near, far, primary, random)?;
+            let point = self.nearest(ray, near, far, primary, false, random)?;
             if !point.faded {
                 return Some(point);
             }
@@ -373,17 +401,25 @@ impl<'a> Tracer<'a> {
         }
     }
 
-    fn nearest(&self, ray: &Ray, mut near: f32, far: f32, primary: bool, random: &mut Random) -> Option<Point<'a>> {
+    fn nearest(
+        &self,
+        ray: &Ray,
+        mut near: f32,
+        far: f32,
+        primary: bool,
+        need_veil: bool,
+        random: &mut Random,
+    ) -> Option<Point<'a>> {
         loop {
             let hit = self.bvh.closest(ray, near, far)?;
-            if let Some(point) = self.point(ray, hit, primary, random) {
+            if let Some(point) = self.point(ray, hit, primary, need_veil, random) {
                 return Some(point);
             }
             near = hit.t;
         }
     }
 
-    fn point(&self, ray: &Ray, hit: Hit, primary: bool, random: &mut Random) -> Option<Point<'a>> {
+    fn point(&self, ray: &Ray, hit: Hit, primary: bool, need_veil: bool, random: &mut Random) -> Option<Point<'a>> {
         let (corners, material) = self.faces[hit.triangle as usize];
         let materials: &'a [Material] = self.materials;
         let material = &materials[material as usize];
@@ -415,7 +451,7 @@ impl<'a> Tracer<'a> {
             AlphaMode::Mask { .. } => false,
             AlphaMode::Auto | AlphaMode::Blend => alpha < 1.0 && random.next() >= alpha,
         };
-        if faded && alpha <= 0.0 {
+        if faded && (!need_veil || alpha <= 0.0) {
             return None;
         }
         let facing = if back { -geometric } else { geometric };
@@ -462,6 +498,24 @@ impl<'a> Tracer<'a> {
         if normal.dot(view) > 0.0 {
             point.normal = normal;
         }
+        let mut metalness = material.metalness;
+        let mut roughness = material.roughness;
+        if let Some(map) = &material.roughness_map {
+            let sample = sample_map(map);
+            roughness *= sample.y;
+            if material.metalness_from_roughness {
+                metalness *= sample.z;
+            }
+        }
+        let texel = |map: SurfaceMap| material.surface_map(map).map(|texture| sample_map(texture));
+        let specular = texel(SurfaceMap::Specular).map_or(material.specular, |texel| material.specular * texel.w);
+        let specular_color = texel(SurfaceMap::SpecularColor)
+            .map_or(material.specular_color, |texel| material.specular_color * texel.truncate());
+        point.diffuse = albedo * (1.0 - metalness);
+        point.f0 = ((specular_color * material.f0()).min(Vec3::ONE) * specular).lerp(albedo, metalness);
+        if faded {
+            return Some(point);
+        }
         let coat_normal = match material.surface_map(SurfaceMap::ClearcoatNormal) {
             Some(map) => {
                 let uvs = vertices.map(|vertex| if map.uv_set == 0 { vertex.uv } else { vertex.uv1 });
@@ -478,26 +532,11 @@ impl<'a> Tracer<'a> {
             None => point.normal,
         };
         point.coat_normal = if coat_normal.dot(view) > 0.0 { coat_normal } else { point.normal };
-        let mut metalness = material.metalness;
-        let mut roughness = material.roughness;
-        if let Some(map) = &material.roughness_map {
-            let sample = sample_map(map);
-            roughness *= sample.y;
-            if material.metalness_from_roughness {
-                metalness *= sample.z;
-            }
-        }
-        let texel = |map: SurfaceMap| material.surface_map(map).map(|texture| sample_map(texture));
-        let specular = texel(SurfaceMap::Specular).map_or(material.specular, |texel| material.specular * texel.w);
-        let specular_color = texel(SurfaceMap::SpecularColor)
-            .map_or(material.specular_color, |texel| material.specular_color * texel.truncate());
         let mut emissive = material.emissive;
         if let Some(map) = &material.emissive_map {
             emissive *= sample_map(map).truncate();
         }
         point.emissive = emissive + albedo * material.emissive_from_color;
-        point.diffuse = albedo * (1.0 - metalness);
-        point.f0 = ((specular_color * material.f0()).min(Vec3::ONE) * specular).lerp(albedo, metalness);
         point.f90 = 1.0 - (1.0 - specular) * (1.0 - metalness);
         point.roughness = roughness.clamp(0.04, 1.0);
         point.frost = if roughness > SMOOTH_GLASS { point.roughness } else { 0.0 };

@@ -119,7 +119,13 @@ pub fn surface(columns: u32, rows: u32, positions: &[Vec3], colors: Option<Vec<V
         return Err(Error::new(format!("a surface of {columns}x{rows} needs {count} points, not {}", positions.len())));
     }
     let at = |row: u32, column: u32| positions[(row * columns + column) as usize];
-    let mut mesh = Mesh::default();
+    let mut mesh = Mesh {
+        positions: Vec::with_capacity(count),
+        normals: Vec::with_capacity(count),
+        uvs: Vec::with_capacity(count),
+        indices: Vec::with_capacity((columns as usize - 1) * (rows as usize - 1) * 6),
+        ..Mesh::default()
+    };
     for row in 0..rows {
         for column in 0..columns {
             let before = column.saturating_sub(1);
@@ -159,7 +165,14 @@ pub fn ring(inner_radius: f32, outer_radius: f32, segments: u32) -> Result<Mesh>
     if !(3..=512).contains(&segments) {
         return Err(Error::new(format!("ring segments must be from 3 to 512, not {segments}")));
     }
-    let mut mesh = Mesh::default();
+    let verts = (segments as usize + 1) * 2;
+    let mut mesh = Mesh {
+        positions: Vec::with_capacity(verts),
+        normals: Vec::with_capacity(verts),
+        uvs: Vec::with_capacity(verts),
+        indices: Vec::with_capacity(segments as usize * 6),
+        ..Mesh::default()
+    };
     let ratio = inner_radius / outer_radius;
     for i in 0..=segments {
         let angle = i as f32 / segments as f32 * TAU;
@@ -248,6 +261,7 @@ pub fn lathe_mesh(
     mesh.positions.reserve(total_vertices);
     mesh.normals.reserve(total_vertices);
     mesh.uvs.reserve(total_vertices);
+    mesh.indices.reserve((points.len() - 1) * segments as usize * 6);
     if colors.is_some() {
         mesh.colors.reserve(total_vertices);
     }
@@ -822,20 +836,37 @@ pub(crate) fn subdivide(mesh: &Mesh, shape: Option<&Topology>, levels: u32) -> M
 fn weld(positions: &[Vec3], same: impl Fn(usize, usize) -> bool) -> (Vec<u32>, Vec<u32>) {
     let (low, high) =
         positions.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), &at| (low.min(at), high.max(at)));
-    let near = ((high - low).max_element() * WELD).max(f32::MIN_POSITIVE);
+    let span = (high - low).max_element();
+    let near = (span * WELD).max(f32::MIN_POSITIVE);
+    let cell_size = near * 2.0;
+    let inv_cell = if span > 0.0 {
+        let inv = 1.0 / cell_size;
+        if inv.is_finite() { inv } else { 0.0 }
+    } else {
+        0.0
+    };
+    let near_sq = near * near;
     let mut cells: FxHashMap<[i64; 3], Vec<u32>> = FxHashMap::default();
-    let mut first: Vec<u32> = Vec::new();
+    let mut first: Vec<u32> = Vec::with_capacity(positions.len());
     let at = positions
         .iter()
         .enumerate()
         .map(|(vertex, &position)| {
-            let cell = ((position - low) / near).to_array().map(|value| value as i64);
-            let found = (0..27).find_map(|step: i64| {
-                let [x, y, z] = [step % 3 - 1, step / 3 % 3 - 1, step / 9 - 1];
-                let held = cells.get(&[cell[0] + x, cell[1] + y, cell[2] + z])?;
+            let scaled = (position - low) * inv_cell;
+            let cell = scaled.to_array().map(|value| value.floor() as i64);
+            let step = [
+                if scaled.x - cell[0] as f32 >= 0.5 { 1i64 } else { -1 },
+                if scaled.y - cell[1] as f32 >= 0.5 { 1i64 } else { -1 },
+                if scaled.z - cell[2] as f32 >= 0.5 { 1i64 } else { -1 },
+            ];
+            let found = (0..8).find_map(|bits: u8| {
+                let dx = if bits & 1 == 0 { 0 } else { step[0] };
+                let dy = if bits & 2 == 0 { 0 } else { step[1] };
+                let dz = if bits & 4 == 0 { 0 } else { step[2] };
+                let held = cells.get(&[cell[0] + dx, cell[1] + dy, cell[2] + dz])?;
                 held.iter().copied().find(|&point| {
                     let other = first[point as usize] as usize;
-                    positions[other].distance(position) <= near && same(other, vertex)
+                    positions[other].distance_squared(position) <= near_sq && same(other, vertex)
                 })
             });
             found.unwrap_or_else(|| {
@@ -851,10 +882,41 @@ fn weld(positions: &[Vec3], same: impl Fn(usize, usize) -> bool) -> (Vec<u32>, V
 
 const FOLDED: f32 = 0.999;
 
+#[derive(Clone, Copy)]
 struct Side {
     corners: [usize; 2],
     out: Vec3,
     forward: bool,
+}
+
+enum Sides {
+    Empty,
+    One(Side),
+    Two([Side; 2]),
+    Many(Vec<Side>),
+}
+
+impl Sides {
+    fn push(&mut self, side: Side) {
+        *self = match std::mem::replace(self, Self::Empty) {
+            Self::Empty => Self::One(side),
+            Self::One(first) => Self::Two([first, side]),
+            Self::Two([a, b]) => Self::Many(vec![a, b, side]),
+            Self::Many(mut list) => {
+                list.push(side);
+                Self::Many(list)
+            }
+        };
+    }
+
+    fn as_slice(&self) -> &[Side] {
+        match self {
+            Self::Empty => &[],
+            Self::One(side) => std::slice::from_ref(side),
+            Self::Two(pair) => pair.as_slice(),
+            Self::Many(list) => list.as_slice(),
+        }
+    }
 }
 
 fn root(parents: &mut [usize], mut at: usize) -> usize {
@@ -865,25 +927,27 @@ fn root(parents: &mut [usize], mut at: usize) -> usize {
     at
 }
 
-/// Gives the two sides of a face drawn with both windings their own points, so each smooths as an open sheet.
 fn unfold(positions: &[Vec3], shape: &mut Topology) {
     let point = |shape: &Topology, corner: usize| shape.at[shape.indices[corner] as usize];
     let place = |shape: &Topology, point: u32| positions[shape.first[point as usize] as usize];
-    let flat: Vec<bool> = (0..shape.indices.len() / 3)
+    let tri_count = shape.indices.len() / 3;
+    let flat: Vec<bool> = (0..tri_count)
         .map(|triangle| {
             let [a, b, c] = [0, 1, 2].map(|side| point(shape, triangle * 3 + side));
             a == b || b == c || c == a
         })
         .collect();
-    let mut known: FxHashMap<(u32, u32), usize> = FxHashMap::default();
-    let mut edges: Vec<([u32; 2], Vec<Side>)> = Vec::new();
+    let est_edges = shape.indices.len() / 2;
+    let mut known: FxHashMap<u64, usize> = FxHashMap::with_capacity_and_hasher(est_edges, Default::default());
+    let mut edges: Vec<([u32; 2], Sides)> = Vec::with_capacity(est_edges);
     for (triangle, _) in flat.iter().enumerate().filter(|(_, flat)| !**flat) {
         for side in 0..3 {
             let [i, j, k] = [side, (side + 1) % 3, (side + 2) % 3].map(|side| triangle * 3 + side);
             let (p, q) = (point(shape, i), point(shape, j));
             let (ends, corners) = if p < q { ([p, q], [i, j]) } else { ([q, p], [j, i]) };
-            let index = *known.entry((ends[0], ends[1])).or_insert_with(|| {
-                edges.push((ends, Vec::new()));
+            let key = ((ends[0] as u64) << 32) | ends[1] as u64;
+            let index = *known.entry(key).or_insert_with(|| {
+                edges.push((ends, Sides::Empty));
                 edges.len() - 1
             });
             let start = place(shape, ends[0]);
@@ -896,7 +960,10 @@ fn unfold(positions: &[Vec3], shape: &mut Topology) {
     let folded = |a: &Side, b: &Side| a.out.dot(b.out) > FOLDED;
     let folds: Vec<bool> = edges
         .iter()
-        .map(|(_, sides)| sides.iter().enumerate().any(|(at, a)| sides[at + 1..].iter().any(|b| folded(a, b))))
+        .map(|(_, sides)| {
+            let sides = sides.as_slice();
+            sides.iter().enumerate().any(|(at, a)| sides[at + 1..].iter().any(|b| folded(a, b)))
+        })
         .collect();
     if !folds.contains(&true) {
         return;
@@ -913,6 +980,7 @@ fn unfold(positions: &[Vec3], shape: &mut Topology) {
         }
     };
     for ((_, sides), &folds) in edges.iter().zip(&folds) {
+        let sides = sides.as_slice();
         if !folds {
             sides.iter().skip(1).for_each(|side| join(&sides[0], side));
             continue;
@@ -977,15 +1045,19 @@ struct Around {
 }
 
 fn split(mesh: &mut Mesh, points: &[Vec3], at: &[u32]) -> (Vec<Vec3>, Vec<u32>) {
-    let ordered = |a: u32, b: u32| (a.min(b), a.max(b));
-    let mut known: FxHashMap<(u32, u32), usize> = FxHashMap::default();
-    let mut edges: Vec<Edge> = Vec::new();
+    let edge_key = |a: u32, b: u32| {
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        ((lo as u64) << 32) | hi as u64
+    };
+    let est_edges = mesh.indices.len() / 2;
+    let mut known: FxHashMap<u64, usize> = FxHashMap::with_capacity_and_hasher(est_edges, Default::default());
+    let mut edges: Vec<Edge> = Vec::with_capacity(est_edges);
     for triangle in mesh.indices.as_chunks::<3>().0 {
         let held = triangle.map(|corner| at[corner as usize]);
         let flat = held[0] == held[1] || held[1] == held[2] || held[2] == held[0];
         for side in 0..3 {
             let ends = [held[side], held[(side + 1) % 3]];
-            let index = *known.entry(ordered(ends[0], ends[1])).or_insert_with(|| {
+            let index = *known.entry(edge_key(ends[0], ends[1])).or_insert_with(|| {
                 edges.push(Edge { ends, across: Vec3::ZERO, faces: 0 });
                 edges.len() - 1
             });
@@ -1007,32 +1079,29 @@ fn split(mesh: &mut Mesh, points: &[Vec3], at: &[u32]) -> (Vec<Vec3>, Vec<u32>) 
             }
         }
     }
-    let mut moved: Vec<Vec3> = points
-        .iter()
-        .zip(&around)
-        .map(|(&point, held)| match (held.rims, held.valence) {
-            (2, _) => point * 0.75 + held.rim * 0.125,
-            (0, valence @ 1..) => {
-                let beta = if valence == 3 { 3.0 / 16.0 } else { 3.0 / (8.0 * valence as f32) };
-                point * (1.0 - valence as f32 * beta) + held.all * beta
-            }
-            _ => point,
-        })
-        .collect();
+    let mut moved: Vec<Vec3> = Vec::with_capacity(points.len() + edges.len());
+    moved.extend(points.iter().zip(&around).map(|(&point, held)| match (held.rims, held.valence) {
+        (2, _) => point * 0.75 + held.rim * 0.125,
+        (0, valence @ 1..) => {
+            let beta = if valence == 3 { 3.0 / 16.0 } else { 3.0 / (8.0 * valence as f32) };
+            point * (1.0 - valence as f32 * beta) + held.all * beta
+        }
+        _ => point,
+    }));
     moved.extend(edges.iter().map(|edge| {
         let ends = points[edge.ends[0] as usize] + points[edge.ends[1] as usize];
         if edge.faces == 2 { ends * 0.375 + edge.across * 0.125 } else { ends * 0.5 }
     }));
     let mut held = at.to_vec();
-    let mut middles: FxHashMap<(u32, u32), u32> = FxHashMap::default();
+    let mut middles: FxHashMap<u64, u32> = FxHashMap::with_capacity_and_hasher(est_edges, Default::default());
     let mut indices = Vec::with_capacity(mesh.indices.len() * 4);
     for triangle in std::mem::take(&mut mesh.indices).as_chunks::<3>().0 {
         let [a, b, c] = *triangle;
         let [ab, bc, ca] = [(a, b), (b, c), (c, a)].map(|(from, to)| {
-            *middles.entry(ordered(from, to)).or_insert_with(|| {
+            *middles.entry(edge_key(from, to)).or_insert_with(|| {
                 let (i, j) = (from as usize, to as usize);
                 let (p, q) = (held[i], held[j]);
-                held.push(if p == q { p } else { (points.len() + known[&ordered(p, q)]) as u32 });
+                held.push(if p == q { p } else { (points.len() + known[&edge_key(p, q)]) as u32 });
                 for uvs in [&mut mesh.uvs, &mut mesh.uvs1] {
                     if !uvs.is_empty() {
                         uvs.push((uvs[i] + uvs[j]) * 0.5);

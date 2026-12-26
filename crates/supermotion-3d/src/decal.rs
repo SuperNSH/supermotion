@@ -21,16 +21,20 @@ fn blend(corners: [Vec3; 3], weights: Vec3) -> Vec3 {
     corners[0] * weights.x + corners[1] * weights.y + corners[2] * weights.z
 }
 
-fn clip(polygon: Vec<Vec3>, height: impl Fn(Vec3) -> f32) -> Vec<Vec3> {
-    let mut kept = Vec::with_capacity(polygon.len() + 1);
-    for (index, &from) in polygon.iter().enumerate() {
-        let to = polygon[(index + 1) % polygon.len()];
+fn clip(polygon: &[Vec3], out: &mut [Vec3; 9], height: impl Fn(Vec3) -> f32) -> usize {
+    let len = polygon.len();
+    let mut kept = 0;
+    for index in 0..len {
+        let from = polygon[index];
+        let to = polygon[(index + 1) % len];
         let (a, b) = (height(from), height(to));
         if a <= 0.0 {
-            kept.push(from);
+            out[kept] = from;
+            kept += 1;
         }
         if (a <= 0.0) != (b <= 0.0) {
-            kept.push(from.lerp(to, a / (a - b)));
+            out[kept] = from.lerp(to, a / (a - b));
+            kept += 1;
         }
     }
     kept
@@ -42,6 +46,7 @@ impl Decal {
         let towards = self.matrix.z_axis.truncate().normalize_or_zero();
         let mirrored = part.determinant() < 0.0;
         let half = self.size / 2.0;
+        let neg_half = -half;
         let mut stitches = Vec::new();
         for triangle in rest.indices.as_chunks::<3>().0 {
             let mut corners = triangle.map(|index| index as usize);
@@ -54,12 +59,36 @@ impl Decal {
                 continue;
             }
             let boxed = corners.map(|index| to_box.transform_point3(rest.positions[index]));
-            let mut polygon = vec![Vec3::X, Vec3::Y, Vec3::Z];
+            let bmin = boxed[0].min(boxed[1]).min(boxed[2]);
+            let bmax = boxed[0].max(boxed[1]).max(boxed[2]);
+            if (bmin.cmpgt(half) | bmax.cmplt(neg_half)).any() {
+                continue;
+            }
+            let mut buf_a = [Vec3::ZERO; 9];
+            let mut buf_b = [Vec3::ZERO; 9];
+            buf_a[0] = Vec3::X;
+            buf_a[1] = Vec3::Y;
+            buf_a[2] = Vec3::Z;
+            let mut len = 3;
+            let mut in_a = true;
             for axis in 0..3 {
                 for side in [1.0, -1.0] {
-                    polygon = clip(polygon, |weights| side * blend(boxed, weights)[axis] - half[axis]);
+                    if len == 0 {
+                        break;
+                    }
+                    let limit = half[axis];
+                    len = if in_a {
+                        clip(&buf_a[..len], &mut buf_b, |weights| side * blend(boxed, weights)[axis] - limit)
+                    } else {
+                        clip(&buf_b[..len], &mut buf_a, |weights| side * blend(boxed, weights)[axis] - limit)
+                    };
+                    in_a = !in_a;
                 }
             }
+            if len < 3 {
+                continue;
+            }
+            let polygon = if in_a { &buf_a[..len] } else { &buf_b[..len] };
             for index in 2..polygon.len() {
                 for weights in [polygon[0], polygon[index - 1], polygon[index]] {
                     let at = blend(boxed, weights);

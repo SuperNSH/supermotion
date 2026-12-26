@@ -44,10 +44,16 @@ pub(super) struct VolumePass {
 
 impl VolumePass {
     pub(super) fn new(device: &wgpu::Device) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("supermotion-3d volume"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("volume.wgsl").into()),
-        });
+        // SAFETY: volume.wgsl has no arrays or buffers, wraps noise coords into [0, 63], and guards all denominators.
+        let module = unsafe {
+            device.create_shader_module_trusted(
+                wgpu::ShaderModuleDescriptor {
+                    label: Some("supermotion-3d volume"),
+                    source: wgpu::ShaderSource::Wgsl(include_str!("volume.wgsl").into()),
+                },
+                wgpu::ShaderRuntimeChecks::unchecked(),
+            )
+        };
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,

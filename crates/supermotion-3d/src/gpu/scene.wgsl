@@ -876,7 +876,7 @@ fn shade_rect_area(
     if max_h <= 0.0 {
         return vec3f(0.0);
     }
-    var poly: array<vec3f, 5>;
+    var poly: array<vec3f, 6>;
     var poly_count = 0u;
     if heights[0] >= 0.0 && heights[1] >= 0.0 && heights[2] >= 0.0 && heights[3] >= 0.0 {
         poly[0] = corners[0];
@@ -1874,8 +1874,12 @@ fn fs_transparent_double(input: VertexOut, @builtin(front_facing) front_facing: 
     return shade_transparent(input, normal);
 }
 
-@fragment
-fn fs_shadow_catcher(input: VertexOutShadow, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+struct SceneFocusOut {
+    @location(0) color: vec4f,
+    @location(1) focus: vec4f,
+}
+
+fn shade_shadow_catcher(input: VertexOutShadow, front_facing: bool) -> vec4f {
     if clipped_by_scene(input.world) {
         discard;
     }
@@ -1895,6 +1899,19 @@ fn fs_shadow_catcher(input: VertexOutShadow, @builtin(front_facing) front_facing
         discard;
     }
     return vec4f(0.0, 0.0, 0.0, darkness);
+}
+
+@fragment
+fn fs_shadow_catcher(input: VertexOutShadow, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    return shade_shadow_catcher(input, front_facing);
+}
+
+@fragment
+fn fs_shadow_catcher_focus(input: VertexOutShadow, @builtin(front_facing) front_facing: bool) -> SceneFocusOut {
+    let out = shade_shadow_catcher(input, front_facing);
+    // why: DirectX hands the fragment position's w over as it is, where Metal and Vulkan give its reciprocal.
+    let seen = frame.view_projection * vec4f(input.world, 1.0);
+    return SceneFocusOut(out, focus_layer(out.w, seen, frame.lens));
 }
 
 struct Tangents {
@@ -2403,10 +2420,39 @@ fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @loca
 }
 
 @fragment
-fn fs_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+fn fs_main_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> SceneFocusOut {
+    let out = shade_main(input, front_facing).out;
     // why: DirectX hands the fragment position's w over as it is, where Metal and Vulkan give its reciprocal.
     let seen = frame.view_projection * vec4f(input.world, 1.0);
-    return focus_layer(shade_main(input, front_facing).out.w, seen, frame.lens);
+    return SceneFocusOut(out, focus_layer(out.w, seen, frame.lens));
+}
+
+@fragment
+fn fs_transparent_focus(input: VertexOut) -> SceneFocusOut {
+    if clipped_by_scene(input.world) {
+        discard;
+    }
+    let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    let out = shade_transparent(input, normal);
+    // why: DirectX hands the fragment position's w over as it is, where Metal and Vulkan give its reciprocal.
+    let seen = frame.view_projection * vec4f(input.world, 1.0);
+    return SceneFocusOut(out, focus_layer(out.w, seen, frame.lens));
+}
+
+@fragment
+fn fs_transparent_double_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> SceneFocusOut {
+    if clipped_by_scene(input.world) {
+        discard;
+    }
+    let mirrored = (draw.flags.w & 2u) != 0u;
+    var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    if front_facing == mirrored {
+        normal = -normal;
+    }
+    let out = shade_transparent(input, normal);
+    // why: DirectX hands the fragment position's w over as it is, where Metal and Vulkan give its reciprocal.
+    let seen = frame.view_projection * vec4f(input.world, 1.0);
+    return SceneFocusOut(out, focus_layer(out.w, seen, frame.lens));
 }
 
 @fragment
@@ -2416,6 +2462,15 @@ fn fs_refractive(input: VertexOut, @builtin(front_facing) front_facing: bool) ->
         return refractive_fragment(m);
     }
     return m.out;
+}
+
+@fragment
+fn fs_refractive_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> SceneFocusOut {
+    let m = shade_main(input, front_facing);
+    let color = select(m.out, refractive_fragment(m), m.refractive);
+    // why: DirectX hands the fragment position's w over as it is, where Metal and Vulkan give its reciprocal.
+    let seen = frame.view_projection * vec4f(input.world, 1.0);
+    return SceneFocusOut(color, focus_layer(m.out.w, seen, frame.lens));
 }
 
 @fragment

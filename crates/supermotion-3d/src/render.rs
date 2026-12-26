@@ -413,7 +413,7 @@ fn render_radiance(
     }
     if let (Some(lens), Some(depth)) = (lens, depth.as_deref()) {
         let layers = layered.map_or_else(Vec::new, |_| compose_tiles(&painted.focus, (width, height)));
-        let focus = focus_map(lens, depth, &layers, lens.dof.max_blur * height as f32);
+        let focus = focus_map(lens, depth, &layers, lens.dof.max_blur * height as f32, threads);
         radiance = apply_dof(&radiance, &focus, lens.dof, (width, height), threads);
     }
     if let Some(rays) = scene.god_rays {
@@ -1092,19 +1092,30 @@ pub(crate) fn compute_coc(linear_depth: f32, dof: Dof, max_blur_px: f32) -> f32 
     ((linear_depth - dof.focus_distance).abs() * dof.aperture / linear_depth.max(1e-4)).clamp(0.0, 1.0) * max_blur_px
 }
 
-fn focus_map(lens: FocusLens, depth: &[f32], layers: &[[f32; 4]], most: f32) -> Vec<(f32, f32)> {
-    let focused = |(index, &depth): (usize, &f32)| {
-        let distance = lens.distance(depth);
-        let blur = lens.blur(distance, most);
-        let [blurs, nearness, count, alpha] = layers.get(index).copied().unwrap_or_default();
-        if alpha <= 0.0 || alpha > nearness * distance {
-            return (distance, blur);
+fn focus_map(lens: FocusLens, depth: &[f32], layers: &[[f32; 4]], most: f32, threads: usize) -> Vec<(f32, f32)> {
+    let mut out = vec![(0.0f32, 0.0f32); depth.len()];
+    let chunk_size = depth.len().div_ceil(threads.clamp(1, depth.len().max(1)));
+    std::thread::scope(|scope| {
+        for (band, slot) in out.chunks_mut(chunk_size.max(1)).enumerate() {
+            let start = band * chunk_size.max(1);
+            scope.spawn(move || {
+                for (offset, cell) in slot.iter_mut().enumerate() {
+                    let index = start + offset;
+                    let distance = lens.distance(depth[index]);
+                    let blur = lens.blur(distance, most);
+                    let [blurs, nearness, count, alpha] = layers.get(index).copied().unwrap_or_default();
+                    if alpha <= 0.0 || alpha > nearness * distance {
+                        *cell = (distance, blur);
+                        continue;
+                    }
+                    let covered = count.min(1.0);
+                    let behind = 1.0 - (alpha / covered).min(1.0);
+                    *cell = (1.0 / (nearness / covered + behind / distance), blurs / covered * most + behind * blur);
+                }
+            });
         }
-        let covered = count.min(1.0);
-        let behind = 1.0 - (alpha / covered).min(1.0);
-        (1.0 / (nearness / covered + behind / distance), blurs / covered * most + behind * blur)
-    };
-    depth.iter().enumerate().map(focused).collect()
+    });
+    out
 }
 
 fn sample_dof_tap(

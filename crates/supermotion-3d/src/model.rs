@@ -51,7 +51,6 @@ pub struct Posing<'a> {
     pub reach: &'a [Reach],
     pub look_at: &'a [LookAt],
     pub floor: Option<f32>,
-    /// Model to world, for the world points of `reach`, `look_at` and `floor`.
     pub placement: Mat4,
 }
 
@@ -141,7 +140,6 @@ pub struct Bind {
 }
 
 impl Bind {
-    /// Which points move as one, read from the undeformed mesh so that no pose changes it.
     pub(crate) fn topology(&self) -> &Topology {
         self.topology.get_or_init(|| {
             let count = self.mesh.positions.len();
@@ -388,13 +386,15 @@ impl ModelAsset {
         let (world, node_weights) = self.world(posing)?;
         let overrides = self.morph_overrides(posing.morphs)?;
         let mut parts = Vec::with_capacity(self.parts.len());
-        for (part, overrides) in self.parts.iter().zip(overrides) {
+        for (index, part) in self.parts.iter().enumerate() {
             let matrix = world[part.node];
             let weights = node_weights[part.node].as_deref().unwrap_or(&self.nodes[part.node].rest.weights);
             let mut weights = Cow::Borrowed(weights);
-            for (target, weight) in overrides {
-                if let Some(held) = weights.to_mut().get_mut(target) {
-                    *held = weight;
+            if let Some(overrides) = overrides.get(index) {
+                for &(target, weight) in overrides {
+                    if let Some(held) = weights.to_mut().get_mut(target) {
+                        *held = weight;
+                    }
                 }
             }
             let weights = weights.as_ref();
@@ -428,6 +428,9 @@ impl ModelAsset {
     }
 
     fn morph_overrides(&self, given: &[(String, f32)]) -> Result<Vec<Vec<(usize, f32)>>> {
+        if given.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut out = vec![Vec::new(); self.parts.len()];
         for (key, weight) in given {
             if !weight.is_finite() {

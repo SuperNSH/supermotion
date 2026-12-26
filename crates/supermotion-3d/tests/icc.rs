@@ -113,8 +113,8 @@ fn a_data_map_keeps_its_stored_numbers_whatever_its_profile() -> Result<()> {
     let stored = [128, 64, 250];
     let bytes = png(stored, Some(&ColorProfile::new_display_p3()));
     let expected = Vec4::new(128.0 / 255.0, 64.0 / 255.0, 250.0 / 255.0, 1.0);
-    assert_eq!(Texture::from_encoded_linear(&bytes)?.texels[0], expected);
-    assert_eq!(Texture::from_encoded(&bytes)?.as_linear_data().texels[0], expected);
+    assert_eq!(Texture::from_encoded_linear(&bytes)?.texels()[0], expected);
+    assert_eq!(Texture::from_encoded(&bytes)?.as_linear_data().texels()[0], expected);
     Ok(())
 }
 
@@ -131,16 +131,16 @@ fn srgb_and_mismatched_profiles_change_no_texel_and_a_gray_profile_is_followed()
     let stored = [13, 137, 201];
     let plain = Texture::from_encoded(&png(stored, None))?;
     let tagged = Texture::from_encoded(&png(stored, Some(&ColorProfile::new_srgb())))?;
-    assert_eq!(plain.texels, tagged.texels);
+    assert_eq!(plain.texels(), tagged.texels());
     let mismatched = Texture::from_encoded(&png(stored, Some(&ColorProfile::new_gray_with_gamma(1.0))))?;
-    assert_eq!(plain.texels, mismatched.texels, "a gray profile says nothing about colour pixels");
+    assert_eq!(plain.texels(), mismatched.texels(), "a gray profile says nothing about colour pixels");
 
     let mut bytes = Vec::new();
     let mut encoder = PngEncoder::new(&mut bytes);
     let linear_gray = ColorProfile::new_gray_with_gamma(1.0).encode().expect("a profile");
     encoder.set_icc_profile(linear_gray).expect("takes a profile");
     encoder.write_image(&vec![128; (SIDE * SIDE) as usize], SIDE, SIDE, ExtendedColorType::L8).expect("encodes");
-    let gray = Texture::from_encoded(&bytes)?.texels[0];
+    let gray = Texture::from_encoded(&bytes)?.texels()[0];
     assert!(gray.truncate().abs_diff_eq(Vec3::splat(128.0 / 255.0), 0.01), "{gray}");
     Ok(())
 }

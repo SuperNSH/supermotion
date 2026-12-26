@@ -58,6 +58,23 @@ impl SurfaceMap {
             Self::SpecularColor => "specularColorMap",
         }
     }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Clearcoat => "material clearcoatMap",
+            Self::ClearcoatRoughness => "material clearcoatRoughnessMap",
+            Self::ClearcoatNormal => "material clearcoatNormalMap",
+            Self::SheenColor => "material sheenColorMap",
+            Self::SheenRoughness => "material sheenRoughnessMap",
+            Self::Iridescence => "material iridescenceMap",
+            Self::IridescenceThickness => "material iridescenceThicknessMap",
+            Self::Anisotropy => "material anisotropyMap",
+            Self::Transmission => "material transmissionMap",
+            Self::Thickness => "material thicknessMap",
+            Self::Specular => "material specularMap",
+            Self::SpecularColor => "material specularColorMap",
+        }
+    }
 }
 
 pub(crate) fn texture_digest(texture: &Texture, purpose: &str, amount: f32) -> [u8; 32] {
@@ -84,7 +101,10 @@ pub(crate) fn normal_from_height(heights: &Texture, scale: f32) -> Result<Textur
             TextureWrap::ClampToEdge | TextureWrap::MirroredRepeat => next.clamp(0, size as isize - 1) as usize,
         }
     };
-    let level = |x: usize, y: usize| heights.texels[y * width + x].x;
+    let level = |x: usize, y: usize| {
+        let index = y * width + x;
+        heights.raw_rgba8.as_deref().map_or_else(|| heights.texels()[index].x, |raw| f32::from(raw[index * 4]) / 255.0)
+    };
     let mut rgba = Vec::with_capacity(width * height * 4);
     for y in 0..height {
         let (above, below) = (beside(y, -1, height, heights.wrap_v), beside(y, 1, height, heights.wrap_v));
@@ -96,7 +116,7 @@ pub(crate) fn normal_from_height(heights: &Texture, scale: f32) -> Result<Textur
             rgba.extend([r, g, b, 255]);
         }
     }
-    let mut map = Texture::from_linear_rgba8(heights.width, heights.height, &rgba)?
+    let mut map = Texture::from_linear_rgba8_owned(heights.width, heights.height, rgba)?
         .with_repeat(heights.repeat)
         .with_sampler(heights.wrap_u, heights.wrap_v, heights.filter)
         .with_offset(heights.offset)
@@ -124,8 +144,8 @@ impl SurfaceMaps {
     pub(crate) fn check(&self) -> Result<()> {
         for map in SurfaceMap::ALL {
             if let Some(texture) = self.get(map) {
-                let what = format!("material {}", map.prop());
-                texture.check(&what)?;
+                let what = map.label();
+                texture.check(what)?;
                 if texture.linear != map.is_linear() {
                     return Err(Error::new(format!("{what} was decoded in the wrong colour space")));
                 }

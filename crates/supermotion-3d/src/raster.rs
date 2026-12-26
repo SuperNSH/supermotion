@@ -531,7 +531,13 @@ pub(crate) fn draw_tile(
                 if covered == 0 {
                     continue;
                 }
-                let weights = tri.barycentric(centre / covered.count_ones() as f32);
+                let weights = if samples == 1 {
+                    [w0.x, w1.x, w2.x]
+                } else if covered == 0b1111 {
+                    [(w0.x + w0.w) * 0.5, (w1.x + w1.w) * 0.5, (w2.x + w2.w) * 0.5]
+                } else {
+                    tri.barycentric(centre / covered.count_ones() as f32)
+                };
                 let vertices = vertices.get_or_insert_with(|| screen.vertices(batch as usize, tri));
                 let Some(shaded) = shade_pixel(drawing, tri, vertices, part, material, weights) else {
                     continue;
@@ -933,7 +939,10 @@ fn uv_tangents(vertices: &[WVertex; 3], uvs: [Vec2; 3], normal: Vec3) -> Option<
 
 fn wrap_nearest(coord: f32, size: u32, mode: TextureWrap) -> usize {
     let u = match mode {
-        TextureWrap::Repeat => coord.rem_euclid(1.0),
+        TextureWrap::Repeat => {
+            let frac = coord - coord.floor();
+            if frac >= 1.0 { 0.0 } else { frac }
+        }
         TextureWrap::ClampToEdge => coord.clamp(0.0, 1.0),
         TextureWrap::MirroredRepeat => {
             let period = coord.rem_euclid(2.0);
@@ -948,10 +957,32 @@ pub(crate) fn wrap_linear(coord: f32, size: u32, mode: TextureWrap) -> (usize, u
     let size_f = size as f32;
     match mode {
         TextureWrap::Repeat => {
-            let pos = coord.rem_euclid(1.0) * size_f - 0.5;
+            let frac = coord - coord.floor();
+            let u = if frac >= 1.0 { 0.0 } else { frac };
+            let pos = u * size_f - 0.5;
             let base = pos.floor();
             let i0 = base as i64;
-            (i0.rem_euclid(size_i) as usize, (i0 + 1).rem_euclid(size_i) as usize, pos - base)
+            let (i0w, i1w) = if size.is_power_of_two() {
+                let mask = size as usize - 1;
+                ((i0 as isize as usize) & mask, ((i0 + 1) as isize as usize) & mask)
+            } else {
+                let i0w = if i0 < 0 {
+                    size_i - 1
+                } else if i0 >= size_i {
+                    0
+                } else {
+                    i0
+                };
+                let i1w = if i0 + 1 < 0 {
+                    size_i - 1
+                } else if i0 + 1 >= size_i {
+                    0
+                } else {
+                    i0 + 1
+                };
+                (i0w as usize, i1w as usize)
+            };
+            (i0w, i1w, pos - base)
         }
         TextureWrap::ClampToEdge => {
             let pos = coord.clamp(0.0, 1.0) * size_f - 0.5;
@@ -987,16 +1018,17 @@ fn transform_uv(texture: &Texture, uv: Vec2) -> (f32, f32) {
 pub(crate) fn sample_texture(texture: &Texture, uv: Vec2) -> Vec4 {
     let (u, v) = transform_uv(texture, uv);
     let width = texture.width as usize;
+    let texels = texture.texels();
     match texture.filter {
         TextureFilter::Nearest => {
             let x = wrap_nearest(u, texture.width, texture.wrap_u);
             let y = wrap_nearest(v, texture.height, texture.wrap_v);
-            texture.texels[y * width + x]
+            texels[y * width + x]
         }
         TextureFilter::Linear => {
             let (x0, x1, fx) = wrap_linear(u, texture.width, texture.wrap_u);
             let (y0, y1, fy) = wrap_linear(v, texture.height, texture.wrap_v);
-            let texel = |tx: usize, ty: usize| texture.texels[ty * width + tx];
+            let texel = |tx: usize, ty: usize| texels[ty * width + tx];
             let top = texel(x0, y0).lerp(texel(x1, y0), fx);
             let bottom = texel(x0, y1).lerp(texel(x1, y1), fx);
             top.lerp(bottom, fy)

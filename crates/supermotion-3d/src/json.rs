@@ -565,7 +565,7 @@ fn furred(mesh: &Mesh, length: f32) -> Cow<'_, Mesh> {
         return Cow::Borrowed(mesh);
     }
     let positions = mesh.positions.iter().zip(&mesh.normals).map(|(&at, &normal)| at + normal * length).collect();
-    Cow::Owned(Mesh { positions, ..mesh.clone() })
+    Cow::Owned(Mesh { positions, normals: mesh.normals.clone(), ..Mesh::default() })
 }
 
 fn push_decals(

@@ -53,7 +53,6 @@ pub(crate) fn turn(from: Vec3, to: Vec3) -> Quat {
     }
 }
 
-/// New places for the joint and the end of the chain `root`, `joint`, `end`.
 pub(crate) fn two_bone([root, joint, end]: [Vec3; 3], goal: Vec3, pole: Option<Vec3>, weight: f32) -> [Vec3; 2] {
     let (upper, lower) = (root.distance(joint), joint.distance(end));
     let span = upper + lower;
@@ -79,9 +78,9 @@ fn aim(axis: Vec3, side: Vec3, yaw: f32, pitch: f32) -> Quat {
     Quat::from_axis_angle(axis, yaw) * Quat::from_axis_angle(side, -pitch)
 }
 
-/// The world turn of each bone that puts the end of the chain `points` on `goal`.
 pub(crate) fn bend(points: &[Vec3], goal: Vec3) -> Vec<Quat> {
     let bones: Vec<Vec3> = points.windows(2).map(|bone| bone[1] - bone[0]).collect();
+    let lengths: Vec<f32> = bones.iter().map(|bone| bone.length()).collect();
     let count = bones.len();
     let (root, end) = (points[0], points[count]);
     let ahead = (end - root).try_normalize().unwrap_or_else(|| bones[0].normalize_or(Vec3::X));
@@ -101,31 +100,52 @@ pub(crate) fn bend(points: &[Vec3], goal: Vec3) -> Vec<Quat> {
     }
     let turns = (posed.iter().map(|held| held.0).sum::<f32>() / count as f32 / TAU).round();
     posed.iter_mut().for_each(|held| held.0 -= turns * TAU);
-    // Below zero the pose straightens, above zero it curls towards a closed arc.
-    let shaped = |curl: f32, at: usize| {
+    let shaped_angles = |curl: f32, at: usize| {
         let (yaw, pitch) = posed[at];
         let arc = (at as f32 - (count - 1) as f32 * 0.5) * TAU / count as f32;
         let yaw = if curl < 0.0 { yaw * (1.0 + curl) } else { yaw + (arc - yaw) * curl };
-        aim(axis, side, yaw, pitch * (1.0 - curl.abs()))
+        (yaw, pitch * (1.0 - curl.abs()))
     };
-    let chord =
-        |curl: f32| bones.iter().enumerate().map(|(at, bone)| shaped(curl, at) * ahead * bone.length()).sum::<Vec3>();
+    let chord_components = |curl: f32| {
+        let (mut sa, mut ss, mut sz) = (0.0f32, 0.0f32, 0.0f32);
+        for (at, &len) in lengths.iter().enumerate().take(count) {
+            let (yaw, pitch) = shaped_angles(curl, at);
+            let (sin_p, cos_p) = pitch.sin_cos();
+            let (sin_y, cos_y) = yaw.sin_cos();
+            sa += (cos_p * cos_y) * len;
+            ss += (cos_p * sin_y) * len;
+            sz += sin_p * len;
+        }
+        (sa, ss, sz)
+    };
+    let chord_len_sq = |curl: f32| {
+        let (sa, ss, sz) = chord_components(curl);
+        sa * sa + ss * ss + sz * sz
+    };
     let distance = goal.distance(root);
-    let (mut low, mut high) = if distance < chord(0.0).length() { (0.0, MAX_CURL) } else { (-1.0, 0.0) };
+    let distance_sq = distance * distance;
+    let (mut low, mut high) = if distance_sq < chord_len_sq(0.0) { (0.0, MAX_CURL) } else { (-1.0, 0.0) };
     for _ in 0..SEARCH_STEPS {
         let middle = (low + high) * 0.5;
-        if chord(middle).length() > distance {
+        if chord_len_sq(middle) > distance_sq {
             low = middle;
         } else {
             high = middle;
         }
     }
     let curl = (low + high) * 0.5;
+    let (sa, ss, sz) = chord_components(curl);
+    let final_chord = ahead * sa + side * ss + axis * sz;
     let toward = |v: Vec3| {
         let (yaw, pitch) = angles(v);
         aim(axis, side, yaw, pitch)
     };
-    let swing = toward(goal - root) * toward(chord(curl)).inverse();
+    let swing = toward(goal - root) * toward(final_chord).inverse();
     let rest = |at: usize| aim(axis, side, posed[at].0, posed[at].1);
-    (0..count).map(|at| (swing * shaped(curl, at) * rest(at).inverse()).normalize()).collect()
+    (0..count)
+        .map(|at| {
+            let (yaw, pitch) = shaped_angles(curl, at);
+            (swing * aim(axis, side, yaw, pitch) * rest(at).inverse()).normalize()
+        })
+        .collect()
 }

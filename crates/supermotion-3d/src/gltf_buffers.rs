@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use draco_core::{DataType, DecodeLimits, DecoderBuffer, MeshDecoder, PointAttribute};
 use serde_json::{Value, json};
 
@@ -16,7 +18,7 @@ pub(crate) fn is_fallback_buffer(buffer: &Value) -> bool {
     })
 }
 
-pub(crate) fn unpack(root: &mut Value, buffers: &mut Vec<Vec<u8>>) -> Result<()> {
+pub(crate) fn unpack<'a>(root: &mut Value, buffers: &mut Vec<Cow<'a, [u8]>>) -> Result<()> {
     let mut unpacker = Unpacker { root, buffers, decoded: 0 };
     unpacker.meshopt_views()?;
     unpacker.draco_primitives()?;
@@ -24,13 +26,13 @@ pub(crate) fn unpack(root: &mut Value, buffers: &mut Vec<Vec<u8>>) -> Result<()>
     check_accessors(unpacker.root, unpacker.buffers)
 }
 
-struct Unpacker<'a> {
+struct Unpacker<'a, 'b> {
     root: &'a mut Value,
-    buffers: &'a mut Vec<Vec<u8>>,
+    buffers: &'a mut Vec<Cow<'b, [u8]>>,
     decoded: u64,
 }
 
-impl Unpacker<'_> {
+impl Unpacker<'_, '_> {
     fn reserve(&mut self, bytes: u64) -> Result<usize> {
         self.decoded = self.decoded.saturating_add(bytes);
         if self.decoded > MAX_DECODED_BYTES {
@@ -64,7 +66,7 @@ impl Unpacker<'_> {
 
     fn push_buffer(&mut self, bytes: Vec<u8>) {
         push(self.root, "buffers", json!({"byteLength": bytes.len()}));
-        self.buffers.push(bytes);
+        self.buffers.push(Cow::Owned(bytes));
     }
 
     fn meshopt_view(&mut self, packed: &Value) -> Result<Vec<u8>> {
@@ -104,11 +106,17 @@ impl Unpacker<'_> {
                     meshoptimizer::decode_index_sequence(&mut indices, count, source, source.len())
                 }
                 .map_err(failed)?;
-                Ok(if stride == 4 {
-                    indices.iter().flat_map(|index| index.to_le_bytes()).collect()
+                let mut out = Vec::with_capacity(indices.len() * stride);
+                if stride == 4 {
+                    for &index in &indices {
+                        out.extend_from_slice(&index.to_le_bytes());
+                    }
                 } else {
-                    indices.iter().flat_map(|&index| (index as u16).to_le_bytes()).collect()
-                })
+                    for &index in &indices {
+                        out.extend_from_slice(&(index as u16).to_le_bytes());
+                    }
+                }
+                Ok(out)
             }
             _ => Err(Error::new(format!("mode {mode} with a byteStride of {stride} is unknown"))),
         }
@@ -254,7 +262,7 @@ fn attribute_bytes(attribute: &PointAttribute, points: usize, component: u64) ->
     })
 }
 
-fn check_accessors(root: &Value, buffers: &[Vec<u8>]) -> Result<()> {
+fn check_accessors(root: &Value, buffers: &[Cow<'_, [u8]>]) -> Result<()> {
     for (index, accessor) in list(root, "accessors").iter().enumerate() {
         check_accessor(root, buffers, accessor)
             .map_err(|error| Error::new(format!("a model accessor {index}: {}", error.message())))?;
@@ -262,7 +270,7 @@ fn check_accessors(root: &Value, buffers: &[Vec<u8>]) -> Result<()> {
     Ok(())
 }
 
-fn check_accessor(root: &Value, buffers: &[Vec<u8>], accessor: &Value) -> Result<()> {
+fn check_accessor(root: &Value, buffers: &[Cow<'_, [u8]>], accessor: &Value) -> Result<()> {
     let count = size(accessor, "count")?;
     if count > MAX_ELEMENTS {
         return Err(Error::new(format!("{count} elements are more than {MAX_ELEMENTS}")));
@@ -297,7 +305,7 @@ fn check_accessor(root: &Value, buffers: &[Vec<u8>], accessor: &Value) -> Result
 
 fn view_elements<'a>(
     root: &Value,
-    buffers: &'a [Vec<u8>],
+    buffers: &'a [Cow<'_, [u8]>],
     holder: &Value,
     element: u64,
     count: u64,
@@ -318,7 +326,7 @@ fn view_elements<'a>(
     Ok(bytes.get(offset as usize..).unwrap_or_default())
 }
 
-fn slice<'a>(buffers: &'a [Vec<u8>], view: &Value) -> Result<&'a [u8]> {
+fn slice<'a>(buffers: &'a [Cow<'_, [u8]>], view: &Value) -> Result<&'a [u8]> {
     let buffer = size(view, "buffer")?;
     let bytes = buffers.get(buffer as usize).ok_or_else(|| Error::new(format!("the buffer {buffer} is missing")))?;
     let (start, length) = (optional_size(view, "byteOffset")?, size(view, "byteLength")?);

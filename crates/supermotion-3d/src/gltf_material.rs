@@ -49,16 +49,16 @@ struct MapRef<'a> {
 
 type SamplerKey = (usize, bool, u8, u8, u8, u8, [u32; 5]);
 
-pub(crate) struct TextureCache<'a, 'r> {
+pub(crate) struct TextureCache<'a, 'b, 'r> {
     pub(crate) document: &'a gltf::Document,
-    pub(crate) buffers: &'a [Vec<u8>],
+    pub(crate) buffers: &'a [Cow<'b, [u8]>],
     pub(crate) read: &'a mut ReadFile<'r>,
-    pub(crate) decoded: HashMap<(usize, bool), Texture>,
+    pub(crate) decoded: HashMap<(usize, bool), Arc<Texture>>,
     pub(crate) sampled: HashMap<SamplerKey, Arc<Texture>>,
     pub(crate) warnings: Vec<String>,
 }
 
-impl TextureCache<'_, '_> {
+impl TextureCache<'_, '_, '_> {
     pub(crate) fn warn(&mut self, warning: String) {
         if !self.warnings.contains(&warning) {
             self.warnings.push(warning);
@@ -82,14 +82,15 @@ impl TextureCache<'_, '_> {
         }
         let decode_key = (image.index(), linear);
         let base_texture = if let Some(decoded) = self.decoded.get(&decode_key) {
-            decoded.clone()
+            Arc::clone(decoded)
         } else {
             let bytes = read_image_bytes(&image, self.buffers, self.read)?;
-            let decoded = if linear { Texture::from_encoded_linear(&bytes)? } else { Texture::from_encoded(&bytes)? };
-            self.decoded.insert(decode_key, decoded.clone());
+            let decoded =
+                Arc::new(if linear { Texture::from_encoded_linear(&bytes)? } else { Texture::from_encoded(&bytes)? });
+            self.decoded.insert(decode_key, Arc::clone(&decoded));
             decoded
         };
-        let mut entry = base_texture.with_sampler(wrap_u, wrap_v, filter);
+        let mut entry = (*base_texture).clone().with_sampler(wrap_u, wrap_v, filter);
         entry.repeat = transform.scale;
         entry.offset = transform.offset;
         entry.rotation = transform.rotation;
@@ -110,7 +111,7 @@ fn map_wrap(mode: gltf::texture::WrappingMode) -> TextureWrap {
 
 fn read_image_bytes<'a>(
     image: &gltf::Image<'_>,
-    buffers: &'a [Vec<u8>],
+    buffers: &'a [Cow<'_, [u8]>],
     read: &mut ReadFile<'_>,
 ) -> Result<Cow<'a, [u8]>> {
     match image.source() {
@@ -240,7 +241,7 @@ fn surface_map_ref<'a>(
 
 pub(crate) fn read_material(
     source: &gltf::Material<'_>,
-    cache: &mut TextureCache<'_, '_>,
+    cache: &mut TextureCache<'_, '_, '_>,
 ) -> Result<(Material, UvSets)> {
     let name = source.name().unwrap_or("");
     let pbr = source.pbr_metallic_roughness();

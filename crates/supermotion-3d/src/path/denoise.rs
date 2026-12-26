@@ -1,15 +1,49 @@
+use std::sync::OnceLock;
+
 use glam::Vec3;
 
 use super::{Point, luminance};
-use crate::parallel;
 
 const PASSES: usize = 5;
 pub(super) const REACH: u32 = 2 * ((1 << PASSES) - 1) + 2;
 const KERNEL: [f32; 3] = [3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
 
+fn distances() -> &'static [[f32; 3]; 3] {
+    static TABLE: OnceLock<[[f32; 3]; 3]> = OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|dy| std::array::from_fn(|dx| ((dx * dx + dy * dy) as f32).sqrt())))
+}
+
+fn pack_normal(normal: Vec3) -> u32 {
+    let n = normal.normalize_or(Vec3::Z);
+    let inv_l1 = 1.0 / (n.x.abs() + n.y.abs() + n.z.abs());
+    let (mut x, mut y) = (n.x * inv_l1, n.y * inv_l1);
+    if n.z < 0.0 {
+        let (ox, oy) = (x, y);
+        x = (1.0 - oy.abs()) * if ox >= 0.0 { 1.0 } else { -1.0 };
+        y = (1.0 - ox.abs()) * if oy >= 0.0 { 1.0 } else { -1.0 };
+    }
+    let qx = (x.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16;
+    let qy = (y.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16;
+    u32::from(qx) | (u32::from(qy) << 16)
+}
+
+fn unpack_normal(packed: u32) -> Vec3 {
+    let qx = (packed & 0xffff) as u16 as i16;
+    let qy = (packed >> 16) as u16 as i16;
+    let mut x = f32::from(qx) / 32767.0;
+    let mut y = f32::from(qy) / 32767.0;
+    let z = 1.0 - x.abs() - y.abs();
+    if z < 0.0 {
+        let (ox, oy) = (x, y);
+        x = (1.0 - oy.abs()) * if ox >= 0.0 { 1.0 } else { -1.0 };
+        y = (1.0 - ox.abs()) * if oy >= 0.0 { 1.0 } else { -1.0 };
+    }
+    Vec3::new(x, y, z).normalize_or(Vec3::Z)
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Seen {
-    normal: Vec3,
+    normal: u32,
     albedo: Vec3,
     depth: f32,
     count: u32,
@@ -19,11 +53,19 @@ impl Seen {
     pub(super) fn new(point: &Point, depth: f32) -> Self {
         let unlit = point.diffuse == Vec3::ZERO && point.f0 == Vec3::ZERO;
         let albedo = if unlit { point.tint } else { point.diffuse + point.f0 };
-        Self { normal: point.normal, albedo, depth, count: 1 }
+        Self { normal: pack_normal(point.normal), albedo, depth, count: 1 }
     }
 
     fn add(&mut self, other: Self) {
-        self.normal += other.normal;
+        if other.count == 0 {
+            return;
+        }
+        if self.count == 0 {
+            *self = other;
+            return;
+        }
+        let sum = unpack_normal(self.normal) * self.count as f32 + unpack_normal(other.normal) * other.count as f32;
+        self.normal = pack_normal(sum);
         self.albedo += other.albedo;
         self.depth += other.depth;
         self.count += other.count;
@@ -100,15 +142,23 @@ struct Value {
 
 pub(super) fn filter(pixels: &[Pixel], size: (u32, u32), samples: u32, threads: usize) -> Vec<[f32; 4]> {
     let (width, height) = (size.0 as usize, size.1 as usize);
+    if width == 0 || height == 0 {
+        return pixels.iter().map(|pixel| pixel.color).collect();
+    }
     let inside = |x: isize, y: isize| {
         (x >= 0 && y >= 0 && (x as usize) < width && (y as usize) < height).then(|| y as usize * width + x as usize)
     };
     let veiled = |index: usize| {
-        let (x, y) = ((index % width) as isize, (index / width) as isize);
-        let near = (-1..=1).flat_map(|dy| (-1..=1).filter_map(move |dx| inside(x + dx, y + dy)));
-        near.map(|near| i64::from(pixels[near].guide.veil.count) - i64::from(pixels[near].guide.solid.count))
-            .sum::<i64>()
-            > 0
+        let (x, y) = (index % width, index / width);
+        let mut balance = 0i64;
+        for ny in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+            let row = ny * width;
+            for nx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                let guide = &pixels[row + nx].guide;
+                balance += i64::from(guide.veil.count) - i64::from(guide.solid.count);
+            }
+        }
+        balance > 0
     };
     let seen: Vec<Seen> = (pixels.iter().enumerate())
         .map(|(index, Pixel { guide, .. })| match (guide.veil.count, guide.solid.count) {
@@ -120,29 +170,29 @@ pub(super) fn filter(pixels: &[Pixel], size: (u32, u32), samples: u32, threads: 
         .collect();
     let albedo: Vec<Vec3> =
         seen.iter().map(|seen| (seen.albedo / seen.count.max(1) as f32).max(Vec3::splat(0.02))).collect();
-    let mut surfaces: Vec<Option<Surface>> = seen
+    let depth_at = |near: usize| (seen[near].count > 0).then(|| seen[near].depth / seen[near].count as f32);
+    let surfaces: Vec<Option<Surface>> = seen
         .iter()
-        .map(|seen| {
-            (seen.count > 0).then(|| Surface {
-                normal: seen.normal.normalize_or(Vec3::Z),
-                depth: seen.depth / seen.count as f32,
-                slope: 0.0,
+        .enumerate()
+        .map(|(index, seen)| {
+            if seen.count == 0 {
+                return None;
+            }
+            let depth = seen.depth / seen.count as f32;
+            let (x, y) = ((index % width) as isize, (index / width) as isize);
+            let step =
+                |dx: isize, dy: isize| inside(x + dx, y + dy).and_then(depth_at).map(|other| (other - depth).abs());
+            let smallest = |a: Option<f32>, b: Option<f32>| match (a, b) {
+                (Some(a), Some(b)) => a.min(b),
+                (a, b) => a.or(b).unwrap_or(0.0),
+            };
+            Some(Surface {
+                normal: unpack_normal(seen.normal),
+                depth,
+                slope: smallest(step(-1, 0), step(1, 0)).max(smallest(step(0, -1), step(0, 1))),
             })
         })
         .collect();
-    let depths: Vec<Option<f32>> = surfaces.iter().map(|surface| surface.map(|surface| surface.depth)).collect();
-    for (index, surface) in surfaces.iter_mut().enumerate() {
-        let Some(surface) = surface else { continue };
-        let (x, y) = ((index % width) as isize, (index / width) as isize);
-        let step = |dx: isize, dy: isize| {
-            inside(x + dx, y + dy).and_then(|near| depths[near]).map(|depth| (depth - surface.depth).abs())
-        };
-        let smallest = |a: Option<f32>, b: Option<f32>| match (a, b) {
-            (Some(a), Some(b)) => a.min(b),
-            (a, b) => a.or(b).unwrap_or(0.0),
-        };
-        surface.slope = smallest(step(-1, 0), step(1, 0)).max(smallest(step(0, -1), step(0, 1)));
-    }
     let mut values: Vec<Value> = pixels
         .iter()
         .zip(&albedo)
@@ -157,66 +207,152 @@ pub(super) fn filter(pixels: &[Pixel], size: (u32, u32), samples: u32, threads: 
             }
         })
         .collect();
+    let opaque = pixels.iter().all(|pixel| pixel.color[3] == 1.0);
+    let dist = distances();
+    let mut next = values.clone();
+    let rows_per_band = height.div_ceil(threads.clamp(1, height));
     for pass in 0..PASSES {
         let reach = 1isize << pass;
-        let rows = parallel::map(height, threads, |y| {
-            (0..width)
-                .map(|x| {
-                    let index = y * width + x;
-                    let (center, x, y) = (values[index], x as isize, y as isize);
-                    let Some(surface) = surfaces[index] else { return center };
-                    let (mut light_noise, mut alpha_noise, mut around) = (0.0, 0.0, 0.0);
-                    for (dx, dy) in (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (dx, dy))) {
-                        if let Some(near) = inside(x + dx, y + dy) {
-                            let weight = (2 - isize::abs(dx)) as f32 * (2 - isize::abs(dy)) as f32;
-                            light_noise += values[near].light_variance * weight;
-                            alpha_noise += values[near].alpha_variance * weight;
-                            around += weight;
+        let current = values.as_slice();
+        let surfaces = surfaces.as_slice();
+        std::thread::scope(|scope| {
+            for (band, chunk) in next.chunks_mut(rows_per_band * width).enumerate() {
+                let y_start = band * rows_per_band;
+                scope.spawn(move || {
+                    for (local_y, row) in chunk.chunks_exact_mut(width).enumerate() {
+                        let y = (y_start + local_y) as isize;
+                        let row_base = (y_start + local_y) * width;
+                        for (x_usize, slot) in row.iter_mut().enumerate() {
+                            let index = row_base + x_usize;
+                            let center = current[index];
+                            let Some(surface) = surfaces[index] else {
+                                *slot = center;
+                                continue;
+                            };
+                            let x = x_usize as isize;
+                            let (mut light_noise, mut alpha_noise, mut around) = (0.0, 0.0, 0.0);
+                            for dy in -1..=1 {
+                                let ny = y + dy;
+                                if ny < 0 || ny as usize >= height {
+                                    continue;
+                                }
+                                let wy = (2 - dy.abs()) as f32;
+                                let nrow = ny as usize * width;
+                                for dx in -1..=1 {
+                                    let nx = x + dx;
+                                    if nx < 0 || nx as usize >= width {
+                                        continue;
+                                    }
+                                    let weight = (2 - dx.abs()) as f32 * wy;
+                                    let sample = current[nrow + nx as usize];
+                                    light_noise += sample.light_variance * weight;
+                                    if !opaque {
+                                        alpha_noise += sample.alpha_variance * weight;
+                                    }
+                                    around += weight;
+                                }
+                            }
+                            let light_tolerance = 4.0 * (light_noise / around).sqrt() + 1e-4;
+                            let center_luma = luminance(center.light);
+                            let (mut light, mut light_variance, mut light_total) = (Vec3::ZERO, 0.0, 0.0);
+                            if opaque {
+                                for dy in -2..=2 {
+                                    let ny = y + dy * reach;
+                                    if ny < 0 || ny as usize >= height {
+                                        continue;
+                                    }
+                                    let ky = KERNEL[dy.unsigned_abs()];
+                                    let nrow = ny as usize * width;
+                                    for dx in -2..=2 {
+                                        let nx = x + dx * reach;
+                                        if nx < 0 || nx as usize >= width {
+                                            continue;
+                                        }
+                                        let near = nrow + nx as usize;
+                                        let Some(other) = surfaces[near] else { continue };
+                                        let nearness = ky
+                                            * KERNEL[dx.unsigned_abs()]
+                                            * surface.normal.dot(other.normal).max(0.0).powi(64);
+                                        if nearness < 1e-7 {
+                                            continue;
+                                        }
+                                        let distance = dist[dy.unsigned_abs()][dx.unsigned_abs()] * reach as f32;
+                                        let step = (other.depth - surface.depth).abs()
+                                            / (surface.slope * distance + 0.005 * surface.depth + 1e-6);
+                                        let value = current[near];
+                                        let shade = (luminance(value.light) - center_luma).abs() / light_tolerance;
+                                        let light_weight = nearness * (-step - shade).exp();
+                                        light += value.light * light_weight;
+                                        light_variance += value.light_variance * light_weight * light_weight;
+                                        light_total += light_weight;
+                                    }
+                                }
+                                let mut value = center;
+                                if light_total > 0.0 {
+                                    value.light = light / light_total;
+                                    value.light_variance = light_variance / (light_total * light_total);
+                                }
+                                *slot = value;
+                            } else {
+                                let alpha_tolerance = 4.0 * (alpha_noise / around).sqrt() + 1e-4;
+                                let (mut alpha, mut alpha_variance, mut alpha_total) = (0.0, 0.0, 0.0);
+                                for dy in -2..=2 {
+                                    let ny = y + dy * reach;
+                                    if ny < 0 || ny as usize >= height {
+                                        continue;
+                                    }
+                                    let ky = KERNEL[dy.unsigned_abs()];
+                                    let nrow = ny as usize * width;
+                                    for dx in -2..=2 {
+                                        let nx = x + dx * reach;
+                                        if nx < 0 || nx as usize >= width {
+                                            continue;
+                                        }
+                                        let near = nrow + nx as usize;
+                                        let Some(other) = surfaces[near] else { continue };
+                                        let nearness = ky
+                                            * KERNEL[dx.unsigned_abs()]
+                                            * surface.normal.dot(other.normal).max(0.0).powi(64);
+                                        if nearness < 1e-7 {
+                                            continue;
+                                        }
+                                        let distance = dist[dy.unsigned_abs()][dx.unsigned_abs()] * reach as f32;
+                                        let step = (other.depth - surface.depth).abs()
+                                            / (surface.slope * distance + 0.005 * surface.depth + 1e-6);
+                                        let value = current[near];
+                                        let shade = if center.alpha > 0.0 {
+                                            (luminance(value.light) - center_luma).abs() / light_tolerance
+                                        } else {
+                                            0.0
+                                        };
+                                        let fade = (value.alpha - center.alpha).abs() / alpha_tolerance;
+                                        let light_weight = nearness * (-step - shade).exp() * value.alpha;
+                                        light += value.light * light_weight;
+                                        light_variance += value.light_variance * light_weight * light_weight;
+                                        light_total += light_weight;
+                                        let alpha_weight = nearness * (-step - fade).exp();
+                                        alpha += value.alpha * alpha_weight;
+                                        alpha_variance += value.alpha_variance * alpha_weight * alpha_weight;
+                                        alpha_total += alpha_weight;
+                                    }
+                                }
+                                let mut value = center;
+                                if light_total > 0.0 {
+                                    value.light = light / light_total;
+                                    value.light_variance = light_variance / (light_total * light_total);
+                                }
+                                if alpha_total > 0.0 {
+                                    value.alpha = alpha / alpha_total;
+                                    value.alpha_variance = alpha_variance / (alpha_total * alpha_total);
+                                }
+                                *slot = value;
+                            }
                         }
                     }
-                    let tolerance = |noise: f32| 4.0 * (noise / around).sqrt() + 1e-4;
-                    let (light_tolerance, alpha_tolerance) = (tolerance(light_noise), tolerance(alpha_noise));
-                    let (mut light, mut light_variance, mut light_total) = (Vec3::ZERO, 0.0, 0.0);
-                    let (mut alpha, mut alpha_variance, mut alpha_total) = (0.0, 0.0, 0.0);
-                    for (dx, dy) in (-2..=2).flat_map(|dy| (-2..=2).map(move |dx| (dx, dy))) {
-                        let Some(near) = inside(x + dx * reach, y + dy * reach) else { continue };
-                        let Some(other) = surfaces[near] else { continue };
-                        let distance = ((dx * dx + dy * dy) as f32).sqrt() * reach as f32;
-                        let step = (other.depth - surface.depth).abs()
-                            / (surface.slope * distance + 0.005 * surface.depth + 1e-6);
-                        let value = values[near];
-                        let shade = if center.alpha > 0.0 {
-                            (luminance(value.light) - luminance(center.light)).abs() / light_tolerance
-                        } else {
-                            0.0
-                        };
-                        let fade = (value.alpha - center.alpha).abs() / alpha_tolerance;
-                        let nearness = KERNEL[dx.unsigned_abs()]
-                            * KERNEL[dy.unsigned_abs()]
-                            * surface.normal.dot(other.normal).max(0.0).powi(64);
-                        let light_weight = nearness * (-step - shade).exp() * value.alpha;
-                        light += value.light * light_weight;
-                        light_variance += value.light_variance * light_weight * light_weight;
-                        light_total += light_weight;
-                        let alpha_weight = nearness * (-step - fade).exp();
-                        alpha += value.alpha * alpha_weight;
-                        alpha_variance += value.alpha_variance * alpha_weight * alpha_weight;
-                        alpha_total += alpha_weight;
-                    }
-                    let mut value = center;
-                    if light_total > 0.0 {
-                        value.light = light / light_total;
-                        value.light_variance = light_variance / (light_total * light_total);
-                    }
-                    if alpha_total > 0.0 {
-                        value.alpha = alpha / alpha_total;
-                        value.alpha_variance = alpha_variance / (alpha_total * alpha_total);
-                    }
-                    value
-                })
-                .collect::<Vec<_>>()
+                });
+            }
         });
-        values = rows.concat();
+        std::mem::swap(&mut values, &mut next);
     }
     pixels
         .iter()

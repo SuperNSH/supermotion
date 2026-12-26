@@ -1443,13 +1443,13 @@ impl CompiledNode {
                 (pa - ba * h).length() - *radius
             }
             Self::Torus { major, minor, .. } => {
-                let q = Vec2::new(p.x.hypot(p.y) - *major, p.z);
+                let q = Vec2::new((p.x * p.x + p.y * p.y).sqrt() - *major, p.z);
                 q.length() - *minor
             }
             Self::Cylinder { radius, half_height, bevel, .. } => {
                 let r = *radius - *bevel;
                 let hh = *half_height - *bevel;
-                let d = Vec2::new(p.x.hypot(p.z) - r, p.y.abs() - hh);
+                let d = Vec2::new((p.x * p.x + p.z * p.z).sqrt() - r, p.y.abs() - hh);
                 d.x.max(d.y).min(0.0) + d.max(Vec2::ZERO).length() - *bevel
             }
             Self::Ellipsoid { inv_r, inv_r2, .. } => {

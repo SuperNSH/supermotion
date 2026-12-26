@@ -30,10 +30,18 @@ pub(super) struct RayPasses {
 
 impl RayPasses {
     pub(super) fn new(device: &wgpu::Device, env_layout: &wgpu::BindGroupLayout) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("supermotion-3d god rays"),
-            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("tone.wgsl"), include_str!("rays.wgsl")).into()),
-        });
+        // SAFETY: tone.wgsl + rays.wgsl have no dynamic array indexing, clamp all textureLoad coords, and guard divisions.
+        let module = unsafe {
+            device.create_shader_module_trusted(
+                wgpu::ShaderModuleDescriptor {
+                    label: Some("supermotion-3d god rays"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        concat!(include_str!("tone.wgsl"), include_str!("rays.wgsl")).into(),
+                    ),
+                },
+                wgpu::ShaderRuntimeChecks::unchecked(),
+            )
+        };
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
