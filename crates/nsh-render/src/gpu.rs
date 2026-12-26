@@ -71,12 +71,20 @@ impl Gpu {
         inputs: &[(ShaderInput, &RenderedFrame)],
         resident: bool,
     ) -> Result<RenderedFrame, String> {
-        let words = item.shader.uniform_size() / 4;
-        if item.words.len() as u32 != words {
-            return Err(format!("the shader's uniforms take {words} words, the layer holds {}", item.words.len()));
-        }
+        validate_uniforms(item)?;
         let device = self.open()?;
         self.render_on(device, item, inputs, resident)
+    }
+
+    pub fn render_chain(
+        &self,
+        items: &[&ShaderItem],
+        initial: &RenderedFrame,
+        resident: bool,
+    ) -> Result<RenderedFrame, String> {
+        let (width, height) = validate_chain(items)?;
+        let device = self.open()?;
+        self.render_chain_on(device, items, initial, (width, height), resident)
     }
 
     fn render_on(
@@ -97,96 +105,67 @@ impl Gpu {
         let pipeline = self.pipeline(device, &item.shader)?;
 
         let builtins_bytes = builtins_bytes(item);
-        let builtins_buffer = device.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("nsh shader builtins"),
-            size: builtins_bytes.len() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        device.queue.write_buffer(&builtins_buffer, 0, &builtins_bytes);
-        let uniform_buffer = (item.shader.uniform_size() > 0).then(|| {
-            let bytes: &[u8] = bytemuck::cast_slice(&item.words);
-            let buffer = device.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("nsh shader uniforms"),
-                size: bytes.len() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            device.queue.write_buffer(&buffer, 0, bytes);
-            buffer
-        });
+        let builtins_buffer = make_uniform_buffer(device, "nsh shader builtins", &builtins_bytes);
+        let uniform_buffer = (item.shader.uniform_size() > 0)
+            .then(|| make_uniform_buffer(device, "nsh shader uniforms", bytemuck::cast_slice(&item.words)));
 
         let mut uploaded: [Option<wgpu::TextureView>; 4] = [None, None, None, None];
         for (input, frame) in inputs {
-            uploaded[input.index()] = Some(match frame {
-                RenderedFrame::Pixels(picture) => upload(device, picture)?,
-                RenderedFrame::GpuTexture { texture, .. } => texture.create_view(&Default::default()),
-            });
+            uploaded[input.index()] = Some(input_view(device, frame)?);
         }
         let views: [&wgpu::TextureView; 4] = std::array::from_fn(|i| uploaded[i].as_ref().unwrap_or(&device.empty));
+        let group = make_bind_group(device, index, &builtins_buffer, uniform_buffer.as_ref(), views);
 
-        let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: builtins_buffer.as_entire_binding() }];
-        if let Some(buffer) = &uniform_buffer {
-            entries.push(wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() });
-        }
-        if index >= 2 {
-            entries
-                .push(wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&device.sampler) });
-            for (i, view) in views.iter().enumerate() {
-                entries.push(wgpu::BindGroupEntry {
-                    binding: 3 + i as u32,
-                    resource: wgpu::BindingResource::TextureView(view),
-                });
-            }
-        }
-        let group = device.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nsh shader"),
-            layout: &device.layouts[index],
-            entries: &entries,
-        });
-
-        let target = device.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("nsh shader frame"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: SHARED_TEXTURE_USAGES,
-            view_formats: &[],
-        });
+        let target = make_target(device, width, height);
         let target_view = target.create_view(&Default::default());
 
         let mut encoder = device.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("nsh shader"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            pass.draw(0..3, 0..1);
+        record_pass(&mut encoder, &target_view, &pipeline, &group);
+        finish_frame(device, encoder, target, (width, height), resident)
+    }
+
+    fn render_chain_on(
+        &self,
+        device: &Device,
+        items: &[&ShaderItem],
+        initial: &RenderedFrame,
+        (width, height): (u32, u32),
+        resident: bool,
+    ) -> Result<RenderedFrame, String> {
+        let limit = device.device.limits().max_texture_dimension_2d;
+        if width > limit || height > limit {
+            return Err(format!(
+                "a shader frame of {width}x{height} is larger than the device's {limit} pixels a side"
+            ));
         }
-        if resident {
-            let queue = device.shared.lock_queue();
-            device.queue.submit([encoder.finish()]);
-            drop(queue);
-            return Ok(RenderedFrame::GpuTexture { texture: target, width, height, premultiplied: true });
+        let initial_view = input_view(device, initial)?;
+        let mut targets: Vec<wgpu::Texture> =
+            (0..ping_pong_count(items.len())).map(|_| make_target(device, width, height)).collect();
+        let target_views: Vec<wgpu::TextureView> = targets.iter().map(|t| t.create_view(&Default::default())).collect();
+
+        let mut encoder = device.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        for (pass_index, item) in items.iter().enumerate() {
+            let pipeline = self.pipeline(device, &item.shader)?;
+            let index = layout_index(&item.shader);
+            let builtins_bytes = builtins_bytes(item);
+            let builtins_buffer = make_uniform_buffer(device, "nsh shader builtins", &builtins_bytes);
+            let uniform_buffer = (item.shader.uniform_size() > 0)
+                .then(|| make_uniform_buffer(device, "nsh shader uniforms", bytemuck::cast_slice(&item.words)));
+
+            let src_view = if pass_index == 0 { &initial_view } else { &target_views[ping_pong_slot(pass_index - 1)] };
+            let mut views = [&device.empty; 4];
+            for input in item.shader.inputs().iter() {
+                if matches!(input, ShaderInput::Content | ShaderInput::To) {
+                    views[input.index()] = src_view;
+                }
+            }
+            let group = make_bind_group(device, index, &builtins_buffer, uniform_buffer.as_ref(), views);
+            let dst_view = &target_views[ping_pong_slot(pass_index)];
+            record_pass(&mut encoder, dst_view, &pipeline, &group);
         }
-        let pixels = read_back(device, encoder, &target, (width, height))?;
-        Ok(RenderedFrame::Pixels(Picture { width, height, pixels }))
+
+        let target = targets.swap_remove(ping_pong_slot(items.len() - 1));
+        finish_frame(device, encoder, target, (width, height), resident)
     }
 
     fn open(&self) -> Result<&Device, String> {
@@ -434,6 +413,138 @@ fn open_shader_device() -> Result<Device, String> {
     Ok(Device { shared, device, queue, layouts, pipeline_layouts, sampler, empty, compile: Mutex::new(()) })
 }
 
+fn validate_uniforms(item: &ShaderItem) -> Result<(), String> {
+    let words = item.shader.uniform_size() / 4;
+    if item.words.len() as u32 != words {
+        return Err(format!("the shader's uniforms take {words} words, the layer holds {}", item.words.len()));
+    }
+    Ok(())
+}
+
+fn validate_chain(items: &[&ShaderItem]) -> Result<(u32, u32), String> {
+    let first = items.first().ok_or_else(|| "a shader chain needs at least one pass".to_string())?;
+    let size = frame_size(first);
+    for item in items {
+        validate_uniforms(item)?;
+        if frame_size(item) != size {
+            return Err("a shader chain's passes must share one frame size".to_string());
+        }
+        for input in item.shader.inputs().iter() {
+            if !matches!(input, ShaderInput::Content | ShaderInput::To) {
+                return Err("a chained shader pass can only read content".to_string());
+            }
+        }
+    }
+    Ok(size)
+}
+
+fn ping_pong_count(pass_count: usize) -> usize {
+    pass_count.min(2)
+}
+
+fn ping_pong_slot(pass_index: usize) -> usize {
+    pass_index % 2
+}
+
+fn make_uniform_buffer(device: &Device, label: &str, bytes: &[u8]) -> wgpu::Buffer {
+    let buffer = device.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: bytes.len() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    device.queue.write_buffer(&buffer, 0, bytes);
+    buffer
+}
+
+fn input_view(device: &Device, frame: &RenderedFrame) -> Result<wgpu::TextureView, String> {
+    match frame {
+        RenderedFrame::Pixels(picture) => upload(device, picture),
+        RenderedFrame::GpuTexture { texture, .. } => Ok(texture.create_view(&Default::default())),
+    }
+}
+
+fn make_target(device: &Device, width: u32, height: u32) -> wgpu::Texture {
+    device.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("nsh shader frame"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: SHARED_TEXTURE_USAGES,
+        view_formats: &[],
+    })
+}
+
+fn make_bind_group(
+    device: &Device,
+    index: usize,
+    builtins_buffer: &wgpu::Buffer,
+    uniform_buffer: Option<&wgpu::Buffer>,
+    views: [&wgpu::TextureView; 4],
+) -> wgpu::BindGroup {
+    let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: builtins_buffer.as_entire_binding() }];
+    if let Some(buffer) = uniform_buffer {
+        entries.push(wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() });
+    }
+    if index >= 2 {
+        entries.push(wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&device.sampler) });
+        for (i, view) in views.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 3 + i as u32,
+                resource: wgpu::BindingResource::TextureView(view),
+            });
+        }
+    }
+    device.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("nsh shader"),
+        layout: &device.layouts[index],
+        entries: &entries,
+    })
+}
+
+fn record_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    target_view: &wgpu::TextureView,
+    pipeline: &wgpu::RenderPipeline,
+    group: &wgpu::BindGroup,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("nsh shader"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group, &[]);
+    pass.draw(0..3, 0..1);
+}
+
+fn finish_frame(
+    device: &Device,
+    encoder: wgpu::CommandEncoder,
+    target: wgpu::Texture,
+    (width, height): (u32, u32),
+    resident: bool,
+) -> Result<RenderedFrame, String> {
+    if resident {
+        let queue = device.shared.lock_queue();
+        device.queue.submit([encoder.finish()]);
+        drop(queue);
+        return Ok(RenderedFrame::GpuTexture { texture: target, width, height, premultiplied: true });
+    }
+    let pixels = read_back(device, encoder, &target, (width, height))?;
+    Ok(RenderedFrame::Pixels(Picture { width, height, pixels }))
+}
+
 fn upload(device: &Device, picture: &Picture) -> Result<wgpu::TextureView, String> {
     let limit = device.device.limits().max_texture_dimension_2d;
     if picture.width > limit || picture.height > limit {
@@ -529,5 +640,24 @@ mod tests {
         assert_eq!(limits.max_texture_dimension_2d, 16_384, "the adapter's resolution");
         let small = wgpu::Limits { max_non_sampler_bindings: 1_000, ..wgpu::Limits::downlevel_webgl2_defaults() };
         assert_eq!(device_limits(small.clone()), small, "a GL adapter's own limits are kept");
+    }
+
+    #[test]
+    fn ping_pong_uses_at_most_two_targets_without_aliasing() {
+        assert_eq!(ping_pong_count(1), 1);
+        assert_eq!(ping_pong_count(2), 2);
+        assert_eq!(ping_pong_count(5), 2);
+        for pass_index in 1..6 {
+            assert_ne!(ping_pong_slot(pass_index - 1), ping_pong_slot(pass_index));
+        }
+        assert_eq!(ping_pong_slot(0), 0);
+        assert_eq!(ping_pong_slot(1), 1);
+        assert_eq!(ping_pong_slot(2), 0);
+        assert_eq!(ping_pong_slot(4), 0);
+    }
+
+    #[test]
+    fn render_chain_rejects_empty_pass_list() {
+        assert!(validate_chain(&[]).is_err());
     }
 }
