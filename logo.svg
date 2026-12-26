@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="200 170 600 660" fill="none" shape-rendering="geometricPrecision">
+  <g id="bolt-violet">
+    <polygon fill="#8B5CF6" points="608,192 398,522 524,522 377,812 416,584 218,584" />
+    <polygon id="v-upper-outer" fill="#9E77FA" points="608,192 340,536 218,584" />
+    <polygon id="v-upper-inner" fill="#7E4FF2" points="608,192 398,522 340,536" />
+    <polygon id="v-shelf-top"   fill="#AE8BFC" points="398,522 524,522 462,556 340,536" />
+    <polygon id="v-wing-under"  fill="#7746EB" points="218,584 340,536 462,556 416,584" />
+    <polygon id="v-tail-outer"  fill="#8B5CF6" points="416,584 462,556 377,812" />
+    <polygon id="v-tail-inner"  fill="#6D3CE2" points="524,522 377,812 462,556" />
+  </g>
+  <g id="bolt-white">
+    <polygon fill="#0F0F14" points="623,188 584,416 782,416 392,808 602,478 476,478" />
+    <polygon id="w-spike-inner" fill="#2D2F3E" points="623,188 538,444 476,478" />
+    <polygon id="w-spike-outer" fill="#1F202B" points="623,188 584,416 538,444" />
+    <polygon id="w-wing-top"    fill="#3D4052" points="584,416 782,416 660,464 538,444" />
+    <polygon id="w-shelf-under" fill="#0F0F14" points="476,478 538,444 660,464 602,478" />
+    <polygon id="w-blade-inner" fill="#2D2F3E" points="602,478 660,464 392,808" />
+    <polygon id="w-blade-outer" fill="#1F202B" points="782,416 392,808 660,464" />
+  </g>
+</svg>

@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="logo.jpeg">
+    <source media="(prefers-color-scheme: light)" srcset="logo.svg">
+    <img alt="Super Motion" src="logo.svg" width="96">
+  </picture>
+</p>
+
 # Super Motion
 
 Headless video for [Native Shell](https://github.com/SuperNSH/nsh) (NSH) apps, authored in TSX. Website: [supermotion.fyi](https://supermotion.fyi).
