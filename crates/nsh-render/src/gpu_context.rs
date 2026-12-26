@@ -131,7 +131,6 @@ impl SharedGpuContext {
     }
 }
 
-/// Runs `paint`, which draws text within `ink`, so that its GPU pixels do not depend on what the context drew before.
 pub(crate) fn paint_text(canvas: &Canvas, ink: Rect, paint: impl Fn(&Canvas)) {
     let matrix = canvas.local_to_device_as_3x3();
     if !matrix.has_perspective() || canvas.direct_context().is_none() {
@@ -160,6 +159,7 @@ fn context_options() -> skia_safe::gpu::ContextOptions {
     options.disable_distance_field_paths = true;
     options.min_distance_field_font_size = 128.0;
     options.glyphs_as_paths_font_size = 128.0;
+    options.reduced_shader_variations = true;
     options
 }
 
@@ -330,5 +330,15 @@ mod tests {
         let shared = shared();
         let _outer = shared.lock_queue();
         let _inner = shared.lock_queue();
+    }
+
+    #[test]
+    fn context_options_reduces_shader_variations_without_enabling_path_mask_caching() {
+        let options = context_options();
+        assert!(options.reduced_shader_variations);
+        assert!(!options.allow_path_mask_caching);
+        assert!(options.disable_distance_field_paths);
+        assert_eq!(options.min_distance_field_font_size, 128.0);
+        assert_eq!(options.glyphs_as_paths_font_size, 128.0);
     }
 }

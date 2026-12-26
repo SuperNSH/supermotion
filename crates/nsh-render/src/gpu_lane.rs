@@ -30,7 +30,32 @@ pub(crate) struct GpuLane {
     yuv: Option<YuvBuffers>,
     blend: Option<BlendBuffers>,
     filter_atlas: Option<FilterAtlas>,
+    #[cfg(target_os = "macos")]
+    io_surface: Option<IoSurfaceCache>,
     pub(crate) unflushed: usize,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, PartialEq)]
+pub(crate) struct IoSurfaceKey {
+    size: (i32, i32),
+    color_type: ColorType,
+    origin: SurfaceOrigin,
+    color_space: Option<skia_safe::ColorSpace>,
+    sample_count: Option<usize>,
+}
+
+#[cfg(target_os = "macos")]
+struct IoSurfaceCache {
+    surface: Surface,
+    key: IoSurfaceKey,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) struct IoSurfaceTarget {
+    pub(crate) surface: Surface,
+    pub(crate) key: IoSurfaceKey,
+    pub(crate) _texture: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>,
 }
 
 // why: one BackendTexture per image keeps Skia's layout tracking in one MutableTextureState and restores it once.
@@ -65,6 +90,8 @@ impl GpuLane {
             yuv: None,
             blend: None,
             filter_atlas: None,
+            #[cfg(target_os = "macos")]
+            io_surface: None,
             unflushed: 0,
         })
     }
@@ -94,9 +121,12 @@ impl GpuLane {
         io_surface: &objc2_io_surface::IOSurfaceRef,
         (width, height): (i32, i32),
         color_space: Option<skia_safe::ColorSpace>,
-    ) -> Option<(Surface, objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>)> {
+    ) -> Option<IoSurfaceTarget> {
         use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTextureDescriptor, MTLTextureUsage};
-        use skia_safe::gpu::{backend_textures, mtl};
+        use skia_safe::{
+            gpu::{backend_textures, mtl},
+            surface::ContentChangeMode,
+        };
         let device = self.shared.metal_device()?;
         // SAFETY: a plain descriptor for a 2D BGRA texture of a positive size, without mipmaps.
         let descriptor = unsafe {
@@ -113,17 +143,37 @@ impl GpuLane {
         let info = unsafe { mtl::TextureInfo::new(objc2::rc::Retained::as_ptr(&texture).cast()) };
         // SAFETY: the info names a live 2D texture of this size without mipmaps.
         let target = unsafe { backend_textures::make_mtl((width, height), Mipmapped::No, &info, "nsh video frame") };
+        let key = IoSurfaceKey {
+            size: (width, height),
+            color_type: ColorType::BGRA8888,
+            origin: SurfaceOrigin::TopLeft,
+            color_space: color_space.clone(),
+            sample_count: None,
+        };
+        if let Some(mut cached) = self.io_surface.take().filter(|cached| cached.key == key)
+            && cached.surface.replace_backend_texture_with_mode(&target, key.origin, ContentChangeMode::Discard)
+        {
+            // why: replace_backend_texture_with_mode preserves canvas state from the previous frame.
+            cached.surface.canvas().restore_to_count(1);
+            cached.surface.canvas().reset_matrix();
+            return Some(IoSurfaceTarget { surface: cached.surface, key, _texture: texture });
+        }
         let props = surface_props();
         let surface = gpu::surfaces::wrap_backend_texture(
             &mut self.context,
             &target,
-            SurfaceOrigin::TopLeft,
-            None,
-            ColorType::BGRA8888,
+            key.origin,
+            key.sample_count,
+            key.color_type,
             color_space,
             Some(&props),
         )?;
-        Some((surface, texture))
+        Some(IoSurfaceTarget { surface, key, _texture: texture })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn return_io_surface_target(&mut self, surface: Surface, key: IoSurfaceKey) {
+        self.io_surface = Some(IoSurfaceCache { surface, key });
     }
 
     #[cfg(target_os = "macos")]

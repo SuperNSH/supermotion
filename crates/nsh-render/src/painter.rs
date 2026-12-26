@@ -421,12 +421,17 @@ impl Painter {
         self.blend_parts(parts, total, (width, height), Resolve::Target, |lane, _| {
             let image = lane.blend_target().and_then(|target| lane.texture_image(&target, true)).ok_or(failed)?;
             let size = (width as i32, height as i32);
-            let (mut target, _texture) =
+            let mut target =
                 lane.io_surface_target(io_surface, size, None).ok_or_else(|| RenderError::surface(width, height))?;
             let mut paint = SkPaint::default();
             paint.set_blend_mode(BlendMode::Src);
-            target.canvas().draw_image(&image, (0, 0), Some(&paint));
-            if lane.finish_on_gpu() { Ok(()) } else { Err(RenderError::readback(width, height)) }
+            target.surface.canvas().draw_image(&image, (0, 0), Some(&paint));
+            if lane.finish_on_gpu() {
+                lane.return_io_surface_target(target.surface, target.key);
+                Ok(())
+            } else {
+                Err(RenderError::readback(width, height))
+            }
         })
     }
 
@@ -540,10 +545,18 @@ impl Painter {
         let Some(lane) = self.lane.as_mut() else {
             return Err(RenderError::gpu_renderer("a CPU painter cannot draw into an IOSurface"));
         };
-        let (target, _texture) = lane
+        let target = lane
             .io_surface_target(io_surface, (width, height), None)
             .ok_or_else(|| RenderError::surface(width as u32, height as u32))?;
-        let finished = self.draw_list_on(list, true, Some(target)).map(|_surface| self.lane_mut().finish_on_gpu());
+        let finished = self.draw_list_on(list, true, Some(target.surface)).map(|surface| {
+            let lane = self.lane_mut();
+            let ok = lane.finish_on_gpu();
+            if ok {
+                lane.return_io_surface_target(surface, target.key);
+            }
+            ok
+        });
+        drop(target._texture);
         self.end_lane_frame();
         if !finished? {
             self.invalidate_prefix_cache();
