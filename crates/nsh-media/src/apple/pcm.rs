@@ -4,7 +4,7 @@ use std::{
     ptr::NonNull,
 };
 
-use objc2::rc::{Retained, autoreleasepool};
+use objc2::rc::Retained;
 use objc2_av_foundation::{
     AVAssetReader, AVAssetReaderStatus, AVAssetReaderTrackOutput, AVAssetTrack, AVMediaTypeAudio, AVURLAsset,
 };
@@ -16,7 +16,7 @@ use objc2_foundation::NSURL;
 
 use super::{
     audio::{FRAME_BYTES, frames, pcm_settings, seconds},
-    native_error,
+    guarded, native_error,
 };
 use crate::{MediaError, mp4::Starts};
 
@@ -98,7 +98,7 @@ impl PcmReader {
             if self.drained {
                 return Ok(None);
             }
-            autoreleasepool(|_| self.read())?;
+            guarded("reading a sound", || self.read())?;
         }
     }
 
