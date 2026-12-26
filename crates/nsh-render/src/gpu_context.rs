@@ -126,7 +126,7 @@ impl SharedGpuContext {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn metal_device(&self) -> Option<&objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>> {
+    pub fn metal_device(&self) -> Option<&objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>> {
         self.native.as_ref().map(|native| &*native.device)
     }
 }
