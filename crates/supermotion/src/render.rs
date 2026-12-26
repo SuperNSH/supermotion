@@ -1324,13 +1324,14 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     let mut partial: Option<PartialVideo> = None;
     let mut segment_dir: Option<PartialVideo> = None;
     let mut join: Option<JoinPlan> = None;
+    let mut subtitles_inlined = false;
     let mut pending_seg_audio: Option<PendingSegmentAudio> = None;
     let mut cached_lanes = vec![false; counts.len()];
     let mut segment_commits: Option<Arc<SegmentCommits>> = None;
     let paints_on_gpu = Arc::new(AtomicBool::new(false));
     let target = match &config.mode {
         Mode::Video { null_encoder: true, .. } => LaneTarget::Null,
-        Mode::Video { output, codec, crf, bitrate, hardware, backend, encoding, cache, .. } => {
+        Mode::Video { output, codec, crf, bitrate, hardware, backend, encoding, cache, subtitles, .. } => {
             let fps = fps_from_f64(meta.fps)?;
             check_output(output)?;
             if let Some(format) = encoding.pixel_format
@@ -1474,7 +1475,9 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 layout,
                 loudness: meta.loudness.map(Loudness::from),
                 segment_threads: seg_threads,
+                subtitles: subtitles.clone(),
             };
+            subtitles_inlined = segmented || *backend != Backend::Native;
             for (lane, ((file, &count), &cached)) in files.iter().zip(&counts).zip(&cached_lanes).enumerate() {
                 if !cached {
                     let position = segmented.then_some((lane, counts.len()));
@@ -1506,6 +1509,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 let mut joined = settings.encoder(&temp, range.count(), Some((0, 1)));
                 joined.faststart = true;
                 joined.threads = None;
+                joined.subtitles = settings.subtitles.clone();
                 joined.validate().map_err(Error::Media)?;
                 let container = Container::from_path(output).map_err(Error::Media)?;
                 let audio_path = directory.join(format!("audio.{}", container.temp_audio_extension()));
@@ -1677,7 +1681,8 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 .map_err(Error::Media)?;
             profiler.add_encode(encode_started.elapsed());
         }
-        if let Mode::Video { subtitles, .. } = &config.mode
+        if !subtitles_inlined
+            && let Mode::Video { subtitles, .. } = &config.mode
             && !subtitles.is_empty()
         {
             let temp = partial_path(&output)
@@ -2107,6 +2112,7 @@ struct VideoSettings {
     layout: FrameLayout,
     loudness: Option<Loudness>,
     segment_threads: Option<u32>,
+    subtitles: Vec<SubtitleTrack>,
 }
 
 impl VideoSettings {
@@ -2134,6 +2140,8 @@ impl VideoSettings {
         config.loudness = if is_segment { None } else { self.loudness.clone() };
         config.faststart = !is_segment;
         config.threads = if is_segment { self.segment_threads } else { None };
+        config.subtitles =
+            if is_segment || self.backend == Backend::Native { Vec::new() } else { self.subtitles.clone() };
         if let Some((lane, count)) = segment {
             config.frames_before = lane > 0;
             config.frames_after = lane + 1 < count;
@@ -5872,13 +5880,19 @@ mod plane_tests {
             layout: FrameLayout::Nv12,
             loudness: None,
             segment_threads: Some(6),
+            subtitles: vec!["eng=/tmp/en.srt".parse().expect("valid subtitle")],
         };
+        let single = settings.encoder(Path::new("out.mp4"), 30, None);
+        assert_eq!(single.subtitles.len(), 1);
+        assert_eq!(single.subtitles[0].language, "eng");
+
         let first = settings.encoder(Path::new("0.mp4"), 30, Some((0, 3)));
         assert_eq!(first.hardware, Hardware::VideoToolbox);
         assert_eq!(first.backend, Backend::Ffmpeg);
         assert!(!first.faststart);
         assert!(!first.frames_before);
         assert!(first.frames_after);
+        assert!(first.subtitles.is_empty());
 
         let middle = settings.encoder(Path::new("1.mp4"), 30, Some((1, 3)));
         assert!(middle.frames_before);
@@ -5887,6 +5901,10 @@ mod plane_tests {
         let last = settings.encoder(Path::new("2.mp4"), 30, Some((2, 3)));
         assert!(last.frames_before);
         assert!(!last.frames_after);
+
+        let mut settings = settings;
+        settings.backend = Backend::Native;
+        assert!(settings.encoder(Path::new("out.mp4"), 30, None).subtitles.is_empty());
     }
 
     #[test]
