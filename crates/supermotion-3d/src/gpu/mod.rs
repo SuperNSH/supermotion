@@ -1511,7 +1511,8 @@ impl GpuRenderer {
     fn ssao_pipelines(&self) -> &[wgpu::RenderPipeline; 3] {
         self.ssao_pipelines.get_or_init(|| {
             let use_imm = self.supports_immediates(SSAO_BYTES);
-            let use_subgroups = self.device.features().contains(wgpu::Features::SUBGROUP);
+            // why: Metal quadSwapX/quadSwapY in fs_ssao drops GPU/CPU parity to 5.96 dB when SUBGROUP is enabled.
+            let use_subgroups = false;
             let source = ssao_wgsl(use_imm, use_subgroups);
             // SAFETY: ssao.wgsl indexes KERNEL[16] with i < 16u, clamps all textureLoad coords, and guards divisions.
             let module = unsafe {
