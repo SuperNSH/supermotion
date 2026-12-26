@@ -1,0 +1,265 @@
+name: PGO Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      lto:
+        description: "Cargo LTO mode for the Stage 3 PGO-optimized build (thin or fat)"
+        type: choice
+        options: [thin, fat]
+        default: fat
+
+concurrency:
+  group: pgo-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  pgo:
+    name: pgo (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # why: a binary needs the glibc it was linked against or a newer one, and GitHub retires the ubuntu-22.04 runner on 2027-04-17.
+          - os: ubuntu-latest
+            container: ubuntu:22.04
+            glibc: "2.35"
+            target: x86_64-unknown-linux-gnu
+            exe: supermotion
+          - os: ubuntu-24.04-arm
+            container: ubuntu:22.04
+            glibc: "2.35"
+            target: aarch64-unknown-linux-gnu
+            exe: supermotion
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: supermotion.exe
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            exe: supermotion.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            exe: supermotion
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            exe: supermotion
+    steps:
+      - name: Install the tools a runner has and the container lacks
+        if: matrix.container
+        run: |
+          apt-get update
+          apt-get install -y build-essential ca-certificates curl git sudo
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.99.1
+          components: llvm-tools
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang llvm libclang-dev pkg-config \
+            libfontconfig1-dev libfreetype-dev \
+            libgl-dev libegl-dev libgles-dev \
+            libwayland-dev libx11-dev libvulkan-dev \
+            libzstd-dev fonts-dejavu ffmpeg mesa-vulkan-drivers \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+      - name: Install ffmpeg and LLVM (Windows)
+        if: runner.os == 'Windows'
+        run: choco install -y ffmpeg llvm --no-progress
+      - name: Prepare PGO workspace
+        id: pgo
+        shell: bash
+        run: |
+          set -euo pipefail
+          pgo_dir="$RUNNER_TEMP/pgo"
+          rm -rf "$pgo_dir"
+          mkdir -p "$pgo_dir"
+          if command -v cygpath >/dev/null 2>&1; then
+            pgo_dir="$(cygpath -m "$pgo_dir")"
+          fi
+          echo "dir=$pgo_dir" >> "$GITHUB_OUTPUT"
+      - name: Stage 1 - Instrumented build
+        shell: bash
+        env:
+          PGO_DIR: ${{ steps.pgo.outputs.dir }}
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="-Cprofile-generate=${PGO_DIR}" \
+            cargo build --release --locked -p supermotion
+      - name: Stage 2 - Collect profiles and merge
+        shell: bash
+        env:
+          PGO_DIR: ${{ steps.pgo.outputs.dir }}
+          BIN: target/release/${{ matrix.exe }}
+        run: |
+          set -euo pipefail
+          bin="$PWD/$BIN"
+          work="$(mktemp -d)"
+          export LLVM_PROFILE_FILE="${PGO_DIR}/sm-%p-%m.profraw"
+
+          for scene in \
+            "bench/scenes/hold.tsx:hold" \
+            "bench/scenes/simple.tsx:simple" \
+            "bench/scenes/kinetic.tsx:kinetic" \
+            "bench/scenes/blur16.tsx:blur16" \
+            "bench/scenes/4k.tsx:fourk" \
+            "bench/scenes/webgpu.tsx:webgpu" \
+            "bench/scenes/three3d.tsx:three3d"; do
+            entry="${scene%%:*}"
+            comp="${scene##*:}"
+            for renderer in auto cpu; do
+              "$bin" render "$entry" --composition "$comp" --renderer "$renderer" \
+                --scale 0.25 --frames 0-11 --encoder null --quiet -o "$work/null.mp4"
+            done
+          done
+
+          FFMPEG=nsh-no-ffmpeg FFPROBE=nsh-no-ffprobe \
+            "$bin" render bench/scenes/hold.tsx --composition hold \
+            --encoder native --scale 0.25 --frames 0-9 --quiet -o "$work/native.mp4"
+
+          # why: Homebrew has no built ffmpeg for Intel Macs, and compiling it there takes over an hour.
+          if [ "$RUNNER_OS" != macOS ]; then
+            "$bin" render bench/scenes/hold.tsx --composition hold \
+              --encoder ffmpeg --scale 0.25 --frames 0-9 --quiet -o "$work/ffmpeg.mp4"
+            "$bin" inspect "$work/ffmpeg.mp4" >/dev/null
+          fi
+
+          for fixture in \
+            "crates/supermotion/tests/fixtures/lottie/complete.tsx:complete" \
+            "crates/supermotion/tests/fixtures/lottie/expression.tsx:expression" \
+            "crates/supermotion/tests/fixtures/shapes/moving-svg.tsx:moving-svg" \
+            "crates/supermotion/tests/fixtures/shapes/svg-features.tsx:svg-features" \
+            "crates/supermotion/tests/fixtures/three/path.tsx:path" \
+            "crates/supermotion/tests/fixtures/bake/pile.tsx:pile"; do
+            entry="${fixture%%:*}"
+            comp="${fixture##*:}"
+            "$bin" render "$entry" --composition "$comp" \
+              --scale 0.25 --frames 0-0 --encoder null --quiet -o "$work/fixture.mp4"
+          done
+
+          "$bin" check bench/scenes/simple.tsx --composition simple >/dev/null
+          "$bin" still bench/scenes/simple.tsx --composition simple --frame 0 --scale 0.25 -o "$work/still.png" --quiet
+          "$bin" inspect bench/scenes/simple.tsx --composition simple >/dev/null
+
+          shopt -s nullglob
+          profiles=("${PGO_DIR}"/*.profraw)
+          if [ "${#profiles[@]}" -eq 0 ]; then
+            echo "no .profraw files collected in ${PGO_DIR}" >&2
+            exit 1
+          fi
+
+          # why: system or Xcode llvm-profdata can reject profiles emitted by rustc's bundled LLVM version.
+          sysroot="$(rustc --print sysroot)"
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          llvm_profdata="${sysroot}/lib/rustlib/${host}/bin/llvm-profdata"
+          if [ -f "${llvm_profdata}.exe" ]; then
+            llvm_profdata="${llvm_profdata}.exe"
+          fi
+          "$llvm_profdata" merge -o "${PGO_DIR}/merged.profdata" "${profiles[@]}"
+          ls -lh "${PGO_DIR}/merged.profdata"
+      - name: Stage 3 - PGO-optimized release build
+        shell: bash
+        env:
+          PGO_DIR: ${{ steps.pgo.outputs.dir }}
+          CARGO_PROFILE_RELEASE_LTO: ${{ inputs.lto || 'fat' }}
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="-Cprofile-use=${PGO_DIR}/merged.profdata" \
+            cargo build --release --locked -p supermotion
+      - name: Check the glibc the binary needs
+        if: matrix.glibc
+        shell: bash
+        env:
+          BIN: target/release/${{ matrix.exe }}
+          GLIBC: ${{ matrix.glibc }}
+        run: |
+          set -euo pipefail
+          needed="$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1)"
+          echo "needs glibc $needed"
+          if [ "$(printf '%s\n' "$needed" "$GLIBC" | sort -V | tail -n 1)" != "$GLIBC" ]; then
+            echo "the binary needs glibc $needed, and releases support $GLIBC" >&2
+            exit 1
+          fi
+      - name: Smoke test
+        shell: bash
+        env:
+          BIN: target/release/${{ matrix.exe }}
+        run: |
+          set -euo pipefail
+          bin="$PWD/$BIN"
+          work="$(mktemp -d)"
+          for workers in 1 4; do
+            "$bin" render examples/features/three.tsx --composition three --frames 150-153 --scale 0.25 --renderer cpu \
+              --concurrency "$workers" --frame-hashes "$work/$workers.txt" -o "$work/three.mp4" --quiet
+          done
+          cmp "$work/1.txt" "$work/4.txt"
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN: target/release/${{ matrix.exe }}
+          # why: bsdtar on macOS adds AppleDouble ._ files to an archive unless COPYFILE_DISABLE is set
+          COPYFILE_DISABLE: "1"
+        run: |
+          set -euo pipefail
+          built="$(rustc -vV | sed -n 's/^host: //p')"
+          if [ "$built" != "$TARGET" ]; then
+            echo "this runner builds $built, not $TARGET: the archive would not match its name" >&2
+            exit 1
+          fi
+          name="supermotion-pgo-$TARGET"
+          stage="$RUNNER_TEMP/$name"
+          mkdir -p "$stage" dist
+          cp "$BIN" "$stage/supermotion"
+          cp LICENSE NOTICE.md README.md "$stage/"
+          tar -czf "dist/$name.tar.gz" -C "$stage" supermotion LICENSE NOTICE.md README.md
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          else
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          fi
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN: target/release/${{ matrix.exe }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $built = ((rustc -vV) | Where-Object { $_ -like 'host: *' }) -replace '^host: ', ''
+          if ($built -ne $env:TARGET) {
+            throw "this runner builds $built, not $env:TARGET: the archive would not match its name"
+          }
+          $name = "supermotion-pgo-$env:TARGET"
+          $stage = Join-Path $env:RUNNER_TEMP $name
+          New-Item -ItemType Directory -Force -Path $stage, 'dist' | Out-Null
+          Copy-Item -Path $env:BIN -Destination (Join-Path $stage 'supermotion.exe')
+          Copy-Item -Path 'LICENSE', 'NOTICE.md', 'README.md' -Destination $stage
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath "dist/$name.zip"
+          $hash = (Get-FileHash -Algorithm SHA256 -Path "dist/$name.zip").Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist/$name.zip.sha256"), "$hash  $name.zip" + [char]10)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pgo-${{ matrix.target }}
+          path: |
+            dist/*
+            ${{ steps.pgo.outputs.dir }}/merged.profdata
+          if-no-files-found: error
+          retention-days: 7
