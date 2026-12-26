@@ -660,8 +660,13 @@ impl GpuRenderer {
     fn build(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let adapter_info = device.adapter_info();
         let features = device.features();
+        // why: DX12 root 32-bit constants shift CBV bindings to space1 and fault on WARP.
         let max_immediate_size =
-            if features.contains(wgpu::Features::IMMEDIATES) { device.limits().max_immediate_size } else { 0 };
+            if adapter_info.backend != wgpu::Backend::Dx12 && features.contains(wgpu::Features::IMMEDIATES) {
+                device.limits().max_immediate_size
+            } else {
+                0
+            };
         let tone_immediates = max_immediate_size >= TONE_BYTES as u32;
         let ssao_immediates = max_immediate_size >= SSAO_BYTES as u32;
         let contact_immediates = max_immediate_size >= CONTACT_BLUR_BYTES as u32;
@@ -1002,75 +1007,72 @@ impl GpuRenderer {
                 cache: pipeline_cache.as_ref(),
             })
         };
-        let (
-            (shadow_pipeline, shadow_instanced_pipeline, shadow_clip_pipeline, shadow_clip_instanced_pipeline),
-            (backdrop_pipeline, accum_pipeline, tone_pipeline),
-        ) = std::thread::scope(|scope| {
-            let tone_handle = scope.spawn(|| {
-                let backdrop_pipeline = fullscreen(&tone_module, "fs_backdrop", &tone_pipeline_layout, RADIANCE);
-                let accum_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("supermotion-3d accum"),
-                    layout: Some(&tone_pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &tone_module,
-                        entry_point: Some("vs_main"),
-                        compilation_options: Default::default(),
-                        buffers: &[],
-                    },
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &tone_module,
-                        entry_point: Some("fs_accum"),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: RADIANCE,
-                            blend: Some(wgpu::BlendState {
-                                color: wgpu::BlendComponent {
-                                    src_factor: wgpu::BlendFactor::One,
-                                    dst_factor: wgpu::BlendFactor::One,
-                                    operation: wgpu::BlendOperation::Add,
-                                },
-                                alpha: wgpu::BlendComponent {
-                                    src_factor: wgpu::BlendFactor::One,
-                                    dst_factor: wgpu::BlendFactor::One,
-                                    operation: wgpu::BlendOperation::Add,
-                                },
-                            }),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: pipeline_cache.as_ref(),
-                });
-                let tone_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("supermotion-3d tone"),
-                    layout: Some(&tone_pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &tone_module,
-                        entry_point: Some("vs_main"),
-                        compilation_options: Default::default(),
-                        buffers: &[],
-                    },
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &tone_module,
-                        entry_point: Some("fs_main"),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: OUTPUT,
-                            blend: None,
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: pipeline_cache.as_ref(),
-                });
-                (backdrop_pipeline, accum_pipeline, tone_pipeline)
+        let build_tone = || {
+            let backdrop_pipeline = fullscreen(&tone_module, "fs_backdrop", &tone_pipeline_layout, RADIANCE);
+            let accum_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("supermotion-3d accum"),
+                layout: Some(&tone_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &tone_module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &tone_module,
+                    entry_point: Some("fs_accum"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: RADIANCE,
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: pipeline_cache.as_ref(),
             });
+            let tone_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("supermotion-3d tone"),
+                layout: Some(&tone_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &tone_module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &tone_module,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: OUTPUT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: pipeline_cache.as_ref(),
+            });
+            (backdrop_pipeline, accum_pipeline, tone_pipeline)
+        };
+        let build_shadow = || {
             let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("supermotion-3d shadow"),
                 layout: Some(&shadow_layout),
@@ -1145,9 +1147,22 @@ impl GpuRenderer {
                 multiview_mask: None,
                 cache: pipeline_cache.as_ref(),
             });
-            let tone = tone_handle.join().expect("tone pipeline thread");
-            ((shadow_pipeline, shadow_instanced_pipeline, shadow_clip_pipeline, shadow_clip_instanced_pipeline), tone)
-        });
+            (shadow_pipeline, shadow_instanced_pipeline, shadow_clip_pipeline, shadow_clip_instanced_pipeline)
+        };
+        // why: concurrent DX12 FXC pipeline compilation triggers heap corruption (0xc0000374) on Windows.
+        let (
+            (shadow_pipeline, shadow_instanced_pipeline, shadow_clip_pipeline, shadow_clip_instanced_pipeline),
+            (backdrop_pipeline, accum_pipeline, tone_pipeline),
+        ) = if adapter_info.backend == wgpu::Backend::Dx12 {
+            (build_shadow(), build_tone())
+        } else {
+            std::thread::scope(|scope| {
+                let tone_handle = scope.spawn(build_tone);
+                let shadows = build_shadow();
+                let tone = tone_handle.join().expect("tone pipeline thread");
+                (shadows, tone)
+            })
+        };
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("supermotion-3d shadow"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,

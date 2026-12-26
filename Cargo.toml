@@ -41,7 +41,7 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 png = { version = "0.18", features = ["zlib-rs"] }
 same-file = "1"
 pollster = "0.4"
-wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "dx12", "metal", "vulkan", "gles", "parking_lot"] }
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "dx12", "metal", "vulkan", "gles"] }
 jpeg-encoder = { version = "0.7", features = ["simd"] }
 block2 = { version = "0.6", default-features = false }
 objc2 = { version = "0.6", features = ["exception"] }
