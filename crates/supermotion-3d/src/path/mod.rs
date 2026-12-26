@@ -3,6 +3,7 @@ mod denoise;
 mod photons;
 
 use std::f32::consts::{PI, TAU};
+use std::sync::{Mutex, PoisonError};
 
 use glam::{Vec2, Vec3};
 
@@ -11,7 +12,6 @@ use denoise::{Guide, Pixel, Seen};
 use photons::Photons;
 
 use crate::error::{Error, Result};
-use crate::parallel;
 use crate::raster::{WVertex, perturb_normal, sample_texture};
 use crate::refraction::attenuation;
 use crate::render::{Window, camera_basis, face_normal};
@@ -130,53 +130,54 @@ impl<'a> Tracer<'a> {
         let whole = Window { x: 0, y: 0, width: size.0, height: size.1 };
         let reach = if settings.denoise { denoise::REACH } else { 0 };
         let area = window.map_or(whole, |window| window.grown(reach, size));
+        let width = area.width as usize;
+        let height = area.height as usize;
         let colors: Vec<[f32; 4]> = if settings.denoise {
-            let rows = parallel::map(area.height as usize, threads, |row| {
+            let mut pixels = vec![Pixel::default(); width * height];
+            fill_rows(&mut pixels, width, threads, |row, line| {
                 let y = area.y as usize + row;
-                (area.x..area.x + area.width)
-                    .map(|x| {
-                        let pixel = y as u32 * size.0 + x;
-                        let mut sum = [0.0f32; 4];
-                        let mut guide = Guide::default();
-                        for sample in 0..settings.samples {
-                            let mut random = Random::new(settings.seed, pixel, sample);
-                            let at = Vec2::new(x as f32 + random.next(), y as f32 + random.next());
-                            let ndc = Vec2::new(at.x / size.0 as f32 * 2.0 - 1.0, 1.0 - at.y / size.1 as f32 * 2.0);
-                            let legs = lens.legs(ndc, &mut random).into_iter().flatten();
-                            let traced = self.path(legs, settings.bounces, Some(&mut guide), &mut random);
-                            if let Some((light, coverage)) = traced {
-                                guide.observe(light, coverage);
-                                sum = [sum[0] + light.x, sum[1] + light.y, sum[2] + light.z, sum[3] + coverage];
-                            }
+                for (dx, slot) in line.iter_mut().enumerate() {
+                    let x = area.x + dx as u32;
+                    let pixel = y as u32 * size.0 + x;
+                    let mut sum = [0.0f32; 4];
+                    let mut guide = Guide::default();
+                    for sample in 0..settings.samples {
+                        let mut random = Random::new(settings.seed, pixel, sample);
+                        let at = Vec2::new(x as f32 + random.next(), y as f32 + random.next());
+                        let ndc = Vec2::new(at.x / size.0 as f32 * 2.0 - 1.0, 1.0 - at.y / size.1 as f32 * 2.0);
+                        let legs = lens.legs(ndc, &mut random).into_iter().flatten();
+                        let traced = self.path(legs, settings.bounces, Some(&mut guide), &mut random);
+                        if let Some((light, coverage)) = traced {
+                            guide.observe(light, coverage);
+                            sum = [sum[0] + light.x, sum[1] + light.y, sum[2] + light.z, sum[3] + coverage];
                         }
-                        Pixel { color: sum.map(|channel| channel * weight), guide }
-                    })
-                    .collect::<Vec<_>>()
+                    }
+                    *slot = Pixel { color: sum.map(|channel| channel * weight), guide };
+                }
             });
-            let pixels = rows.concat();
             denoise::filter(&pixels, (area.width, area.height), settings.samples, threads)
         } else {
-            let rows = parallel::map(area.height as usize, threads, |row| {
+            let mut colors = vec![[0.0f32; 4]; width * height];
+            fill_rows(&mut colors, width, threads, |row, line| {
                 let y = area.y as usize + row;
-                (area.x..area.x + area.width)
-                    .map(|x| {
-                        let pixel = y as u32 * size.0 + x;
-                        let mut sum = [0.0f32; 4];
-                        for sample in 0..settings.samples {
-                            let mut random = Random::new(settings.seed, pixel, sample);
-                            let at = Vec2::new(x as f32 + random.next(), y as f32 + random.next());
-                            let ndc = Vec2::new(at.x / size.0 as f32 * 2.0 - 1.0, 1.0 - at.y / size.1 as f32 * 2.0);
-                            let legs = lens.legs(ndc, &mut random).into_iter().flatten();
-                            let traced = self.path(legs, settings.bounces, None, &mut random);
-                            if let Some((light, coverage)) = traced {
-                                sum = [sum[0] + light.x, sum[1] + light.y, sum[2] + light.z, sum[3] + coverage];
-                            }
+                for (dx, slot) in line.iter_mut().enumerate() {
+                    let x = area.x + dx as u32;
+                    let pixel = y as u32 * size.0 + x;
+                    let mut sum = [0.0f32; 4];
+                    for sample in 0..settings.samples {
+                        let mut random = Random::new(settings.seed, pixel, sample);
+                        let at = Vec2::new(x as f32 + random.next(), y as f32 + random.next());
+                        let ndc = Vec2::new(at.x / size.0 as f32 * 2.0 - 1.0, 1.0 - at.y / size.1 as f32 * 2.0);
+                        let legs = lens.legs(ndc, &mut random).into_iter().flatten();
+                        let traced = self.path(legs, settings.bounces, None, &mut random);
+                        if let Some((light, coverage)) = traced {
+                            sum = [sum[0] + light.x, sum[1] + light.y, sum[2] + light.z, sum[3] + coverage];
                         }
-                        sum.map(|channel| channel * weight)
-                    })
-                    .collect::<Vec<_>>()
+                    }
+                    *slot = sum.map(|channel| channel * weight);
+                }
             });
-            rows.concat()
+            colors
         };
         if area == whole {
             return colors;
@@ -884,6 +885,34 @@ impl Random {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         (mix(self.0) >> 40) as f32 / (1u64 << 24) as f32
     }
+}
+
+fn fill_rows<T: Send>(rows: &mut [T], width: usize, threads: usize, work: impl Fn(usize, &mut [T]) + Sync) {
+    let height = rows.len().checked_div(width).unwrap_or(0);
+    if height == 0 {
+        return;
+    }
+    let workers = threads.clamp(1, height);
+    if workers == 1 {
+        for (row, line) in rows.chunks_exact_mut(width).enumerate() {
+            work(row, line);
+        }
+        return;
+    }
+    let queue = Mutex::new(rows.chunks_exact_mut(width).enumerate());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let queue = &queue;
+            let work = &work;
+            scope.spawn(move || {
+                loop {
+                    let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+                    let Some((row, line)) = next else { break };
+                    work(row, line);
+                }
+            });
+        }
+    });
 }
 
 fn mix(value: u64) -> u64 {
