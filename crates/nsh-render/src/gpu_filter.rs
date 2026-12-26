@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::{borrow::Cow, sync::OnceLock};
 
 use rustc_hash::FxHashMap;
 
@@ -53,7 +53,11 @@ struct TileJob {
     pad2: u32,
 }
 
+const INFO_IMMEDIATE_DECL: &str = "var<immediate> info: DispatchInfo;";
+const INFO_UNIFORM_DECL: &str = "@group(0) @binding(7) var<uniform> info: DispatchInfo;";
+
 struct Pipelines {
+    use_immediates: bool,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     down_box: wgpu::ComputePipeline,
@@ -74,8 +78,9 @@ pub(crate) struct FilterAtlas {
     textures: [wgpu::Texture; 3],
     views: [wgpu::TextureView; 3],
     small_views: [wgpu::TextureView; 2],
-    info_full: wgpu::Buffer,
-    info_small: wgpu::Buffer,
+    info_full: DispatchInfo,
+    info_small: DispatchInfo,
+    info_bufs: Option<[wgpu::Buffer; 2]>,
     jobs_buf: wgpu::Buffer,
     jobs_cap: u64,
     jobs_window: u64,
@@ -101,16 +106,30 @@ pub(crate) struct FilterTile {
     pub(crate) filters: Vec<LayerFilter>,
 }
 
+fn supports_immediates(device: &wgpu::Device) -> bool {
+    let info_size = std::mem::size_of::<DispatchInfo>() as u32;
+    device.features().contains(wgpu::Features::IMMEDIATES) && device.limits().max_immediate_size >= info_size
+}
+
+fn shader_source(use_immediates: bool) -> Cow<'static, str> {
+    let wgsl = include_str!("gpu_filter.wgsl");
+    if use_immediates {
+        Cow::Borrowed(wgsl)
+    } else {
+        debug_assert!(wgsl.contains(INFO_IMMEDIATE_DECL));
+        Cow::Owned(wgsl.replacen(INFO_IMMEDIATE_DECL, INFO_UNIFORM_DECL, 1))
+    }
+}
+
 fn pipelines(device: &wgpu::Device) -> &'static Pipelines {
     static PIPELINES: OnceLock<Pipelines> = OnceLock::new();
     PIPELINES.get_or_init(|| {
+        let use_immediates = supports_immediates(device);
+        let source = shader_source(use_immediates);
         // SAFETY: internal WGSL shader; every buffer/texture index and loop bound is validated on the host before dispatch.
         let module = unsafe {
             device.create_shader_module_trusted(
-                wgpu::ShaderModuleDescriptor {
-                    label: Some("nsh filter"),
-                    source: wgpu::ShaderSource::Wgsl(include_str!("gpu_filter.wgsl").into()),
-                },
+                wgpu::ShaderModuleDescriptor { label: Some("nsh filter"), source: wgpu::ShaderSource::Wgsl(source) },
                 wgpu::ShaderRuntimeChecks::unchecked(),
             )
         };
@@ -130,37 +149,40 @@ fn pipelines(device: &wgpu::Device) -> &'static Pipelines {
             has_dynamic_offset,
             min_binding_size: None,
         };
+        let mut entries = vec![
+            entry(0, sampled()),
+            entry(1, sampled()),
+            entry(2, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+            entry(
+                3,
+                wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                },
+            ),
+            entry(4, storage_ro(true)),
+            entry(5, storage_ro(false)),
+            entry(6, storage_ro(false)),
+        ];
+        if !use_immediates {
+            entries.push(entry(
+                7,
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+            ));
+        }
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nsh filter"),
-            entries: &[
-                entry(0, sampled()),
-                entry(1, sampled()),
-                entry(2, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
-                entry(
-                    3,
-                    wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                ),
-                entry(4, storage_ro(true)),
-                entry(5, storage_ro(false)),
-                entry(6, storage_ro(false)),
-                entry(
-                    7,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                ),
-            ],
+            entries: &entries,
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nsh filter"),
             bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
+            immediate_size: if use_immediates { std::mem::size_of::<DispatchInfo>() as u32 } else { 0 },
         });
         let make = |name: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -181,6 +203,7 @@ fn pipelines(device: &wgpu::Device) -> &'static Pipelines {
             ..Default::default()
         });
         Pipelines {
+            use_immediates,
             layout,
             sampler,
             down_box: make("down_box"),
@@ -296,26 +319,21 @@ pub(crate) fn prepare_atlas<'a>(
             multiview_mask: None,
         });
         shared.queue().submit([clear_enc.finish()]);
-        let info_full = make_info_buf(
-            device,
-            shared.queue(),
-            DispatchInfo {
-                inv_src_w: 1.0 / size.0 as f32,
-                inv_src_h: 1.0 / size.1 as f32,
-                inv_aux_w: 1.0 / size.0 as f32,
-                inv_aux_h: 1.0 / size.1 as f32,
-            },
-        );
-        let info_small = make_info_buf(
-            device,
-            shared.queue(),
-            DispatchInfo {
-                inv_src_w: 1.0 / small_size.0 as f32,
-                inv_src_h: 1.0 / small_size.1 as f32,
-                inv_aux_w: 1.0 / size.0 as f32,
-                inv_aux_h: 1.0 / size.1 as f32,
-            },
-        );
+        let info_full = DispatchInfo {
+            inv_src_w: 1.0 / size.0 as f32,
+            inv_src_h: 1.0 / size.1 as f32,
+            inv_aux_w: 1.0 / size.0 as f32,
+            inv_aux_h: 1.0 / size.1 as f32,
+        };
+        let info_small = DispatchInfo {
+            inv_src_w: 1.0 / small_size.0 as f32,
+            inv_src_h: 1.0 / small_size.1 as f32,
+            inv_aux_w: 1.0 / size.0 as f32,
+            inv_aux_h: 1.0 / size.1 as f32,
+        };
+        let info_bufs = (!supports_immediates(device)).then(|| {
+            [make_info_buf(device, shared.queue(), info_full), make_info_buf(device, shared.queue(), info_small)]
+        });
         *held = Some(FilterAtlas {
             size,
             small_size,
@@ -324,6 +342,7 @@ pub(crate) fn prepare_atlas<'a>(
             small_views,
             info_full,
             info_small,
+            info_bufs,
             jobs_buf: make_storage(device, "nsh filter jobs", 16384),
             jobs_cap: 16384,
             jobs_window: 0,
@@ -1275,10 +1294,11 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
     {
         let mut pass = encoder
             .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("nsh filter"), timestamp_writes: None });
+        let mut last_small_info: Option<bool> = None;
         for d in &dispatches {
-            let key = (tex_key(d.src), tex_key(d.aux), tex_key(d.dst), d.use_small_info);
+            let group_small = !pipes.use_immediates && d.use_small_info;
+            let key = (tex_key(d.src), tex_key(d.aux), tex_key(d.dst), group_small);
             let group = atlas.groups.entry(key).or_insert_with(|| {
-                let info_buf = if d.use_small_info { &atlas.info_small } else { &atlas.info_full };
                 let src_view = match d.src {
                     TexRef::Full(i) => &atlas.views[i],
                     TexRef::Small(i) => &atlas.small_views[i],
@@ -1291,26 +1311,30 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
                     TexRef::Full(i) => &atlas.views[i],
                     TexRef::Small(i) => &atlas.small_views[i],
                 };
+                let mut entries = vec![
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(aux_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&pipes.sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(dst_view) },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &atlas.jobs_buf,
+                            offset: 0,
+                            size: wgpu::BufferSize::new(atlas.jobs_window),
+                        }),
+                    },
+                    wgpu::BindGroupEntry { binding: 5, resource: atlas.taps_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: atlas.mats_buf.as_entire_binding() },
+                ];
+                if let Some([info_full, info_small]) = &atlas.info_bufs {
+                    let info_buf = if d.use_small_info { info_small } else { info_full };
+                    entries.push(wgpu::BindGroupEntry { binding: 7, resource: info_buf.as_entire_binding() });
+                }
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("nsh filter"),
                     layout: &pipes.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src_view) },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(aux_view) },
-                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&pipes.sampler) },
-                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(dst_view) },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &atlas.jobs_buf,
-                                offset: 0,
-                                size: wgpu::BufferSize::new(atlas.jobs_window),
-                            }),
-                        },
-                        wgpu::BindGroupEntry { binding: 5, resource: atlas.taps_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 6, resource: atlas.mats_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 7, resource: info_buf.as_entire_binding() },
-                    ],
+                    entries: &entries,
                 })
             });
             let pipeline = match d.kind {
@@ -1333,6 +1357,11 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
                 _ => (d.max_w.div_ceil(WG_X), d.max_h.div_ceil(WG_Y)),
             };
             pass.set_pipeline(pipeline);
+            if pipes.use_immediates && last_small_info != Some(d.use_small_info) {
+                let info = if d.use_small_info { &atlas.info_small } else { &atlas.info_full };
+                pass.set_immediates(0, bytemuck::bytes_of(info));
+                last_small_info = Some(d.use_small_info);
+            }
             pass.set_bind_group(0, &*group, &[d.job_start * job_stride]);
             pass.dispatch_workgroups(wg_x, wg_y, d.job_count);
         }
@@ -1592,6 +1621,17 @@ mod tests {
         assert_eq!(clamp_atlas_size((3000, 2500), 2048), (2048, 2048));
         assert_eq!(clamp_atlas_size((1000, 1500), 2048), (1024, 2048));
         assert_eq!(clamp_atlas_size((3000, 2500), 4096), (4096, 4096));
+    }
+
+    #[test]
+    fn shader_source_selects_immediate_or_uniform_fallback() {
+        let imm = shader_source(true);
+        assert!(imm.contains(INFO_IMMEDIATE_DECL));
+        assert!(!imm.contains(INFO_UNIFORM_DECL));
+
+        let fallback = shader_source(false);
+        assert!(!fallback.contains(INFO_IMMEDIATE_DECL));
+        assert!(fallback.contains(INFO_UNIFORM_DECL));
     }
 
     #[test]

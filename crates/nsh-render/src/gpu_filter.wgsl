@@ -39,7 +39,7 @@ struct TileJob {
 @group(0) @binding(4) var<storage, read> jobs: array<TileJob>;
 @group(0) @binding(5) var<storage, read> taps: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read> matrices: array<vec4<f32>>;
-@group(0) @binding(7) var<uniform> info: DispatchInfo;
+var<immediate> info: DispatchInfo;
 
 const BLUR_H_WG_X: u32 = 64u;
 const BLUR_H_HALO: i32 = 40;
