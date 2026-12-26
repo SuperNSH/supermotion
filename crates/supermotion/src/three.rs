@@ -714,7 +714,7 @@ impl ThreeScenes {
             cpu_renders.fetch_add(1, Ordering::Relaxed);
             let busy = rendering.fetch_add(1, Ordering::Relaxed) + 1;
             let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-            let threads = (cores / busy).max(1);
+            let threads = cpu_render_threads(cores, busy);
             let refs: Vec<&Scene> = scenes.iter().map(Arc::as_ref).collect();
             let image = supermotion_3d::render_window(&refs, (width, height), window, threads);
             rendering.fetch_sub(1, Ordering::Relaxed);
@@ -746,6 +746,10 @@ impl State {
             self.description_bytes -= text.len();
         }
     }
+}
+
+fn cpu_render_threads(cores: usize, busy: usize) -> usize {
+    if busy > 1 { 1 } else { cores.max(1) }
 }
 
 fn slot_token(token: &str) -> &str {
@@ -1897,6 +1901,17 @@ mod tests {
         let tex = loader.svg_texture(allowed_svg, 16, 16, &[]).expect("allowed relative path renders");
         let center = tex.texels()[8 * 16 + 8];
         assert!(center.y > 0.5, "confined in-root ok.png renders green: {center:?}");
+    }
+
+    #[test]
+    fn cpu_render_threads_uses_one_thread_when_multiple_workers_render() {
+        assert_eq!(super::cpu_render_threads(16, 1), 16);
+        assert_eq!(super::cpu_render_threads(1, 1), 1);
+        assert_eq!(super::cpu_render_threads(0, 1), 1);
+        assert_eq!(super::cpu_render_threads(16, 2), 1);
+        assert_eq!(super::cpu_render_threads(16, 4), 1);
+        assert_eq!(super::cpu_render_threads(8, 3), 1);
+        assert_eq!(super::cpu_render_threads(8, 0), 8);
     }
 
     #[test]
