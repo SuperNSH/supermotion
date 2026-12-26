@@ -1497,8 +1497,9 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 Vec::new()
             } else {
                 let (assets, videos) = (assets.unrecorded(), stepper.videos());
-                settings.loudness = span_loudness(&audio, &assets, videos, &meta, range_start_s, range_duration_s)?;
-                audio_inputs(&audio, &assets, videos, range_start_s, range_duration_s)?
+                let (inputs, loudness) = span_audio(&audio, &assets, videos, &meta, range_start_s, range_duration_s)?;
+                settings.loudness = loudness;
+                inputs
             };
             if let Some(directory) = directory {
                 let mut joined = settings.encoder(&temp, range.count(), true);
@@ -2345,14 +2346,7 @@ impl Lanes {
                                     )));
                                 }
                                 let mut videos = VideoFrames::new(deferred.assets.clone(), deferred.decoders);
-                                encoder.audio = audio_inputs(
-                                    &clips,
-                                    &deferred.assets,
-                                    &mut videos,
-                                    deferred.range_start_s,
-                                    deferred.range_duration_s,
-                                )?;
-                                encoder.loudness = span_loudness(
+                                let (inputs, loudness) = span_audio(
                                     &clips,
                                     &deferred.assets,
                                     &mut videos,
@@ -2360,6 +2354,8 @@ impl Lanes {
                                     deferred.range_start_s,
                                     deferred.range_duration_s,
                                 )?;
+                                encoder.audio = inputs;
+                                encoder.loudness = loudness;
                                 encoder.validate().map_err(Error::Media)?;
                                 let spawned = Encoder::spawn(encoder)?;
                                 #[cfg(target_os = "macos")]
@@ -3825,18 +3821,12 @@ fn spawn_segment_audio_from_deferred(
                     )));
                 }
                 let mut videos = VideoFrames::new(deferred.assets.clone(), deferred.decoders);
-                let inputs = audio_inputs(
-                    &clips,
-                    &deferred.assets,
-                    &mut videos,
-                    deferred.range_start_s,
-                    deferred.range_duration_s,
-                )?;
+                let (start_s, duration_s) = (deferred.range_start_s, deferred.range_duration_s);
+                let (inputs, loudness) =
+                    span_audio(&clips, &deferred.assets, &mut videos, &audio_meta, start_s, duration_s)?;
                 if inputs.is_empty() {
                     return Ok(None);
                 }
-                let (start_s, duration_s) = (deferred.range_start_s, deferred.range_duration_s);
-                let loudness = span_loudness(&clips, &deferred.assets, &mut videos, &audio_meta, start_s, duration_s)?;
                 encode_segment_audio(&output, container, &inputs, duration_s, bitrate, loudness.as_ref(), || {
                     cancel.is_cancelled() || thread_abort.load(Ordering::Acquire)
                 })
@@ -4223,8 +4213,7 @@ pub(crate) fn mix_plan(request: MixRequest<'_>, cancel: &Cancel) -> Result<MixPl
     let duration_s = f64::from(range.end - range.start + 1) / meta.fps;
     let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
     let mut videos = VideoFrames::new(assets.clone(), DecoderKill::default());
-    let inputs = audio_inputs(&clips, &assets, &mut videos, start_s, duration_s)?;
-    let loudness = span_loudness(&clips, &assets, &mut videos, &meta, start_s, duration_s)?;
+    let (inputs, loudness) = span_audio(&clips, &assets, &mut videos, &meta, start_s, duration_s)?;
     Ok(MixPlan { inputs, loudness, meta, range, studio })
 }
 
@@ -4271,11 +4260,10 @@ fn write_audio(
     let duration_s = f64::from(frames) / meta.fps;
     let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
     let mut videos = VideoFrames::new(assets.clone(), DecoderKill::default());
-    let inputs = audio_inputs(&clips, &assets, &mut videos, start_s, duration_s)?;
+    let (inputs, loudness) = span_audio(&clips, &assets, &mut videos, &meta, start_s, duration_s)?;
     if inputs.is_empty() {
         return Ok(None);
     }
-    let loudness = span_loudness(&clips, &assets, &mut videos, &meta, start_s, duration_s)?;
     let encoded = nsh_media::encode_audio(output, &inputs, duration_s, options.bitrate, loudness.as_ref(), || {
         cancel.is_cancelled()
     });
@@ -4416,32 +4404,42 @@ fn check_crop(crop: Crop, size: FrameSize) -> Result<(), Error> {
     }
 }
 
-fn span_loudness(
+type ResolvedClip = Option<Option<(PathBuf, usize)>>;
+
+fn span_audio(
     clips: &[crate::MixClip],
     assets: &AssetResolver,
     videos: &mut VideoFrames,
     meta: &CompositionMeta,
     range_start_s: f64,
     range_duration_s: f64,
-) -> Result<Option<Loudness>, Error> {
-    let Some(target) = meta.loudness else { return Ok(None) };
+) -> Result<(Vec<AudioInput>, Option<Loudness>), Error> {
+    let mut resolved = vec![None; clips.len()];
+    let inputs = audio_inputs_with(clips, assets, videos, range_start_s, range_duration_s, &mut resolved)?;
+    let Some(target) = meta.loudness else {
+        return Ok((inputs, None));
+    };
     let duration_s = f64::from(meta.duration_in_frames) / meta.fps;
     if range_start_s == 0.0 && range_duration_s == duration_s {
-        return Ok(Some(target.into()));
+        return Ok((inputs, Some(target.into())));
     }
-    let audio = audio_inputs(clips, assets, videos, 0.0, duration_s)?;
-    Ok(Some(Loudness { target, cut_from: Some(WholeMix { audio, duration_s }) }))
+    if inputs.is_empty() {
+        return Ok((inputs, Some(target.into())));
+    }
+    let audio = audio_inputs_with(clips, assets, videos, 0.0, duration_s, &mut resolved)?;
+    Ok((inputs, Some(Loudness { target, cut_from: Some(WholeMix { audio, duration_s }) })))
 }
 
-fn audio_inputs(
+fn audio_inputs_with(
     clips: &[crate::MixClip],
     assets: &AssetResolver,
     videos: &mut VideoFrames,
     range_start_s: f64,
     range_duration_s: f64,
+    resolved: &mut [ResolvedClip],
 ) -> Result<Vec<AudioInput>, Error> {
     let mut inputs = Vec::with_capacity(clips.len());
-    for crate::MixClip { clip, mix } in clips {
+    for (index, crate::MixClip { clip, mix }) in clips.iter().enumerate() {
         let source_start = clip.trim_start_s.max(0.0);
         let source_end = match (clip.trim_end_s, clip.end_s) {
             _ if clip.looped => clip.trim_end_s,
@@ -4467,16 +4465,25 @@ fn audio_inputs(
         if source_end.is_some_and(|end| end <= trim_start_s) {
             continue;
         }
-        let what = if clip.from_video { "video" } else { "audio" };
-        let path = resolve_media(&clip.src, assets, what)?;
-        if clip.from_video && !videos.has_audio(&clip.src)? {
-            continue;
-        }
-        let (path, stream_index) = match &clip.effects {
-            None => (path, mix.stream_index),
-            Some(effects) => {
-                let made = crate::materialized::effected_file(&path, mix.stream_index, effects, !clip.looped);
-                (made.map_err(Error::invalid)?, 0)
+        let (path, stream_index) = match &resolved[index] {
+            Some(Some(cached)) => cached.clone(),
+            Some(None) => continue,
+            None => {
+                let what = if clip.from_video { "video" } else { "audio" };
+                let path = resolve_media(&clip.src, assets, what)?;
+                if clip.from_video && !videos.has_audio(&clip.src)? {
+                    resolved[index] = Some(None);
+                    continue;
+                }
+                let entry = match &clip.effects {
+                    None => (path, mix.stream_index),
+                    Some(effects) => {
+                        let made = crate::materialized::effected_file(&path, mix.stream_index, effects, !clip.looped);
+                        (made.map_err(Error::invalid)?, 0)
+                    }
+                };
+                resolved[index] = Some(Some(entry.clone()));
+                entry
             }
         };
         let mut input = AudioInput::new(path);
@@ -4679,7 +4686,7 @@ mod tests {
     ) -> Result<Vec<AudioInput>, Error> {
         let mixed: Vec<crate::MixClip> =
             clips.iter().map(|clip| crate::MixClip { clip: clip.clone(), mix: crate::ClipMix::default() }).collect();
-        super::audio_inputs(&mixed, assets, videos, range_start_s, range_duration_s)
+        super::audio_inputs_with(&mixed, assets, videos, range_start_s, range_duration_s, &mut vec![None; mixed.len()])
     }
 
     #[test]
@@ -4711,11 +4718,111 @@ mod tests {
             duck: Some(nsh_media::Duck::default()),
         };
         let mixed = [crate::MixClip { clip, mix }];
-        let inputs = super::audio_inputs(&mixed, &assets_at(dir.path()), &mut videos(dir.path()), 1.5, 2.0).unwrap();
+        let inputs =
+            super::audio_inputs_with(&mixed, &assets_at(dir.path()), &mut videos(dir.path()), 1.5, 2.0, &mut [None])
+                .unwrap();
         let input = &inputs[0];
         assert!(!input.preserve_pitch && input.voice && input.stream_index == 2, "{input:?}");
         assert_eq!((input.loop_curve, input.duck), (nsh_media::LoopCurve::Repeat, Some(nsh_media::Duck::default())));
         assert_eq!(input.envelope, [(0.0, 0.0), (0.5, 1.0)], "a repeating curve keeps its pass time");
+    }
+
+    #[test]
+    fn span_audio_reuses_resolved_clips_for_whole_mix_loudness() {
+        let dir = tempfile::tempdir().unwrap();
+        let tone_path = dir.path().join("tone.wav");
+        let tail_path = dir.path().join("tail.wav");
+        std::fs::write(&tone_path, b"RIFF").unwrap();
+        std::fs::write(&tail_path, b"RIFF").unwrap();
+        let clips = vec![
+            crate::MixClip {
+                clip: crate::AudioClip {
+                    src: "tone.wav".into(),
+                    start_s: 0.0,
+                    end_s: Some(4.0),
+                    trim_start_s: 0.0,
+                    trim_end_s: Some(4.0),
+                    volume: 1.0,
+                    envelope: vec![],
+                    looped: false,
+                    from_video: false,
+                    pan: 0.0,
+                    playback_rate: 1.0,
+                    pitch_semitones: 0.0,
+                    lowpass_hz: None,
+                    highpass_hz: None,
+                    effects: None,
+                },
+                mix: crate::ClipMix::default(),
+            },
+            crate::MixClip {
+                clip: crate::AudioClip {
+                    src: "tail.wav".into(),
+                    start_s: 3.0,
+                    end_s: Some(4.0),
+                    trim_start_s: 0.0,
+                    trim_end_s: Some(1.0),
+                    volume: 0.5,
+                    envelope: vec![],
+                    looped: false,
+                    from_video: false,
+                    pan: 0.0,
+                    playback_rate: 1.0,
+                    pitch_semitones: 0.0,
+                    lowpass_hz: None,
+                    highpass_hz: None,
+                    effects: None,
+                },
+                mix: crate::ClipMix::default(),
+            },
+        ];
+        let meta = CompositionMeta {
+            id: "test".into(),
+            width: 100,
+            height: 100,
+            fps: 10.0,
+            duration_in_frames: 40,
+            seed: None,
+            background: nsh_core::Color::BLACK,
+            motion_blur: None,
+            loudness: Some(-16.0),
+            schema: None,
+        };
+        let assets = assets_at(dir.path());
+        let mut video_frames = videos(dir.path());
+
+        let (full_inputs, full_loudness) = span_audio(&clips, &assets, &mut video_frames, &meta, 0.0, 4.0).unwrap();
+        assert_eq!(full_inputs.len(), 2);
+        assert_eq!(full_loudness, Some(Loudness { target: -16.0, cut_from: None }));
+
+        let (span_inputs, span_loudness) = span_audio(&clips, &assets, &mut video_frames, &meta, 1.5, 1.0).unwrap();
+        assert_eq!(span_inputs.len(), 1);
+        assert_eq!(span_inputs[0].trim_start_s, 1.5);
+        assert_eq!(
+            span_loudness,
+            Some(Loudness { target: -16.0, cut_from: Some(WholeMix { audio: full_inputs, duration_s: 4.0 }) })
+        );
+
+        let mut no_loudness_meta = meta.clone();
+        no_loudness_meta.loudness = None;
+        let (plain_inputs, plain_loudness) =
+            span_audio(&clips, &assets, &mut video_frames, &no_loudness_meta, 1.5, 1.0).unwrap();
+        assert_eq!(plain_inputs, span_inputs);
+        assert_eq!(plain_loudness, None);
+
+        let (empty_inputs, empty_loudness) = span_audio(&clips, &assets, &mut video_frames, &meta, 4.5, 1.0).unwrap();
+        assert!(empty_inputs.is_empty());
+        assert_eq!(empty_loudness, Some(Loudness { target: -16.0, cut_from: None }));
+
+        let mut resolved = vec![None; clips.len()];
+        let cached_span =
+            super::audio_inputs_with(&clips, &assets, &mut video_frames, 1.5, 1.0, &mut resolved).unwrap();
+        assert_eq!(cached_span, span_inputs);
+        std::fs::remove_file(&tone_path).unwrap();
+        let cached_whole =
+            super::audio_inputs_with(&clips, &assets, &mut video_frames, 0.0, 4.0, &mut resolved).unwrap();
+        assert_eq!(cached_whole.len(), 2);
+        assert_eq!(cached_whole[0].path, cached_span[0].path);
     }
     use crate::bundle::verbatim_text;
 
