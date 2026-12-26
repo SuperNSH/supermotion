@@ -8,6 +8,9 @@ use crate::{gpu::SHARED_TEXTURE_USAGES, gpu_context::SharedGpuContext};
 
 const WG_X: u32 = 16;
 const WG_Y: u32 = 8;
+const BLUR_H_WG_X: u32 = 64;
+const BLUR_V_WG_X: u32 = 4;
+const BLUR_V_WG_Y: u32 = 32;
 const MAX_ATLAS_WIDTH: u32 = 4096;
 const MAX_ATLAS_HEIGHT: u32 = 4096;
 const MAX_COMPUTE_SIGMA: f32 = 100.0;
@@ -1322,9 +1325,16 @@ pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[F
                 PassKind::DsVComposite => &pipes.ds_v_composite,
                 PassKind::Copy => &pipes.copy_tiles,
             };
+            let (wg_x, wg_y) = match d.kind {
+                PassKind::BlurH | PassKind::DsH => (d.max_w.div_ceil(BLUR_H_WG_X), d.max_h),
+                PassKind::BlurV | PassKind::DsVAlpha | PassKind::DsVComposite => {
+                    (d.max_w.div_ceil(BLUR_V_WG_X), d.max_h.div_ceil(BLUR_V_WG_Y))
+                }
+                _ => (d.max_w.div_ceil(WG_X), d.max_h.div_ceil(WG_Y)),
+            };
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &*group, &[d.job_start * job_stride]);
-            pass.dispatch_workgroups(d.max_w.div_ceil(WG_X), d.max_h.div_ceil(WG_Y), d.job_count);
+            pass.dispatch_workgroups(wg_x, wg_y, d.job_count);
         }
     }
     // why: compute leaves the output in VK_IMAGE_LAYOUT_GENERAL, while Skia's Vulkan borrow expects COLOR_ATTACHMENT_OPTIMAL.
