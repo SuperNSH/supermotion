@@ -1470,8 +1470,8 @@ impl Painter {
         {
             let pixels = (size.0 as i32, size.1 as i32);
             let parts = self.render_cpu_filtered_parts(simple, content, scale, phase, origin, size)?;
-            let mut surface = raster_n32_premul(pixels)
-                .ok_or_else(|| RenderError::surface(pixels.0 as u32, pixels.1 as u32))?;
+            let mut surface =
+                raster_n32_premul(pixels).ok_or_else(|| RenderError::surface(pixels.0 as u32, pixels.1 as u32))?;
             let canvas = surface.canvas();
             canvas.clear(Color::TRANSPARENT);
             let sampling = SamplingOptions::new(FilterMode::Nearest, MipmapMode::None);
