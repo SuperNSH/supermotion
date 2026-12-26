@@ -159,7 +159,8 @@ fn context_options() -> skia_safe::gpu::ContextOptions {
     options.disable_distance_field_paths = true;
     options.min_distance_field_font_size = 128.0;
     options.glyphs_as_paths_font_size = 128.0;
-    options.reduced_shader_variations = true;
+    // why: reduced_shader_variations drops Skia Ganesh's specialized rrect shaders, shifting cached vs direct stroked corners by up to 14 LSB.
+    options.reduced_shader_variations = false;
     options
 }
 
@@ -333,9 +334,9 @@ mod tests {
     }
 
     #[test]
-    fn context_options_reduces_shader_variations_without_enabling_path_mask_caching() {
+    fn context_options_disables_reduced_shader_variations_and_path_mask_caching() {
         let options = context_options();
-        assert!(options.reduced_shader_variations);
+        assert!(!options.reduced_shader_variations);
         assert!(!options.allow_path_mask_caching);
         assert!(options.disable_distance_field_paths);
         assert_eq!(options.min_distance_field_font_size, 128.0);
