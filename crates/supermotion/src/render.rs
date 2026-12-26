@@ -45,6 +45,12 @@ use crate::{
 
 pub(crate) const MAX_CONCURRENCY: usize = 256;
 
+const MAX_AUTO_GPU_CONCURRENCY: usize = 4;
+
+const MAX_CPU_SW_CONCURRENCY: usize = 12;
+
+const MAX_CPU_LIGHT_CONCURRENCY: usize = 16;
+
 const PAINTERS_STOPPED: &str = "the paint workers stopped";
 
 const PUMP_STOPPED: &str = "the frame pump stopped";
@@ -1100,10 +1106,13 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     if !config.scale.is_finite() || config.scale <= 0.0 {
         return Err(Error::invalid(format!("scale must be positive, got {}", config.scale)));
     }
-    let concurrency = config.concurrency.unwrap_or_else(|| default_concurrency(config.renderer));
+    let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let concurrency =
+        config.concurrency.unwrap_or_else(|| default_concurrency_for(config.renderer, &config.mode, cores));
     if !(1..=MAX_CONCURRENCY).contains(&concurrency) {
         return Err(Error::invalid(format!("concurrency must be between 1 and {MAX_CONCURRENCY}, got {concurrency}")));
     }
+    let gpu_concurrency = gpu_concurrency_for(config.renderer, config.concurrency, concurrency, cores);
     if let Some(blur) = config.motion_blur {
         MotionBlur::new(blur.samples, blur.shutter_angle)?;
     }
@@ -1309,7 +1318,6 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
         Mode::Video { codec, hardware, .. } if planar_wanted => yuv_layout(*codec, *hardware),
         _ => FrameLayout::Rgba,
     };
-    let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let window = segment_window(config.segments, counts.len(), concurrency, cores);
     let seg_threads = segment_threads(window, cores);
     let failures: FailureSlot = Arc::default();
@@ -1564,7 +1572,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             #[cfg(target_os = "macos")]
             apple_pool: Arc::new(OnceLock::new()),
         };
-        let mut lanes = Lanes::start(concurrency, window, first, counts, target, shared)?;
+        let mut lanes = Lanes::start(concurrency, gpu_concurrency, window, first, counts, target, shared)?;
 
         let mut last_painted: Option<([u8; 32], u32)> = None;
         let stepped = (|| -> Result<(), Error> {
@@ -1786,18 +1794,23 @@ impl SegmentQueue {
         if state.closed {
             return Err(Error::engine(PAINTERS_STOPPED));
         }
+        let is_gpu = task.is_gpu();
         state.lanes[lane].push_back(task);
         state.total_queued += 1;
-        self.not_empty.notify_one();
+        if is_gpu {
+            self.not_empty.notify_all();
+        } else {
+            self.not_empty.notify_one();
+        }
         Ok(())
     }
 
-    fn pop(self: &Arc<Self>) -> Option<(Task, InFlightGuard)> {
+    fn pop(self: &Arc<Self>, can_paint_gpu: bool) -> Option<(Task, InFlightGuard)> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
             let count = state.lanes.len();
             if count > 0 {
-                let mut best: Option<(usize, usize, usize)> = None;
+                let mut best: Option<(usize, usize, usize, usize)> = None;
                 let start = state.cursor;
                 for offset in 0..count {
                     let lane = (start + offset) % count;
@@ -1806,18 +1819,21 @@ impl SegmentQueue {
                     if queued == 0 || flying >= state.max_in_flight {
                         continue;
                     }
+                    let Some(pos) = state.lanes[lane].iter().position(|task| can_paint_gpu || !task.is_gpu()) else {
+                        continue;
+                    };
                     let better = match best {
                         None => true,
-                        Some((_, best_flying, best_queued)) => {
+                        Some((_, _, best_flying, best_queued)) => {
                             flying < best_flying || (flying == best_flying && queued > best_queued)
                         }
                     };
                     if better {
-                        best = Some((lane, flying, queued));
+                        best = Some((lane, pos, flying, queued));
                     }
                 }
-                if let Some((lane, _, _)) = best {
-                    let task = state.lanes[lane].pop_front().expect("checked non-empty");
+                if let Some((lane, pos, _, _)) = best {
+                    let task = state.lanes[lane].remove(pos).expect("checked eligible task");
                     state.total_queued -= 1;
                     state.in_flight[lane] += 1;
                     state.cursor = (lane + 1) % count;
@@ -1835,7 +1851,7 @@ impl SegmentQueue {
     fn release(&self, lane: usize) {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.in_flight[lane] = state.in_flight[lane].saturating_sub(1);
-        self.not_empty.notify_one();
+        self.not_empty.notify_all();
     }
 
     fn close(&self) {
@@ -1865,30 +1881,16 @@ fn task_has_eager_pixels(task: &Task) -> bool {
     }
 }
 
-#[derive(Clone)]
-enum WorkPool {
-    Channel(Arc<Mutex<Receiver<Task>>>),
-    Segmented(Arc<SegmentQueue>),
-}
-
-impl WorkPool {
-    fn next(&self) -> Option<(Task, Option<InFlightGuard>)> {
+impl Task {
+    fn is_gpu(&self) -> bool {
         match self {
-            Self::Channel(rx) => {
-                let receiver = rx.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                receiver.recv().ok().map(|task| (task, None))
-            }
-            Self::Segmented(queue) => queue.pop().map(|(task, guard)| (task, Some(guard))),
+            Self::Paint { on_gpu, .. } | Self::Blend { on_gpu, .. } => *on_gpu,
+            Self::Duplicate { .. } => false,
         }
     }
 }
 
-enum WorkSender {
-    Channel(SyncSender<Task>),
-    Segmented(Arc<SegmentQueue>),
-}
-
-fn paint(work: WorkPool, shared: LaneShared) -> Result<(), Error> {
+fn paint(work: Arc<SegmentQueue>, shared: LaneShared, can_paint_gpu: bool) -> Result<(), Error> {
     let output = FrameOutput {
         layout: shared.layout,
         pool: shared.pool.clone(),
@@ -1901,7 +1903,7 @@ fn paint(work: WorkPool, shared: LaneShared) -> Result<(), Error> {
     let mut painters = LanePainters::default();
     let mut blur = BlurBuffers::default();
     let mut scratch = Vec::new();
-    while let Some((task, in_flight)) = work.next() {
+    while let Some((task, in_flight)) = work.pop(can_paint_gpu) {
         if shared.cancel.is_cancelled() || shared.failures.failed.load(Ordering::Acquire) {
             continue;
         }
@@ -1910,14 +1912,14 @@ fn paint(work: WorkPool, shared: LaneShared) -> Result<(), Error> {
                 injected_failure(index)?;
                 let painter = painters.get(on_gpu, &shared.assets, &shared.fonts, &shared.gpu, &shared.images)?;
                 cached_frame(&output, key, || paint_list(painter, &list, &output, &mut scratch))
-                    .and_then(|frame| sink.store(index, frame, &shared.events, in_flight))
+                    .and_then(|frame| sink.store(index, frame, &shared.events, Some(in_flight)))
             }
             Task::Blend { sink, index, key, parts, total, on_gpu } => {
                 let painter = painters.get(on_gpu, &shared.assets, &shared.fonts, &shared.gpu, &shared.images)?;
                 cached_frame(&output, key, || blend(painter, &mut blur, &parts, total, &output))
-                    .and_then(|frame| sink.store(index, frame, &shared.events, in_flight))
+                    .and_then(|frame| sink.store(index, frame, &shared.events, Some(in_flight)))
             }
-            Task::Duplicate { sink, index } => sink.duplicate(index, in_flight),
+            Task::Duplicate { sink, index } => sink.duplicate(index, Some(in_flight)),
         };
         if let Err(error) = outcome {
             return if writer_stopped(&error, PUMP_STOPPED) { Ok(()) } else { Err(error) };
@@ -2211,7 +2213,7 @@ struct Lanes {
     window: usize,
     target: LaneTarget,
     shared: LaneShared,
-    queue: Option<WorkSender>,
+    queue: Option<Arc<SegmentQueue>>,
     painters: Vec<thread::JoinHandle<()>>,
     audio_abort: Option<Arc<AtomicBool>>,
 }
@@ -2219,6 +2221,7 @@ struct Lanes {
 impl Lanes {
     fn start(
         threads: usize,
+        gpu_workers: usize,
         window: usize,
         first: Vec<u32>,
         total: Vec<u32>,
@@ -2227,25 +2230,24 @@ impl Lanes {
     ) -> Result<Self, Error> {
         let (done_sender, done_receiver) = mpsc::channel();
         let segmented = first.len() > 1;
-        let (queue, work) = if segmented {
-            let max_in_flight = (threads * 2).max(4);
+        let (max_in_flight, max_queued) = if segmented {
+            let in_flight = (threads * 2).max(4);
             let window_frames: usize = total.iter().take(window).map(|&n| n as usize).sum();
-            let max_queued = window_frames.clamp(max_in_flight * 2, 1024);
-            let seg_queue = SegmentQueue::new(first.len(), max_in_flight, max_queued);
-            (WorkSender::Segmented(seg_queue.clone()), WorkPool::Segmented(seg_queue))
+            (in_flight, window_frames.clamp(in_flight * 2, 1024))
         } else {
-            let (tx, rx) = mpsc::sync_channel::<Task>(threads * 2);
-            (WorkSender::Channel(tx), WorkPool::Channel(Arc::new(Mutex::new(rx))))
+            (threads.max(1), (threads * 2).max(4))
         };
+        let queue = SegmentQueue::new(first.len(), max_in_flight, max_queued);
         let mut painters = Vec::with_capacity(threads);
         for index in 0..threads {
-            let work = work.clone();
+            let work = Arc::clone(&queue);
             let shared = shared.clone();
+            let can_paint_gpu = index < gpu_workers;
             let handle = thread::Builder::new()
                 .name(format!("supermotion-paint-{index}"))
                 .spawn(move || {
                     let failures = shared.failures.clone();
-                    if let Err(error) = paint(work, shared) {
+                    if let Err(error) = paint(work, shared, can_paint_gpu) {
                         record_failure(&failures, error);
                     }
                 })
@@ -2441,10 +2443,7 @@ impl Lanes {
     }
 
     fn dispatch(&self, lane: usize, task: Task, failures: &FailureSlot, cancel: &Cancel) -> Result<(), Error> {
-        match self.queue.as_ref().ok_or_else(|| Error::engine(PAINTERS_STOPPED))? {
-            WorkSender::Channel(queue) => queue.send(task).map_err(|_| Error::engine(PAINTERS_STOPPED)),
-            WorkSender::Segmented(queue) => queue.push(lane, task, failures, cancel),
-        }
+        self.queue.as_ref().ok_or_else(|| Error::engine(PAINTERS_STOPPED))?.push(lane, task, failures, cancel)
     }
 
     fn abort_audio(&self) {
@@ -2454,7 +2453,7 @@ impl Lanes {
     }
 
     fn finish(&mut self, failures: &FailureSlot) {
-        if let Some(WorkSender::Segmented(queue)) = self.queue.take() {
+        if let Some(queue) = self.queue.take() {
             queue.close();
         }
         for handle in self.painters.drain(..) {
@@ -4581,12 +4580,27 @@ fn resolve_range(frames: Option<FrameSpan>, meta: &CompositionMeta) -> Result<Fr
     }
 }
 
-fn default_concurrency(renderer: Renderer) -> usize {
-    let cap = match renderer {
-        Renderer::Gpu => 4,
-        Renderer::Auto | Renderer::Cpu => 8,
-    };
-    thread::available_parallelism().map(|cores| cores.get()).unwrap_or(1).clamp(1, cap)
+fn default_concurrency_for(renderer: Renderer, mode: &Mode, cores: usize) -> usize {
+    match renderer {
+        Renderer::Gpu => cores.clamp(1, MAX_AUTO_GPU_CONCURRENCY),
+        Renderer::Auto | Renderer::Cpu => match mode {
+            Mode::Still { .. } => 1,
+            Mode::Sequence { .. } => cores.saturating_sub(2).clamp(1, MAX_CPU_LIGHT_CONCURRENCY),
+            Mode::Video { null_encoder: true, .. } => cores.saturating_sub(2).clamp(1, MAX_CPU_LIGHT_CONCURRENCY),
+            Mode::Video { hardware: Hardware::VideoToolbox, .. } | Mode::Video { backend: Backend::Native, .. } => {
+                cores.saturating_sub(2).clamp(1, MAX_CPU_LIGHT_CONCURRENCY)
+            }
+            Mode::Video { .. } => (cores * 3 / 4).clamp(1, MAX_CPU_SW_CONCURRENCY),
+        },
+    }
+}
+
+fn gpu_concurrency_for(renderer: Renderer, explicit: Option<usize>, concurrency: usize, cores: usize) -> usize {
+    match (renderer, explicit) {
+        (Renderer::Cpu, _) => 0,
+        (Renderer::Auto, None) => concurrency.min(cores.clamp(1, MAX_AUTO_GPU_CONCURRENCY)),
+        (Renderer::Auto, Some(_)) | (Renderer::Gpu, _) => concurrency,
+    }
 }
 
 fn fps_from_f64(fps: f64) -> Result<Fps, Error> {
@@ -5139,9 +5153,16 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
     fn a_painter_treats_a_stopped_pump_as_a_consequence() {
         let (pump, jobs) = mpsc::sync_channel(1);
         drop(jobs);
-        let (work, tasks) = mpsc::sync_channel(1);
-        work.send(Task::Duplicate { sink: Arc::new(Sink::Pump(pump)), index: 3 }).unwrap();
-        drop(work);
+        let queue = SegmentQueue::new(1, 1, 1);
+        queue
+            .push(
+                0,
+                Task::Duplicate { sink: Arc::new(Sink::Pump(pump)), index: 3 },
+                &FailureSlot::default(),
+                &Cancel::new(),
+            )
+            .unwrap();
+        queue.close();
         let (events, _received) = mpsc::channel();
         let shared = LaneShared {
             events,
@@ -5162,7 +5183,7 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
             #[cfg(target_os = "macos")]
             apple_pool: Arc::default(),
         };
-        let result = paint(WorkPool::Channel(Arc::new(Mutex::new(tasks))), shared);
+        let result = paint(queue, shared, false);
         assert!(result.is_ok(), "the pump records the encoder failure: {result:?}");
     }
 
@@ -5790,6 +5811,105 @@ mod plane_tests {
     #[test]
     fn the_cpu_renderer_never_asks_for_a_gpu() {
         assert!(!should_use_gpu(Renderer::Cpu, &one_list(3840.0, 2160.0, Vec::new()), 16).expect("no GPU needed"));
+    }
+
+    fn video_mode(hardware: Hardware, backend: Backend, null_encoder: bool) -> Mode {
+        Mode::Video {
+            output: PathBuf::from("out.mp4"),
+            codec: Codec::H264,
+            crf: None,
+            bitrate: None,
+            hardware,
+            backend,
+            encoding: Encoding::default(),
+            null_encoder,
+            cache: None,
+            subtitles: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn default_concurrency_caps_cpu_and_gpu_by_workload_and_cores() {
+        let sw_video = video_mode(Hardware::Software, Backend::Ffmpeg, false);
+        let auto_video = video_mode(Hardware::Auto, Backend::Auto, false);
+        let vt_video = video_mode(Hardware::VideoToolbox, Backend::Ffmpeg, false);
+        let native_video = video_mode(Hardware::Auto, Backend::Native, false);
+        let null_video = video_mode(Hardware::Software, Backend::Ffmpeg, true);
+        let sequence =
+            Mode::Sequence { dir: PathBuf::from("frames"), format: ImageFormat::Png, every: 1, pattern: None };
+        let still = Mode::Still { path: PathBuf::from("still.png"), format: ImageFormat::Png, crop: None, scope: None };
+
+        for (cores, expected) in [(1, 1), (2, 2), (4, 4), (8, 4), (16, 4), (32, 4)] {
+            assert_eq!(default_concurrency_for(Renderer::Gpu, &sw_video, cores), expected);
+            assert_eq!(default_concurrency_for(Renderer::Gpu, &sequence, cores), expected);
+        }
+
+        for (cores, expected) in [(1, 1), (2, 1), (4, 3), (8, 6), (12, 9), (16, 12), (24, 12), (32, 12)] {
+            for mode in [&sw_video, &auto_video] {
+                assert_eq!(default_concurrency_for(Renderer::Cpu, mode, cores), expected);
+                assert_eq!(default_concurrency_for(Renderer::Auto, mode, cores), expected);
+            }
+        }
+
+        for (cores, expected) in [(1, 1), (2, 1), (4, 2), (8, 6), (16, 14), (18, 16), (32, 16)] {
+            for mode in [&vt_video, &native_video, &null_video, &sequence] {
+                assert_eq!(default_concurrency_for(Renderer::Cpu, mode, cores), expected);
+                assert_eq!(default_concurrency_for(Renderer::Auto, mode, cores), expected);
+            }
+        }
+
+        assert_eq!(default_concurrency_for(Renderer::Cpu, &still, 16), 1);
+        assert_eq!(default_concurrency_for(Renderer::Auto, &still, 16), 1);
+    }
+
+    #[test]
+    fn gpu_concurrency_caps_auto_without_changing_explicit_concurrency() {
+        for cores in [1, 2, 4, 8, 16, 32] {
+            assert_eq!(gpu_concurrency_for(Renderer::Cpu, None, 12, cores), 0);
+            assert_eq!(gpu_concurrency_for(Renderer::Cpu, Some(8), 8, cores), 0);
+        }
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 1, 1), 1);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 1, 2), 1);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 3, 4), 3);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 6, 8), 4);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 12, 16), 4);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 16, 32), 4);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, Some(8), 8, 16), 8);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, Some(2), 2, 16), 2);
+        assert_eq!(gpu_concurrency_for(Renderer::Gpu, Some(8), 8, 16), 8);
+        assert_eq!(gpu_concurrency_for(Renderer::Gpu, None, 4, 16), 4);
+    }
+
+    #[test]
+    fn segment_queue_keeps_gpu_tasks_on_gpu_workers() {
+        let (pump, _jobs) = mpsc::sync_channel(4);
+        let sink = Arc::new(Sink::Pump(pump));
+        let queue = SegmentQueue::new(1, 2, 4);
+        let failures = FailureSlot::default();
+        let cancel = Cancel::new();
+        let list = DisplayList::new(nsh_scene::display::Size::new(64.0, 64.0), 1.0, nsh_scene::display::Rgba::BLACK);
+        queue
+            .push(
+                0,
+                Task::Paint { sink: Arc::clone(&sink), index: 10, key: [0; 32], list, on_gpu: true },
+                &failures,
+                &cancel,
+            )
+            .unwrap();
+        queue.push(0, Task::Duplicate { sink: Arc::clone(&sink), index: 11 }, &failures, &cancel).unwrap();
+
+        let (cpu_task, cpu_guard) = queue.pop(false).unwrap();
+        assert!(!cpu_task.is_gpu());
+        assert!(matches!(cpu_task, Task::Duplicate { index: 11, .. }));
+
+        let (gpu_task, gpu_guard) = queue.pop(true).unwrap();
+        assert!(gpu_task.is_gpu());
+        assert!(matches!(gpu_task, Task::Paint { index: 10, on_gpu: true, .. }));
+
+        drop(cpu_guard);
+        drop(gpu_guard);
+        queue.close();
+        assert!(queue.pop(true).is_none());
     }
 
     #[test]
