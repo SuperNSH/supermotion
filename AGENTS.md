@@ -33,7 +33,7 @@ Skia; `nsh-media` encodes the frames with ffmpeg, or with the platform's own enc
 
 - Edition 2024, `rust-version` 1.97. CI pins 1.101.0. Local development uses `stable` (and latest `nightly` only
   when needed): do not add `rust-toolchain.toml` or install older/pinned Rust toolchains locally.
-- `skia-safe` is the vendored `nsh-skia-safe = "=0.158.1"` with `textlayout`, `svg` and `webp`; `nsh-render`
+- `skia-safe` is the vendored `nsh-skia-safe = "=0.158.2"` with `textlayout`, `svg` and `webp`; `nsh-render`
   adds `ganesh` and `metal` on macOS, and `ganesh` and `vulkan` on Linux and Windows. It stays vendored until
   the upstream fixes it carries are released ([docs/plans/upstream-switches.md](docs/plans/upstream-switches.md)).
 - NSH crates are pinned to `=0.11.0` from crates.io in the root `[workspace.dependencies]`, with no `[patch.crates-io]`:
