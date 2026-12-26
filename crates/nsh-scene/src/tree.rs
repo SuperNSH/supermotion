@@ -88,6 +88,8 @@ pub struct Scene {
     scroll_ids: BTreeSet<u32>,
     shader_ids: HashSet<u32>,
     live_ids: HashSet<u32>,
+    gpu_ids: BTreeSet<u32>,
+    webgpu_ids: HashSet<u32>,
     content_changed: Vec<u32>,
     gpu_changes: Vec<GpuChange>,
     last_items: usize,
@@ -311,6 +313,8 @@ impl Scene {
             scroll_ids: BTreeSet::new(),
             shader_ids: HashSet::default(),
             live_ids: HashSet::default(),
+            gpu_ids: BTreeSet::new(),
+            webgpu_ids: HashSet::default(),
             content_changed: Vec::new(),
             gpu_changes: Vec::new(),
             last_items: 0,
@@ -343,12 +347,15 @@ impl Scene {
     pub fn apply(&mut self, batch: &MountBatch) {
         self.stats.batches += 1;
         self.stats.items += batch.items.len() as u64;
+        let track_created = batch.items.iter().any(|item| matches!(item, MountItem::LayoutAnimation(_)));
         for item in &batch.items {
             self.animator.apply(item);
-            self.apply_item(item);
+            self.apply_item(item, track_created);
         }
         self.layout = None;
-        self.created.clear();
+        if !self.created.is_empty() {
+            self.created.clear();
+        }
         self.pull_back_content();
     }
 
@@ -460,10 +467,14 @@ impl Scene {
     }
 
     pub fn gpu_views(&self) -> Vec<(u32, Size<Points>, f32)> {
+        if self.gpu_ids.is_empty() {
+            return Vec::new();
+        }
         let mut views: Vec<_> = self
-            .nodes
+            .gpu_ids
             .iter()
-            .filter_map(|(id, node)| {
+            .filter_map(|id| {
+                let node = self.nodes.get(id)?;
                 let gpu = node.gpu.as_deref().filter(|gpu| gpu.source.is_some())?;
                 self.attached(*id).then_some((gpu.key, node.frame.size, self.pixel_ratio))
             })
@@ -473,11 +484,14 @@ impl Scene {
     }
 
     pub fn webgpu_views(&self) -> Vec<u32> {
+        if self.webgpu_ids.is_empty() {
+            return Vec::new();
+        }
         let mut contexts: Vec<u32> = self
-            .nodes
+            .webgpu_ids
             .iter()
-            .filter(|(id, _)| self.attached(**id))
-            .filter_map(|(_, node)| node.webgpu?.context)
+            .filter(|id| self.attached(**id))
+            .filter_map(|id| self.nodes.get(id)?.webgpu?.context)
             .collect();
         contexts.sort_unstable();
         contexts
@@ -485,7 +499,10 @@ impl Scene {
 
     fn component(&mut self, item: &MountItem, id: u32, name: &str) {
         match self.nodes.get_mut(&id) {
-            Some(node) if name == WEBGPU_CANVAS => node.webgpu = Some(node.webgpu.unwrap_or_default()),
+            Some(node) if name == WEBGPU_CANVAS => {
+                node.webgpu = Some(node.webgpu.unwrap_or_default());
+                self.webgpu_ids.insert(id);
+            }
             _ => self.drop_item(item),
         }
     }
@@ -503,18 +520,24 @@ impl Scene {
         }
         if source.is_some() {
             let leaving: Vec<u32> = self
-                .nodes
+                .gpu_ids
                 .iter()
-                .filter(|(other, node)| {
-                    **other != id && node.gpu.as_deref().is_some_and(|gpu| gpu.key == id && gpu.source.is_some())
+                .filter(|other| {
+                    **other != id
+                        && self
+                            .nodes
+                            .get(*other)
+                            .and_then(|node| node.gpu.as_deref())
+                            .is_some_and(|gpu| gpu.key == id && gpu.source.is_some())
                 })
-                .map(|(other, _)| *other)
+                .copied()
                 .collect();
             if !leaving.is_empty() {
                 for other in leaving {
                     if let Some(gpu) = self.nodes.get_mut(&other).and_then(|node| node.gpu.as_deref_mut()) {
                         gpu.source = None;
                     }
+                    self.gpu_ids.remove(&other);
                 }
                 self.gpu_changes.push(GpuChange::Remove { id });
             }
@@ -525,8 +548,12 @@ impl Scene {
         let had_renderer = node.gpu.as_deref().is_some_and(|gpu| gpu.source.is_some());
         node.gpu = Some(Box::new(GpuNode { key: id, source: source.cloned() }));
         match source {
-            Some(source) => self.gpu_changes.push(GpuChange::Set { id, source: Some(source.clone()) }),
+            Some(source) => {
+                self.gpu_ids.insert(id);
+                self.gpu_changes.push(GpuChange::Set { id, source: Some(source.clone()) });
+            }
             None => {
+                self.gpu_ids.remove(&id);
                 if had_renderer {
                     self.gpu_changes.push(GpuChange::Remove { id });
                 }
@@ -617,10 +644,14 @@ impl Scene {
         let mut shader_writes = Vec::new();
         {
             let Scene { nodes, animated, animator, canvas_values, .. } = self;
-            animator.write(
+            animator.write_dirty(
                 |id| nodes.contains_key(&id).then_some(id),
                 |id, values, canvas| {
-                    animated.insert(id, values);
+                    if values_are_default(&values) {
+                        animated.remove(&id);
+                    } else {
+                        animated.insert(id, values);
+                    }
                     if let Some(drawing) = nodes.get(&id).and_then(|node| node.canvas.as_ref()) {
                         canvas_values.insert(id, canvas_slot_values(drawing.slots.len(), canvas));
                     }
@@ -726,7 +757,7 @@ impl Scene {
         }
     }
 
-    fn apply_item(&mut self, item: &MountItem) {
+    fn apply_item(&mut self, item: &MountItem, track_created: bool) {
         match item {
             MountItem::Create { id, kind } => {
                 self.stats.created += 1;
@@ -754,7 +785,9 @@ impl Scene {
                     _ => {}
                 }
                 self.nodes.insert(*id, node);
-                self.created.insert(*id);
+                if track_created {
+                    self.created.insert(*id);
+                }
             }
             MountItem::Insert { parent, child, before } => {
                 if !self.insert(*parent, *child, *before) {
@@ -764,9 +797,10 @@ impl Scene {
             MountItem::Remove { id } => self.remove_node(*id),
             MountItem::Delete { id } => self.delete_node(*id),
             MountItem::Frame { id, frame } => {
-                let navigated = self.is_navigated(*id);
-                let created = self.created.contains(id);
-                let update = self.layout.and_then(|layout| layout.update).filter(|_| !navigated && !created);
+                let update = self
+                    .layout
+                    .and_then(|layout| layout.update)
+                    .filter(|_| !self.created.contains(id) && !self.is_navigated(*id));
                 let Some(node) = self.nodes.get_mut(id) else {
                     self.drop_item(item);
                     return;
@@ -792,6 +826,13 @@ impl Scene {
                     self.drop_item(item);
                     return;
                 };
+                if style.transition.is_none() && style.animation == node.style.animation {
+                    if let Some(live) = node.live.as_mut() {
+                        live.stop_style();
+                    }
+                    node.style.clone_from(style);
+                    return;
+                }
                 let mut next = style.clone();
                 match transition::restyle(&node.style, &mut next, false) {
                     Some(restyle) => {
@@ -844,8 +885,13 @@ impl Scene {
                     self.drop_item(item);
                     return;
                 };
-                let fresh = node.shader.get_or_insert_with(Default::default).set_layer(layer.clone());
-                self.shader_ids.insert(*id);
+                let shader = node.shader.get_or_insert_with(Default::default);
+                let fresh = shader.set_layer(layer.clone());
+                if shader.is_active() {
+                    self.shader_ids.insert(*id);
+                } else {
+                    self.shader_ids.remove(id);
+                }
                 if let Some(revision) = fresh {
                     self.new_shaders.push((*id, revision));
                 }
@@ -991,20 +1037,29 @@ impl Scene {
     }
 
     fn insert(&mut self, parent: u32, child: u32, before: Option<u32>) -> bool {
-        if parent == child || !self.nodes.contains_key(&child) {
+        if parent == child {
             return false;
         }
+        let Some(child_node) = self.nodes.get(&child) else {
+            return false;
+        };
+        let has_children = !child_node.children.is_empty();
+        let was_placed = child_node.placed;
         if parent != ROOT_ID && !self.nodes.contains_key(&parent) {
             return false;
         }
-        let mut cursor = Some(parent);
-        while let Some(id) = cursor {
-            if id == child {
-                return false;
+        if has_children {
+            let mut cursor = Some(parent);
+            while let Some(id) = cursor {
+                if id == child {
+                    return false;
+                }
+                cursor = self.nodes.get(&id).and_then(|node| node.parent);
             }
-            cursor = self.nodes.get(&id).and_then(|node| node.parent);
         }
-        self.detach(child);
+        if was_placed {
+            self.detach(child);
+        }
         if parent == ROOT_ID {
             let at = before.and_then(|b| self.roots.iter().position(|x| *x == b)).unwrap_or(self.roots.len());
             self.roots.insert(at, child);
@@ -1019,11 +1074,10 @@ impl Scene {
                 node.parent = Some(parent);
             }
         }
-        let appear = if self.created.contains(&parent) || self.is_navigated(child) {
-            None
-        } else {
-            self.layout.and_then(|layout| layout.create)
-        };
+        let appear = self
+            .layout
+            .and_then(|layout| layout.create)
+            .filter(|_| !self.created.contains(&parent) && !self.is_navigated(child));
         if let Some(node) = self.nodes.get_mut(&child) {
             if let Some(live) = node.live.as_mut().filter(|live| live.dying()) {
                 live.revive();
@@ -1072,6 +1126,8 @@ impl Scene {
         self.scroll_ids.remove(&id);
         self.shader_ids.remove(&id);
         self.live_ids.remove(&id);
+        self.gpu_ids.remove(&id);
+        self.webgpu_ids.remove(&id);
         if let Some(node) = self.nodes.remove(&id) {
             self.stats.deleted += 1;
             self.animated.remove(&id);
@@ -1149,6 +1205,12 @@ impl Scene {
         if self.live_ids.remove(&id) {
             self.live_ids.insert(new);
         }
+        if self.gpu_ids.remove(&id) {
+            self.gpu_ids.insert(new);
+        }
+        if self.webgpu_ids.remove(&id) {
+            self.webgpu_ids.insert(new);
+        }
         let mut node = self.nodes.remove(&id).expect("the caller checked the node");
         if let Some(values) = self.animated.remove(&id) {
             self.animated.insert(new, values);
@@ -1183,7 +1245,7 @@ impl Scene {
     }
 
     fn anim(&self, id: u32) -> Option<&AnimValues> {
-        self.animated.get(&id).filter(|values| !values_are_default(values))
+        self.animated.get(&id)
     }
 
     fn paint_node(&self, id: u32, list: &mut DisplayList, at: Option<Bounds<Points>>) {
@@ -1216,10 +1278,11 @@ impl Scene {
         }
         let effects = node.style.effects.as_deref();
         let material = Material::of(&node.style);
+        let borders = effective_borders(&node.style, anim);
         let background = anim.and_then(|a| a.background).unwrap_or(node.style.background_color);
         let draws_box = !background.is_transparent()
             || material.is_some()
-            || effective_borders(&node.style, anim).is_visible()
+            || borders.is_visible()
             || node.style.outline.is_visible()
             || effects.is_some_and(|e| {
                 !e.box_shadows.is_empty() || !e.background_images.is_empty() || !e.backdrop_filters.is_empty()
@@ -1301,7 +1364,7 @@ impl Scene {
             list.push(DisplayItem::ShaderBackdrop { item: Box::new(without_from(item)) });
         }
         let clip_to_text = node.text.is_some() && effects.is_some_and(|e| e.background_clip_text);
-        self.paint_box(node, anim, material.as_ref(), rect, radii, pr, clip_to_text, list);
+        self.paint_box(node, anim, &borders, material.as_ref(), rect, radii, pr, clip_to_text, list);
         let mut layer = None;
         match shader {
             Some(item) if item.role == ShaderRole::Fill => {
@@ -1510,6 +1573,7 @@ impl Scene {
         &self,
         node: &Node,
         anim: Option<&AnimValues>,
+        borders: &Borders,
         material: Option<&Material>,
         rect: Rect,
         radii: Radii,
@@ -1536,8 +1600,16 @@ impl Scene {
         }
 
         if !clip_to_text {
-            for paint in background_paints(node, anim, rect, pr) {
-                push_fill(list, rect, radii, paint);
+            let color = anim.and_then(|a| a.background).unwrap_or(node.style.background_color);
+            if !color.is_transparent() {
+                push_fill(list, rect, radii, Paint::solid(Rgba::from_color(color)));
+            }
+            if let Some(effects) = effects {
+                for gradient in effects.background_images.iter().rev() {
+                    if let Some(paint) = gradient_paint(gradient, rect, pr) {
+                        push_fill(list, rect, radii, paint);
+                    }
+                }
             }
         }
         if let Some(effects) = effects {
@@ -1548,7 +1620,6 @@ impl Scene {
             }
         }
 
-        let borders = effective_borders(&node.style, anim);
         if borders.is_visible() {
             let widths = [
                 borders.widths.top.0 * pr,
@@ -1694,7 +1765,14 @@ fn local_matrix(
     extra: Option<Extra>,
     pr: f32,
 ) -> Matrix {
-    let transform = node.style.transform.resolve_fractions(frame.size);
+    if node.style.transform.ops().is_empty() && extra.is_none() {
+        return Matrix::IDENTITY;
+    }
+    let transform = if node.style.transform.has_fractions() {
+        node.style.transform.resolve_fractions(frame.size)
+    } else {
+        node.style.transform
+    };
     let animated_transform = anim.is_some_and(|a| a.transform.iter().any(Option::is_some));
     if transform.is_identity() && !animated_transform && extra.is_none() {
         return Matrix::IDENTITY;
@@ -1759,6 +1837,14 @@ fn faces_away(matrix: &Matrix, width: f32, height: f32) -> bool {
 
 fn resolved_radii(style: &ViewStyle, width: f32, height: f32, pr: f32) -> Radii {
     let base = style.border_radius.0;
+    if base == 0.0
+        && style.corner_radius.top_left.is_none()
+        && style.corner_radius.top_right.is_none()
+        && style.corner_radius.bottom_right.is_none()
+        && style.corner_radius.bottom_left.is_none()
+    {
+        return Radii::default();
+    }
     let corner = |radius: Option<Points>| radius.map_or(base, |p| p.0) * pr;
     let radii = Radii {
         top_left: corner(style.corner_radius.top_left),
@@ -2105,7 +2191,19 @@ fn variant_name(item: &MountItem) -> &'static str {
 }
 
 fn without_from(item: &ShaderItem) -> ShaderItem {
-    ShaderItem { from: None, ..item.clone() }
+    ShaderItem {
+        shader: item.shader.clone(),
+        words: Arc::clone(&item.words),
+        size: item.size,
+        scale: item.scale,
+        time_s: item.time_s,
+        progress: item.progress,
+        overflow: item.overflow,
+        render_scale: item.render_scale,
+        role: item.role,
+        from: None,
+        clear: item.clear,
+    }
 }
 
 #[cfg(test)]

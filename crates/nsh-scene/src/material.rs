@@ -35,12 +35,12 @@ impl Material {
                 rim: None,
             });
         }
+        let tint = ios_tint(style.backdrop_material)?;
         let effects = style.effects.as_deref()?;
         // why: iOS draws a masked backdrop filter without its material, and a material without a filter not at all.
         if effects.backdrop_filters.is_empty() || !effects.mask_images.is_empty() {
             return None;
         }
-        let tint = ios_tint(style.backdrop_material)?;
         let mut backdrop = effects.backdrop_filters.clone();
         backdrop.push(Filter::Saturate(VIBRANT));
         Some(Self { backdrop, tint, rim: None })

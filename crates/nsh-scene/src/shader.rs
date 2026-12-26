@@ -30,13 +30,18 @@ pub(crate) struct ShaderNode {
 
 impl ShaderNode {
     pub(crate) fn set_layer(&mut self, layer: Option<Arc<ShaderLayer>>) -> Option<u64> {
+        if matches!((&self.layer, &layer), (Some(a), Some(b)) if Arc::ptr_eq(a, b)) {
+            return None;
+        }
         let same = match (&self.layer, &layer) {
             (Some(a), Some(b)) => a.shader == b.shader && a.slots == b.slots,
             _ => false,
         };
         if let Some(next) = &layer {
-            let mut words = next.uniforms.to_vec();
-            if same {
+            if !same || next.slots.is_empty() {
+                self.words = Arc::clone(&next.uniforms);
+            } else {
+                let mut words = next.uniforms.to_vec();
                 for slot in &next.slots {
                     let at = slot.word as usize;
                     let n = slot_len(slot.kind);
@@ -44,8 +49,8 @@ impl ShaderNode {
                         dst.copy_from_slice(src);
                     }
                 }
+                self.words = words.into();
             }
-            self.words = words.into();
             if next.progress_slot().is_none() {
                 self.progress = next.progress.0;
             }
@@ -63,6 +68,10 @@ impl ShaderNode {
         };
         self.layer = layer;
         fresh
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.layer.is_some() || self.queued.is_some() || self.transition.is_some()
     }
 
     pub(crate) fn role(&self) -> Option<ShaderRole> {
@@ -100,15 +109,36 @@ impl ShaderNode {
     }
 
     pub(crate) fn write(&mut self, writes: &[(u16, AnimationValue)]) {
-        let Some(layer) = self.layer.clone() else {
+        let Some(layer) = self.layer.as_deref() else {
             return;
         };
-        let mut words = self.words.to_vec();
+        let mut writes_words = false;
         for &(slot, value) in writes {
             match layer.slots.get(usize::from(slot)) {
                 Some(s) if s.word == PROGRESS_WORD => self.progress = value.number(),
-                Some(_) => layer.write_slot(&mut words, slot, value),
+                Some(_) => writes_words = true,
                 None => {}
+            }
+        }
+        if !writes_words {
+            return;
+        }
+        if let Some(words) = Arc::get_mut(&mut self.words) {
+            for &(slot, value) in writes {
+                if let Some(s) = layer.slots.get(usize::from(slot))
+                    && s.word != PROGRESS_WORD
+                {
+                    layer.write_slot(words, slot, value);
+                }
+            }
+            return;
+        }
+        let mut words = self.words.to_vec();
+        for &(slot, value) in writes {
+            if let Some(s) = layer.slots.get(usize::from(slot))
+                && s.word != PROGRESS_WORD
+            {
+                layer.write_slot(&mut words, slot, value);
             }
         }
         self.words = words.into();
