@@ -124,9 +124,9 @@ struct Node {
     children: Vec<u32>,
     frame: Bounds<Points>,
     style: Box<ViewStyle>,
-    live: Option<Live>,
-    text: Option<TextRecord>,
-    image: Option<ImageRecord>,
+    live: Option<Box<Live>>,
+    text: Option<Box<TextRecord>>,
+    image: Option<Box<ImageRecord>>,
     canvas: Option<Arc<Drawing>>,
     shader: Option<Box<ShaderNode>>,
     kind: ViewKind,
@@ -389,7 +389,7 @@ impl Scene {
                     let Some(node) = nodes.get_mut(&id) else {
                         return false;
                     };
-                    let Some(live) = node.live.as_mut() else {
+                    let Some(live) = node.live.as_deref_mut() else {
                         return false;
                     };
                     if live.step(now, &mut node.frame, &mut node.style).removed {
@@ -431,7 +431,7 @@ impl Scene {
             || self
                 .live_ids
                 .iter()
-                .any(|id| self.nodes.get(id).and_then(|node| node.live.as_ref()).is_some_and(|live| !live.idle()))
+                .any(|id| self.nodes.get(id).and_then(|node| node.live.as_deref()).is_some_and(|live| !live.idle()))
             || self.scroll_ids.iter().any(|id| {
                 self.nodes.get(id).and_then(|node| node.scroll.as_deref()).is_some_and(|scroll| scroll.moving.is_some())
             })
@@ -805,17 +805,17 @@ impl Scene {
                     self.drop_item(item);
                     return;
                 };
-                if node.live.as_ref().and_then(Live::frame_target) == Some(*frame) {
+                if node.live.as_deref().and_then(Live::frame_target) == Some(*frame) {
                     return;
                 }
                 match update {
                     Some(transition) if node.frame != Bounds::default() => {
-                        node.live.get_or_insert_with(Live::default).move_frame(node.frame, *frame, transition);
+                        node.live.get_or_insert_with(Box::default).move_frame(node.frame, *frame, transition);
                         self.live_ids.insert(*id);
                     }
                     _ => {
                         node.frame = *frame;
-                        if let Some(live) = node.live.as_mut() {
+                        if let Some(live) = node.live.as_deref_mut() {
                             live.stop_frame();
                         }
                     }
@@ -827,7 +827,7 @@ impl Scene {
                     return;
                 };
                 if style.transition.is_none() && style.animation == node.style.animation {
-                    if let Some(live) = node.live.as_mut() {
+                    if let Some(live) = node.live.as_deref_mut() {
                         live.stop_style();
                     }
                     node.style.clone_from(style);
@@ -836,11 +836,11 @@ impl Scene {
                 let mut next = style.clone();
                 match transition::restyle(&node.style, &mut next, false) {
                     Some(restyle) => {
-                        node.live.get_or_insert_with(Live::default).restyle(restyle);
+                        node.live.get_or_insert_with(Box::default).restyle(restyle);
                         self.live_ids.insert(*id);
                     }
                     None => {
-                        if let Some(live) = node.live.as_mut() {
+                        if let Some(live) = node.live.as_deref_mut() {
                             live.stop_style();
                         }
                     }
@@ -852,16 +852,17 @@ impl Scene {
                     self.drop_item(item);
                     return;
                 };
-                if let Some(old) = &node.text {
+                if let Some(old) = node.text.as_deref() {
                     let recolor = transition::recolor(&old.text, text, &node.style, false);
                     if recolor.starts() {
-                        node.live.get_or_insert_with(Live::default).recolor(recolor);
+                        node.live.get_or_insert_with(Box::default).recolor(recolor);
                         self.live_ids.insert(*id);
-                    } else if let Some(live) = node.live.as_mut() {
+                    } else if let Some(live) = node.live.as_deref_mut() {
                         live.recolor(recolor);
                     }
                 }
-                node.text = Some(TextRecord { text: Arc::clone(text), layout: layout.clone(), content: *content });
+                node.text =
+                    Some(Box::new(TextRecord { text: Arc::clone(text), layout: layout.clone(), content: *content }));
             }
             MountItem::Image { id, source, resize_mode, options } => {
                 let Some(node) = self.nodes.get_mut(id) else {
@@ -870,7 +871,8 @@ impl Scene {
                 };
                 let data = source.as_ref().and_then(|s| s.data.as_ref()).map(|d| Arc::from(d.bytes()));
                 let source = source.as_ref().map(|source| ImageSource { data: None, ..source.clone() });
-                node.image = Some(ImageRecord { source, resize_mode: *resize_mode, options: options.clone(), data });
+                node.image =
+                    Some(Box::new(ImageRecord { source, resize_mode: *resize_mode, options: options.clone(), data }));
             }
             MountItem::LayoutDirection { rtl } => self.rtl = *rtl,
             MountItem::Canvas { id, drawing } => {
@@ -1079,12 +1081,12 @@ impl Scene {
             .and_then(|layout| layout.create)
             .filter(|_| !self.created.contains(&parent) && !self.is_navigated(child));
         if let Some(node) = self.nodes.get_mut(&child) {
-            if let Some(live) = node.live.as_mut().filter(|live| live.dying()) {
+            if let Some(live) = node.live.as_deref_mut().filter(|live| live.dying()) {
                 live.revive();
             }
             let first = !std::mem::replace(&mut node.placed, true);
             if let Some(transition) = appear.filter(|_| first) {
-                node.live.get_or_insert_with(Live::default).appear(transition);
+                node.live.get_or_insert_with(Box::default).appear(transition);
                 self.live_ids.insert(child);
             }
         }
@@ -1143,7 +1145,7 @@ impl Scene {
         let Some(node) = self.nodes.get(&id) else {
             return;
         };
-        if node.live.as_ref().is_some_and(Live::dying) {
+        if node.live.as_deref().is_some_and(Live::dying) {
             return;
         }
         match self.layout.and_then(|layout| layout.delete) {
@@ -1153,7 +1155,7 @@ impl Scene {
     }
 
     fn delete_node(&mut self, id: u32) {
-        let mut leaving = self.nodes.get(&id).is_some_and(|node| node.live.as_ref().is_some_and(Live::dying));
+        let mut leaving = self.nodes.get(&id).is_some_and(|node| node.live.as_deref().is_some_and(Live::dying));
         if !leaving
             && let Some(transition) = self.layout.and_then(|layout| layout.delete)
             && self.attached(id)
@@ -1171,7 +1173,7 @@ impl Scene {
 
     fn disappear(&mut self, id: u32, transition: LayoutTransition) {
         if let Some(node) = self.nodes.get_mut(&id) {
-            node.live.get_or_insert_with(Live::default).disappear(transition);
+            node.live.get_or_insert_with(Box::default).disappear(transition);
             self.live_ids.insert(id);
         }
     }
@@ -1228,7 +1230,7 @@ impl Scene {
         }
         node.children = kept;
         if ancestor_leaves
-            && let Some(live) = node.live.as_mut()
+            && let Some(live) = node.live.as_deref_mut()
             && live.leaving()
         {
             live.leave_with_ancestor();
@@ -1270,7 +1272,7 @@ impl Scene {
         let webgpu =
             node.webgpu.and_then(|canvas| canvas.context).filter(|_| width.round() >= 1.0 && height.round() >= 1.0);
         let anim = self.anim(id);
-        let live = node.live.as_ref();
+        let live = node.live.as_deref();
         let opacity = (anim.and_then(|a| a.opacity).unwrap_or(node.style.opacity) * live.map_or(1.0, Live::opacity))
             .clamp(0.0, 1.0);
         if opacity <= 0.0 {
@@ -1403,7 +1405,7 @@ impl Scene {
             // why: CSS clips an element's content, not its own background, border or shadow.
             push_clip(list, rect, radii);
         }
-        if let Some(text) = &node.text {
+        if let Some(text) = node.text.as_deref() {
             let color = anim.and_then(|a| a.color).or_else(|| live.and_then(Live::text_color)).map(Rgba::from_color);
             list.push(DisplayItem::Text(TextItem {
                 origin: DPoint::new(text.content.origin.x.0 * pr, text.content.origin.y.0 * pr),
@@ -1433,7 +1435,7 @@ impl Scene {
             list.push(DisplayItem::Text(item));
             list.push(DisplayItem::Restore);
         }
-        if let Some(image) = &node.image
+        if let Some(image) = node.image.as_deref()
             && let Some(source) = &image.source
         {
             let natural = source.size.map(|s| DSize::new(s.width.0 * pr, s.height.0 * pr));
@@ -1566,7 +1568,7 @@ impl Scene {
     }
 
     fn leaving(&self, id: u32) -> bool {
-        self.nodes.get(&id).and_then(|node| node.live.as_ref()).is_some_and(Live::dying)
+        self.nodes.get(&id).and_then(|node| node.live.as_deref()).is_some_and(Live::dying)
     }
 
     fn paint_box(
@@ -3512,7 +3514,7 @@ mod tests {
             },
         ]));
         assert!(scene.display_list().items().iter().any(|item| matches!(item, DisplayItem::Image(_))));
-        let record = scene.nodes.get(&3).and_then(|node| node.image.as_ref()).expect("image record");
+        let record = scene.nodes.get(&3).and_then(|node| node.image.as_deref()).expect("image record");
         assert_eq!(record.data.as_deref(), Some(b"encoded".as_slice()));
         assert!(record.source.as_ref().is_some_and(|source| source.data.is_none()));
     }
