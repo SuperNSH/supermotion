@@ -168,6 +168,7 @@ pub struct GpuRenderer {
     ssao_occ_layout: wgpu::BindGroupLayout,
     ssao_blur_layout: wgpu::BindGroupLayout,
     dof_single_layout: wgpu::BindGroupLayout,
+    dof_layered_layout: wgpu::BindGroupLayout,
     post_layout: wgpu::BindGroupLayout,
     transmission_layout: wgpu::BindGroupLayout,
     refraction_layout: wgpu::PipelineLayout,
@@ -179,7 +180,7 @@ pub struct GpuRenderer {
     glow_format: wgpu::TextureFormat,
     bloom_pipelines: OnceLock<[wgpu::RenderPipeline; 2]>,
     ssao_pipelines: OnceLock<[wgpu::RenderPipeline; 3]>,
-    dof_pipelines: OnceLock<[wgpu::RenderPipeline; 2]>,
+    dof_pipelines: OnceLock<[wgpu::RenderPipeline; 3]>,
     ray_passes: OnceLock<rays::RayPasses>,
     lens_pass: OnceLock<lens::LensPass>,
     volume_pass: OnceLock<volume::VolumePass>,
@@ -342,6 +343,7 @@ struct Lane {
     accums: FxHashMap<(u32, u32), wgpu::TextureView>,
     glows: FxHashMap<(u32, u32), [wgpu::TextureView; 2]>,
     dof_radiances: FxHashMap<(u32, u32), wgpu::TextureView>,
+    dof_focus_maps: FxHashMap<(u32, u32), wgpu::TextureView>,
     ray_radiances: FxHashMap<(u32, u32), wgpu::TextureView>,
     down_rads: FxHashMap<(u32, u32), wgpu::TextureView>,
     bright_storages: FxHashMap<(u32, u32), wgpu::TextureView>,
@@ -367,6 +369,7 @@ struct Lane {
     accum_bloom_groups: FxHashMap<AccumBloomGroupKey, [wgpu::BindGroup; 3]>,
     down_bright_groups: FxHashMap<(u32, u32, u32, bool), wgpu::BindGroup>,
     dof_groups: FxHashMap<((u32, u32, u32), bool), wgpu::BindGroup>,
+    dof_layered_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
     focus_layers: Option<((u32, u32, u32), FocusLayers)>,
     transmission: Option<TransmissionCache>,
     reflect_slots: Vec<ReflectSlot>,
@@ -750,6 +753,23 @@ impl GpuRenderer {
                 entry(2, fragment, filtering_sampler),
                 entry(3, fragment, depth_1x),
                 entry(4, fragment, filtered),
+            ],
+        });
+        let dof_layered_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("supermotion-3d dof layered"),
+            entries: &[
+                entry(0, fragment, uniform(false)),
+                entry(1, fragment, filtered),
+                entry(2, fragment, filtering_sampler),
+                entry(
+                    5,
+                    fragment,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
             ],
         });
         let contact_layouts = [(1, depth_1x), (2, filtered)].map(|(binding, source)| {
@@ -1142,6 +1162,7 @@ impl GpuRenderer {
             ssao_occ_layout,
             ssao_blur_layout,
             dof_single_layout,
+            dof_layered_layout,
             post_layout,
             transmission_layout,
             refraction_layout,
@@ -1397,7 +1418,7 @@ impl GpuRenderer {
         })
     }
 
-    fn dof_pipelines(&self) -> &[wgpu::RenderPipeline; 2] {
+    fn dof_pipelines(&self) -> &[wgpu::RenderPipeline; 3] {
         self.dof_pipelines.get_or_init(|| {
             // SAFETY: dof.wgsl indexes DOF_DISK/dof.taps with i < 32u and clamps all textureLoad coords.
             let module = unsafe {
@@ -1409,10 +1430,12 @@ impl GpuRenderer {
                     wgpu::ShaderRuntimeChecks::unchecked(),
                 )
             };
-            let pipeline_layout = self.pipeline_layout(&[&self.dof_single_layout]);
+            let single_layout = self.pipeline_layout(&[&self.dof_single_layout]);
+            let layered_layout = self.pipeline_layout(&[&self.dof_layered_layout]);
             [
-                self.fullscreen_pipeline(&module, "fs_single", &pipeline_layout, RADIANCE),
-                self.fullscreen_pipeline(&module, "fs_single_layered", &pipeline_layout, RADIANCE),
+                self.fullscreen_pipeline(&module, "fs_single", &single_layout, RADIANCE),
+                self.fullscreen_pipeline(&module, "fs_focus_map", &single_layout, wgpu::TextureFormat::Rg16Float),
+                self.fullscreen_pipeline(&module, "fs_single_layered", &layered_layout, RADIANCE),
             ]
         })
     }
@@ -3811,6 +3834,35 @@ impl GpuRenderer {
             let dof_view = lane.dof_radiance(&self.device, full_size);
             let layers = layers.as_ref().map_or(&self.no_glow, |layers| &layers.resolved);
             let dof_group = lane.dof_group(self, (target_key, prepared.layered), &radiance_view, &depth_1x, layers);
+            let [dof_single, dof_focus, dof_layered] = self.dof_pipelines();
+            let (pipeline, bind_group) = if prepared.layered {
+                let focus_map = lane.dof_focus_map(&self.device, full_size);
+                let mut focus_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("supermotion-3d dof focus"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &focus_map,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            // SAFETY: fullscreen triangle writes every pixel with blend disabled.
+                            load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                focus_pass.set_pipeline(dof_focus);
+                focus_pass.set_bind_group(0, &dof_group, &[]);
+                focus_pass.draw(0..3, 0..1);
+                drop(focus_pass);
+                let layered_group = lane.dof_layered_group(self, target_key, &radiance_view, &focus_map);
+                (dof_layered, layered_group)
+            } else {
+                (dof_single, dof_group)
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("supermotion-3d dof"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3828,9 +3880,8 @@ impl GpuRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            let [dof_single, dof_layered] = self.dof_pipelines();
-            pass.set_pipeline(if prepared.layered { dof_layered } else { dof_single });
-            pass.set_bind_group(0, &dof_group, &[]);
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
             pass.draw(0..3, 0..1);
             dof_view
         } else {
@@ -5108,6 +5159,30 @@ impl Lane {
             .clone()
     }
 
+    fn dof_focus_map(&mut self, device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::TextureView {
+        if self.dof_focus_maps.len() >= MAX_TARGETS && !self.dof_focus_maps.contains_key(&(width, height)) {
+            self.dof_focus_maps.clear();
+            self.dof_layered_groups.clear();
+        }
+        self.dof_focus_maps
+            .entry((width, height))
+            .or_insert_with(|| {
+                device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("supermotion-3d dof focus"),
+                        size: extent(width, height),
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rg16Float,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default())
+            })
+            .clone()
+    }
+
     fn dof_buffer(&mut self, device: &wgpu::Device) -> &wgpu::Buffer {
         self.dof_buffer.get_or_insert_with(|| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -5173,6 +5248,31 @@ impl Lane {
             ],
         });
         self.dof_groups.insert(key, group.clone());
+        group
+    }
+
+    fn dof_layered_group(
+        &mut self,
+        renderer: &GpuRenderer,
+        key: (u32, u32, u32),
+        radiance: &wgpu::TextureView,
+        focus_map: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        if let Some(group) = self.dof_layered_groups.get(&key) {
+            return group.clone();
+        }
+        let buffer = self.dof_buffer(&renderer.device).clone();
+        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("supermotion-3d dof layered"),
+            layout: &renderer.dof_layered_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(focus_map) },
+            ],
+        });
+        self.dof_layered_groups.insert(key, group.clone());
         group
     }
 
@@ -5261,6 +5361,7 @@ impl Lane {
             if self.targets.len() >= MAX_TARGETS {
                 self.targets.clear();
                 self.dof_groups.clear();
+                self.dof_layered_groups.clear();
                 self.bloom_groups.clear();
                 self.down_bright_groups.clear();
                 self.ssao_depth_groups.clear();
