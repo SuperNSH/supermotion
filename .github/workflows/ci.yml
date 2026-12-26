@@ -128,6 +128,10 @@ jobs:
           max-size: 6GiB
           save-cache: ${{ github.ref == 'refs/heads/master' }}
           pr-comment: false
+      - name: Configure Linux linker
+        if: runner.os == 'Linux'
+        shell: bash
+        run: echo "RUSTFLAGS=-C linker-features=+lld -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,-O2 -C link-arg=-Wl,--gc-sections" >> "$GITHUB_ENV"
       - run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
       # why: the WARP in the runner's Windows draws textured 3D wrong and crashes; Windows loads this one from beside the program.
       - name: Install WARP (Windows)
