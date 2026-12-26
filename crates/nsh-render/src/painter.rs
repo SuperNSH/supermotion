@@ -3395,7 +3395,8 @@ fn draw_cpu_filtered_parts(
 fn cpu_blur_scale(sigma_x: f32, sigma_y: f32) -> usize {
     let min_sigma = sigma_x.min(sigma_y);
     let mut scale = 1usize;
-    while scale < 16 && min_sigma / (scale as f32 * 2.0) >= 4.0 {
+    // why: downscaling below sigma 16 double-resamples cached soft layers and drops x86_64 SSIM below 0.999.
+    while scale < 16 && min_sigma / (scale as f32 * 2.0) >= 8.0 {
         scale *= 2;
     }
     scale
