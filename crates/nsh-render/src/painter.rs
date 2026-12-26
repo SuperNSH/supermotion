@@ -3429,10 +3429,12 @@ fn div_round_window(sum: u32, w: u32, half: u32, recip: u64, exact_recip: bool) 
 
 fn extract_alpha(rgba: &[u8], alpha: &mut [u8]) {
     let n = alpha.len().min(rgba.len() / 4);
-    let mut i = 0usize;
+    #[cfg(not(target_arch = "aarch64"))]
+    let i = 0usize;
     #[cfg(target_arch = "aarch64")]
-    {
+    let i = {
         use std::arch::aarch64::{vld4q_u8, vst1q_u8};
+        let mut i = 0usize;
         while i + 16 <= n {
             // SAFETY: i + 16 <= n guarantees rgba[i*4..i*4+64] and alpha[i..i+16] are in bounds.
             unsafe {
@@ -3441,7 +3443,8 @@ fn extract_alpha(rgba: &[u8], alpha: &mut [u8]) {
             }
             i += 16;
         }
-    }
+        i
+    };
     for k in i..n {
         alpha[k] = rgba[k * 4 + 3];
     }
@@ -3668,14 +3671,15 @@ fn box_blur_v_stride(src: &[u8], dst: &mut [u8], stride: usize, height: usize, r
     let half = r as u32;
     let exact_recip = w <= 4095;
     let recip = if exact_recip { (1u64 << 32).div_ceil(w as u64) } else { 0 };
-    let mut col = 0usize;
+    #[cfg(not(target_arch = "aarch64"))]
+    let col = 0usize;
     #[cfg(target_arch = "aarch64")]
-    if exact_recip && std::arch::is_aarch64_feature_detected!("neon") {
+    let col = if exact_recip && std::arch::is_aarch64_feature_detected!("neon") {
         // SAFETY: neon support was checked above and exact_recip guarantees w <= 4095.
-        unsafe {
-            col = box_blur_v_neon(src, dst, stride, height, r, w);
-        }
-    }
+        unsafe { box_blur_v_neon(src, dst, stride, height, r, w) }
+    } else {
+        0
+    };
     for c in col..stride {
         let mut sum = 0u32;
         for k in 0..=r.min(height - 1) {

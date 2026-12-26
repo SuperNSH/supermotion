@@ -2029,6 +2029,41 @@ fn steal_for_worker_matching<T>(
     None
 }
 
+fn take_oldest_stalled<T>(
+    state: &mut ChunkSchedulerState<T>,
+    allow: &impl Fn(&T) -> bool,
+    order: &impl Fn(&T) -> u32,
+) -> Option<(usize, T)> {
+    let mut best: Option<(u32, usize, usize, usize)> = None;
+    for (worker, mailbox) in state.mailboxes.iter().enumerate() {
+        for (ci, chunk) in mailbox.iter().enumerate() {
+            if state.in_flight[chunk.lane] < state.max_in_flight {
+                continue;
+            }
+            for (ti, task) in chunk.tasks.iter().enumerate() {
+                if !allow(task) {
+                    continue;
+                }
+                let key = order(task);
+                if best.is_none_or(|(best_key, ..)| key < best_key) {
+                    best = Some((key, worker, ci, ti));
+                }
+            }
+        }
+    }
+    let (_, worker, pos, task_pos) = best?;
+    let lane = state.mailboxes[worker][pos].lane;
+    let id = state.mailboxes[worker][pos].id;
+    let task = state.mailboxes[worker][pos].tasks.remove(task_pos).expect("checked task index");
+    if state.mailboxes[worker][pos].tasks.is_empty() {
+        state.mailboxes[worker].remove(pos);
+        if state.lane_tail[lane] == Some((worker, id)) {
+            state.lane_tail[lane] = None;
+        }
+    }
+    Some((lane, task))
+}
+
 impl<T> ChunkScheduler<T> {
     fn new(
         lane_count: usize,
@@ -2088,7 +2123,17 @@ impl<T> ChunkScheduler<T> {
         self.pop_matching(worker_id, |_| true)
     }
 
+    #[cfg(test)]
     fn pop_matching(self: &Arc<Self>, worker_id: usize, allow: impl Fn(&T) -> bool) -> Option<(T, SchedulerGuard<T>)> {
+        self.pop_matching_ordered(worker_id, allow, None::<fn(&T) -> u32>)
+    }
+
+    fn pop_matching_ordered(
+        self: &Arc<Self>,
+        worker_id: usize,
+        allow: impl Fn(&T) -> bool,
+        order: Option<impl Fn(&T) -> u32>,
+    ) -> Option<(T, SchedulerGuard<T>)> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
             let picked = {
@@ -2100,7 +2145,14 @@ impl<T> ChunkScheduler<T> {
                     &allow,
                 )
             }
-            .or_else(|| steal_for_worker_matching(&mut state, worker_id, &allow));
+            .or_else(|| steal_for_worker_matching(&mut state, worker_id, &allow))
+            .or_else(|| {
+                let order = order.as_ref()?;
+                if state.total_queued == 0 || state.idle_workers + 1 < state.mailboxes.len() {
+                    return None;
+                }
+                take_oldest_stalled(&mut state, &allow, order)
+            });
             if let Some((lane, task)) = picked {
                 state.total_queued -= 1;
                 state.in_flight[lane] += 1;
@@ -2175,6 +2227,12 @@ fn task_has_eager_pixels(task: &Task) -> bool {
 }
 
 impl Task {
+    fn index(&self) -> u32 {
+        match self {
+            Self::Paint { index, .. } | Self::Blend { index, .. } | Self::Duplicate { index, .. } => *index,
+        }
+    }
+
     fn is_gpu(&self) -> bool {
         match self {
             Self::Paint { on_gpu, .. } | Self::Blend { on_gpu, .. } => *on_gpu,
@@ -2201,7 +2259,9 @@ fn paint(
     let mut painters = LanePainters::default();
     let mut blur = BlurBuffers::default();
     let mut scratch = Vec::new();
-    while let Some((task, in_flight)) = work.pop_matching(worker_id, |task| can_paint_gpu || !task.is_gpu()) {
+    while let Some((task, in_flight)) =
+        work.pop_matching_ordered(worker_id, |task| can_paint_gpu || !task.is_gpu(), Some(Task::index))
+    {
         if shared.cancel.is_cancelled() || shared.failures.failed.load(Ordering::Acquire) {
             continue;
         }
@@ -8345,6 +8405,40 @@ mount(() => <Composition id="det" width={128} height={64} fps={30} durationInFra
             let woke = rx.recv_timeout(Duration::from_secs(2)).expect("waiter must wake on release");
             assert_eq!(woke, 2);
             drop(guard_second);
+            scheduler.close();
+        });
+    }
+
+    #[test]
+    fn chunk_scheduler_unblocks_head_of_line_stall() {
+        let failures = FailureSlot::default();
+        let cancel = Cancel::new();
+        let scheduler = ChunkScheduler::<u32>::new(1, 2, 1, 2, 4);
+        for frame in [0, 1, 2] {
+            scheduler.push(0, frame, false, &failures, &cancel).unwrap();
+        }
+        let (first, guard_first) = scheduler.try_pop(0).unwrap();
+        let (second, guard_second) = scheduler.try_pop(1).unwrap();
+        assert_eq!([first, second], [0, 1]);
+        scheduler.push(0, 3, false, &failures, &cancel).unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let idle = Arc::clone(&scheduler);
+            let waiter = Arc::clone(&scheduler);
+            scope.spawn(move || {
+                let _ = idle.pop_matching_ordered(0, |&f| f == u32::MAX, Some(|&f: &u32| f));
+            });
+            thread::sleep(Duration::from_millis(20));
+            scope.spawn(move || {
+                let (frame, _guard) = waiter.pop_matching_ordered(1, |_| true, Some(|&f: &u32| f)).unwrap();
+                tx.send(frame).unwrap();
+            });
+            let woke = rx.recv_timeout(Duration::from_secs(2)).expect("head-of-line frame must unblock");
+            assert_eq!(woke, 2);
+            drop(guard_first);
+            drop(guard_second);
+            let (last, _guard_last) = scheduler.try_pop(0).expect("drain remaining frame");
+            assert_eq!(last, 3);
             scheduler.close();
         });
     }

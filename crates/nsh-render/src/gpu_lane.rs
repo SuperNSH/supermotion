@@ -616,6 +616,7 @@ impl GpuLane {
         gpu_blend::read_yuv(self.shared, &mut self.blend, submission, out)
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn blend_target(&self) -> Option<wgpu::Texture> {
         self.blend.as_ref().map(|buffers| buffers.target.clone())
     }

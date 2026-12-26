@@ -90,6 +90,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
 pub(crate) type PathHook<'a> =
     &'a mut dyn FnMut(&World, &[Material], &Scene, &Lens, (u32, u32), PathTrace) -> Result<Option<Vec<[f32; 4]>>>;
 
+#[cfg(feature = "gpu")]
 pub(crate) fn render_path_with(
     scene: &Scene,
     (width, height): (u32, u32),

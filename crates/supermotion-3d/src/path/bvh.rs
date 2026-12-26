@@ -92,10 +92,12 @@ impl Bvh {
         Self { nodes, triangles }
     }
 
+    #[cfg(feature = "gpu")]
     pub(crate) fn nodes(&self) -> &[Node] {
         &self.nodes
     }
 
+    #[cfg(feature = "gpu")]
     pub(crate) fn triangles(&self) -> &[Tri] {
         &self.triangles
     }

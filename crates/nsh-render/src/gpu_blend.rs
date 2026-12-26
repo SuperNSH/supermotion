@@ -10,6 +10,7 @@ const WORKGROUP_X: u32 = 16;
 const WORKGROUP_Y: u32 = 4;
 const CLEAR: u32 = 1;
 const TO_PIXELS: u32 = 2;
+#[cfg(any(target_os = "macos", test))]
 const TO_TARGET: u32 = 4;
 const TO_YUV: u32 = 8;
 const YUV_PLANAR: u32 = 16;
@@ -36,6 +37,7 @@ pub(crate) struct BlendBuffers {
     yuv_full: bool,
     map_state: Arc<AtomicU8>,
     params: wgpu::Buffer,
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) target: wgpu::Texture,
     target_view: wgpu::TextureView,
     groups: Vec<(Vec<wgpu::Texture>, wgpu::BindGroup)>,
@@ -44,8 +46,11 @@ pub(crate) struct BlendBuffers {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Resolve {
     Pixels,
+    #[cfg(any(target_os = "macos", test))]
     Target,
-    Yuv { planar: bool },
+    Yuv {
+        planar: bool,
+    },
 }
 
 pub(crate) struct Batch<'a> {
@@ -219,6 +224,7 @@ fn buffers<'a>(
                 PARAMS_BYTES,
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             ),
+            #[cfg(any(target_os = "macos", test))]
             target,
             target_view,
             groups: Vec::new(),
@@ -322,6 +328,7 @@ pub(crate) fn blend(
     let flags = (u32::from(batch.first) * CLEAR)
         | match batch.resolve {
             Some(Resolve::Pixels) => TO_PIXELS,
+            #[cfg(any(target_os = "macos", test))]
             Some(Resolve::Target) => TO_TARGET,
             Some(Resolve::Yuv { planar: true }) => TO_YUV | YUV_PLANAR,
             Some(Resolve::Yuv { planar: false }) => TO_YUV,

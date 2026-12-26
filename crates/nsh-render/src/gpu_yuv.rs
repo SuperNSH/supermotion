@@ -12,6 +12,7 @@ struct Converter {
     layout: wgpu::BindGroupLayout,
 }
 
+#[cfg(any(target_os = "macos", test))]
 struct BiplanarConverter {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
@@ -59,10 +60,12 @@ pub(crate) fn fits(width: u32, height: u32) -> bool {
     width > 0 && height > 0 && width.is_multiple_of(BLOCK_WIDTH) && height.is_multiple_of(2)
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn fits_biplanar(width: u32, height: u32) -> bool {
     width > 0 && height > 0 && width.is_multiple_of(2) && height.is_multiple_of(2)
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn biplanar_supported(adapter: &wgpu::Adapter) -> bool {
     if !adapter.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) {
         return false;
@@ -145,6 +148,7 @@ fn converter(device: &wgpu::Device) -> &'static Converter {
     })
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn biplanar_converter(device: &wgpu::Device) -> &'static BiplanarConverter {
     static CONVERTER: OnceLock<BiplanarConverter> = OnceLock::new();
     CONVERTER.get_or_init(|| {
@@ -192,6 +196,7 @@ fn biplanar_converter(device: &wgpu::Device) -> &'static BiplanarConverter {
     })
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn encode_biplanar(
     shared: &SharedGpuContext,
     encoder: &mut wgpu::CommandEncoder,
