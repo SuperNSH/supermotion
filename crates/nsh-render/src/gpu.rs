@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    collections::VecDeque,
     sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, mpsc},
 };
 
@@ -36,8 +37,50 @@ pub enum RenderedFrame {
     GpuTexture { texture: wgpu::Texture, width: u32, height: u32, premultiplied: bool },
 }
 
+const MAX_PIPELINES: usize = 64;
+
+struct PipelineCache<T> {
+    map: FxHashMap<u64, T>,
+    order: VecDeque<u64>,
+    cap: usize,
+}
+
+impl<T> PipelineCache<T> {
+    fn new(cap: usize) -> Self {
+        Self { map: FxHashMap::default(), order: VecDeque::new(), cap }
+    }
+
+    fn get(&self, key: &u64) -> Option<&T> {
+        self.map.get(key)
+    }
+
+    fn insert(&mut self, key: u64, value: T) {
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = value;
+            return;
+        }
+        if self.cap == 0 {
+            return;
+        }
+        while self.map.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key);
+        self.map.insert(key, value);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
 pub struct Gpu {
-    pipelines: RwLock<FxHashMap<u64, Arc<wgpu::RenderPipeline>>>,
+    pipelines: RwLock<PipelineCache<Arc<wgpu::RenderPipeline>>>,
 }
 
 // why: nsh_content is premultiplied Rgba8Unorm with view_formats: &[], so an Rgba8UnormSrgb view fails validation and darkens translucent pixels.
@@ -80,7 +123,7 @@ struct Device {
 
 impl Gpu {
     pub fn lazy() -> Arc<Gpu> {
-        Arc::new(Gpu { pipelines: RwLock::new(FxHashMap::default()) })
+        Arc::new(Gpu { pipelines: RwLock::new(PipelineCache::new(MAX_PIPELINES)) })
     }
 
     pub fn available(&self) -> bool {
@@ -833,5 +876,37 @@ mod tests {
 
         assert!(needs_linear_prepass("fn fx_light(p: vec2f) -> vec4f { return fx_sample(p); }"));
         assert!(!needs_linear_prepass("fn shade(uv: vec2f) -> vec4f { return sample_content(uv); }"));
+    }
+
+    #[test]
+    fn pipeline_cache_evicts_oldest_past_cap_without_growing() {
+        let mut cache = PipelineCache::new(3);
+        cache.insert(1, "p1");
+        cache.insert(2, "p2");
+        cache.insert(3, "p3");
+        assert_eq!(cache.len(), 3);
+
+        cache.insert(2, "p2-updated");
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get(&2), Some(&"p2-updated"));
+
+        cache.insert(4, "p4");
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get(&1), None);
+        assert_eq!(cache.get(&2), Some(&"p2-updated"));
+        assert_eq!(cache.get(&3), Some(&"p3"));
+        assert_eq!(cache.get(&4), Some(&"p4"));
+
+        let mut bounded = PipelineCache::new(MAX_PIPELINES);
+        for key in 0..(MAX_PIPELINES as u64 + 16) {
+            bounded.insert(key, key);
+        }
+        assert_eq!(bounded.len(), MAX_PIPELINES);
+        for evicted in 0..16u64 {
+            assert_eq!(bounded.get(&evicted), None);
+        }
+        for retained in 16..(MAX_PIPELINES as u64 + 16) {
+            assert_eq!(bounded.get(&retained), Some(&retained));
+        }
     }
 }
