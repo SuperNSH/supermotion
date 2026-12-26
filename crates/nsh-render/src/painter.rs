@@ -1471,7 +1471,7 @@ impl Painter {
             let pixels = (size.0 as i32, size.1 as i32);
             let parts = self.render_cpu_filtered_parts(simple, content, scale, phase, origin, size)?;
             let mut surface = raster_n32_premul(pixels)
-                .ok_or(RenderError::Surface { width: pixels.0 as u32, height: pixels.1 as u32 })?;
+                .ok_or_else(|| RenderError::surface(pixels.0 as u32, pixels.1 as u32))?;
             let canvas = surface.canvas();
             canvas.clear(Color::TRANSPARENT);
             let sampling = SamplingOptions::new(FilterMode::Nearest, MipmapMode::None);
@@ -1561,7 +1561,7 @@ impl Painter {
         let h = size.1 as usize;
         let info = ImageInfo::new((w as i32, h as i32), ColorType::RGBA8888, AlphaType::Premul, None);
         let mut surface =
-            surfaces::raster(&info, None, None).ok_or(RenderError::Surface { width: w as u32, height: h as u32 })?;
+            surfaces::raster(&info, None, None).ok_or_else(|| RenderError::surface(w as u32, h as u32))?;
         let canvas = surface.canvas();
         canvas.clear(Color::TRANSPARENT);
         canvas.translate((phase.0 - origin.0, phase.1 - origin.1));
@@ -1579,7 +1579,7 @@ impl Painter {
         let row_bytes = w * 4;
         let mut rgba = vec![0u8; row_bytes * h];
         if !surface.read_pixels(&info, &mut rgba, row_bytes, (0, 0)) {
-            return Err(RenderError::Readback { width: w as u32, height: h as u32 });
+            return Err(RenderError::readback(w as u32, h as u32));
         }
 
         match simple {
@@ -1588,7 +1588,7 @@ impl Painter {
                 let (blurred, bw, bh, ds) = cpu_blur_rgba_downscaled(&rgba, w, h, sx, sy);
                 let b_info = ImageInfo::new((bw as i32, bh as i32), ColorType::RGBA8888, AlphaType::Premul, None);
                 let image = images::raster_from_data(&b_info, Data::new_copy(&blurred), bw * 4)
-                    .ok_or(RenderError::Surface { width: bw as u32, height: bh as u32 })?;
+                    .ok_or_else(|| RenderError::surface(bw as u32, bh as u32))?;
                 Ok(CpuFilteredParts {
                     shadow: None,
                     foreground: image,
@@ -1606,7 +1606,7 @@ impl Painter {
                 tint_shadow_rgba(&blurred_a, color, &mut tinted);
                 let s_info = ImageInfo::new((bw as i32, bh as i32), ColorType::RGBA8888, AlphaType::Premul, None);
                 let shadow_img = images::raster_from_data(&s_info, Data::new_copy(&tinted), bw * 4)
-                    .ok_or(RenderError::Surface { width: bw as u32, height: bh as u32 })?;
+                    .ok_or_else(|| RenderError::surface(bw as u32, bh as u32))?;
                 let fg_img = surface.image_snapshot();
                 Ok(CpuFilteredParts {
                     shadow: Some((shadow_img, (offset_x * scale.0, offset_y * scale.1), ds)),
