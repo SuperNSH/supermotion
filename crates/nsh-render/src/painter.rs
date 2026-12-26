@@ -706,9 +706,9 @@ impl Painter {
     fn paint_as(&mut self, list: &DisplayList, out: &mut [u8], alpha: AlphaType) -> Result<(), RenderError> {
         let (width, height) = frame_bytes(list, out)?;
         let _queue = self.lane.as_ref().map(|lane| lane.shared().lock_queue());
+        let is_cpu = self.lane.is_none();
         let read = self.draw_list(list, alpha == AlphaType::Premul).map(|mut surface| {
-            let info = ImageInfo::new((width, height), ColorType::RGBA8888, alpha, None);
-            let read = surface.read_pixels(&info, out, (width * 4) as usize, (0, 0));
+            let read = read_surface_rgba(&mut surface, width, height, alpha, out, is_cpu);
             self.surface = Some(surface);
             read
         });
@@ -1822,10 +1822,9 @@ impl Painter {
             }
             return Ok(RenderedFrame::GpuTexture { texture, width, height, premultiplied: true });
         }
-        let info = ImageInfo::new((w, h), ColorType::RGBA8888, AlphaType::Premul, None);
         let mut pixels = vec![0u8; width as usize * height as usize * 4];
         self.shader_readbacks += 1;
-        if !surface.read_pixels(&info, &mut pixels, width as usize * 4, (0, 0)) {
+        if !read_surface_rgba(&mut surface, w, h, AlphaType::Premul, &mut pixels, true) {
             return Err(RenderError::readback(width, height));
         }
         Ok(RenderedFrame::Pixels(Picture { width, height, pixels }))
@@ -1850,14 +1849,10 @@ impl Painter {
         self.shader_readbacks += 1;
         if right > left && bottom > top {
             let (w, h) = ((right - left) as usize, (bottom - top) as usize);
-            let mut part = vec![0u8; w * h * 4];
+            let dst_offset = (top - y0) as usize * width as usize * 4 + (left - x0) as usize * 4;
             let info = ImageInfo::new((w as i32, h as i32), ColorType::RGBA8888, AlphaType::Premul, None);
-            if !canvas.read_pixels(&info, &mut part, w * 4, (left, top)) {
+            if !canvas.read_pixels(&info, &mut pixels[dst_offset..], width as usize * 4, (left, top)) {
                 return Err(RenderError::readback(w as u32, h as u32));
-            }
-            for row in 0..h {
-                let to = (top - y0 + row as i32) as usize * width as usize * 4 + (left - x0) as usize * 4;
-                pixels[to..to + w * 4].copy_from_slice(&part[row * w * 4..(row + 1) * w * 4]);
             }
         }
         Ok(RenderedFrame::Pixels(Picture { width, height, pixels }))
@@ -2421,6 +2416,60 @@ fn frame_bytes(list: &DisplayList, out: &[u8]) -> Result<(i32, i32), RenderError
         return Err(RenderError::frame_size(expected, out.len()));
     }
     Ok((width, height))
+}
+
+fn read_surface_rgba(
+    surface: &mut Surface,
+    width: i32,
+    height: i32,
+    alpha: AlphaType,
+    out: &mut [u8],
+    try_peek: bool,
+) -> bool {
+    if try_peek
+        && let Some(pixmap) = surface.peek_pixels()
+        && copy_pixmap_rgba(&pixmap, width, height, alpha, out)
+    {
+        return true;
+    }
+    let info = ImageInfo::new((width, height), ColorType::RGBA8888, alpha, None);
+    surface.read_pixels(&info, out, width as usize * 4, (0, 0))
+}
+
+fn copy_pixmap_rgba(pixmap: &skia_safe::Pixmap, width: i32, height: i32, alpha: AlphaType, out: &mut [u8]) -> bool {
+    if pixmap.width() != width
+        || pixmap.height() != height
+        || pixmap.color_type() != ColorType::RGBA8888
+        || pixmap.alpha_type() != alpha
+    {
+        return false;
+    }
+    let Some(src) = pixmap.bytes() else {
+        return false;
+    };
+    let row_bytes = width as usize * 4;
+    let rows = height as usize;
+    let total_bytes = row_bytes * rows;
+    if out.len() < total_bytes {
+        return false;
+    }
+    let src_row_bytes = pixmap.row_bytes();
+    if src_row_bytes == row_bytes {
+        if src.len() < total_bytes {
+            return false;
+        }
+        out[..total_bytes].copy_from_slice(&src[..total_bytes]);
+        return true;
+    }
+    if src_row_bytes < row_bytes || rows == 0 || src.len() < (rows - 1) * src_row_bytes + row_bytes {
+        return false;
+    }
+    for y in 0..rows {
+        let s = y * src_row_bytes;
+        let d = y * row_bytes;
+        out[d..d + row_bytes].copy_from_slice(&src[s..s + row_bytes]);
+    }
+    true
 }
 
 fn at_device_scale<'a>(canvas: &Canvas, item: &'a scene::ShaderItem) -> Fitted<'a> {
@@ -6155,5 +6204,31 @@ mod tests {
         assert_eq!(painter.text_pictures.misses, 2);
         assert_eq!(painter.text_pictures.hits, 2);
         assert_eq!(buf, blue_expected);
+    }
+
+    #[test]
+    fn peek_pixels_readback_matches_read_pixels_bit_for_bit() {
+        for (width, height) in [(64, 48), (37, 19)] {
+            let mut list = DisplayList::new(SceneSize::new(width as f32, height as f32), 1.0, Rgba::new(0, 0, 0, 0));
+            list.push(DisplayItem::FillRRect {
+                rect: SceneRect::new(2.0, 3.0, 20.0, 14.0),
+                radii: scene::Radii::default(),
+                paint: Fill::solid(Rgba::new(255, 64, 32, 128)),
+            });
+            list.push(DisplayItem::FillRRect {
+                rect: SceneRect::new(10.0, 5.0, 24.0, 10.0),
+                radii: scene::Radii::default(),
+                paint: Fill::solid(Rgba::new(16, 180, 240, 255)),
+            });
+            let mut painter = Painter::new();
+            for alpha in [AlphaType::Premul, AlphaType::Unpremul] {
+                let mut surface = painter.draw_list(&list, alpha == AlphaType::Premul).expect("draw list");
+                let mut via_peek = vec![0xAAu8; width * height * 4];
+                let mut via_read = vec![0x55u8; width * height * 4];
+                assert!(read_surface_rgba(&mut surface, width as i32, height as i32, alpha, &mut via_peek, true));
+                assert!(read_surface_rgba(&mut surface, width as i32, height as i32, alpha, &mut via_read, false));
+                assert_eq!(via_peek, via_read, "{width}x{height} {alpha:?}");
+            }
+        }
     }
 }

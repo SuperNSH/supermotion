@@ -242,6 +242,34 @@ unsafe fn accumulate_general_avx2(pixels: &[[u8; 4]], weight: u32, sums: &mut [[
     }
 }
 
+pub const STRIP_PIXELS: usize = 1024;
+const STRIP_SAMPLES: usize = STRIP_PIXELS * 4;
+
+pub fn blend_frames(frames: &[(&[u8], u32, bool)], total: u32, out: &mut [u8]) {
+    if total == 0 {
+        out.fill(0);
+        return;
+    }
+    let len = out.len() & !3;
+    let mut sums = [0u32; STRIP_SAMPLES];
+    let mut offset = 0;
+    while offset < len {
+        let chunk_len = (len - offset).min(STRIP_SAMPLES);
+        let strip_sums = &mut sums[..chunk_len];
+        strip_sums.fill(0);
+        for &(pixels, weight, opaque) in frames {
+            if weight == 0 || offset >= pixels.len() {
+                continue;
+            }
+            let end = (offset + chunk_len).min(pixels.len() & !3);
+            let count = end - offset;
+            accumulate(&pixels[offset..end], weight, &mut strip_sums[..count], opaque);
+        }
+        resolve(strip_sums, total, &mut out[offset..offset + chunk_len]);
+        offset += chunk_len;
+    }
+}
+
 pub fn resolve(sums: &[u32], total: u32, out: &mut [u8]) {
     if total == 0 {
         out.fill(0);
@@ -441,5 +469,44 @@ mod tests {
             }
             assert_eq!(got, expected, "total {total}");
         }
+    }
+
+    #[test]
+    fn blend_frames_matches_full_frame_accumulate_and_resolve() {
+        let mut next = noise(1337);
+        let pixel_count = STRIP_PIXELS * 2 + 37;
+        let len = pixel_count * 4;
+        let make_frame = |next: &mut dyn FnMut() -> u8, opaque: bool| {
+            let mut frame = vec![0u8; len];
+            for px in frame.as_chunks_mut::<4>().0 {
+                *px = [next(), next(), next(), if opaque { 255 } else { next() }];
+            }
+            frame
+        };
+        let f0 = make_frame(&mut next, false);
+        let f1 = make_frame(&mut next, true);
+        let f2 = make_frame(&mut next, false);
+        let f3 = make_frame(&mut next, true);
+        let frames: Vec<(&[u8], u32, bool)> = vec![(&f0, 1, false), (&f1, 0, true), (&f2, 3, false), (&f3, 4, true)];
+        let total = 8;
+
+        let mut sums = vec![0u32; len];
+        for &(pixels, weight, opaque) in &frames {
+            accumulate(pixels, weight, &mut sums, opaque);
+        }
+        let mut expected = vec![0u8; len];
+        resolve(&sums, total, &mut expected);
+
+        let mut fused = vec![0xAAu8; len];
+        blend_frames(&frames, total, &mut fused);
+        assert_eq!(fused, expected);
+
+        let mut empty_out = vec![0x55u8; len];
+        blend_frames(&[], total, &mut empty_out);
+        assert!(empty_out.iter().all(|&b| b == 0));
+
+        let mut zero_total_out = vec![0x77u8; len];
+        blend_frames(&frames, 0, &mut zero_total_out);
+        assert!(zero_total_out.iter().all(|&b| b == 0));
     }
 }
