@@ -415,6 +415,10 @@ impl GpuLane {
         gpu_blend::read_pixels(self.shared, &mut self.blend, submission, out)
     }
 
+    pub(crate) fn read_blend_yuv(&mut self, submission: wgpu::SubmissionIndex, out: &mut [u8]) -> Result<(), String> {
+        gpu_blend::read_yuv(self.shared, &mut self.blend, submission, out)
+    }
+
     pub(crate) fn blend_target(&self) -> Option<wgpu::Texture> {
         self.blend.as_ref().map(|buffers| buffers.target.clone())
     }

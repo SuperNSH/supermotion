@@ -408,9 +408,8 @@ impl Painter {
         if out.len() as u64 != u64::from(width) * u64::from(height) * 3 / 2 {
             return Err(RenderError::readback(width, height));
         }
-        self.blend_parts(parts, total, (width, height), Resolve::Target, |lane, _| {
-            let target = lane.blend_target().ok_or_else(|| RenderError::readback(width, height))?;
-            lane.read_yuv(&target, planar, out).map_err(RenderError::gpu_renderer)
+        self.blend_parts(parts, total, (width, height), Resolve::Yuv { planar }, |lane, submission| {
+            lane.read_blend_yuv(submission, out).map_err(RenderError::gpu_renderer)
         })?;
         Ok(true)
     }
