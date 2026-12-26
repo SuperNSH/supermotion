@@ -1140,8 +1140,8 @@ impl<M: TextEngine + 'static> Driver<M> {
         if self.sink.has_errors.load(Ordering::Acquire)
             && let Some(message) = lock(&self.sink.errors).first()
         {
+            crate::app_log::uncaught_reported(message);
             let message = self.symbolicate(message);
-            crate::app_log::uncaught_reported(&message);
             return Err(Error::engine(format!("the app failed: {message}")));
         }
         if self.has_shared_error.load(Ordering::Acquire) {
