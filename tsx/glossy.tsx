@@ -455,7 +455,8 @@ float shapeSdf(vec2 p, float k, vec2 off, vec2 size) {
     return smax(outerTri, -innerTri, m * 0.015);
   }
   if (k < 15.5) {
-    float cinch = 1.0 + 0.06 * exp(-pow((q.y - mag.y * 0.04) / (mag.y * 0.30), 2.0));
+    float cy = (q.y - mag.y * 0.04) / (mag.y * 0.30);
+    float cinch = 1.0 + 0.06 * exp(-cy * cy);
     float page = sdRoundBox(vec2(q.x * cinch, q.y - mag.y * 0.06), vec2(mag.x * 0.94, mag.y * 0.88), m * 0.24);
     float topLip = sdRoundBox(q - vec2(0.0, -mag.y * 0.19), vec2(mag.x * 0.78, mag.y * 0.78), m * 0.20);
     return min(page, topLip);
@@ -634,7 +635,8 @@ vec3 brandColor(vec2 p, float k, vec2 off, vec2 size, vec3 fallback) {
     return col;
   }
   if (k > 14.5 && k < 15.5) {
-    float cinch = 1.0 + 0.06 * exp(-pow((q.y - mag.y * 0.04) / (mag.y * 0.30), 2.0));
+    float cy = (q.y - mag.y * 0.04) / (mag.y * 0.30);
+    float cinch = 1.0 + 0.06 * exp(-cy * cy);
     float page = sdRoundBox(vec2(q.x * cinch, q.y - mag.y * 0.06), vec2(mag.x * 0.94, mag.y * 0.88), m * 0.24);
     if (page > 0.004) { return vec3(0.80, 0.94, 1.0); }
     float ty = clamp((q.y / mag.y) * 0.5 + 0.5, 0.0, 1.0);
@@ -703,22 +705,28 @@ const SHADER_BODY = `float marbleFactor() {
 }
 
 float mixSdf(vec2 p) {
-  float dA = setA(p);
-  float dB = setB(p);
   if (uMorphStyle > 0.5) {
     float m = clamp(uMorph, 0.0, 1.0);
+    if (m <= 0.0) { return setA(p); }
+    if (m >= 1.0) { return setB(p); }
     float dOrb = length(p) - 0.56;
-    float aOut = smoothstep(0.0, 0.46, m);
-    float bIn = smoothstep(0.54, 1.0, m);
     if (m < 0.5) {
+      float dA = setA(p);
+      float aOut = smoothstep(0.0, 0.46, m);
       float k = 0.24 * sin(3.1415927 * aOut);
       float blended = mix(dA, dOrb, aOut);
       return mix(blended, smin(dA, dOrb, 0.16), k);
     }
+    float dB = setB(p);
+    float bIn = smoothstep(0.54, 1.0, m);
     float k = 0.24 * sin(3.1415927 * bIn);
     float blended = mix(dOrb, dB, bIn);
     return mix(blended, smin(dOrb, dB, 0.16), k);
   }
+  if (uMorph <= 0.0) { return setA(p); }
+  if (uMorph >= 1.0) { return setB(p); }
+  float dA = setA(p);
+  float dB = setB(p);
   float goo = 4.0 * uMorph * (1.0 - uMorph) * clamp(uGoo, 0.0, 1.0);
   float dBlob = smin(dA, dB, 0.04 + 0.30 * goo);
   float d = mix(mix(dA, dB, uMorph), dBlob, goo);
@@ -776,10 +784,17 @@ vec3 sideColor(
 
 vec3 bodyColor(vec2 p, float nz, float mid, float marble) {
   vec2 cp = marble > 0.01 ? rot2(p, marble * 0.7) * mix(1.0, 0.78, marble) : p;
-  vec3 a = sideColor(cp, nz, uModeA, uStopsA, uA0, uA1, uA2, uA3, uKindA0, uOffA0, uSizeA0);
-  vec3 b = sideColor(cp, nz, uModeB, uStopsB, uB0, uB1, uB2, uB3, uKindB0, uOffB0, uSizeB0);
   float blendT = uMorphStyle > 0.5 ? smoothstep(0.24, 0.76, uMorph) : uMorph;
-  vec3 mixed = mix(a, b, blendT);
+  vec3 mixed;
+  if (blendT <= 0.0) {
+    mixed = sideColor(cp, nz, uModeA, uStopsA, uA0, uA1, uA2, uA3, uKindA0, uOffA0, uSizeA0);
+  } else if (blendT >= 1.0) {
+    mixed = sideColor(cp, nz, uModeB, uStopsB, uB0, uB1, uB2, uB3, uKindB0, uOffB0, uSizeB0);
+  } else {
+    vec3 a = sideColor(cp, nz, uModeA, uStopsA, uA0, uA1, uA2, uA3, uKindA0, uOffA0, uSizeA0);
+    vec3 b = sideColor(cp, nz, uModeB, uStopsB, uB0, uB1, uB2, uB3, uKindB0, uOffB0, uSizeB0);
+    mixed = mix(a, b, blendT);
+  }
   if (marble > 0.01) {
     vec3 orbGrad = mix(
       mix(vec3(1.0, 0.42, 0.32), vec3(0.16, 0.56, 1.0), smoothstep(-0.45, 0.35, p.x - p.y * 0.5)),
@@ -793,6 +808,7 @@ vec3 bodyColor(vec2 p, float nz, float mid, float marble) {
 }
 
 vec4 main(vec2 fragCoord) {
+  if (uOpacity <= 0.0) { return vec4(0.0); }
   float unitPx = max(min(uRes.x, uRes.y) * 0.5, 1.0);
   vec2 p = (fragCoord - uRes * 0.5) / unitPx;
   float c = cos(-uRot);
@@ -821,6 +837,14 @@ vec4 main(vec2 fragCoord) {
   vec2 gdir = grad / glen;
 
   float inside = 1.0 - smoothstep(-aa, aa, dn);
+  float haloFalloff = uFinish > 0.5 ? 3.2 : 5.4;
+  float haloLimit = uFinish > 0.5 ? 1.38 : 1.02;
+  float glow = clamp(uGlow, 0.0, 4.0);
+  float halo = (inside < 1.0 && glow > 0.0)
+    ? exp(-max(dn, 0.0) * haloFalloff) * glow * (1.0 - smoothstep(0.62, haloLimit, length(p * vec2(spinAbs, 1.0))))
+    : 0.0;
+  if (inside <= 0.0 && halo <= 0.0) { return vec4(0.0); }
+
   float marble = marbleFactor();
   float bevel = max(uBevel, 0.02) * (1.0 + 0.22 * goo + 1.4 * marble);
   float u = clamp(-dn / bevel, 0.0, 1.0);
@@ -833,48 +857,55 @@ vec4 main(vec2 fragCoord) {
   vec3 n = normalize(vec3(-dh.x, -dh.y, 1.0));
 
   vec3 base = bodyColor(p, n.z, goo, marble);
-  vec3 lit;
-  if (uFinish > 0.5) {
-    vec3 L1 = normalize(vec3(0.45, -0.68, 0.58));
-    float wrap1 = clamp(dot(n, L1) * 0.5 + 0.5, 0.0, 1.0);
-    float faceShade = mix(0.92 + 0.09 * wrap1, 0.56 + 0.48 * wrap1, marble);
-    lit = base * faceShade;
+  vec3 lit = vec3(0.0);
+  if (inside > 0.0) {
+    if (uFinish > 0.5) {
+      vec3 L1 = vec3(0.4497078, -0.6795584, 0.5796234);
+      float wrap1 = clamp(dot(n, L1) * 0.5 + 0.5, 0.0, 1.0);
+      float faceShade = mix(0.92 + 0.09 * wrap1, 0.56 + 0.48 * wrap1, marble);
+      lit = base * faceShade;
 
-    float ridgePos = exp(-pow((u - 0.13) / 0.065, 2.0));
-    float streak1 = pow(max(dot(gdir, normalize(vec2(0.68, -0.73))), 0.0), 10.0) * ridgePos;
-    float streak2 = pow(max(dot(gdir, normalize(vec2(-0.68, 0.73))), 0.0), 10.0) * ridgePos;
-    float streak = (streak1 * 0.95 + streak2 * 0.80) * (1.0 - marble * 0.85);
-    lit += vec3(1.0) * streak * uGloss * 0.92;
+      float ru = (u - 0.13) / 0.065;
+      float ridgePos = exp(-ru * ru);
+      float sdot = dot(gdir, vec2(0.6816037, -0.7317216));
+      float s2 = sdot * sdot;
+      float s4 = s2 * s2;
+      float s10 = s4 * s4 * s2;
+      float streak = s10 * ridgePos * (sdot >= 0.0 ? 0.95 : 0.80) * (1.0 - marble * 0.85);
+      lit += vec3(1.0) * streak * uGloss * 0.92;
 
-    float orbSpec = pow(max(dot(n, normalize(vec3(-0.34, -0.54, 0.77))), 0.0), 22.0);
-    float orbRim = pow(1.0 - clamp(n.z, 0.0, 1.0), 2.6);
-    lit += vec3(1.0) * orbSpec * marble * 0.92 * uGloss;
-    lit += mix(base, vec3(1.0), 0.72) * orbRim * marble * 0.65 * uRim;
-    lit += vec3(0.92, 0.97, 1.0) * spinEdge * 0.28 * (1.0 - u * 0.65);
-  } else {
-    vec3 L1 = normalize(vec3(-0.46, -0.68, 0.62));
-    vec3 L2 = normalize(vec3(0.66, 0.58, 0.48));
-    float wrap1 = clamp(dot(n, L1) * 0.5 + 0.5, 0.0, 1.0);
-    float wrap2 = clamp(dot(n, L2) * 0.5 + 0.5, 0.0, 1.0);
-    lit = base * (0.22 + 0.62 * wrap1 * wrap1 + 0.24 * wrap2);
-    float key = pow(max(dot(n, normalize(L1 + vec3(0.0, 0.0, 1.0))), 0.0), 110.0);
-    float fill = pow(max(dot(n, normalize(L2 + vec3(0.0, 0.0, 1.0))), 0.0), 52.0);
-    lit += vec3(1.0, 0.985, 0.96) * key * uGloss * 1.35;
-    lit += mix(base, vec3(1.0), 0.55) * fill * uGloss * 0.26;
-    float fres = pow(1.0 - clamp(n.z, 0.0, 1.0), 3.0);
-    lit += mix(base, vec3(1.0), 0.55) * fres * uRim * 1.05;
-    float thin = 1.0 - u;
-    lit += base * thin * thin * 0.24 * uRim;
-    lit += vec3(1.0, 0.96, 0.92) * pow(clamp(n.y, 0.0, 1.0), 2.0) * 0.06;
-    lit *= mix(0.62, 1.0, smoothstep(0.0, 0.05, -dn));
+      float orbSpec = pow(max(dot(n, vec3(-0.3399830, -0.5399730, 0.7699615)), 0.0), 22.0);
+      float orbRim = pow(1.0 - clamp(n.z, 0.0, 1.0), 2.6);
+      lit += vec3(1.0) * orbSpec * marble * 0.92 * uGloss;
+      lit += mix(base, vec3(1.0), 0.72) * orbRim * marble * 0.65 * uRim;
+      lit += vec3(0.92, 0.97, 1.0) * spinEdge * 0.28 * (1.0 - u * 0.65);
+    } else {
+      vec3 L1 = vec3(-0.4471291, -0.6609734, 0.6026522);
+      vec3 L2 = vec3(0.6592094, 0.5793053, 0.4794250);
+      float wrap1 = clamp(dot(n, L1) * 0.5 + 0.5, 0.0, 1.0);
+      float wrap2 = clamp(dot(n, L2) * 0.5 + 0.5, 0.0, 1.0);
+      lit = base * (0.22 + 0.62 * wrap1 * wrap1 + 0.24 * wrap2);
+      float key = pow(max(dot(n, vec3(-0.2497458, -0.3691895, 0.8951682)), 0.0), 110.0);
+      float fill = pow(max(dot(n, vec3(0.3832321, 0.3367798, 0.8600654)), 0.0), 52.0);
+      lit += vec3(1.0, 0.985, 0.96) * key * uGloss * 1.35;
+      lit += mix(base, vec3(1.0), 0.55) * fill * uGloss * 0.26;
+      float f0 = 1.0 - clamp(n.z, 0.0, 1.0);
+      float fres = f0 * f0 * f0;
+      lit += mix(base, vec3(1.0), 0.55) * fres * uRim * 1.05;
+      float thin = 1.0 - u;
+      lit += base * thin * thin * 0.24 * uRim;
+      float ny = clamp(n.y, 0.0, 1.0);
+      lit += vec3(1.0, 0.96, 0.92) * (ny * ny) * 0.06;
+      lit *= mix(0.62, 1.0, smoothstep(0.0, 0.05, -dn));
 
-    float crease = exp(-pow(detailAt(p) / max(aa * 2.0, 0.008), 2.0)) * uDetail;
-    lit *= 1.0 - 0.36 * crease * inside;
+      if (uDetail > 0.0) {
+        float dt = detailAt(p) / max(aa * 2.0, 0.008);
+        float crease = exp(-dt * dt) * uDetail;
+        lit *= 1.0 - 0.36 * crease * inside;
+      }
+    }
   }
 
-  float haloFalloff = uFinish > 0.5 ? 3.2 : 5.4;
-  float haloLimit = uFinish > 0.5 ? 1.38 : 1.02;
-  float halo = exp(-max(dn, 0.0) * haloFalloff) * clamp(uGlow, 0.0, 4.0) * (1.0 - smoothstep(0.62, haloLimit, length(p * vec2(spinAbs, 1.0))));
   vec3 haloCol = uFinish > 0.5 ? base * 0.85 : mix(base, vec3(1.0), 0.18);
   float haloStrength = uFinish > 0.5 ? 0.30 : 0.85;
   float alpha = inside + halo * haloStrength * (1.0 - inside);

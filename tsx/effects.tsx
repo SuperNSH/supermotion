@@ -743,10 +743,14 @@ fn F.run(c: vec4f, uv: vec2f) -> vec4f {
 `;
 
 const BLEED_WGSL = `
-fn F.solid(at: vec2f, reach: i32) -> bool {
-  for (var y = -reach; y <= reach; y += reach) {
-    for (var x = -reach; x <= reach; x += reach) {
-      if (sample_content(at + vec2f(f32(x), f32(y)) / nsh.size).a < 0.999) {
+fn F.solid(at: vec2f, reach: f32, inv_size: vec2f) -> bool {
+  let step = inv_size * reach;
+  for (var y = -1; y <= 1; y++) {
+    for (var x = -1; x <= 1; x++) {
+      if (x == 0 && y == 0) {
+        continue;
+      }
+      if (sample_content(at + vec2f(f32(x), f32(y)) * step).a < 0.999) {
         return false;
       }
     }
@@ -756,20 +760,32 @@ fn F.solid(at: vec2f, reach: i32) -> bool {
 
 fn F.run(uv: vec2f) -> vec4f {
   let c = sample_content(uv);
-  if (U.shrink >= 0.0 || c.a <= 0.0 || F.solid(uv, 2)) {
+  if (U.shrink >= 0.0 || c.a <= 0.0) {
+    return c;
+  }
+  let inv_size = 1.0 / nsh.size;
+  if (c.a >= 0.999 && F.solid(uv, 2.0, inv_size)) {
     return c;
   }
   var color = c.rgb;
   var best = 200;
   for (var y = -4; y <= 4; y++) {
+    let oy = f32(y) * inv_size.y;
     for (var x = -4; x <= 4; x++) {
-      let at = uv + vec2f(f32(x), f32(y)) / nsh.size;
       let away = x * x + y * y;
-      if (away < best && F.solid(at, 2)) {
-        color = sample_content(at).rgb;
+      if (away >= best) {
+        continue;
+      }
+      let at = uv + vec2f(f32(x) * inv_size.x, oy);
+      let s = sample_content(at);
+      if (s.a < 0.999) {
+        continue;
+      }
+      if (F.solid(at, 2.0, inv_size)) {
+        color = s.rgb;
         best = away;
-      } else if (away + 100 < best && F.solid(at, 1)) {
-        color = sample_content(at).rgb;
+      } else if (away + 100 < best && F.solid(at, 1.0, inv_size)) {
+        color = s.rgb;
         best = away + 100;
       }
     }
@@ -1214,37 +1230,49 @@ function morph(who: string, radius: number, keep: "<" | ">", result: string): Ef
 }
 
 const NEAR_WGSL = `
-fn F.near(uv: vec2f) -> f32 {
+fn F.near(uv: vec2f, center_alpha: f32) -> f32 {
   let reach = i32(ceil(U.width)) + 1;
   let inv_size = 1.0 / nsh.size;
-  var peak = sample_content(uv).a * F.weight(0.0);
+  var peak = center_alpha * F.weight(0.0);
   for (var r = 1; r <= reach; r++) {
-    if (F.weight(f32(r)) <= peak) {
+    let w0 = F.weight(f32(r));
+    if (w0 <= peak) {
       break;
     }
-    for (var i = -r; i <= r; i++) {
-      let off1 = vec2f(f32(i), f32(-r));
-      let w1 = F.weight(length(off1));
-      if (w1 > peak) {
-        peak = max(peak, sample_content(uv + off1 * inv_size).a * w1);
-      }
-      let off2 = vec2f(f32(i), f32(r));
-      let w2 = F.weight(length(off2));
-      if (w2 > peak) {
-        peak = max(peak, sample_content(uv + off2 * inv_size).a * w2);
-      }
+    let rx = f32(r) * inv_size.x;
+    let ry = f32(r) * inv_size.y;
+    peak = max(
+      peak,
+      max(
+        max(sample_content(uv + vec2f(0.0, -ry)).a, sample_content(uv + vec2f(0.0, ry)).a),
+        max(sample_content(uv + vec2f(-rx, 0.0)).a, sample_content(uv + vec2f(rx, 0.0)).a),
+      ) * w0,
+    );
+    if (w0 <= peak) {
+      break;
     }
-    for (var j = -r + 1; j < r; j++) {
-      let off3 = vec2f(f32(-r), f32(j));
-      let w3 = F.weight(length(off3));
-      if (w3 > peak) {
-        peak = max(peak, sample_content(uv + off3 * inv_size).a * w3);
+    let r2 = r * r;
+    for (var i = 1; i <= r; i++) {
+      let w = F.weight(sqrt(f32(r2 + i * i)));
+      if (w <= peak) {
+        break;
       }
-      let off4 = vec2f(f32(r), f32(j));
-      let w4 = F.weight(length(off4));
-      if (w4 > peak) {
-        peak = max(peak, sample_content(uv + off4 * inv_size).a * w4);
+      let ix = f32(i) * inv_size.x;
+      let iy = f32(i) * inv_size.y;
+      var a = max(
+        max(sample_content(uv + vec2f(ix, -ry)).a, sample_content(uv + vec2f(-ix, -ry)).a),
+        max(sample_content(uv + vec2f(ix, ry)).a, sample_content(uv + vec2f(-ix, ry)).a),
+      );
+      if (i < r) {
+        a = max(
+          a,
+          max(
+            max(sample_content(uv + vec2f(-rx, iy)).a, sample_content(uv + vec2f(-rx, -iy)).a),
+            max(sample_content(uv + vec2f(rx, iy)).a, sample_content(uv + vec2f(rx, -iy)).a),
+          ),
+        );
       }
+      peak = max(peak, a * w);
     }
   }
   return peak;
@@ -1263,10 +1291,10 @@ fn F.weight(distance: f32) -> f32 {
 
 fn F.run(uv: vec2f) -> vec4f {
   let c = sample_content(uv);
-  if (c.a >= 1.0 || U.width <= 0.0) {
+  if (c.a >= 1.0 || U.width <= 0.0 || U.color.a <= 0.0) {
     return c;
   }
-  return F.under(c, F.near(uv));
+  return F.under(c, F.near(uv, c.a));
 }
 `;
 
@@ -1278,10 +1306,10 @@ fn F.weight(distance: f32) -> f32 {
 
 fn F.run(uv: vec2f) -> vec4f {
   let c = sample_content(uv);
-  if (c.a >= 1.0 || U.width <= 0.0) {
+  if (c.a >= 1.0 || U.width <= 0.0 || U.color.a <= 0.0) {
     return c;
   }
-  return F.under(c, F.near(uv));
+  return F.under(c, F.near(uv, c.a));
 }
 `;
 
