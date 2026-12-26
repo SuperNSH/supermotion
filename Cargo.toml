@@ -35,7 +35,7 @@ ctrlc = { version = "3", features = ["termination"] }
 log = { version = "0.4", features = ["release_max_level_info"] }
 libc = "0.2"
 libm = "0.2"
-toml = "0.8"
+toml = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 png = { version = "0.18", features = ["zlib-rs"] }
