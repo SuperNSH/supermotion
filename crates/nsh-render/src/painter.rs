@@ -1339,7 +1339,12 @@ impl Painter {
         let Some(mut surface) = self.lane_mut().texture_surface(&src_tex) else {
             return Ok(None);
         };
-        surface.canvas().clear(Color::TRANSPARENT);
+        let used_rect = SkRect::from_xywh(0.0, 0.0, used_w as f32, used_h as f32);
+        let canvas = surface.canvas();
+        canvas.save();
+        canvas.clip_rect(used_rect, ClipOp::Intersect, false);
+        canvas.clear(Color::TRANSPARENT);
+        canvas.restore();
         let mut placements: HashMap<(usize, usize), AtlasTilePlacement> = HashMap::default();
         let mut filter_tiles: Vec<FilterTile> = Vec::with_capacity(packed.len());
         let saved_ratio = self.pixel_ratio;
