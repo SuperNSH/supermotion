@@ -37,7 +37,7 @@ Skia; `nsh-media` encodes the frames with ffmpeg, or with the platform's own enc
   adds `ganesh` and `metal` on macOS, and `ganesh` and `vulkan` on Linux and Windows. It stays vendored until
   the upstream fixes it carries are released ([docs/plans/upstream-switches.md](docs/plans/upstream-switches.md)).
 - NSH crates are pinned to `=0.11.0` from crates.io in the root `[workspace.dependencies]`, with no `[patch.crates-io]`:
-  `cargo tree -i nsh-core` shows one copy and `cargo tree -i wgpu@29` finds nothing. `.github/workflows/nsh-main.yml`
+  `cargo tree -i nsh-core` shows one copy. `.github/workflows/nsh-main.yml`
   rewrites the pins to a checkout of `longbridge/nsh` main nightly and patches crates.io to it; it is not a required check.
 - `ffmpeg` and `ffprobe` are runtime dependencies of `nsh-media`, never linked. Override the binaries with
   the `FFMPEG` and `FFPROBE` environment variables.
