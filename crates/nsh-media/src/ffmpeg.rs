@@ -2301,7 +2301,7 @@ fn measure_loudness(audio: &[AudioInput], duration_s: f64, loudness: &Loudness) 
     let measured = match measure_loudness_in_process(audio, duration_s) {
         Ok(Some(measured)) => measured,
         Ok(None) => return Err(silent_mix()),
-        Err(MediaError::Audio { .. }) => measure_loudness_ffmpeg(audio, duration_s, target)?,
+        Err(error) if error.code() == crate::error::code::AUDIO => measure_loudness_ffmpeg(audio, duration_s, target)?,
         Err(error) => return Err(error),
     };
     if let Some(message) = measured.shortfall(target) {
