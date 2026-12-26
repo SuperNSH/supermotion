@@ -130,10 +130,8 @@ impl GpuViews {
         if !view.dirty && !view.renderer.animating() {
             return Ok(Vec::new());
         }
-        let shared = SharedGpuContext::get().map_err(|message| RenderError::GpuView {
-            id,
-            message: message.replacen(NO_ADAPTER, NO_GPU_VIEW_ADAPTER, 1),
-        })?;
+        let shared = SharedGpuContext::get()
+            .map_err(|message| RenderError::gpu_view(id, message.replacen(NO_ADAPTER, NO_GPU_VIEW_ADAPTER, 1)))?;
         let (device, queue) = (shared.device(), shared.queue());
         let (width, height) = view.pixels;
         let scale = view.scale;
@@ -192,7 +190,7 @@ impl GpuViews {
             Ok(result) => result?,
             Err(message) => {
                 self.views.remove(&id);
-                return Err(RenderError::GpuView { id, message: format!("its renderer panicked: {message}") });
+                return Err(RenderError::gpu_view(id, format!("its renderer panicked: {message}")));
             }
         };
         view.frame = Some(shown(texture, &self.readbacks, self.next_frame));
@@ -243,7 +241,7 @@ fn validated<T>(device: &wgpu::Device, id: u32, work: impl FnOnce() -> T) -> Res
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let value = work();
     match pollster::block_on(scope.pop()) {
-        Some(error) => Err(RenderError::GpuView { id, message: error.to_string() }),
+        Some(error) => Err(RenderError::gpu_view(id, error.to_string())),
         None => Ok(value),
     }
 }

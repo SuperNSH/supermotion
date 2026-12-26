@@ -30,9 +30,9 @@ fn png_into(writer: impl Write, frame: &Frame, compression: png::Compression) ->
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(compression);
-    let mut writer = encoder.write_header().map_err(MediaError::Png)?;
-    writer.write_image_data(frame.data()).map_err(MediaError::Png)?;
-    writer.finish().map_err(MediaError::Png)
+    let mut writer = encoder.write_header().map_err(MediaError::png)?;
+    writer.write_image_data(frame.data()).map_err(MediaError::png)?;
+    writer.finish().map_err(MediaError::png)
 }
 
 pub fn write_jpeg(path: impl AsRef<Path>, frame: &Frame, quality: u8) -> Result<(), MediaError> {
@@ -54,7 +54,7 @@ fn jpeg_into(writer: impl jpeg_encoder::JfifWrite, frame: &Frame, quality: u8) -
     let (width, height) = jpeg_dimensions(frame)?;
     jpeg_encoder::Encoder::new(writer, quality)
         .encode(frame.data(), width, height, jpeg_encoder::ColorType::Rgba)
-        .map_err(MediaError::Jpeg)
+        .map_err(MediaError::jpeg)
 }
 
 fn jpeg_dimensions(frame: &Frame) -> Result<(u16, u16), MediaError> {
@@ -245,7 +245,7 @@ fn converted(mut command: Command, binary: &str) -> Result<(), MediaError> {
         return Ok(());
     }
     let stderr = stderr_tail(&String::from_utf8_lossy(&output.stderr));
-    Err(MediaError::FfmpegFailed { status: output.status.to_string(), stderr_tail: stderr })
+    Err(MediaError::ffmpeg_failed(output.status.to_string(), stderr))
 }
 
 // why: an AVIF keeps its transparency as a second, grey picture that ffmpeg does not merge by itself.

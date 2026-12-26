@@ -382,7 +382,7 @@ impl Painter {
         };
         frame_bytes(&parts[0].0, out)?;
         self.blend_parts(parts, total, size, Resolve::Pixels, |lane, submission| {
-            lane.read_blend(submission, out).map_err(|message| RenderError::GpuRenderer { message })
+            lane.read_blend(submission, out).map_err(RenderError::gpu_renderer)
         })
     }
 
@@ -398,11 +398,11 @@ impl Painter {
             return Ok(false);
         };
         if out.len() as u64 != u64::from(width) * u64::from(height) * 3 / 2 {
-            return Err(RenderError::Readback { width, height });
+            return Err(RenderError::readback(width, height));
         }
         self.blend_parts(parts, total, (width, height), Resolve::Target, |lane, _| {
-            let target = lane.blend_target().ok_or(RenderError::Readback { width, height })?;
-            lane.read_yuv(&target, planar, out).map_err(|message| RenderError::GpuRenderer { message })
+            let target = lane.blend_target().ok_or_else(|| RenderError::readback(width, height))?;
+            lane.read_yuv(&target, planar, out).map_err(RenderError::gpu_renderer)
         })?;
         Ok(true)
     }
@@ -417,22 +417,22 @@ impl Painter {
         let Some((width, height)) = self.blend_size(parts)? else {
             return Ok(());
         };
-        let failed = RenderError::Readback { width, height };
+        let failed = RenderError::readback(width, height);
         self.blend_parts(parts, total, (width, height), Resolve::Target, |lane, _| {
             let image = lane.blend_target().and_then(|target| lane.texture_image(&target, true)).ok_or(failed)?;
             let size = (width as i32, height as i32);
             let (mut target, _texture) =
-                lane.io_surface_target(io_surface, size, None).ok_or(RenderError::Surface { width, height })?;
+                lane.io_surface_target(io_surface, size, None).ok_or_else(|| RenderError::surface(width, height))?;
             let mut paint = SkPaint::default();
             paint.set_blend_mode(BlendMode::Src);
             target.canvas().draw_image(&image, (0, 0), Some(&paint));
-            if lane.finish_on_gpu() { Ok(()) } else { Err(RenderError::Readback { width, height }) }
+            if lane.finish_on_gpu() { Ok(()) } else { Err(RenderError::readback(width, height)) }
         })
     }
 
     fn blend_size(&self, parts: &[(DisplayList, u32)]) -> Result<Option<(u32, u32)>, RenderError> {
         if self.lane.is_none() {
-            return Err(RenderError::GpuRenderer { message: "a CPU painter blends on the CPU".to_owned() });
+            return Err(RenderError::gpu_renderer("a CPU painter blends on the CPU"));
         }
         Ok(parts
             .first()
@@ -490,7 +490,7 @@ impl Painter {
                         lane.recycle(texture);
                     }
                     let Some(target) = lane.texture_surface(texture) else {
-                        drawn = Err(RenderError::Surface { width, height });
+                        drawn = Err(RenderError::surface(width, height));
                         break;
                     };
                     self.current_subframe = Some((subframe_idx, list.items().as_ptr() as usize));
@@ -509,7 +509,7 @@ impl Painter {
                 drop(surfaces);
                 drawn?;
                 if !handed_back {
-                    return Err(RenderError::Readback { width, height });
+                    return Err(RenderError::readback(width, height));
                 }
                 let weights: Vec<u32> = chunk.iter().map(|(_, weight)| *weight).collect();
                 let batch = Batch {
@@ -519,9 +519,9 @@ impl Painter {
                     first: index == 0,
                     resolve: (index + 1 == batches).then_some(resolve),
                 };
-                resolved = lane.blend(&batch).map_err(|message| RenderError::GpuRenderer { message })?;
+                resolved = lane.blend(&batch).map_err(RenderError::gpu_renderer)?;
             }
-            resolved.ok_or(RenderError::Readback { width, height })
+            resolved.ok_or_else(|| RenderError::readback(width, height))
         })();
         self.current_subframe = None;
         self.blend_cacheable = None;
@@ -538,16 +538,16 @@ impl Painter {
         let width = list.size().width.round().max(1.0) as i32;
         let height = list.size().height.round().max(1.0) as i32;
         let Some(lane) = self.lane.as_mut() else {
-            return Err(RenderError::GpuRenderer { message: "a CPU painter cannot draw into an IOSurface".to_owned() });
+            return Err(RenderError::gpu_renderer("a CPU painter cannot draw into an IOSurface"));
         };
         let (target, _texture) = lane
             .io_surface_target(io_surface, (width, height), None)
-            .ok_or(RenderError::Surface { width: width as u32, height: height as u32 })?;
+            .ok_or_else(|| RenderError::surface(width as u32, height as u32))?;
         let finished = self.draw_list_on(list, true, Some(target)).map(|_surface| self.lane_mut().finish_on_gpu());
         self.end_lane_frame();
         if !finished? {
             self.invalidate_prefix_cache();
-            return Err(RenderError::Readback { width: width as u32, height: height as u32 });
+            return Err(RenderError::readback(width as u32, height as u32));
         }
         Ok(())
     }
@@ -558,21 +558,21 @@ impl Painter {
         let Some(lane) = self.lane.as_mut().filter(|_| gpu_yuv::fits(width, height)) else {
             return Ok(false);
         };
-        let failed = RenderError::Readback { width, height };
+        let failed = RenderError::readback(width, height);
         if out.len() as u64 != u64::from(width) * u64::from(height) * 3 / 2 {
             return Err(failed);
         }
         let shared = lane.shared();
         let _queue = shared.lock_queue();
         let texture = lane.shared_texture((width, height));
-        let target = lane.texture_surface(&texture).ok_or(RenderError::Surface { width, height })?;
+        let target = lane.texture_surface(&texture).ok_or_else(|| RenderError::surface(width, height))?;
         let converted = self.draw_list_on(list, true, Some(target)).and_then(|mut surface| {
             let lane = self.lane_mut();
             if !lane.hand_back(&mut surface) {
-                return Err(RenderError::Readback { width, height });
+                return Err(RenderError::readback(width, height));
             }
             drop(surface);
-            lane.read_yuv(&texture, planar, out).map_err(|message| RenderError::GpuRenderer { message })
+            lane.read_yuv(&texture, planar, out).map_err(RenderError::gpu_renderer)
         });
         self.end_lane_frame();
         if converted.is_err() {
@@ -623,7 +623,7 @@ impl Painter {
                         return;
                     }
                     Some(Err(message)) => {
-                        failure = Some(RenderError::Shader { message });
+                        failure = Some(RenderError::shader(message));
                         return;
                     }
                     None => {}
@@ -633,11 +633,10 @@ impl Painter {
                 Some(Ok(texture)) => {
                     resident.insert(key, texture);
                 }
-                Some(Err(message)) => failure = Some(RenderError::GpuRenderer { message }),
+                Some(Err(message)) => failure = Some(RenderError::gpu_renderer(message)),
                 None => {
                     if let Err(message) = pixels.rgba.load() {
-                        failure =
-                            Some(RenderError::ImageDecode { key: image.key.to_string(), message: message.to_owned() });
+                        failure = Some(RenderError::image_decode(&image.key, message));
                     }
                 }
             }
@@ -669,7 +668,7 @@ impl Painter {
         self.end_lane_frame();
         if !read? {
             self.invalidate_prefix_cache();
-            return Err(RenderError::Readback { width: width as u32, height: height as u32 });
+            return Err(RenderError::readback(width as u32, height as u32));
         }
         Ok(())
     }
@@ -689,7 +688,7 @@ impl Painter {
         let version = list.fonts();
         let registered = self.registry.version();
         if version > registered {
-            return Err(RenderError::Fonts { version, registered });
+            return Err(RenderError::fonts(version, registered));
         }
         if self.fonts.sync(&self.registry, version) {
             self.paragraphs.clear();
@@ -707,7 +706,7 @@ impl Painter {
                     Some(lane) => lane.surface((width, height)),
                     None => raster_n32_premul((width, height)),
                 };
-                made.ok_or(RenderError::Surface { width: width as u32, height: height as u32 })?
+                made.ok_or_else(|| RenderError::surface(width as u32, height as u32))?
             }
         };
         self.backdrops.clear();
@@ -997,7 +996,7 @@ impl Painter {
                 Some(lane) => lane.surface(size),
                 None => raster_n32_premul(size),
             };
-            let mut surface = made.ok_or(RenderError::Surface { width: size.0 as u32, height: size.1 as u32 })?;
+            let mut surface = made.ok_or_else(|| RenderError::surface(size.0 as u32, size.1 as u32))?;
             let apart = surface.canvas();
             apart.clear(Color::TRANSPARENT);
             apart.translate((-seen.left, -seen.top));
@@ -1351,7 +1350,7 @@ impl Painter {
                 let p = &pending[i];
                 let registered = self.registry.version();
                 if p.font_version > registered {
-                    return Err(RenderError::Fonts { version: p.font_version, registered });
+                    return Err(RenderError::fonts(p.font_version, registered));
                 }
                 if self.fonts.sync(&self.registry, p.font_version) {
                     self.paragraphs.clear();
@@ -1419,7 +1418,7 @@ impl Painter {
             Some(lane) => lane.surface(pixels),
             None => raster_n32_premul(pixels),
         };
-        let mut surface = made.ok_or(RenderError::Surface { width: pixels.0 as u32, height: pixels.1 as u32 })?;
+        let mut surface = made.ok_or_else(|| RenderError::surface(pixels.0 as u32, pixels.1 as u32))?;
         let canvas = surface.canvas();
         canvas.clear(Color::TRANSPARENT);
         canvas.translate((phase.0 - origin.0, phase.1 - origin.1));
@@ -1601,8 +1600,8 @@ impl Painter {
         });
         let (mut surface, texture) = match resident {
             Some(Some((texture, surface))) => (surface, Some(texture)),
-            Some(None) => return Err(RenderError::Surface { width, height }),
-            None => (raster_n32_premul((w, h)).ok_or(RenderError::Surface { width, height })?, None),
+            Some(None) => return Err(RenderError::surface(width, height)),
+            None => (raster_n32_premul((w, h)).ok_or_else(|| RenderError::surface(width, height))?, None),
         };
         let page = self.page.take();
         let drawn = draw(self, surface.canvas());
@@ -1610,7 +1609,7 @@ impl Painter {
         drawn?;
         if let Some(texture) = texture {
             if !self.lane_mut().hand_back(&mut surface) {
-                return Err(RenderError::Readback { width, height });
+                return Err(RenderError::readback(width, height));
             }
             return Ok(RenderedFrame::GpuTexture { texture, width, height, premultiplied: true });
         }
@@ -1618,7 +1617,7 @@ impl Painter {
         let mut pixels = vec![0u8; width as usize * height as usize * 4];
         self.shader_readbacks += 1;
         if !surface.read_pixels(&info, &mut pixels, width as usize * 4, (0, 0)) {
-            return Err(RenderError::Readback { width, height });
+            return Err(RenderError::readback(width, height));
         }
         Ok(RenderedFrame::Pixels(Picture { width, height, pixels }))
     }
@@ -1645,7 +1644,7 @@ impl Painter {
             let mut part = vec![0u8; w * h * 4];
             let info = ImageInfo::new((w as i32, h as i32), ColorType::RGBA8888, AlphaType::Premul, None);
             if !canvas.read_pixels(&info, &mut part, w * 4, (left, top)) {
-                return Err(RenderError::Readback { width: w as u32, height: h as u32 });
+                return Err(RenderError::readback(w as u32, h as u32));
             }
             for row in 0..h {
                 let to = (top - y0 + row as i32) as usize * width as usize * 4 + (left - x0) as usize * 4;
@@ -1671,7 +1670,7 @@ impl Painter {
                 // SAFETY: the canvas belongs to a surface that outlives this call; the handle adds its own reference.
                 let source = unsafe { canvas.surface() };
                 let image = source.and_then(|mut source| source.image_snapshot_with_bounds(seen));
-                Some((image.ok_or(RenderError::Readback { width, height })?, seen, to_picture))
+                Some((image.ok_or_else(|| RenderError::readback(width, height))?, seen, to_picture))
             }
             _ => None,
         };
@@ -1693,10 +1692,10 @@ impl Painter {
         inside: IRect,
         (width, height): (u32, u32),
     ) -> Result<RenderedFrame, RenderError> {
-        let failed = RenderError::Readback { width, height };
+        let failed = RenderError::readback(width, height);
         let lane = self.lane_mut();
         let texture = lane.shared_texture((width, height));
-        let mut target = lane.texture_surface(&texture).ok_or(RenderError::Surface { width, height })?;
+        let mut target = lane.texture_surface(&texture).ok_or_else(|| RenderError::surface(width, height))?;
         target.canvas().clear(Color::TRANSPARENT);
         if !inside.is_empty() {
             // SAFETY: the canvas belongs to a surface that outlives this call; the handle adds its own reference.
@@ -2154,10 +2153,10 @@ fn frame_bytes(list: &DisplayList, out: &[u8]) -> Result<(i32, i32), RenderError
     let bytes = u64::from(width as u32).checked_mul(u64::from(height as u32)).and_then(|px| px.checked_mul(4));
     let expected = match bytes.and_then(|bytes| usize::try_from(bytes).ok()) {
         Some(expected) => expected,
-        None => return Err(RenderError::FrameTooLarge { width: width as u32, height: height as u32 }),
+        None => return Err(RenderError::frame_too_large(width as u32, height as u32)),
     };
     if out.len() != expected {
-        return Err(RenderError::FrameSize { expected, actual: out.len() });
+        return Err(RenderError::frame_size(expected, out.len()));
     }
     Ok((width, height))
 }

@@ -456,7 +456,7 @@ pub(crate) fn decode_whole(path: &Path, stream: usize) -> Result<(Vec<[f64; 2]>,
 
 pub(crate) fn decode_capped(path: &Path, stream: usize, cap: u64) -> Result<(Vec<[f64; 2]>, bool), MediaError> {
     let decoded = match decode_source(path, stream, cap) {
-        Err(error) if !matches!(error, MediaError::Io { .. }) && ffmpeg_installed() => {
+        Err(error) if error.code() != crate::code::IO && ffmpeg_installed() => {
             decode_through_ffmpeg(path, stream, cap).map_err(|_| error)?
         }
         read => read?,

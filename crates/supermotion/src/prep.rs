@@ -286,7 +286,7 @@ fn finish(mut command: Command) -> Result<Vec<u8>, Error> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let lines: Vec<&str> = stderr.lines().collect();
         let tail = lines[lines.len().saturating_sub(10)..].join("\n");
-        return Err(nsh_media::MediaError::FfmpegFailed { status: output.status.to_string(), stderr_tail: tail }.into());
+        return Err(nsh_media::MediaError::ffmpeg_failed(output.status.to_string(), tail).into());
     }
     Ok(output.stdout)
 }

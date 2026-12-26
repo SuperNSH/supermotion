@@ -15,7 +15,7 @@ use common::{
     audio_clip, audio_duration, can_run, encode, first_frame_rgba, first_frame_rgba_bt709, gradient,
     hevc_alpha_decode_gap, native_config, sine_wav, watchdog,
 };
-use nsh_media::{Codec, Encoder, Fps, Frame, FrameSize, MediaError, code, probe};
+use nsh_media::{Codec, Encoder, Fps, Frame, FrameSize, code, probe};
 
 fn peak_db_from(path: &Path, from: f64) -> f64 {
     let output = Command::new(nsh_media::ffmpeg_binary())
@@ -146,7 +146,7 @@ fn a_cancel_during_finish_waits_for_the_writer_and_leaves_no_file() {
         // Finishing faster than the cancel is also fine: then the result is Ok.
         assert!(killed.elapsed() < Duration::from_secs(5), "the cancelled finish took {:?}", killed.elapsed());
         if let Err(error) = &result {
-            assert!(matches!(error, MediaError::Writer(_)), "{error}");
+            assert_eq!(error.code(), nsh_media::code::WRITER, "{error}");
         }
         // The render removes its partial file after a cancel; a write that finishes later would re-create it.
         let _ = std::fs::remove_file(&output);

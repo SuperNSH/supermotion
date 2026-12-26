@@ -384,7 +384,7 @@ impl GStreamerEncoder {
 
     pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
         if self.frames_written >= self.config.frames {
-            return Err(MediaError::Writer(format!(
+            return Err(MediaError::writer(format!(
                 "frame {} exceeds the configured {} frames",
                 self.frames_written, self.config.frames
             )));
@@ -394,7 +394,7 @@ impl GStreamerEncoder {
         }
         let bytes = yuv::nv12(frame, self.stride)?;
         let Some(stdin) = self.stdin.as_mut() else {
-            return Err(MediaError::Writer("the encoder is already finishing".into()));
+            return Err(MediaError::writer("the encoder is already finishing"));
         };
         match stdin.write_all(&bytes) {
             Ok(()) => {
@@ -414,7 +414,7 @@ impl GStreamerEncoder {
             return Err(pipeline_failure(&status.to_string(), &stderr));
         }
         if self.frames_written != self.config.frames {
-            return Err(MediaError::Writer(format!(
+            return Err(MediaError::writer(format!(
                 "the encoder received {} of {} frames",
                 self.frames_written, self.config.frames
             )));
@@ -450,12 +450,10 @@ impl GStreamerEncoder {
             if changed.elapsed() > FINISH_LIMIT {
                 self.process.kill();
                 let _ = self.process.wait(None);
-                return Err(MediaError::Native {
-                    message: format!(
-                        "gst-launch-1.0 showed no progress for {} s and was stopped",
-                        FINISH_LIMIT.as_secs()
-                    ),
-                });
+                return Err(MediaError::native(format!(
+                    "gst-launch-1.0 showed no progress for {} s and was stopped",
+                    FINISH_LIMIT.as_secs()
+                )));
             }
             std::thread::sleep(FINISH_POLL);
         }
@@ -502,7 +500,7 @@ fn output_signal(path: &Path) -> Option<(u64, Option<SystemTime>)> {
 
 #[cfg(target_os = "linux")]
 fn pipeline_failure(status: &str, stderr: &str) -> MediaError {
-    MediaError::Native { message: format!("gst-launch-1.0 failed ({status})\n{}", stderr_tail(stderr)) }
+    MediaError::native(format!("gst-launch-1.0 failed ({status})\n{}", stderr_tail(stderr)))
 }
 
 #[cfg(target_os = "linux")]
@@ -541,22 +539,19 @@ fn element_exists(name: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 fn missing_tool() -> MediaError {
-    MediaError::Native {
-        message: "gst-launch-1.0 was not found; install gstreamer1.0-tools (Debian/Ubuntu: sudo apt-get install \
-                  gstreamer1.0-tools gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
-                  gstreamer1.0-libav), or use --encoder ffmpeg"
-            .into(),
-    }
+    MediaError::native(
+        "gst-launch-1.0 was not found; install gstreamer1.0-tools (Debian/Ubuntu: sudo apt-get install \
+         gstreamer1.0-tools gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
+         gstreamer1.0-libav), or use --encoder ffmpeg",
+    )
 }
 
 #[cfg(target_os = "linux")]
 fn missing_element(role: &str) -> MediaError {
-    MediaError::Native {
-        message: format!(
-            "GStreamer has no element for {role}; install gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, \
-             gstreamer1.0-plugins-ugly and gstreamer1.0-libav (Debian/Ubuntu), or use --encoder ffmpeg"
-        ),
-    }
+    MediaError::native(format!(
+        "GStreamer has no element for {role}; install gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, \
+         gstreamer1.0-plugins-ugly and gstreamer1.0-libav (Debian/Ubuntu), or use --encoder ffmpeg"
+    ))
 }
 
 #[cfg(test)]

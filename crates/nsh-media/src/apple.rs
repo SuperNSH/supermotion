@@ -49,9 +49,8 @@ macro_rules! constant {
     ($name:ident) => {{
         // SAFETY: reads a framework global that is never written after load; the Option is the weak-link check.
         let value = unsafe { $name };
-        value.ok_or_else(|| $crate::MediaError::Native {
-            message: format!("AVFoundation does not define {}", stringify!($name)),
-        })?
+        value
+            .ok_or_else(|| $crate::MediaError::native(format!("AVFoundation does not define {}", stringify!($name))))?
     }};
 }
 
@@ -147,12 +146,10 @@ impl AppleEncoder {
         let video_type = constant!(AVMediaTypeVideo);
         // SAFETY: canApply is asked first, so a rejected setting is an error, not an exception.
         if !unsafe { writer.canApplyOutputSettings_forMediaType(Some(&settings), video_type) } {
-            return Err(MediaError::Native {
-                message: format!(
-                    "AVAssetWriter refuses the {} video settings; if other videos are being encoded, wait for them, or use --encoder ffmpeg",
-                    config.codec
-                ),
-            });
+            return Err(MediaError::native(format!(
+                "AVAssetWriter refuses the {} video settings; if other videos are being encoded, wait for them, or use --encoder ffmpeg",
+                config.codec
+            )));
         }
         // SAFETY: the media type and settings were just checked.
         let video =
@@ -170,7 +167,7 @@ impl AppleEncoder {
         unsafe { video.setMediaTimeScale(timescale) };
         // SAFETY: a read of whether the writer accepts the input; the writer has not started.
         if !unsafe { writer.canAddInput(&video) } {
-            return Err(MediaError::Native { message: "AVAssetWriter does not accept the video input".into() });
+            return Err(MediaError::native("AVAssetWriter does not accept the video input"));
         }
         // SAFETY: canAddInput was checked above, and the writer has not started.
         unsafe { writer.addInput(&video) };
@@ -217,10 +214,10 @@ impl AppleEncoder {
 
     pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
         if self.finished {
-            return Err(MediaError::Writer("the encoder is already finishing".into()));
+            return Err(MediaError::writer("the encoder is already finishing"));
         }
         if self.frames_written >= self.config.frames {
-            return Err(MediaError::Writer(format!(
+            return Err(MediaError::writer(format!(
                 "frame {} exceeds the configured {} frames",
                 self.frames_written, self.config.frames
             )));
@@ -276,7 +273,7 @@ impl AppleEncoder {
         self.check_running("finishing the video")?;
         if self.frames_written != self.config.frames {
             self.abandon();
-            return Err(MediaError::Writer(format!(
+            return Err(MediaError::writer(format!(
                 "the encoder received {} of {} frames",
                 self.frames_written, self.config.frames
             )));
@@ -326,7 +323,7 @@ impl AppleEncoder {
     fn check_running(&mut self, context: &str) -> Result<(), MediaError> {
         if self.cancel.is_cancelled() {
             self.abandon();
-            return Err(MediaError::Writer("the encode was cancelled".into()));
+            return Err(MediaError::writer("the encode was cancelled"));
         }
         // SAFETY: a read of the writer's state, on the thread that owns the writer.
         if unsafe { self.writer.status() } != AVAssetWriterStatus::Writing {
@@ -378,14 +375,14 @@ impl AppleEncoder {
                 abandoned.store(true, Ordering::Release);
             }
             if cancelled_at.is_some_and(|at| at.elapsed() >= CANCEL_FINISH_WAIT) {
-                return Err(MediaError::Writer("the encode was cancelled while the file was finishing".into()));
+                return Err(MediaError::writer("the encode was cancelled while the file was finishing"));
             }
             let (guard, _) = changed.wait_timeout(complete, FINISH_POLL).unwrap_or_else(PoisonError::into_inner);
             complete = guard;
         }
         drop(complete);
         if cancelled_at.is_some() {
-            return Err(MediaError::Writer("the encode was cancelled while the file was finishing".into()));
+            return Err(MediaError::writer("the encode was cancelled while the file was finishing"));
         }
         // SAFETY: a read of the writer's final state, after its completion handler has run.
         if unsafe { self.writer.status() } == AVAssetWriterStatus::Completed {
@@ -444,12 +441,10 @@ fn check_stall(quiet_since: Instant, waiting_for: &str) -> Result<(), MediaError
     if quiet_since.elapsed() < STALL_LIMIT {
         return Ok(());
     }
-    Err(MediaError::Native {
-        message: format!(
-            "the encoder stalled: neither input accepted data for {} s while waiting for {waiting_for}",
-            STALL_LIMIT.as_secs()
-        ),
-    })
+    Err(MediaError::native(format!(
+        "the encoder stalled: neither input accepted data for {} s while waiting for {waiting_for}",
+        STALL_LIMIT.as_secs()
+    )))
 }
 
 fn check_support(config: &EncoderConfig) -> Result<(), MediaError> {
@@ -617,14 +612,14 @@ pub(crate) fn guarded<T>(context: &str, body: impl FnOnce() -> Result<T, MediaEr
     autoreleasepool(|_| {
         exception::catch(AssertUnwindSafe(body)).unwrap_or_else(|thrown| {
             let reason = thrown.map_or_else(|| "an unnamed exception".to_owned(), |thrown| thrown.to_string());
-            Err(MediaError::Native { message: format!("{context}: {reason}") })
+            Err(MediaError::native(format!("{context}: {reason}")))
         })
     })
 }
 
 pub(super) fn native_error(context: &str, error: &NSError) -> MediaError {
     let (description, domain, code) = (error.localizedDescription(), error.domain(), error.code());
-    MediaError::Native { message: format!("{context}: {description} ({domain} error {code})") }
+    MediaError::native(format!("{context}: {description} ({domain} error {code})"))
 }
 
 pub(super) fn writer_failure(writer: &AVAssetWriter, context: &str) -> MediaError {
@@ -632,7 +627,7 @@ pub(super) fn writer_failure(writer: &AVAssetWriter, context: &str) -> MediaErro
     let (error, status) = unsafe { (writer.error(), writer.status()) };
     match error {
         Some(error) => native_error(context, &error),
-        None => MediaError::Native { message: format!("{context}: AVAssetWriter status is {}", status_name(status)) },
+        None => MediaError::native(format!("{context}: AVAssetWriter status is {}", status_name(status))),
     }
 }
 
@@ -657,7 +652,7 @@ fn new_pixel_buffer(pool: &CVPixelBufferPool) -> Result<CFRetained<CVPixelBuffer
     // SAFETY: the pool is live and the out pointer is valid for one write.
     let status = unsafe { CVPixelBufferPool::create_pixel_buffer(None, pool, NonNull::from(&mut created)) };
     let Some(buffer) = NonNull::new(created).filter(|_| status == 0) else {
-        return Err(MediaError::Native { message: format!("CVPixelBufferPoolCreatePixelBuffer returned {status}") });
+        return Err(MediaError::native(format!("CVPixelBufferPoolCreatePixelBuffer returned {status}")));
     };
     // SAFETY: the pool returns a +1 reference (the create rule), which CFRetained releases on drop.
     Ok(unsafe { CFRetained::from_raw(buffer) })
@@ -673,7 +668,7 @@ impl<'a> PixelLock<'a> {
         // SAFETY: the buffer is live; the matching unlock is in Drop, which runs only after a successful lock.
         let status = unsafe { CVPixelBufferLockBaseAddress(buffer, flags) };
         if status != 0 {
-            return Err(MediaError::Native { message: format!("CVPixelBufferLockBaseAddress returned {status}") });
+            return Err(MediaError::native(format!("CVPixelBufferLockBaseAddress returned {status}")));
         }
         Ok(Self { buffer, flags })
     }
@@ -704,7 +699,7 @@ impl ApplePixelPool {
         // SAFETY: the attributes hold CoreVideo's keys and values, and the out pointer is valid for one write.
         let status = unsafe { CVPixelBufferPool::create(None, None, Some(attributes), NonNull::from(&mut created)) };
         let Some(pool) = NonNull::new(created).filter(|_| status == 0) else {
-            return Err(MediaError::Native { message: format!("CVPixelBufferPoolCreate returned {status}") });
+            return Err(MediaError::native(format!("CVPixelBufferPoolCreate returned {status}")));
         };
         // SAFETY: a pool created above with a +1 retain count, which CFRetained takes over.
         Ok(Self(unsafe { CFRetained::from_raw(pool) }))
@@ -738,7 +733,7 @@ impl ApplePixelBuffer {
         let stride = CVPixelBufferGetBytesPerRow(lock.buffer);
         let base = CVPixelBufferGetBaseAddress(lock.buffer);
         if base.is_null() || stride < width * 4 {
-            return Err(MediaError::Native { message: "the pixel buffer has no readable pixels".into() });
+            return Err(MediaError::native("the pixel buffer has no readable pixels"));
         }
         let mut rgba = vec![0u8; width * height * 4];
         for (y, target) in rgba.chunks_exact_mut(width * 4).enumerate() {
@@ -776,9 +771,9 @@ fn fill(lock: &PixelLock<'_>, frame: &Frame, alpha: Alpha) -> Result<(), MediaEr
         || stride < row
         || frame.data().len() != row * height
     {
-        return Err(MediaError::Native {
-            message: format!("the pixel buffer ({width}x{height}, stride {stride}) does not match the frame {size}"),
-        });
+        return Err(MediaError::native(format!(
+            "the pixel buffer ({width}x{height}, stride {stride}) does not match the frame {size}"
+        )));
     }
     if row == 0 || height == 0 {
         return Ok(());

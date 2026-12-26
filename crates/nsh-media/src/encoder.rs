@@ -43,7 +43,9 @@ impl Encoder {
                 fallback.input = FrameLayout::Rgba;
                 match FfmpegEncoder::spawn(config) {
                     Ok(encoder) => Ok(Self::Ffmpeg(Box::new(encoder))),
-                    Err(MediaError::FfmpegNotFound { .. }) if native_supported && ffmpeg_path_unset() => {
+                    Err(error)
+                        if error.code() == crate::code::FFMPEG_NOT_FOUND && native_supported && ffmpeg_path_unset() =>
+                    {
                         if fallback.hardware == Hardware::Auto {
                             reject_ffmpeg_only(&fallback)?;
                             native(fallback)

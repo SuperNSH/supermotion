@@ -72,7 +72,7 @@ fn decode_capped(path: &Path, sample_rate: u32, max_seconds: u32) -> Result<Arc<
 
 fn run_ffmpeg(path: &Path, sample_rate: u32, max_seconds: u32) -> Result<Pcm, MediaError> {
     let binary = ffmpeg_binary();
-    let rejected = |message: String| MediaError::Audio { path: path.display().to_string(), message };
+    let rejected = |message: String| MediaError::audio(path.display().to_string(), message);
     let mut child = Command::new(&binary)
         .args(["-nostdin", "-v", "error", "-i"])
         .arg(path)

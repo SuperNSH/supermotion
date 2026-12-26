@@ -814,7 +814,7 @@ fn report_shaders(
             continue;
         };
         if let Err(message) = gpu.prepare(&shader) {
-            return Err(Error::Render(nsh_render::RenderError::Shader { message }));
+            return Err(Error::Render(nsh_render::RenderError::shader(message)));
         }
         driver.report_shader_ready(id, revision);
     }
@@ -826,7 +826,7 @@ fn require_gpu(gpu: &nsh_render::Gpu, checked: &mut bool) -> Result<(), Error> {
         return Ok(());
     }
     if !gpu.available() {
-        return Err(Error::Render(nsh_render::RenderError::Shader { message: nsh_render::NO_ADAPTER.to_owned() }));
+        return Err(Error::Render(nsh_render::RenderError::shader(nsh_render::NO_ADAPTER)));
     }
     *checked = true;
     Ok(())
@@ -922,7 +922,7 @@ impl Sink {
         match self {
             Self::Pump(sender) => sender
                 .send(FrameJob { index, kind: FrameKind::Paint(frame), _in_flight: in_flight })
-                .map_err(|_| Error::Media(nsh_media::MediaError::Writer(PUMP_STOPPED.into()))),
+                .map_err(|_| Error::Media(nsh_media::MediaError::writer(PUMP_STOPPED))),
             Self::Sequence { sequence, flatten } => {
                 let frame = if *flatten { flatten_over_black(&frame)? } else { frame };
                 sequence.write(u64::from(index), &frame)?;
@@ -961,7 +961,7 @@ impl Sink {
         };
         sender
             .send(FrameJob { index, kind: FrameKind::Duplicate, _in_flight: in_flight })
-            .map_err(|_| Error::Media(nsh_media::MediaError::Writer(PUMP_STOPPED.into())))
+            .map_err(|_| Error::Media(nsh_media::MediaError::writer(PUMP_STOPPED)))
     }
 }
 
@@ -3103,7 +3103,7 @@ fn gains_from_gpu(parts: &[(DisplayList, u32)], total: u32) -> bool {
 fn gpu_ready() -> Result<(), Error> {
     nsh_render::SharedGpuContext::get()
         .and_then(|shared| shared.ganesh_available())
-        .map_err(|message| Error::Render(nsh_render::RenderError::GpuRenderer { message }))
+        .map_err(|message| Error::Render(nsh_render::RenderError::gpu_renderer(message)))
 }
 
 #[derive(Default)]
@@ -3244,10 +3244,10 @@ fn check_output(output: &Path) -> Result<(), Error> {
         && !parent.is_dir()
     {
         // why: ffmpeg exits with this code when it cannot open the output, so a missing directory gets the same error.
-        return Err(Error::Media(nsh_media::MediaError::FfmpegFailed {
-            status: format!("the output directory {} does not exist", parent.display()),
-            stderr_tail: String::new(),
-        }));
+        return Err(Error::Media(nsh_media::MediaError::ffmpeg_failed(
+            format!("the output directory {} does not exist", parent.display()),
+            String::new(),
+        )));
     }
     Ok(())
 }
@@ -3508,7 +3508,7 @@ fn drain_ordered_frames(
                 }
                 FrameKind::Duplicate => {
                     let Some(pixels) = last.as_ref() else {
-                        return Err(Error::Media(nsh_media::MediaError::Writer(format!(
+                        return Err(Error::Media(nsh_media::MediaError::writer(format!(
                             "frame {next} is held but no earlier frame was painted"
                         ))));
                     };
@@ -3580,7 +3580,7 @@ fn pump_null(
 }
 
 fn writer_stopped(error: &Error, message: &str) -> bool {
-    matches!(error, Error::Media(nsh_media::MediaError::Writer(text)) if text == message)
+    matches!(error, Error::Media(media) if media.writer_message() == Some(message))
 }
 
 fn write_frame(

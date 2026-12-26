@@ -1411,7 +1411,7 @@ impl FfmpegEncoder {
 
     pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
         if self.frames_written >= self.config.frames {
-            return Err(MediaError::Writer(format!(
+            return Err(MediaError::writer(format!(
                 "frame {} exceeds the configured {} frames",
                 self.frames_written, self.config.frames
             )));
@@ -1427,7 +1427,7 @@ impl FfmpegEncoder {
             )));
         }
         let Some(stdin) = self.stdin.as_mut() else {
-            return Err(MediaError::Writer("the encoder is already finishing".into()));
+            return Err(MediaError::writer("the encoder is already finishing"));
         };
         match stdin.write_all(frame.data()) {
             Ok(()) => {
@@ -1447,7 +1447,7 @@ impl FfmpegEncoder {
             return Err(self.failure(status, &stderr));
         }
         if self.frames_written != self.config.frames {
-            return Err(MediaError::Writer(format!(
+            return Err(MediaError::writer(format!(
                 "the encoder received {} of {} frames",
                 self.frames_written, self.config.frames
             )));
@@ -1479,7 +1479,7 @@ impl FfmpegEncoder {
         if refused_the_encoder && let Err(missing) = self.config.ensure_software_encoder() {
             return missing;
         }
-        MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(stderr) }
+        MediaError::ffmpeg_failed(status.to_string(), stderr_tail(stderr))
     }
 
     fn take_stderr(&mut self) -> String {
@@ -1588,10 +1588,10 @@ pub fn join_segments_with_audio(
             }
         })?;
     if !output.status.success() {
-        return Err(MediaError::FfmpegFailed {
-            status: output.status.to_string(),
-            stderr_tail: stderr_tail(&String::from_utf8_lossy(&output.stderr)),
-        });
+        return Err(MediaError::ffmpeg_failed(
+            output.status.to_string(),
+            stderr_tail(&String::from_utf8_lossy(&output.stderr)),
+        ));
     }
     Ok(())
 }
@@ -1663,7 +1663,7 @@ fn run_cancellable(
             process.kill();
             let _ = process.wait(None);
             let _ = stderr.join();
-            return Err(MediaError::FfmpegFailed { status: "cancelled".into(), stderr_tail: String::new() });
+            return Err(MediaError::ffmpeg_failed("cancelled", String::new()));
         }
         let polled = process.lock().try_wait().map_err(|error| MediaError::io("wait for ffmpeg", error))?;
         if let Some(status) = polled {
@@ -1675,7 +1675,7 @@ fn run_cancellable(
     if status.success() {
         return Ok(());
     }
-    Err(MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(&stderr) })
+    Err(MediaError::ffmpeg_failed(status.to_string(), stderr_tail(&stderr)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2239,14 +2239,13 @@ fn run_loudness_measure(
         })?;
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() {
-        return Err(MediaError::FfmpegFailed { status: output.status.to_string(), stderr_tail: stderr_tail(&stderr) });
+        return Err(MediaError::ffmpeg_failed(output.status.to_string(), stderr_tail(&stderr)));
     }
     parse_loudness(&stderr)
 }
 
 fn parse_loudness(stderr: &str) -> Result<Option<LoudnessMeasure>, MediaError> {
-    let unreadable =
-        || MediaError::FfmpegFailed { status: "the loudness measurement".into(), stderr_tail: stderr_tail(stderr) };
+    let unreadable = || MediaError::ffmpeg_failed("the loudness measurement", stderr_tail(stderr));
     let block = stderr
         .rfind('{')
         .and_then(|open| stderr[open..].find('}').map(|close| &stderr[open..=open + close]))
@@ -2402,7 +2401,7 @@ pub fn encode_webp(frame: &Frame, quality: u8) -> Result<Vec<u8>, MediaError> {
     let output = child.wait_with_output().map_err(|error| MediaError::io("wait for ffmpeg", error))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        return Err(MediaError::FfmpegFailed { status: output.status.to_string(), stderr_tail: stderr_tail(&stderr) });
+        return Err(MediaError::ffmpeg_failed(output.status.to_string(), stderr_tail(&stderr)));
     }
     written.map_err(|error| MediaError::io("write to ffmpeg's stdin", error))?;
     Ok(output.stdout)

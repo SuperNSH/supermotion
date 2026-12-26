@@ -406,7 +406,7 @@ pub fn probe_source(path: &Path, killer: &DecoderKill) -> Result<SourceInfo, Med
     }
     let generation = killer.generation();
     let shape = probe_shape_in(path, killer, generation)?;
-    let video = shape.video.ok_or_else(|| MediaError::NoVideoStream { path: path.display().to_string() })?;
+    let video = shape.video.ok_or_else(|| MediaError::no_video_stream(path.display().to_string()))?;
     let step = video.fps.map_or(0.0, |fps| 1.0 / fps);
     let (mut pts, keys, last_duration) = frame_times(path, video.stream, step, killer, generation)?;
     // why: ffmpeg takes the file's start time off its sound, and an MPEG-TS file starts at 1.4 s.
@@ -504,11 +504,11 @@ fn parse_frame_rows(text: &str, step: f64) -> Vec<f64> {
 }
 
 fn ffprobe_cancelled() -> MediaError {
-    MediaError::FfprobeFailed { message: "ffprobe cancelled".into(), stderr_tail: String::new() }
+    MediaError::ffprobe_failed("ffprobe cancelled", String::new())
 }
 
 fn decode_cancelled() -> MediaError {
-    MediaError::FfmpegFailed { status: "cancelled".into(), stderr_tail: String::new() }
+    MediaError::ffmpeg_failed("cancelled", String::new())
 }
 
 #[cfg(target_os = "macos")]
@@ -564,10 +564,8 @@ impl Tool {
     fn failed(self, binary: &str, status: ExitStatus, stderr: &str) -> MediaError {
         let stderr_tail = stderr_tail(stderr);
         match self {
-            Self::Ffmpeg => MediaError::FfmpegFailed { status: status.to_string(), stderr_tail },
-            Self::Ffprobe => {
-                MediaError::FfprobeFailed { message: format!("{binary} exited with {status}"), stderr_tail }
-            }
+            Self::Ffmpeg => MediaError::ffmpeg_failed(status.to_string(), stderr_tail),
+            Self::Ffprobe => MediaError::ffprobe_failed(format!("{binary} exited with {status}"), stderr_tail),
         }
     }
 }
@@ -903,11 +901,7 @@ impl Decoder {
         self.stdout = None;
         let status = self.process.wait(None).map_err(|error| MediaError::io("wait for ffmpeg", error))?;
         let stderr = self.stderr.take().and_then(|handle| handle.join().ok()).unwrap_or_default();
-        if status.success() {
-            Ok(())
-        } else {
-            Err(MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(&stderr) })
-        }
+        if status.success() { Ok(()) } else { Err(MediaError::ffmpeg_failed(status.to_string(), stderr_tail(&stderr))) }
     }
 }
 
@@ -1305,9 +1299,8 @@ impl Decoders {
         self.ensure_active()?;
         // why: ffmpeg may end before a frame that ffprobe lists; the last frame it gave is held.
         let reader = &mut self.readers[slot];
-        reader.held().and_then(|at| reader.picture(at, view)).ok_or_else(|| MediaError::FfmpegFailed {
-            status: "no frames".into(),
-            stderr_tail: format!("ffmpeg produced no frame from {}", source.path().display()),
+        reader.held().and_then(|at| reader.picture(at, view)).ok_or_else(|| {
+            MediaError::ffmpeg_failed("no frames", format!("ffmpeg produced no frame from {}", source.path().display()))
         })
     }
 
