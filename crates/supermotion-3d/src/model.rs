@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
 use crate::error::{Error, Result};
-use crate::geometry::{Topology, topology};
+use crate::geometry::{SubdivisionPlan, Topology, topology};
 use crate::ik::{LookAt, Reach, about, bend, check_chain, check_weight, turn, two_bone};
 use crate::json::{ModelPart, PartNames};
 use crate::scene::{Camera, Light, Material, Mesh};
@@ -137,6 +137,7 @@ pub struct Bind {
     skin: Option<Arc<SkinWeights>>,
     morph: Option<Arc<MorphTargets>>,
     topology: OnceLock<Topology>,
+    plans: [OnceLock<SubdivisionPlan>; 5],
 }
 
 impl Bind {
@@ -155,6 +156,11 @@ impl Bind {
                         .is_none_or(|morph| morph.positions.chunks_exact(count).all(|target| target[a] == target[b]))
             })
         })
+    }
+
+    pub(crate) fn subdivision_plan(&self, levels: u32) -> Option<&SubdivisionPlan> {
+        let slot = self.plans.get(levels as usize)?;
+        Some(slot.get_or_init(|| SubdivisionPlan::build(self.topology(), levels)))
     }
 }
 
@@ -419,6 +425,7 @@ impl ModelAsset {
                     skin: part.skin.clone(),
                     morph: part.morph.clone(),
                     topology: OnceLock::new(),
+                    plans: [const { OnceLock::new() }; 5],
                 };
                 part.bind.get_or_init(|| Arc::new(bind())).clone()
             });
