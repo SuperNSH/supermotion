@@ -6,6 +6,7 @@ const EDGE: f32 = 1e-6;
 const LEAF: usize = 4;
 const BINS: usize = 12;
 const SAH_DEPTH: usize = 32;
+const STACK_SIZE: usize = 128;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Ray {
@@ -26,20 +27,15 @@ struct Item {
     triangle: u32,
     low: Vec3,
     high: Vec3,
-}
-
-impl Item {
-    fn center(&self) -> Vec3 {
-        (self.low + self.high) * 0.5
-    }
+    center: Vec3,
 }
 
 #[derive(Clone, Copy)]
-struct Node {
-    low: Vec3,
-    high: Vec3,
-    first: u32,
-    count: u32,
+pub(crate) struct Node {
+    pub(crate) low: Vec3,
+    pub(crate) high: Vec3,
+    pub(crate) first: u32,
+    pub(crate) count: u32,
 }
 
 impl Node {
@@ -51,70 +47,187 @@ impl Node {
     }
 }
 
-pub(super) struct Bvh {
+#[derive(Clone, Copy)]
+pub(crate) struct Tri {
+    pub(crate) a: Vec3,
+    pub(crate) ab: Vec3,
+    pub(crate) ac: Vec3,
+    pub(crate) id: u32,
+}
+
+pub(crate) struct Bvh {
     nodes: Vec<Node>,
-    triangles: Vec<(u32, [Vec3; 3])>,
+    triangles: Vec<Tri>,
+}
+
+fn ray_inverse(direction: Vec3) -> Vec3 {
+    Vec3::from_array(
+        direction.to_array().map(|axis| if axis.abs() < 1e-20 { 1e20_f32.copysign(axis) } else { axis.recip() }),
+    )
 }
 
 impl Bvh {
-    pub(super) fn new(triangles: Vec<[Vec3; 3]>) -> Self {
+    pub(crate) fn new(triangles: Vec<[Vec3; 3]>) -> Self {
         let mut items: Vec<Item> = triangles
             .iter()
             .enumerate()
             .map(|(triangle, corners)| {
                 let [low, high] = bounds_of(corners);
-                Item { triangle: triangle as u32, low, high }
+                Item { triangle: triangle as u32, low, high, center: (low + high) * 0.5 }
             })
             .collect();
         let mut nodes = Vec::new();
         if !items.is_empty() {
             nodes.push(node_over(&items, 0));
+            nodes.push(Node { low: Vec3::ZERO, high: Vec3::ZERO, first: 0, count: 0 });
             split(&mut nodes, 0, &mut items, 0, 0);
         }
-        let triangles = items.iter().map(|item| (item.triangle, triangles[item.triangle as usize])).collect();
+        let triangles = items
+            .iter()
+            .map(|item| {
+                let [a, b, c] = triangles[item.triangle as usize];
+                Tri { a, ab: b - a, ac: c - a, id: item.triangle }
+            })
+            .collect();
         Self { nodes, triangles }
     }
 
+    #[cfg(feature = "gpu")]
+    pub(crate) fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn triangles(&self) -> &[Tri] {
+        &self.triangles
+    }
+
     pub(super) fn closest(&self, ray: &Ray, near: f32, far: f32) -> Option<Hit> {
-        let inverse = Vec3::from_array(
-            ray.direction.to_array().map(
-                |axis| {
-                    if axis.abs() < 1e-20 { 1e20_f32.copysign(axis) } else { axis.recip() }
-                },
-            ),
-        );
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let inverse = ray_inverse(ray.direction);
         let mut best: Option<Hit> = None;
-        let mut stack = [0u32; 2 * SAH_DEPTH + 1];
-        let mut waiting = usize::from(!self.nodes.is_empty());
-        while waiting > 0 {
-            waiting -= 1;
-            let node = &self.nodes[stack[waiting] as usize];
-            let reach = best.map_or(far, |hit| hit.t);
-            if node.entry(ray.origin, inverse, near, reach).is_none() {
-                continue;
-            }
+        let mut best_t = far;
+        self.nodes[0].entry(ray.origin, inverse, near, best_t)?;
+        let mut stack = [(0u32, 0.0f32); STACK_SIZE];
+        let mut waiting = 0usize;
+        let mut cur = 0usize;
+        loop {
+            let node = &self.nodes[cur];
             let first = node.first as usize;
             if node.count == 0 {
-                let entry = |child: usize| self.nodes[child].entry(ray.origin, inverse, near, reach);
-                let order = match (entry(first), entry(first + 1)) {
-                    (Some(a), Some(b)) if a <= b => [first + 1, first],
-                    _ => [first, first + 1],
-                };
-                for child in order {
-                    stack[waiting] = child as u32;
-                    waiting += 1;
+                let left = self.nodes[first].entry(ray.origin, inverse, near, best_t);
+                let right = self.nodes[first + 1].entry(ray.origin, inverse, near, best_t);
+                match (left, right) {
+                    (Some(a), Some(b)) if a <= b => {
+                        stack[waiting] = ((first + 1) as u32, b);
+                        waiting += 1;
+                        cur = first;
+                        continue;
+                    }
+                    (Some(a), Some(_)) => {
+                        stack[waiting] = (first as u32, a);
+                        waiting += 1;
+                        cur = first + 1;
+                        continue;
+                    }
+                    (Some(_), None) => {
+                        cur = first;
+                        continue;
+                    }
+                    (None, Some(_)) => {
+                        cur = first + 1;
+                        continue;
+                    }
+                    (None, None) => {}
                 }
-                continue;
+            } else {
+                for tri in &self.triangles[first..first + node.count as usize] {
+                    let Some(hit) = intersect_tri(ray, tri) else { continue };
+                    let closer =
+                        best.is_none_or(|old| hit.t < old.t || (hit.t == old.t && hit.triangle < old.triangle));
+                    if hit.t > near && hit.t <= best_t && closer {
+                        best = Some(hit);
+                        best_t = hit.t;
+                    }
+                }
             }
-            for &(triangle, corners) in &self.triangles[first..first + node.count as usize] {
-                let Some(hit) = intersect(ray, corners, triangle) else { continue };
-                let closer = best.is_none_or(|old| hit.t < old.t || (hit.t == old.t && triangle < old.triangle));
-                if hit.t > near && hit.t <= far && closer {
-                    best = Some(hit);
+            loop {
+                if waiting == 0 {
+                    return best;
+                }
+                waiting -= 1;
+                let (idx, t) = stack[waiting];
+                if t <= best_t {
+                    cur = idx as usize;
+                    break;
                 }
             }
         }
-        best
+    }
+
+    pub(super) fn any_hit(&self, ray: &Ray, near: f32, far: f32) -> bool {
+        self.any_hit_matching(ray, near, far, |_| true)
+    }
+
+    pub(super) fn any_hit_matching(
+        &self,
+        ray: &Ray,
+        near: f32,
+        far: f32,
+        mut predicate: impl FnMut(u32) -> bool,
+    ) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let inverse = ray_inverse(ray.direction);
+        if self.nodes[0].entry(ray.origin, inverse, near, far).is_none() {
+            return false;
+        }
+        let mut stack = [0u32; STACK_SIZE];
+        let mut waiting = 0usize;
+        let mut cur = 0usize;
+        loop {
+            let node = &self.nodes[cur];
+            let first = node.first as usize;
+            if node.count == 0 {
+                let left = self.nodes[first].entry(ray.origin, inverse, near, far).is_some();
+                let right = self.nodes[first + 1].entry(ray.origin, inverse, near, far).is_some();
+                match (left, right) {
+                    (true, true) => {
+                        stack[waiting] = (first + 1) as u32;
+                        waiting += 1;
+                        cur = first;
+                        continue;
+                    }
+                    (true, false) => {
+                        cur = first;
+                        continue;
+                    }
+                    (false, true) => {
+                        cur = first + 1;
+                        continue;
+                    }
+                    (false, false) => {}
+                }
+            } else {
+                for tri in &self.triangles[first..first + node.count as usize] {
+                    if let Some(hit) = intersect_tri(ray, tri)
+                        && hit.t > near
+                        && hit.t <= far
+                        && predicate(hit.triangle)
+                    {
+                        return true;
+                    }
+                }
+            }
+            if waiting == 0 {
+                return false;
+            }
+            waiting -= 1;
+            cur = stack[waiting] as usize;
+        }
     }
 }
 
@@ -130,26 +243,27 @@ fn split(nodes: &mut Vec<Node>, node: usize, items: &mut [Item], first: usize, d
         return;
     }
     let centers = items.iter().fold([Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)], |[low, high], item| {
-        [low.min(item.center()), high.max(item.center())]
+        [low.min(item.center), high.max(item.center)]
     });
     let extent = centers[1] - centers[0];
-    let axis = if extent.x >= extent.y && extent.x >= extent.z { 0 } else { 1 + usize::from(extent.z > extent.y) };
     let mut middle = 0;
-    if depth < SAH_DEPTH && extent[axis] > 0.0 {
-        let bin = |item: &Item| {
-            (((item.center()[axis] - centers[0][axis]) / extent[axis] * BINS as f32) as usize).min(BINS - 1)
-        };
-        let boundary = cheapest_boundary(items, bin);
+    if depth < SAH_DEPTH
+        && let Some((axis, boundary)) = cheapest_split(items, centers)
+    {
+        let origin = centers[0][axis];
+        let span = extent[axis];
         for index in 0..items.len() {
-            if bin(&items[index]) < boundary {
+            let bin = (((items[index].center[axis] - origin) / span * BINS as f32) as usize).min(BINS - 1);
+            if bin < boundary {
                 items.swap(index, middle);
                 middle += 1;
             }
         }
     }
     if middle == 0 || middle == items.len() {
+        let axis = if extent.x >= extent.y && extent.x >= extent.z { 0 } else { 1 + usize::from(extent.z > extent.y) };
         middle = items.len() / 2;
-        items.select_nth_unstable_by(middle, |a, b| a.center()[axis].total_cmp(&b.center()[axis]));
+        items.select_nth_unstable_by(middle, |a, b| a.center[axis].total_cmp(&b.center[axis]));
     }
     let child = nodes.len();
     let (left, right) = items.split_at_mut(middle);
@@ -161,43 +275,87 @@ fn split(nodes: &mut Vec<Node>, node: usize, items: &mut [Item], first: usize, d
     split(nodes, child + 1, right, first + middle, depth + 1);
 }
 
-fn cheapest_boundary(items: &[Item], bin: impl Fn(&Item) -> usize) -> usize {
+fn cheapest_split(items: &[Item], centers: [Vec3; 2]) -> Option<(usize, usize)> {
+    let extent = centers[1] - centers[0];
     let empty = (0usize, Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-    let mut bins = [empty; BINS];
-    for item in items {
-        let (count, low, high) = &mut bins[bin(item)];
-        *count += 1;
-        *low = low.min(item.low);
-        *high = high.max(item.high);
-    }
-    let cost = |side: &[(usize, Vec3, Vec3)]| {
-        let (count, low, high) =
-            side.iter().fold(empty, |total, next| (total.0 + next.0, total.1.min(next.1), total.2.max(next.2)));
-        if count == 0 {
-            return f32::INFINITY;
+    let mut best_cost = f32::INFINITY;
+    let mut best = None;
+    for axis in 0..3 {
+        let span = extent[axis];
+        if span <= 0.0 {
+            continue;
         }
-        let size = high - low;
-        count as f32 * (size.x * size.y + size.y * size.z + size.z * size.x)
-    };
-    (1..BINS)
-        .map(|boundary| (boundary, cost(&bins[..boundary]) + cost(&bins[boundary..])))
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map_or(0, |(boundary, _)| boundary)
+        let origin = centers[0][axis];
+        let mut bins = [empty; BINS];
+        for item in items {
+            let index = (((item.center[axis] - origin) / span * BINS as f32) as usize).min(BINS - 1);
+            let (count, low, high) = &mut bins[index];
+            *count += 1;
+            *low = low.min(item.low);
+            *high = high.max(item.high);
+        }
+        let mut left_area = [0.0f32; BINS - 1];
+        let mut left_count = [0usize; BINS - 1];
+        let (mut count, mut low, mut high) = empty;
+        for index in 0..BINS - 1 {
+            let (c, l, h) = bins[index];
+            count += c;
+            low = low.min(l);
+            high = high.max(h);
+            left_count[index] = count;
+            left_area[index] = if count == 0 {
+                f32::INFINITY
+            } else {
+                let size = high - low;
+                count as f32 * (size.x * size.y + size.y * size.z + size.z * size.x)
+            };
+        }
+        let (mut count, mut low, mut high) = empty;
+        for index in (1..BINS).rev() {
+            let (c, l, h) = bins[index];
+            count += c;
+            low = low.min(l);
+            high = high.max(h);
+            if count == 0 || left_count[index - 1] == 0 {
+                continue;
+            }
+            let size = high - low;
+            let right_area = count as f32 * (size.x * size.y + size.y * size.z + size.z * size.x);
+            let total = left_area[index - 1] + right_area;
+            if total < best_cost {
+                best_cost = total;
+                best = Some((axis, index));
+            }
+        }
+    }
+    best
 }
 
-fn intersect(ray: &Ray, [a, b, c]: [Vec3; 3], triangle: u32) -> Option<Hit> {
-    let (ab, ac) = (b - a, c - a);
-    let p = ray.direction.cross(ac);
-    let determinant = ab.dot(p);
-    if determinant.abs() < 1e-12 {
+fn intersect_tri(ray: &Ray, tri: &Tri) -> Option<Hit> {
+    let p = ray.direction.cross(tri.ac);
+    let determinant = tri.ab.dot(p);
+    let abs_det = determinant.abs();
+    if abs_det < 1e-12 {
+        return None;
+    }
+    let offset = ray.origin - tri.a;
+    let u_det = offset.dot(p);
+    let margin = 3.0 * EDGE * abs_det;
+    if determinant > 0.0 {
+        if u_det < -margin || u_det > abs_det + margin {
+            return None;
+        }
+    } else if u_det > margin || u_det < -abs_det - margin {
         return None;
     }
     let inverse = determinant.recip();
-    let offset = ray.origin - a;
-    let u = offset.dot(p) * inverse;
-    let q = offset.cross(ab);
+    let u = u_det * inverse;
+    if !(-EDGE..=1.0 + 2.0 * EDGE).contains(&u) {
+        return None;
+    }
+    let q = offset.cross(tri.ab);
     let v = ray.direction.dot(q) * inverse;
-    (u >= -EDGE && v >= -EDGE && u + v <= 1.0 + EDGE).then(|| Hit { triangle, t: ac.dot(q) * inverse, u, v })
+    (v >= -EDGE && u + v <= 1.0 + EDGE).then(|| Hit { triangle: tri.id, t: tri.ac.dot(q) * inverse, u, v })
 }
 
 #[cfg(test)]
@@ -232,10 +390,23 @@ mod tests {
             let nearest = triangles
                 .iter()
                 .enumerate()
-                .filter_map(|(index, &corners)| intersect(&ray, corners, index as u32))
+                .filter_map(|(index, &[a, b, c])| {
+                    intersect_tri(&ray, &Tri { a, ab: b - a, ac: c - a, id: index as u32 })
+                })
                 .filter(|hit| hit.t > 0.0)
                 .min_by(|a, b| a.t.total_cmp(&b.t).then(a.triangle.cmp(&b.triangle)));
             assert_eq!(bvh.closest(&ray, 0.0, f32::INFINITY), nearest, "ray {index}");
+            assert_eq!(bvh.any_hit(&ray, 0.0, f32::INFINITY), nearest.is_some(), "any_hit ray {index}");
+            let even_hit = triangles.iter().enumerate().any(|(tri_index, &[a, b, c])| {
+                tri_index % 2 == 0
+                    && intersect_tri(&ray, &Tri { a, ab: b - a, ac: c - a, id: tri_index as u32 })
+                        .is_some_and(|hit| hit.t > 0.0 && hit.t <= 2.0)
+            });
+            assert_eq!(
+                bvh.any_hit_matching(&ray, 0.0, 2.0, |tri| tri % 2 == 0),
+                even_hit,
+                "any_hit_matching ray {index}"
+            );
             hits += u32::from(nearest.is_some());
         }
         assert!(hits > 500, "the rays must hit something for the test to mean anything: {hits}");

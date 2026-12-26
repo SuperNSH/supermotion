@@ -1,8 +1,9 @@
-mod bvh;
+pub(crate) mod bvh;
 mod denoise;
 mod photons;
 
 use std::f32::consts::{PI, TAU};
+use std::sync::{Mutex, PoisonError};
 
 use glam::{Vec2, Vec3};
 
@@ -11,7 +12,6 @@ use denoise::{Guide, Pixel, Seen};
 use photons::Photons;
 
 use crate::error::{Error, Result};
-use crate::parallel;
 use crate::raster::{WVertex, perturb_normal, sample_texture};
 use crate::refraction::attenuation;
 use crate::render::{Window, camera_basis, face_normal};
@@ -90,6 +90,9 @@ pub(crate) struct Tracer<'a> {
     faces: Vec<([u32; 3], u32)>,
     bvh: Bvh,
     casts: Vec<bool>,
+    has_stochastic_alpha: bool,
+    has_non_opaque_shadow: bool,
+    opaque_blocker: Vec<bool>,
     backdrop: Backdrop<'a>,
     photons: Option<Photons>,
 }
@@ -114,7 +117,41 @@ impl<'a> Tracer<'a> {
             .filter(|light| !matches!(light.kind, LightKind::Ambient | LightKind::Hemisphere { .. }))
             .map(|light| light.cast_shadow)
             .collect();
-        Self { world, materials, lighting, faces, bvh, casts, backdrop, photons: None }
+        let mut has_stochastic_alpha = false;
+        let mut has_non_opaque_shadow = false;
+        let mut opaque_blocker = vec![true; materials.len()];
+        for part in &world.parts {
+            let index = part.material as usize;
+            let material = &materials[index];
+            let may_fade = material.color.w != 1.0
+                || material.texture.is_some()
+                || world.corners[part.corners.clone()]
+                    .iter()
+                    .flatten()
+                    .any(|&corner| world.attributes[corner as usize].color.w != 1.0);
+            let stochastic = matches!(material.alpha_mode, AlphaMode::Auto | AlphaMode::Blend) && may_fade;
+            let non_opaque = material.transmission > 0.0
+                || material.surface_map(SurfaceMap::Transmission).is_some()
+                || matches!(material.alpha_mode, AlphaMode::Mask { .. })
+                || stochastic
+                || material.clip_plane.is_some();
+            has_stochastic_alpha |= stochastic;
+            has_non_opaque_shadow |= non_opaque;
+            opaque_blocker[index] &= !non_opaque;
+        }
+        Self {
+            world,
+            materials,
+            lighting,
+            faces,
+            bvh,
+            casts,
+            has_stochastic_alpha,
+            has_non_opaque_shadow,
+            opaque_blocker,
+            backdrop,
+            photons: None,
+        }
     }
 
     pub(crate) fn render(
@@ -130,10 +167,14 @@ impl<'a> Tracer<'a> {
         let whole = Window { x: 0, y: 0, width: size.0, height: size.1 };
         let reach = if settings.denoise { denoise::REACH } else { 0 };
         let area = window.map_or(whole, |window| window.grown(reach, size));
-        let rows = parallel::map(area.height as usize, threads, |row| {
-            let y = area.y as usize + row;
-            (area.x..area.x + area.width)
-                .map(|x| {
+        let width = area.width as usize;
+        let height = area.height as usize;
+        let colors: Vec<[f32; 4]> = if settings.denoise {
+            let mut pixels = vec![Pixel::default(); width * height];
+            fill_rows(&mut pixels, width, threads, |row, line| {
+                let y = area.y as usize + row;
+                for (dx, slot) in line.iter_mut().enumerate() {
+                    let x = area.x + dx as u32;
                     let pixel = y as u32 * size.0 + x;
                     let mut sum = [0.0f32; 4];
                     let mut guide = Guide::default();
@@ -142,21 +183,38 @@ impl<'a> Tracer<'a> {
                         let at = Vec2::new(x as f32 + random.next(), y as f32 + random.next());
                         let ndc = Vec2::new(at.x / size.0 as f32 * 2.0 - 1.0, 1.0 - at.y / size.1 as f32 * 2.0);
                         let legs = lens.legs(ndc, &mut random).into_iter().flatten();
-                        let traced = self.path(legs, settings.bounces, &mut guide, &mut random);
+                        let traced = self.path(legs, settings.bounces, Some(&mut guide), &mut random);
                         if let Some((light, coverage)) = traced {
                             guide.observe(light, coverage);
                             sum = [sum[0] + light.x, sum[1] + light.y, sum[2] + light.z, sum[3] + coverage];
                         }
                     }
-                    Pixel { color: sum.map(|channel| channel * weight), guide }
-                })
-                .collect::<Vec<_>>()
-        });
-        let pixels = rows.concat();
-        let colors: Vec<[f32; 4]> = if settings.denoise {
+                    *slot = Pixel { color: sum.map(|channel| channel * weight), guide };
+                }
+            });
             denoise::filter(&pixels, (area.width, area.height), settings.samples, threads)
         } else {
-            pixels.into_iter().map(|pixel| pixel.color).collect()
+            let mut colors = vec![[0.0f32; 4]; width * height];
+            fill_rows(&mut colors, width, threads, |row, line| {
+                let y = area.y as usize + row;
+                for (dx, slot) in line.iter_mut().enumerate() {
+                    let x = area.x + dx as u32;
+                    let pixel = y as u32 * size.0 + x;
+                    let mut sum = [0.0f32; 4];
+                    for sample in 0..settings.samples {
+                        let mut random = Random::new(settings.seed, pixel, sample);
+                        let at = Vec2::new(x as f32 + random.next(), y as f32 + random.next());
+                        let ndc = Vec2::new(at.x / size.0 as f32 * 2.0 - 1.0, 1.0 - at.y / size.1 as f32 * 2.0);
+                        let legs = lens.legs(ndc, &mut random).into_iter().flatten();
+                        let traced = self.path(legs, settings.bounces, None, &mut random);
+                        if let Some((light, coverage)) = traced {
+                            sum = [sum[0] + light.x, sum[1] + light.y, sum[2] + light.z, sum[3] + coverage];
+                        }
+                    }
+                    *slot = sum.map(|channel| channel * weight);
+                }
+            });
+            colors
         };
         if area == whole {
             return colors;
@@ -173,7 +231,7 @@ impl<'a> Tracer<'a> {
         &self,
         mut legs: impl Iterator<Item = Leg>,
         bounces: u32,
-        guide: &mut Guide,
+        mut guide: Option<&mut Guide>,
         random: &mut Random,
     ) -> Option<(Vec3, f32)> {
         let (mut ray, mut near, mut reach) = legs.next()?;
@@ -187,7 +245,8 @@ impl<'a> Tracer<'a> {
         let (mut focused, mut travelled) = (false, 0.0);
         let (mut veil, mut frosted) = (None, false);
         loop {
-            let hit = self.nearest(&ray, near, reach, primary, random);
+            let need_veil = guide.is_some() && veil.is_none() && primary;
+            let hit = self.nearest(&ray, near, reach, primary, need_veil, random);
             let far = hit.as_ref().map_or(reach, |point| point.t);
             light += throughput * self.rect_lights(&ray, near, far, arrival, focused && self.photons.is_some());
             let Some(point) = hit else {
@@ -196,7 +255,10 @@ impl<'a> Tracer<'a> {
                     continue;
                 }
                 let behind = if transmitted && interfaces > 0 { (self.backdrop)(ray.direction) } else { None };
-                if transmitted && let Some(veil) = veil {
+                if transmitted
+                    && let Some(veil) = veil
+                    && let Some(guide) = guide.as_deref_mut()
+                {
                     guide.veil(veil, behind, frosted);
                 }
                 if let Some((color, coverage)) = behind {
@@ -210,7 +272,9 @@ impl<'a> Tracer<'a> {
                 return Some((light, 1.0));
             };
             if point.faded || (point.transmission > 0.0 && transmitted) {
-                veil.get_or_insert_with(|| Seen::new(&point, travelled + point.t));
+                if guide.is_some() {
+                    veil.get_or_insert_with(|| Seen::new(&point, travelled + point.t));
+                }
                 frosted |= !point.faded && point.frost > 0.0;
             }
             if point.faded {
@@ -261,7 +325,9 @@ impl<'a> Tracer<'a> {
                     }
                 }
             } else {
-                if scattered == 0 {
+                if scattered == 0
+                    && let Some(guide) = guide.as_deref_mut()
+                {
                     guide.solid(Seen::new(&point, travelled + point.t));
                 }
                 focused = false;
@@ -340,19 +406,35 @@ impl<'a> Tracer<'a> {
             if cosine <= 0.0 || point.geometric.dot(to_light) <= 0.0 {
                 continue;
             }
-            let reflected = point.reflected(to_light);
-            let weight = rect_density.map_or(1.0, |density| power(density, reflected.density));
             let through = if casts {
                 self.transmittance(&Ray { origin: point.lifted(), direction: to_light }, reach, random)
             } else {
                 Vec3::ONE
             };
+            if through == Vec3::ZERO {
+                continue;
+            }
+            let reflected = point.reflected(to_light);
+            let weight = rect_density.map_or(1.0, |density| power(density, reflected.density));
             sum += (reflected.specular + reflected.diffuse) * radiance * through * (cosine * weight);
         }
         sum
     }
 
     fn transmittance(&self, ray: &Ray, far: f32, random: &mut Random) -> Vec3 {
+        if !self.has_stochastic_alpha {
+            if !self.has_non_opaque_shadow {
+                return if self.bvh.any_hit(ray, 0.0, far) { Vec3::ZERO } else { Vec3::ONE };
+            }
+            if self.bvh.any_hit_matching(ray, 0.0, far, |tri| self.opaque_blocker[self.faces[tri as usize].1 as usize])
+            {
+                return Vec3::ZERO;
+            }
+        }
+        self.transmittance_closest(ray, far, random)
+    }
+
+    fn transmittance_closest(&self, ray: &Ray, far: f32, random: &mut Random) -> Vec3 {
         let mut through = Vec3::ONE;
         let mut near = 0.0;
         while through != Vec3::ZERO {
@@ -365,7 +447,7 @@ impl<'a> Tracer<'a> {
 
     fn visible(&self, ray: &Ray, mut near: f32, far: f32, primary: bool, random: &mut Random) -> Option<Point<'a>> {
         loop {
-            let point = self.nearest(ray, near, far, primary, random)?;
+            let point = self.nearest(ray, near, far, primary, false, random)?;
             if !point.faded {
                 return Some(point);
             }
@@ -373,17 +455,25 @@ impl<'a> Tracer<'a> {
         }
     }
 
-    fn nearest(&self, ray: &Ray, mut near: f32, far: f32, primary: bool, random: &mut Random) -> Option<Point<'a>> {
+    fn nearest(
+        &self,
+        ray: &Ray,
+        mut near: f32,
+        far: f32,
+        primary: bool,
+        need_veil: bool,
+        random: &mut Random,
+    ) -> Option<Point<'a>> {
         loop {
             let hit = self.bvh.closest(ray, near, far)?;
-            if let Some(point) = self.point(ray, hit, primary, random) {
+            if let Some(point) = self.point(ray, hit, primary, need_veil, random) {
                 return Some(point);
             }
             near = hit.t;
         }
     }
 
-    fn point(&self, ray: &Ray, hit: Hit, primary: bool, random: &mut Random) -> Option<Point<'a>> {
+    fn point(&self, ray: &Ray, hit: Hit, primary: bool, need_veil: bool, random: &mut Random) -> Option<Point<'a>> {
         let (corners, material) = self.faces[hit.triangle as usize];
         let materials: &'a [Material] = self.materials;
         let material = &materials[material as usize];
@@ -403,7 +493,11 @@ impl<'a> Tracer<'a> {
         let (uv, uv1) = (blend2(|vertex| vertex.uv), blend2(|vertex| vertex.uv1));
         let color = a.color * weights[0] + b.color * weights[1] + c.color * weights[2];
         let mut albedo = material.color.truncate() * color.truncate();
-        let mut alpha = material.color.w * color.w;
+        let mut alpha = if material.color.w == 1.0 && a.color.w == 1.0 && b.color.w == 1.0 && c.color.w == 1.0 {
+            1.0
+        } else {
+            material.color.w * color.w
+        };
         if let Some(texture) = &material.texture {
             let texel = sample_texture(texture, uv);
             albedo *= texel.truncate();
@@ -415,7 +509,7 @@ impl<'a> Tracer<'a> {
             AlphaMode::Mask { .. } => false,
             AlphaMode::Auto | AlphaMode::Blend => alpha < 1.0 && random.next() >= alpha,
         };
-        if faded && alpha <= 0.0 {
+        if faded && (!need_veil || alpha <= 0.0) {
             return None;
         }
         let facing = if back { -geometric } else { geometric };
@@ -462,6 +556,24 @@ impl<'a> Tracer<'a> {
         if normal.dot(view) > 0.0 {
             point.normal = normal;
         }
+        let mut metalness = material.metalness;
+        let mut roughness = material.roughness;
+        if let Some(map) = &material.roughness_map {
+            let sample = sample_map(map);
+            roughness *= sample.y;
+            if material.metalness_from_roughness {
+                metalness *= sample.z;
+            }
+        }
+        let texel = |map: SurfaceMap| material.surface_map(map).map(|texture| sample_map(texture));
+        let specular = texel(SurfaceMap::Specular).map_or(material.specular, |texel| material.specular * texel.w);
+        let specular_color = texel(SurfaceMap::SpecularColor)
+            .map_or(material.specular_color, |texel| material.specular_color * texel.truncate());
+        point.diffuse = albedo * (1.0 - metalness);
+        point.f0 = ((specular_color * material.f0()).min(Vec3::ONE) * specular).lerp(albedo, metalness);
+        if faded {
+            return Some(point);
+        }
         let coat_normal = match material.surface_map(SurfaceMap::ClearcoatNormal) {
             Some(map) => {
                 let uvs = vertices.map(|vertex| if map.uv_set == 0 { vertex.uv } else { vertex.uv1 });
@@ -478,26 +590,11 @@ impl<'a> Tracer<'a> {
             None => point.normal,
         };
         point.coat_normal = if coat_normal.dot(view) > 0.0 { coat_normal } else { point.normal };
-        let mut metalness = material.metalness;
-        let mut roughness = material.roughness;
-        if let Some(map) = &material.roughness_map {
-            let sample = sample_map(map);
-            roughness *= sample.y;
-            if material.metalness_from_roughness {
-                metalness *= sample.z;
-            }
-        }
-        let texel = |map: SurfaceMap| material.surface_map(map).map(|texture| sample_map(texture));
-        let specular = texel(SurfaceMap::Specular).map_or(material.specular, |texel| material.specular * texel.w);
-        let specular_color = texel(SurfaceMap::SpecularColor)
-            .map_or(material.specular_color, |texel| material.specular_color * texel.truncate());
         let mut emissive = material.emissive;
         if let Some(map) = &material.emissive_map {
             emissive *= sample_map(map).truncate();
         }
         point.emissive = emissive + albedo * material.emissive_from_color;
-        point.diffuse = albedo * (1.0 - metalness);
-        point.f0 = ((specular_color * material.f0()).min(Vec3::ONE) * specular).lerp(albedo, metalness);
         point.f90 = 1.0 - (1.0 - specular) * (1.0 - metalness);
         point.roughness = roughness.clamp(0.04, 1.0);
         point.frost = if roughness > SMOOTH_GLASS { point.roughness } else { 0.0 };
@@ -766,17 +863,17 @@ fn power(chosen: f32, other: f32) -> f32 {
 }
 
 pub(crate) struct Lens {
-    eye: Vec3,
-    forward: Vec3,
-    right: Vec3,
-    up: Vec3,
-    spread: Vec2,
-    ortho: bool,
-    near: f32,
-    far: f32,
-    focus: f32,
-    radius: f32,
-    aperture: f32,
+    pub(crate) eye: Vec3,
+    pub(crate) forward: Vec3,
+    pub(crate) right: Vec3,
+    pub(crate) up: Vec3,
+    pub(crate) spread: Vec2,
+    pub(crate) ortho: bool,
+    pub(crate) near: f32,
+    pub(crate) far: f32,
+    pub(crate) focus: f32,
+    pub(crate) radius: f32,
+    pub(crate) aperture: f32,
 }
 
 impl Lens {
@@ -834,21 +931,333 @@ impl Lens {
     }
 }
 
-struct Random(u64);
+pub(crate) struct Random(u64);
 
 impl Random {
-    fn new(seed: u32, pixel: u32, sample: u32) -> Self {
+    pub(crate) fn new(seed: u32, pixel: u32, sample: u32) -> Self {
         Self(mix(mix(u64::from(seed)) ^ (u64::from(pixel) << 32 | u64::from(sample))))
     }
 
-    fn next(&mut self) -> f32 {
+    pub(crate) fn next(&mut self) -> f32 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         (mix(self.0) >> 40) as f32 / (1u64 << 24) as f32
     }
+}
+
+fn fill_rows<T: Send>(rows: &mut [T], width: usize, threads: usize, work: impl Fn(usize, &mut [T]) + Sync) {
+    let height = rows.len().checked_div(width).unwrap_or(0);
+    if height == 0 {
+        return;
+    }
+    let workers = threads.clamp(1, height);
+    if workers == 1 {
+        for (row, line) in rows.chunks_exact_mut(width).enumerate() {
+            work(row, line);
+        }
+        return;
+    }
+    let queue = Mutex::new(rows.chunks_exact_mut(width).enumerate());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let queue = &queue;
+            let work = &work;
+            scope.spawn(move || {
+                loop {
+                    let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+                    let Some((row, line)) = next else { break };
+                    work(row, line);
+                }
+            });
+        }
+    });
 }
 
 fn mix(value: u64) -> u64 {
     let value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     let value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     value ^ (value >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::{Mat4, Vec4};
+
+    use super::*;
+    use crate::scene::{Environment, Light, LightKind, Material, Mesh, PathTrace};
+    use crate::shade::Lighting;
+    use crate::world::World;
+
+    fn quad(z: f32) -> Mesh {
+        Mesh {
+            positions: vec![
+                Vec3::new(-2.0, -2.0, z),
+                Vec3::new(2.0, -2.0, z),
+                Vec3::new(2.0, 2.0, z),
+                Vec3::new(-2.0, 2.0, z),
+            ],
+            normals: vec![Vec3::Z; 4],
+            uvs: vec![Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y],
+            uvs1: vec![Vec2::ZERO; 4],
+            colors: vec![Vec4::ONE; 4],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            laid_on: Vec::new(),
+        }
+    }
+
+    fn quad_mesh(z: f32, half: f32) -> Mesh {
+        Mesh {
+            positions: vec![
+                Vec3::new(-half, -half, z),
+                Vec3::new(half, -half, z),
+                Vec3::new(half, half, z),
+                Vec3::new(-half, half, z),
+            ],
+            normals: vec![Vec3::Z; 4],
+            uvs: Vec::new(),
+            uvs1: Vec::new(),
+            colors: Vec::new(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            laid_on: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn need_veil_primary_preserves_guide_veil_color_and_rng_determinism() {
+        let mut world = World::default();
+        let materials = vec![
+            Material {
+                color: Vec4::new(0.8, 0.2, 0.2, 0.5),
+                alpha_mode: AlphaMode::Blend,
+                double_sided: true,
+                ..Material::default()
+            },
+            Material {
+                color: Vec4::new(0.9, 0.95, 1.0, 1.0),
+                transmission: 1.0,
+                thickness: 0.25,
+                ior: 1.5,
+                roughness: 0.04,
+                double_sided: true,
+                ..Material::default()
+            },
+            Material { color: Vec4::new(0.2, 0.4, 0.8, 1.0), roughness: 0.6, ..Material::default() },
+        ];
+        world.add_mesh(&quad(1.0), &Mat4::IDENTITY, false, Vec4::ONE, 0, false).unwrap();
+        world.add_mesh(&quad(0.0), &Mat4::IDENTITY, false, Vec4::ONE, 1, true).unwrap();
+        world.add_mesh(&quad(-1.5), &Mat4::IDENTITY, false, Vec4::ONE, 2, true).unwrap();
+
+        let lights = vec![Light { intensity: 2.0, ..Light::default() }];
+        let lighting = Lighting::new(&lights, Environment::Studio, None, 1.0, 0.0, Vec::new(), Vec::new()).unwrap();
+        let backdrop = |_: Vec3| Some((Vec3::new(0.1, 0.2, 0.3), 1.0));
+        let mut tracer = Tracer::new(&world, &materials, &lighting, &lights, &backdrop);
+        let camera = Camera { position: Vec3::new(0.0, 0.0, 3.0), target: Vec3::ZERO, ..Camera::default() };
+        let lens = Lens::new(&camera, (4, 4), None);
+
+        for pixel in 0..16u32 {
+            for sample in 0..8u32 {
+                let x = pixel % 4;
+                let y = pixel / 4;
+                let mut rng_guide = Random::new(42, pixel, sample);
+                let at_guide = Vec2::new(x as f32 + rng_guide.next(), y as f32 + rng_guide.next());
+                let ndc_guide = Vec2::new(at_guide.x / 4.0 * 2.0 - 1.0, 1.0 - at_guide.y / 4.0 * 2.0);
+                let legs_guide = lens.legs(ndc_guide, &mut rng_guide).into_iter().flatten();
+                let mut guide = Guide::default();
+                let with_guide = tracer.path(legs_guide, 4, Some(&mut guide), &mut rng_guide);
+
+                let mut rng_plain = Random::new(42, pixel, sample);
+                let at_plain = Vec2::new(x as f32 + rng_plain.next(), y as f32 + rng_plain.next());
+                let ndc_plain = Vec2::new(at_plain.x / 4.0 * 2.0 - 1.0, 1.0 - at_plain.y / 4.0 * 2.0);
+                let legs_plain = lens.legs(ndc_plain, &mut rng_plain).into_iter().flatten();
+                let without_guide = tracer.path(legs_plain, 4, None, &mut rng_plain);
+
+                assert_eq!(
+                    with_guide.map(|(color, alpha)| (color.to_array().map(f32::to_bits), alpha.to_bits())),
+                    without_guide.map(|(color, alpha)| (color.to_array().map(f32::to_bits), alpha.to_bits())),
+                );
+                assert_eq!(rng_guide.0, rng_plain.0);
+            }
+        }
+
+        let settings = PathTrace { samples: 8, bounces: 4, seed: 42, denoise: true, caustics: false };
+        let single = tracer.render(&lens, (4, 4), None, settings, 1);
+        let multi = tracer.render(&lens, (4, 4), None, settings, 4);
+        assert_eq!(
+            single.iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>(),
+            multi.iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>(),
+        );
+    }
+
+    fn build_fixture(
+        blocker_material: Material,
+        extra: Option<(f32, f32, Material)>,
+    ) -> (World, Vec<Material>, Vec<Light>, Camera) {
+        let mut world = World::default();
+        let mut materials =
+            vec![Material { color: Vec4::new(0.8, 0.8, 0.8, 1.0), ..Material::default() }, blocker_material];
+        world.add_mesh(&quad_mesh(-1.0, 2.0), &Mat4::IDENTITY, false, Vec4::ONE, 0, true).unwrap();
+        world.add_mesh(&quad_mesh(0.0, 0.6), &Mat4::IDENTITY, false, Vec4::ONE, 1, true).unwrap();
+        if let Some((z, half, material)) = extra {
+            let index = materials.len() as u32;
+            materials.push(material);
+            world.add_mesh(&quad_mesh(z, half), &Mat4::IDENTITY, false, Vec4::ONE, index, true).unwrap();
+        }
+        let lights = vec![Light {
+            kind: LightKind::Directional,
+            color: Vec3::ONE,
+            intensity: 3.0,
+            position: Vec3::new(0.3, 0.4, 2.0),
+            target: Vec3::ZERO,
+            cast_shadow: true,
+            ..Light::default()
+        }];
+        let camera = Camera {
+            position: Vec3::new(0.0, 0.0, 3.0),
+            target: Vec3::ZERO,
+            up: Vec3::Y,
+            fov_y_degrees: 50.0,
+            ortho_height: None,
+            near: 0.1,
+            far: 100.0,
+            equirect: false,
+        };
+        (world, materials, lights, camera)
+    }
+
+    fn render_with_closest_shadows(
+        tracer: &Tracer,
+        lens: &Lens,
+        size: (u32, u32),
+        settings: PathTrace,
+    ) -> Vec<[f32; 4]> {
+        let weight = 1.0 / settings.samples as f32;
+        (0..size.1)
+            .flat_map(|y| {
+                (0..size.0).map(move |x| {
+                    let pixel = y * size.0 + x;
+                    let mut sum = [0.0f32; 4];
+                    for sample in 0..settings.samples {
+                        let mut random = Random::new(settings.seed, pixel, sample);
+                        let at = Vec2::new(x as f32 + random.next(), y as f32 + random.next());
+                        let ndc = Vec2::new(at.x / size.0 as f32 * 2.0 - 1.0, 1.0 - at.y / size.1 as f32 * 2.0);
+                        let Some((ray, near, far)) = lens.legs(ndc, &mut random)[0] else { continue };
+                        let Some(point) = tracer.nearest(&ray, near, far, true, false, &mut random) else { continue };
+                        let mut light = point.emissive;
+                        for (index, &casts) in tracer.casts.iter().enumerate() {
+                            let Some((to_light, reach, radiance)) = tracer.lighting.delta_light(index, point.position)
+                            else {
+                                continue;
+                            };
+                            let cosine = point.normal.dot(to_light);
+                            if cosine <= 0.0 || point.geometric.dot(to_light) <= 0.0 {
+                                continue;
+                            }
+                            let through = if casts {
+                                tracer.transmittance_closest(
+                                    &Ray { origin: point.lifted(), direction: to_light },
+                                    reach,
+                                    &mut random,
+                                )
+                            } else {
+                                Vec3::ONE
+                            };
+                            if through == Vec3::ZERO {
+                                continue;
+                            }
+                            let reflected = point.reflected(to_light);
+                            light += (reflected.specular + reflected.diffuse) * radiance * through * cosine;
+                        }
+                        sum = [sum[0] + light.x, sum[1] + light.y, sum[2] + light.z, sum[3] + 1.0];
+                    }
+                    sum.map(|channel| channel * weight)
+                })
+            })
+            .collect()
+    }
+
+    fn assert_transmittance_matches(world: &World, materials: &[Material], lights: &[Light], camera: &Camera) {
+        let lighting = Lighting::new(lights, Environment::None, None, 0.0, 0.0, Vec::new(), Vec::new()).unwrap();
+        let backdrop = &|_| None;
+        let tracer = Tracer::new(world, materials, &lighting, lights, backdrop);
+        let mut r_fast = Random::new(42, 17, 3);
+        let mut r_slow = Random::new(42, 17, 3);
+        for i in 0..64 {
+            let x = (i % 8) as f32 * 0.25 - 0.875;
+            let y = (i / 8) as f32 * 0.25 - 0.875;
+            let ray = Ray { origin: Vec3::new(x, y, -0.9), direction: Vec3::new(0.2, 0.1, 1.0).normalize() };
+            let fast = tracer.transmittance(&ray, 5.0, &mut r_fast);
+            let slow = tracer.transmittance_closest(&ray, 5.0, &mut r_slow);
+            assert_eq!(fast.to_array().map(f32::to_bits), slow.to_array().map(f32::to_bits), "ray {i}");
+            assert_eq!(r_fast.next().to_bits(), r_slow.next().to_bits(), "rng state ray {i}");
+        }
+        let size = (8, 8);
+        let lens = Lens::new(camera, size, None);
+        let settings = PathTrace { samples: 4, bounces: 1, seed: 11, denoise: false, caustics: false };
+        let mut tracer_mut = Tracer::new(world, materials, &lighting, lights, backdrop);
+        let expected = render_with_closest_shadows(&tracer_mut, &lens, size, settings);
+        assert_eq!(expected.len(), 64);
+        let single = tracer_mut.render(&lens, size, None, settings, 1);
+        let multi = tracer_mut.render(&lens, size, None, settings, 4);
+        for (idx, (a, b)) in single.iter().zip(&multi).enumerate() {
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "thread determinism pixel {idx}");
+        }
+    }
+
+    #[test]
+    fn shadow_any_hit_is_bit_identical_for_opaque_scene() {
+        let blocker =
+            Material { color: Vec4::new(0.2, 0.5, 0.8, 1.0), alpha_mode: AlphaMode::Opaque, ..Material::default() };
+        let (world, materials, lights, camera) = build_fixture(blocker, None);
+        let lighting = Lighting::new(&lights, Environment::None, None, 0.0, 0.0, Vec::new(), Vec::new()).unwrap();
+        let backdrop = &|_| None;
+        let tracer = Tracer::new(&world, &materials, &lighting, &lights, backdrop);
+        assert!(!tracer.has_stochastic_alpha);
+        assert!(!tracer.has_non_opaque_shadow);
+        assert_transmittance_matches(&world, &materials, &lights, &camera);
+    }
+
+    #[test]
+    fn shadow_any_hit_matching_is_bit_identical_for_mixed_opaque_and_glass() {
+        let blocker =
+            Material { color: Vec4::new(0.2, 0.5, 0.8, 1.0), alpha_mode: AlphaMode::Opaque, ..Material::default() };
+        let glass = Material {
+            color: Vec4::new(0.9, 0.95, 1.0, 1.0),
+            transmission: 0.9,
+            ior: 1.5,
+            alpha_mode: AlphaMode::Opaque,
+            ..Material::default()
+        };
+        let (world, materials, lights, camera) = build_fixture(blocker, Some((-0.4, 0.9, glass)));
+        let lighting = Lighting::new(&lights, Environment::None, None, 0.0, 0.0, Vec::new(), Vec::new()).unwrap();
+        let backdrop = &|_| None;
+        let tracer = Tracer::new(&world, &materials, &lighting, &lights, backdrop);
+        assert!(!tracer.has_stochastic_alpha);
+        assert!(tracer.has_non_opaque_shadow);
+        assert_transmittance_matches(&world, &materials, &lights, &camera);
+    }
+
+    #[test]
+    fn shadow_bypasses_any_hit_and_stays_bit_identical_for_stochastic_alpha() {
+        let alpha_blocker =
+            Material { color: Vec4::new(0.9, 0.3, 0.2, 0.5), alpha_mode: AlphaMode::Blend, ..Material::default() };
+        let opaque_behind =
+            Material { color: Vec4::new(0.1, 0.1, 0.1, 1.0), alpha_mode: AlphaMode::Opaque, ..Material::default() };
+        let (world, materials, lights, camera) = build_fixture(alpha_blocker, Some((0.4, 0.9, opaque_behind)));
+        let lighting = Lighting::new(&lights, Environment::None, None, 0.0, 0.0, Vec::new(), Vec::new()).unwrap();
+        let backdrop = &|_| None;
+        let tracer = Tracer::new(&world, &materials, &lighting, &lights, backdrop);
+        assert!(tracer.has_stochastic_alpha);
+        assert_transmittance_matches(&world, &materials, &lights, &camera);
+    }
+
+    #[test]
+    fn shadow_bypasses_any_hit_for_auto_alpha_mode() {
+        let auto_blocker =
+            Material { color: Vec4::new(0.4, 0.8, 0.3, 0.4), alpha_mode: AlphaMode::Auto, ..Material::default() };
+        let (world, materials, lights, camera) = build_fixture(auto_blocker, None);
+        let lighting = Lighting::new(&lights, Environment::None, None, 0.0, 0.0, Vec::new(), Vec::new()).unwrap();
+        let backdrop = &|_| None;
+        let tracer = Tracer::new(&world, &materials, &lighting, &lights, backdrop);
+        assert!(tracer.has_stochastic_alpha);
+        assert_transmittance_matches(&world, &materials, &lights, &camera);
+    }
 }

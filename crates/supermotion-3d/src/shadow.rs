@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+use glam::camera::rh::proj::directx::{orthographic, perspective};
+use glam::camera::rh::view::look_at_mat4;
 use glam::{Mat4, Vec3, Vec4};
 
 use crate::error::{Error, Result};
@@ -163,17 +165,17 @@ pub(crate) fn plan(lights: &[Light], center: Vec3, radius: f32) -> Result<Vec<Pl
             Shape::Directional => {
                 let to_light = direction(light.position - light.target, &name)?;
                 let eye = center + to_light * radius * 2.0;
-                let view = Mat4::look_at_rh(eye, center, stable_up(to_light));
-                let projection = Mat4::orthographic_rh(-radius, radius, -radius, radius, 0.0, radius * 4.0);
+                let view = look_at_mat4(eye, center, stable_up(to_light));
+                let projection = orthographic(-radius, radius, -radius, radius, 0.0, radius * 4.0);
                 (vec![projection * view], 2.0 * radius / size as f32, DepthBias::Orthographic, None)
             }
             Shape::Spot { cone_degrees } => {
                 let axis = direction(light.target - light.position, &name)?;
                 let fov = (2.0 * cone_degrees.to_radians()).clamp(MIN_FOV, MAX_FOV);
                 let (near, far) = depth_range(light.position, center, radius);
-                let view = Mat4::look_at_rh(light.position, light.position + axis, stable_up(axis));
+                let view = look_at_mat4(light.position, light.position + axis, stable_up(axis));
                 (
-                    vec![Mat4::perspective_rh(fov, 1.0, near, far) * view],
+                    vec![perspective(fov, 1.0, near, far) * view],
                     2.0 * (0.5 * fov).tan() / size as f32,
                     DepthBias::perspective(near, far, radius),
                     None,
@@ -185,8 +187,8 @@ pub(crate) fn plan(lights: &[Light], center: Vec3, radius: f32) -> Result<Vec<Pl
                 }
                 let (near, far) = depth_range(light.position, center, radius);
                 let views = CUBE_FACES.iter().map(|axis| {
-                    Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1.0, near, far)
-                        * Mat4::look_at_rh(light.position, light.position + *axis, stable_up(*axis))
+                    perspective(std::f32::consts::FRAC_PI_2, 1.0, near, far)
+                        * look_at_mat4(light.position, light.position + *axis, stable_up(*axis))
                 });
                 (views.collect(), 2.0 / size as f32, DepthBias::perspective(near, far, radius), Some(light.position))
             }
@@ -202,7 +204,7 @@ pub(crate) fn plan(lights: &[Light], center: Vec3, radius: f32) -> Result<Vec<Pl
                     let [u, v] = area_sample(index, samples);
                     let eye = light.position + right * (u * half_width) + up * (v * half_height);
                     let axis = if fits { (center - eye).normalize_or(forward) } else { forward };
-                    Mat4::perspective_rh(fov, 1.0, near, far) * Mat4::look_at_rh(eye, eye + axis, stable_up(axis))
+                    perspective(fov, 1.0, near, far) * look_at_mat4(eye, eye + axis, stable_up(axis))
                 });
                 (
                     views.collect(),
@@ -292,13 +294,13 @@ pub(crate) struct CasterPart {
 const BAND_ROWS: usize = 32;
 
 struct Batch {
-    triangles: Vec<[Vec3; 3]>,
+    triangles: Vec<([Vec3; 3], [usize; 4])>,
     bands: Vec<Vec<u32>>,
 }
 
 impl Batch {
     fn project(casters: &Casters, clips: &[Vec4], unit: &Unit, size: usize) -> Self {
-        let mut triangles = Vec::with_capacity(unit.iter().map(|(_, corners)| corners.len()).sum());
+        let mut raw = Vec::with_capacity(unit.iter().map(|(_, corners)| corners.len()).sum());
         for (part, corners) in unit {
             let clip_plane = casters.parts[*part].clip_plane;
             for face in &casters.corners[corners.clone()] {
@@ -306,16 +308,19 @@ impl Batch {
                 let distances = clip_plane.map_or([0.0; 3], |plane| {
                     face.map(|index| plane.truncate().dot(casters.positions[index as usize]) + plane.w)
                 });
-                project_clipped(clip, distances, size as f32, &mut triangles);
+                project_clipped(clip, distances, size as f32, &mut raw);
             }
         }
         let mut bands: Vec<Vec<u32>> = vec![Vec::new(); size.div_ceil(BAND_ROWS)];
-        triangles.retain(|triangle| pixel_bounds(triangle, size).is_some());
-        for (index, triangle) in triangles.iter().enumerate() {
-            if let Some([_, min_y, _, max_y]) = pixel_bounds(triangle, size) {
+        let mut triangles = Vec::with_capacity(raw.len());
+        for triangle in raw {
+            if let Some(bounds) = pixel_bounds(&triangle, size) {
+                let index = triangles.len() as u32;
+                let [_, min_y, _, max_y] = bounds;
                 for band in &mut bands[min_y / BAND_ROWS..=(max_y - 1) / BAND_ROWS] {
-                    band.push(index as u32);
+                    band.push(index);
                 }
+                triangles.push((triangle, bounds));
             }
         }
         Self { triangles, bands }
@@ -346,7 +351,8 @@ impl ShadowLayer {
             parallel::for_each(bands, threads, |(band, rows): (usize, &mut [f32])| {
                 for batch in &batches {
                     for &triangle in &batch.bands[band] {
-                        rasterize(rows, size, band * BAND_ROWS, batch.triangles[triangle as usize]);
+                        let (verts, bounds) = batch.triangles[triangle as usize];
+                        rasterize(rows, size, band * BAND_ROWS, verts, bounds);
                     }
                 }
             });
@@ -580,11 +586,15 @@ fn compare_bilinear(layer: &ShadowLayer, u: f32, v: f32, z: f32, bias: f32) -> f
     let y1 = (y0 + 1).min(max);
     let fx = px - x0 as f32;
     let fy = py - y0 as f32;
-    let sample = |sx: i32, sy: i32| {
-        if layer.depth[sy as usize * layer.size + sx as usize] + bias >= z { 1.0 } else { 0.0 }
-    };
-    let top = sample(x0, y0) * (1.0 - fx) + sample(x1, y0) * fx;
-    let bot = sample(x0, y1) * (1.0 - fx) + sample(x1, y1) * fx;
+    let row0 = y0 as usize * layer.size;
+    let row1 = y1 as usize * layer.size;
+    let x0u = x0 as usize;
+    let x1u = x1 as usize;
+    let depths =
+        Vec4::new(layer.depth[row0 + x0u], layer.depth[row0 + x1u], layer.depth[row1 + x0u], layer.depth[row1 + x1u]);
+    let lit = Vec4::select((depths + bias).cmpge(Vec4::splat(z)), Vec4::ONE, Vec4::ZERO);
+    let top = lit.x * (1.0 - fx) + lit.y * fx;
+    let bot = lit.z * (1.0 - fx) + lit.w * fx;
     top * (1.0 - fy) + bot * fy
 }
 
@@ -601,27 +611,52 @@ fn pixel_bounds([a, b, c]: &[Vec3; 3], size: usize) -> Option<[usize; 4]> {
     (bounds[0] < bounds[2] && bounds[1] < bounds[3]).then_some(bounds)
 }
 
-fn rasterize(band: &mut [f32], size: usize, first_row: usize, triangle: [Vec3; 3]) {
-    let Some([min_x, min_y, max_x, max_y]) = pixel_bounds(&triangle, size) else { return };
+fn rasterize(band: &mut [f32], size: usize, first_row: usize, triangle: [Vec3; 3], bounds: [usize; 4]) {
+    let [min_x, min_y, max_x, max_y] = bounds;
     let min_y = min_y.max(first_row);
     let max_y = max_y.min(first_row + band.len() / size);
     let [a, b, c] = triangle;
-    let area = cross2(b - a, c - a);
-    let scale = 1.0 / area;
+    let scale = 1.0 / cross2(b - a, c - a);
     let (edge0, edge1) = (c - b, a - c);
+    let dw0_dx = -edge0.y * scale;
+    let dw1_dx = -edge1.y * scale;
+    let lane_offsets = Vec4::new(0.0, 1.0, 2.0, 3.0);
+    let az = Vec4::splat(a.z);
+    let bz = Vec4::splat(b.z);
+    let cz = Vec4::splat(c.z);
+    let zero = Vec4::ZERO;
     for y in min_y..max_y {
         let py = y as f32 + 0.5;
-        let (row0, row1) = (edge0.x * (py - b.y), edge1.x * (py - c.y));
+        let row0 = edge0.x * (py - b.y);
+        let row1 = edge1.x * (py - c.y);
         let start = (y - first_row) * size;
         let cells = &mut band[start + min_x..start + max_x];
-        for (x, cell) in (min_x as u32..).zip(cells) {
-            let px = x as f32 + 0.5;
-            let w0 = (row0 - edge0.y * (px - b.x)) * scale;
-            let w1 = (row1 - edge1.y * (px - c.x)) * scale;
-            let w2 = 1.0 - w0 - w1;
-            let z = w0 * a.z + w1 * b.z + w2 * c.z;
-            let nearer = (w0 >= 0.0) & (w1 >= 0.0) & (w2 >= 0.0) & (z < *cell);
-            *cell = if nearer { z } else { *cell };
+        let base_px = min_x as f32 + 0.5;
+        let (chunks, rem) = cells.as_chunks_mut::<4>();
+        let mut col = 0usize;
+        for chunk in chunks {
+            let pxs = Vec4::splat(base_px + col as f32) + lane_offsets;
+            let w0 = (row0 - edge0.y * (pxs - b.x)) * scale;
+            let w1 = (row1 - edge1.y * (pxs - c.x)) * scale;
+            let w2 = Vec4::ONE - w0 - w1;
+            let z = w0 * az + w1 * bz + w2 * cz;
+            let cur = Vec4::from_slice(chunk);
+            let mask = w0.cmpge(zero) & w1.cmpge(zero) & w2.cmpge(zero) & z.cmplt(cur);
+            Vec4::select(mask, z, cur).write_to_slice(chunk);
+            col += 4;
+        }
+        if !rem.is_empty() {
+            let mut w0 = (row0 - edge0.y * (base_px + col as f32 - b.x)) * scale;
+            let mut w1 = (row1 - edge1.y * (base_px + col as f32 - c.x)) * scale;
+            for cell in rem {
+                let w2 = 1.0 - w0 - w1;
+                let z = w0 * a.z + w1 * b.z + w2 * c.z;
+                if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 && z < *cell {
+                    *cell = z;
+                }
+                w0 += dw0_dx;
+                w1 += dw1_dx;
+            }
         }
     }
 }

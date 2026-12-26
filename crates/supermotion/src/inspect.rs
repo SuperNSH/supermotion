@@ -213,11 +213,14 @@ impl Walk {
             }
             DisplayItem::ClipRect(rect) | DisplayItem::ClipRRect { rect, .. } => self.clip(matrix.map_rect(*rect)),
             DisplayItem::ClipPath { shape } => self.clip(matrix.map_points(shape_points(shape))),
-            DisplayItem::FillRect { rect, paint } | DisplayItem::FillRRect { rect, paint, .. } => {
+            DisplayItem::FillRect { rect, paint } => {
                 self.leaf("rect", matrix.map_rect(*rect), solid(paint), 1.0, None);
             }
-            DisplayItem::StrokeRRect { rect, stroke, .. } => {
-                self.leaf("border", matrix.map_rect(*rect), Some(stroke.colors[0]), 1.0, None);
+            DisplayItem::FillRRect(fill) => {
+                self.leaf("rect", matrix.map_rect(fill.rect), solid(&fill.paint), 1.0, None);
+            }
+            DisplayItem::StrokeRRect(item) => {
+                self.leaf("border", matrix.map_rect(item.rect), Some(item.stroke.colors[0]), 1.0, None);
             }
             DisplayItem::BoxShadow(shadow) => {
                 let rect =
@@ -232,8 +235,8 @@ impl Walk {
             DisplayItem::Image(image) => {
                 self.leaf("image", matrix.map_rect(image.rect), image.tint, image.opacity, Some(image.key.to_string()));
             }
-            DisplayItem::FillPath { shape, paint } => {
-                self.leaf("path", matrix.map_points(shape_points(shape)), solid(paint), 1.0, None);
+            DisplayItem::FillPath(fill) => {
+                self.leaf("path", matrix.map_points(shape_points(&fill.shape)), solid(&fill.paint), 1.0, None);
             }
             DisplayItem::Canvas(canvas) => {
                 let rect = Rect { x: 0.0, y: 0.0, width: canvas.size.width, height: canvas.size.height };
@@ -330,7 +333,7 @@ pub(crate) fn nodes_json(nodes: &[Node]) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use nsh_scene::display::{Matrix, Paint, Radii, Rect, Size};
+    use nsh_scene::display::{FillRRectItem, Matrix, Paint, Radii, Rect, Size};
 
     use super::*;
 
@@ -352,11 +355,11 @@ mod tests {
             DisplayItem::Save,
             DisplayItem::Translate { x: 10.0, y: 20.0 },
             DisplayItem::SaveLayerAlpha { alpha: 0.5 },
-            DisplayItem::FillRRect {
+            DisplayItem::FillRRect(Box::new(FillRRectItem {
                 rect: rect(0.0, 0.0, 100.0, 50.0),
                 radii: Radii::uniform(4.0),
                 paint: Paint::solid(Rgba::new(0, 0, 255, 255)),
-            },
+            })),
             DisplayItem::Restore,
             DisplayItem::Restore,
             DisplayItem::Save,
@@ -364,7 +367,7 @@ mod tests {
             fill(rect(40.0, 40.0, 100.0, 100.0), Rgba::new(0, 255, 0, 255)),
             DisplayItem::Restore,
             DisplayItem::Save,
-            DisplayItem::Concat(scale),
+            DisplayItem::Concat(Box::new(scale)),
             fill(rect(100.0, 60.0, 10.0, 10.0), Rgba::new(255, 255, 255, 128)),
             DisplayItem::Restore,
             DisplayItem::Save,

@@ -21,17 +21,16 @@ supermotion-3d = { path = "../supermotion-3d" }
 symphonia.workspace = true
 tempfile.workspace = true
 
-# The native Windows encoder: COM and the Media Foundation interfaces (see src/windows.rs). The Media Foundation entry
-# points are loaded by name, so a machine without them still starts.
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
 ] }
 
-# The native macOS encoder: AVFoundation through objc2 (see src/apple).
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { workspace = true, features = ["alloc"] }
 objc2.workspace = true
@@ -59,9 +58,19 @@ objc2-av-foundation = { workspace = true, features = [
 objc2-core-audio-types = { workspace = true, features = ["std", "CoreAudioBaseTypes"] }
 objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFBase", "CFCGTypes", "CFData", "CFDictionary", "CFNumber", "CFString"] }
 objc2-core-media = { workspace = true, features = ["std", "CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "CMTimeRange", "objc2", "objc2-core-audio-types", "objc2-core-video"] }
-objc2-core-video = { workspace = true, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferIOSurface", "CVPixelBufferPool", "CVReturn", "objc2", "objc2-io-surface"] }
+objc2-core-video = { workspace = true, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVPixelBuffer", "CVPixelBufferIOSurface", "CVPixelBufferPool", "CVReturn", "objc2", "objc2-io-surface", "objc2-metal"] }
 objc2-io-surface = { workspace = true, features = ["std", "IOSurfaceRef", "objc2-core-foundation"] }
 objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSDictionary", "NSError", "NSString", "NSURL", "NSValue"] }
+objc2-metal = { workspace = true, features = ["std", "MTLDevice", "MTLPixelFormat", "MTLTexture"] }
+objc2-video-toolbox = { workspace = true, features = [
+    "std",
+    "VTCompressionProperties",
+    "VTCompressionSession",
+    "VTErrors",
+    "VTSession",
+    "objc2-core-media",
+    "objc2-core-video",
+] }
 
 [dev-dependencies]
 blake3.workspace = true

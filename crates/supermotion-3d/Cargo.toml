@@ -22,10 +22,11 @@ bytemuck = { workspace = true, optional = true }
 blake3 = { workspace = true }
 rustc-hash = { workspace = true }
 draco-core = { version = "2.6", default-features = false, features = ["decoder", "edgebreaker_valence_decode", "legacy_bitstream_decode"] }
-glam = "0.30"
+glam = { workspace = true }
 gltf = { version = "1", default-features = false, features = ["utils", "extensions", "names", "extras"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 image-webp = "0.2"
+memmap2 = { workspace = true }
 meshopt-pure = { version = "1.3", default-features = false }
 moxcms = "0.8"
 serde_json = { workspace = true }

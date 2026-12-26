@@ -79,7 +79,7 @@ impl Map {
     }
 
     fn inverse_scale_translate(self) -> Option<Self> {
-        (self.is_scale_translate() && self.a != 0.0 && self.d != 0.0).then(|| Self {
+        (self.is_scale_translate() && self.a != 0.0 && self.d != 0.0).then_some(Self {
             a: 1.0 / self.a,
             b: 0.0,
             c: 0.0,
@@ -109,7 +109,11 @@ fn intersect(a: Span, b: Span) -> Span {
 }
 
 fn grow(span: Span, by: f32) -> Span {
-    [span[0] - by, span[1] - by, span[2] + by, span[3] + by]
+    grow_xy(span, by, by)
+}
+
+fn grow_xy(span: Span, bx: f32, by: f32) -> Span {
+    [span[0] - bx, span[1] - by, span[2] + bx, span[3] + by]
 }
 
 fn overlaps(a: Span, b: Span) -> bool {
@@ -180,26 +184,36 @@ fn blur_reach(sigma: f32, device_scale: f32, reach_scale: f32, pixel_pad: f32) -
     Some((sigma * reach_scale).max(0.0) * SIGMA_REACH + pixel_pad)
 }
 
-fn filter_reach(
+fn filter_reach_xy(
     filters: &[LayerFilter],
     device_scale: f32,
     offset_scale: f32,
     blur_scale: f32,
     pixel_pad: f32,
-) -> Option<f32> {
-    let mut reach = 0.0;
+    axis_aligned: bool,
+) -> Option<(f32, f32)> {
+    let mut reach_x = 0.0;
+    let mut reach_y = 0.0;
     for filter in filters {
-        reach += match *filter {
-            LayerFilter::Blur { sigma } if sigma > 0.01 => blur_reach(sigma, device_scale, blur_scale, pixel_pad)?,
+        let (rx, ry) = match *filter {
+            LayerFilter::Blur { sigma } if sigma > 0.01 => {
+                let r = blur_reach(sigma, device_scale, blur_scale, pixel_pad)?;
+                (r, r)
+            }
             LayerFilter::Blur { sigma } => {
                 if !sigma.is_finite() {
                     return None;
                 }
-                0.0
+                (0.0, 0.0)
             }
             LayerFilter::DropShadow { offset_x, offset_y, sigma, .. } => {
-                (offset_x.abs() + offset_y.abs()) * offset_scale
-                    + blur_reach(sigma, device_scale, blur_scale, pixel_pad)?
+                let r = blur_reach(sigma, device_scale, blur_scale, pixel_pad)?;
+                if axis_aligned {
+                    (offset_x.abs() * offset_scale + r, offset_y.abs() * offset_scale + r)
+                } else {
+                    let both = (offset_x.abs() + offset_y.abs()) * offset_scale + r;
+                    (both, both)
+                }
             }
             LayerFilter::ColorMatrix(matrix) => {
                 if !matrix.iter().all(|v| v.is_finite())
@@ -207,11 +221,13 @@ fn filter_reach(
                 {
                     return None;
                 }
-                0.0
+                (0.0, 0.0)
             }
         };
+        reach_x += rx;
+        reach_y += ry;
     }
-    reach.is_finite().then_some(reach)
+    (reach_x.is_finite() && reach_y.is_finite()).then_some((reach_x, reach_y))
 }
 
 fn stroke_reach(stroke: &BorderStroke) -> f32 {
@@ -272,7 +288,8 @@ struct Frame {
 
 struct Layer {
     bounds: Span,
-    reach: f32,
+    reach_x: f32,
+    reach_y: f32,
     adds: bool,
 }
 
@@ -369,18 +386,20 @@ impl Walk {
                 if has_amplifying_filter(filters) && !dev_map.is_scale_translate() {
                     return None;
                 }
+                let axis_aligned = dev_map.is_scale_translate() && self.outer.is_scale_translate();
                 let (blur_scale, pixel_pad) = if !has_spatial_filter(filters) {
                     (0.0, 0.0)
                 } else if dev_least < MIN_SCALE {
                     return None;
-                } else if dev_map.is_scale_translate() && self.outer.is_scale_translate() {
+                } else if axis_aligned {
                     (local_scale, 2.0 / self.outer_least.min(1.0))
                 } else {
                     let pad_scale = (local_scale / dev_least).max(1.0 / self.outer_least.min(1.0));
                     (local_scale * std::f32::consts::SQRT_2, 2.0 * std::f32::consts::SQRT_2 * pad_scale)
                 };
-                let reach = filter_reach(filters, device_scale, local_scale, blur_scale, pixel_pad)?;
-                self.open(reach)?;
+                let (reach_x, reach_y) =
+                    filter_reach_xy(filters, device_scale, local_scale, blur_scale, pixel_pad, axis_aligned)?;
+                self.open_xy(reach_x, reach_y)?;
             }
             DisplayItem::SaveLayerBlend { alpha, blend } => {
                 if !alpha.is_finite() {
@@ -402,10 +421,9 @@ impl Walk {
             | DisplayItem::SaveLayerShader { .. }
             | DisplayItem::RestoreLayer => return None,
             DisplayItem::Text(text) => self.text(text)?,
-            DisplayItem::FillRect { rect, .. } | DisplayItem::FillRRect { rect, .. } => {
-                self.draw(span_of(*rect))?;
-            }
-            DisplayItem::StrokeRRect { rect, stroke, .. } => self.draw(grow(span_of(*rect), stroke_reach(stroke)))?,
+            DisplayItem::FillRect { rect, .. } => self.draw(span_of(*rect))?,
+            DisplayItem::FillRRect(fill) => self.draw(span_of(fill.rect))?,
+            DisplayItem::StrokeRRect(item) => self.draw(grow(span_of(item.rect), stroke_reach(&item.stroke)))?,
             DisplayItem::BoxShadow(shadow) => self.shadow(shadow)?,
             DisplayItem::Image(image) => {
                 if image.blur > 0.01 {
@@ -416,8 +434,8 @@ impl Walk {
             DisplayItem::Canvas(drawing) => {
                 self.draw(span_xywh(0.0, 0.0, drawing.size.width, drawing.size.height))?;
             }
-            DisplayItem::FillPath { shape, .. } => {
-                if let Some(span) = shape_span(shape) {
+            DisplayItem::FillPath(fill) => {
+                if let Some(span) = shape_span(&fill.shape) {
                     self.draw(span)?;
                 }
             }
@@ -500,13 +518,17 @@ impl Walk {
     }
 
     fn open(&mut self, reach: f32) -> Option<()> {
-        if !reach.is_finite() {
+        self.open_xy(reach, reach)
+    }
+
+    fn open_xy(&mut self, reach_x: f32, reach_y: f32) -> Option<()> {
+        if !reach_x.is_finite() || !reach_y.is_finite() {
             return None;
         }
         self.frames.push(Frame {
             saved: self.map,
             saved_clip: self.clip,
-            layer: Some(Layer { bounds: EMPTY, reach, adds: true }),
+            layer: Some(Layer { bounds: EMPTY, reach_x, reach_y, adds: true }),
         });
         Some(())
     }
@@ -515,7 +537,7 @@ impl Walk {
         self.frames.push(Frame {
             saved: self.map,
             saved_clip: self.clip,
-            layer: Some(Layer { bounds: EMPTY, reach: 0.0, adds: false }),
+            layer: Some(Layer { bounds: EMPTY, reach_x: 0.0, reach_y: 0.0, adds: false }),
         });
     }
 
@@ -527,7 +549,7 @@ impl Walk {
             && layer.adds
             && !is_empty(layer.bounds)
         {
-            let mut grown = grow(layer.bounds, layer.reach);
+            let mut grown = grow_xy(layer.bounds, layer.reach_x, layer.reach_y);
             if self.clip_active
                 && let Some(clip) = self.clip
             {
@@ -602,7 +624,7 @@ pub(crate) fn layer(canvas: &Canvas, filters: &[LayerFilter], content: &[Display
     if has_drop_shadow(filters) {
         return None;
     }
-    filter_reach(filters, largest, 1.0, 1.0, 2.0 / least.min(1.0))?;
+    filter_reach_xy(filters, largest, 1.0, 1.0, 2.0 / least.min(1.0), true)?;
     let end = restore_of(content)?;
     let mut walk = Walk::new(root, least);
     for item in &content[..end] {
@@ -632,8 +654,9 @@ mod tests {
     use nsh_scene::{
         DisplayItem, DisplayList,
         display::{
-            AxisPosition, BorderStroke, CanvasItem, ClipSegment, ClipShape, ImageFit, ImageItem, LayerBlend,
-            LayerFilter, Matrix, Paint, Pixels, Point, Radii, Rect as SceneRect, Rgba, Shadow, Size,
+            AxisPosition, BorderStroke, CanvasItem, ClipSegment, ClipShape, FillPathItem, FillRRectItem, ImageFit,
+            ImageItem, LayerBlend, LayerFilter, Matrix, Paint, Pixels, Point, Radii, Rect as SceneRect, Rgba, Shadow,
+            Size, StrokeRRectItem,
         },
     };
     use skia_safe::{ClipOp, Rect as SkRect, surfaces::raster_n32_premul};
@@ -685,7 +708,10 @@ mod tests {
         let mut surface = surface();
         let rect = SceneRect::new(10.0, 10.0, 20.0, 20.0);
         let stroke = BorderStroke::uniform(8.0, Rgba::WHITE);
-        let content = [DisplayItem::StrokeRRect { rect, radii: Radii::uniform(0.0), stroke }, DisplayItem::Restore];
+        let content = [
+            DisplayItem::StrokeRRect(Box::new(StrokeRRectItem { rect, radii: Radii::uniform(0.0), stroke })),
+            DisplayItem::Restore,
+        ];
         let bounds = layer(surface.canvas(), &[], &content).expect("bounded");
         assert!(bounds.right >= 34.0 && bounds.bottom >= 34.0, "{bounds:?}");
     }
@@ -743,8 +769,8 @@ mod tests {
             color: Rgba::BLACK,
             inset: false,
         };
-        let bounds =
-            layer(surface.canvas(), &[], &[DisplayItem::BoxShadow(shadow), DisplayItem::Restore]).expect("bounded");
+        let bounds = layer(surface.canvas(), &[], &[DisplayItem::BoxShadow(Box::new(shadow)), DisplayItem::Restore])
+            .expect("bounded");
         assert!(bounds.left <= 7.0 && bounds.bottom >= 73.0, "{bounds:?}");
     }
 
@@ -761,7 +787,10 @@ mod tests {
             even_odd: false,
             anti_alias: true,
         };
-        let content = [DisplayItem::FillPath { shape, paint: Paint::solid(Rgba::WHITE) }, DisplayItem::Restore];
+        let content = [
+            DisplayItem::FillPath(Box::new(FillPathItem { shape, paint: Paint::solid(Rgba::WHITE) })),
+            DisplayItem::Restore,
+        ];
         let bounds = layer(surface.canvas(), &[], &content).expect("bounded");
         assert!(bounds.left <= 5.0 && bounds.top <= 5.0 && bounds.right >= 70.0 && bounds.bottom >= 60.0, "{bounds:?}");
     }
@@ -874,15 +903,17 @@ mod tests {
         fn leaf(&mut self) -> DisplayItem {
             match self.below(8) {
                 0 => fill(self.rect()),
-                1 => {
-                    DisplayItem::FillRRect { rect: self.rect(), radii: self.radii(), paint: Paint::solid(self.color()) }
-                }
-                2 => DisplayItem::StrokeRRect {
+                1 => DisplayItem::FillRRect(Box::new(FillRRectItem {
+                    rect: self.rect(),
+                    radii: self.radii(),
+                    paint: Paint::solid(self.color()),
+                })),
+                2 => DisplayItem::StrokeRRect(Box::new(StrokeRRectItem {
                     rect: self.rect(),
                     radii: self.radii(),
                     stroke: BorderStroke::uniform(self.span(1.0, 5.0), self.color()),
-                },
-                3 => DisplayItem::BoxShadow(Shadow {
+                })),
+                3 => DisplayItem::BoxShadow(Box::new(Shadow {
                     rect: self.rect(),
                     radii: self.radii(),
                     offset_x: self.span(-8.0, 8.0),
@@ -891,7 +922,7 @@ mod tests {
                     spread: self.span(-4.0, 6.0),
                     color: self.color(),
                     inset: self.below(4) == 0,
-                }),
+                })),
                 4 => DisplayItem::Image(Box::new(self.image())),
                 5 => {
                     let points = [self.rect(), self.rect(), self.rect()];
@@ -906,7 +937,7 @@ mod tests {
                         even_odd: self.below(2) == 0,
                         anti_alias: true,
                     };
-                    DisplayItem::FillPath { shape, paint: Paint::solid(self.color()) }
+                    DisplayItem::FillPath(Box::new(FillPathItem { shape, paint: Paint::solid(self.color()) }))
                 }
                 6 => self.svg(),
                 _ => self.canvas(),
@@ -985,9 +1016,12 @@ mod tests {
                 9 => vec![DisplayItem::SaveLayerBlend { alpha: self.span(0.3, 1.0), blend: self.blend() }],
                 10 => vec![DisplayItem::Save, DisplayItem::ClipRRect { rect: self.rect(), radii: self.radii() }],
                 11 => vec![DisplayItem::Save, DisplayItem::ClipRect(self.rect())],
-                12 => vec![DisplayItem::Save, DisplayItem::Concat(self.matrix())],
+                12 => vec![DisplayItem::Save, DisplayItem::Concat(Box::new(self.matrix()))],
                 13 => {
-                    vec![DisplayItem::SaveLayerAlpha { alpha: self.span(0.2, 0.9) }, DisplayItem::Concat(self.matrix())]
+                    vec![
+                        DisplayItem::SaveLayerAlpha { alpha: self.span(0.2, 0.9) },
+                        DisplayItem::Concat(Box::new(self.matrix())),
+                    ]
                 }
                 _ => vec![
                     DisplayItem::SaveLayerFilter { filters: self.filters() },
@@ -1101,7 +1135,7 @@ mod tests {
         let rotate = Matrix([cos, sin, 0.0, 0.0, -sin, cos, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 40.0, 40.0, 0.0, 1.0]);
         let content = [
             DisplayItem::Save,
-            DisplayItem::Concat(rotate),
+            DisplayItem::Concat(Box::new(rotate)),
             DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 8.0 }] },
             fill(SceneRect::new(-1.0, -1.0, 2.0, 2.0)),
             DisplayItem::Restore,
@@ -1202,7 +1236,7 @@ mod tests {
         let content = [
             DisplayItem::Save,
             DisplayItem::ClipRect(SceneRect::new(10.0, 10.0, 180.0, 80.0)),
-            DisplayItem::BoxShadow(shadow),
+            DisplayItem::BoxShadow(Box::new(shadow)),
             fill(SceneRect::new(0.0, 0.0, 200.0, 100.0)),
             DisplayItem::Restore,
         ];

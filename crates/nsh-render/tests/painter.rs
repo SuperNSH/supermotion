@@ -9,9 +9,9 @@ use nsh_render::{FontRegistry, Painter, RenderError, SkiaTextEngine, SkiaTextLay
 use nsh_scene::{
     DisplayItem, DisplayList,
     display::{
-        AxisPosition, BorderStroke, ClipSegment, ClipShape, ConicGradient, GradientStop, ImageFit, ImageItem,
-        LayerBlend, LayerFilter, LinearGradient, Paint, Pixels, Point, RadialGradient, Radii, Rect, Rgba, Shadow,
-        Size as ListSize, TextFill, TextItem, TextOutline,
+        AxisPosition, BorderStroke, ClipSegment, ClipShape, ConicGradient, FillPathItem, FillRRectItem, GradientStop,
+        ImageFit, ImageItem, LayerBlend, LayerFilter, LinearGradient, Paint, Pixels, Point, RadialGradient, Radii,
+        Rect, Rgba, Shadow, Size as ListSize, StrokeRRectItem, TextFill, TextItem, TextOutline,
     },
 };
 use skia_safe::{Color as SkColor, EncodedImageFormat};
@@ -170,19 +170,19 @@ fn sample_list() -> DisplayList {
         rect: Rect::new(10.0, 10.0, 40.0, 30.0),
         paint: Paint::solid(Rgba::new(255, 0, 0, 255)),
     });
-    list.push(DisplayItem::FillRRect {
+    list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
         rect: Rect::new(60.0, 10.0, 60.0, 30.0),
         radii: Radii::uniform(8.0),
         paint: Paint::solid(Rgba::new(0, 220, 80, 255)),
-    });
-    list.push(DisplayItem::StrokeRRect {
+    })));
+    list.push(DisplayItem::StrokeRRect(Box::new(StrokeRRectItem {
         rect: Rect::new(60.0, 10.0, 60.0, 30.0),
         radii: Radii::uniform(8.0),
         stroke: BorderStroke::uniform(4.0, Rgba::WHITE),
-    });
+    })));
     list.push(DisplayItem::FillRect {
         rect: Rect::new(130.0, 10.0, 60.0, 30.0),
-        paint: Paint::Linear(LinearGradient {
+        paint: Paint::Linear(Box::new(LinearGradient {
             start: Point::new(130.0, 10.0),
             end: Point::new(190.0, 40.0),
             stops: vec![
@@ -190,9 +190,9 @@ fn sample_list() -> DisplayList {
                 GradientStop::new(1.0, Rgba::new(0, 0, 255, 255)),
             ],
             repeat: None,
-        }),
+        })),
     });
-    list.push(DisplayItem::BoxShadow(Shadow {
+    list.push(DisplayItem::BoxShadow(Box::new(Shadow {
         rect: Rect::new(10.0, 60.0, 40.0, 30.0),
         radii: Radii::uniform(6.0),
         offset_x: 0.0,
@@ -201,16 +201,16 @@ fn sample_list() -> DisplayList {
         spread: 0.0,
         color: Rgba::new(0, 0, 0, 160),
         inset: false,
-    }));
-    list.push(DisplayItem::FillRRect {
+    })));
+    list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
         rect: Rect::new(10.0, 60.0, 40.0, 30.0),
         radii: Radii::uniform(6.0),
         paint: Paint::solid(Rgba::new(240, 240, 245, 255)),
-    });
+    })));
     list.push(DisplayItem::SaveLayerAlpha { alpha: 0.5 });
     list.push(DisplayItem::FillRect { rect: Rect::new(60.0, 60.0, 40.0, 30.0), paint: Paint::solid(Rgba::WHITE) });
     list.push(DisplayItem::Restore);
-    list.push(DisplayItem::Text(text_item(Point::new(10.0, 110.0))));
+    list.push(DisplayItem::Text(Box::new(text_item(Point::new(10.0, 110.0)))));
     list.push(DisplayItem::Image(Box::new(ImageItem {
         rect: Rect::new(200.0, 100.0, 80.0, 80.0),
         radii: Radii::uniform(8.0),
@@ -369,7 +369,7 @@ fn text_color_override_and_opacity() {
     let mut overridden = text_item(Point::new(10.0, 10.0));
     overridden.color = Some(Rgba::new(255, 0, 0, 255));
     let mut list = DisplayList::new(ListSize::new(200.0, 60.0), 1.0, Rgba::BLACK);
-    list.push(DisplayItem::Text(overridden));
+    list.push(DisplayItem::Text(Box::new(overridden)));
     let mut frame = vec![0; 200 * 60 * 4];
     let mut painter = Painter::new();
     painter.paint(&list, &mut frame).unwrap();
@@ -389,9 +389,9 @@ fn text_color_override_and_opacity() {
     let mut half = full.clone();
     half.opacity = 0.5;
     let mut full_list = DisplayList::new(ListSize::new(200.0, 60.0), 1.0, Rgba::BLACK);
-    full_list.push(DisplayItem::Text(full));
+    full_list.push(DisplayItem::Text(Box::new(full)));
     let mut half_list = DisplayList::new(ListSize::new(200.0, 60.0), 1.0, Rgba::BLACK);
-    half_list.push(DisplayItem::Text(half));
+    half_list.push(DisplayItem::Text(Box::new(half)));
     let mut full_frame = vec![0; 200 * 60 * 4];
     let mut half_frame = vec![0; 200 * 60 * 4];
     painter.paint(&full_list, &mut full_frame).unwrap();
@@ -440,7 +440,7 @@ fn radial_gradient_paints_its_center_and_edge() {
     let mut list = DisplayList::new(ListSize::new(400.0, 240.0), 1.0, Rgba::BLACK);
     list.push(DisplayItem::FillRect {
         rect: Rect::new(20.0, 20.0, 160.0, 120.0),
-        paint: Paint::Radial(RadialGradient {
+        paint: Paint::Radial(Box::new(RadialGradient {
             center: Point::new(100.0, 80.0),
             radius_x: 60.0,
             radius_y: 40.0,
@@ -449,7 +449,7 @@ fn radial_gradient_paints_its_center_and_edge() {
                 GradientStop::new(1.0, Rgba::new(0, 0, 255, 255)),
             ],
             repeat: None,
-        }),
+        })),
     });
     let mut frame = vec![0; 400 * 240 * 4];
     let mut painter = Painter::new();
@@ -469,7 +469,7 @@ fn conic_gradient_paints_a_full_turn() {
     let mut list = DisplayList::new(ListSize::new(400.0, 240.0), 1.0, Rgba::BLACK);
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 400.0, 240.0),
-        paint: Paint::Conic(ConicGradient {
+        paint: Paint::Conic(Box::new(ConicGradient {
             center: Point::new(200.0, 120.0),
             start_angle: 0.0,
             stops: vec![
@@ -477,7 +477,7 @@ fn conic_gradient_paints_a_full_turn() {
                 GradientStop::new(1.0, Rgba::new(0, 0, 255, 255)),
             ],
             repeat: None,
-        }),
+        })),
     });
     let mut frame = vec![0; 400 * 240 * 4];
     let mut painter = Painter::new();
@@ -495,10 +495,10 @@ fn nowrap_center_and_rtl_text_stay_inside_the_item() {
     let mut list = DisplayList::new(ListSize::new(400.0, 240.0), 1.0, Rgba::BLACK);
     let mut centred = text_item_in("CENTER", 24.0, Layout::nowrap(TextAlign::Center), 300.0, 60.0);
     centred.origin = Point::new(20.0, 40.0);
-    list.push(DisplayItem::Text(centred));
+    list.push(DisplayItem::Text(Box::new(centred)));
     let mut rtl = text_item_in("RTLLEFT", 24.0, Layout::nowrap(TextAlign::Auto).rtl(), 300.0, 60.0);
     rtl.origin = Point::new(20.0, 140.0);
-    list.push(DisplayItem::Text(rtl));
+    list.push(DisplayItem::Text(Box::new(rtl)));
     let frame = paint_any(&list);
     let (centred_min, centred_max) = ink_bounds(&frame, 400, 0, 40, 400, 100);
     assert!(centred_min >= 20.0 && centred_max <= 320.0, "centred ink {centred_min}..{centred_max}");
@@ -518,9 +518,9 @@ fn text_opacity_layer_does_not_clip_overflowing_glyphs() {
     let mut half = full.clone();
     half.opacity = 0.5;
     let mut full_list = DisplayList::new(ListSize::new(200.0, 240.0), 1.0, Rgba::BLACK);
-    full_list.push(DisplayItem::Text(full));
+    full_list.push(DisplayItem::Text(Box::new(full)));
     let mut half_list = DisplayList::new(ListSize::new(200.0, 240.0), 1.0, Rgba::BLACK);
-    half_list.push(DisplayItem::Text(half));
+    half_list.push(DisplayItem::Text(Box::new(half)));
     let full_frame = paint_any(&full_list);
     let half_frame = paint_any(&half_list);
     let full_bottom = ink_bottom(&full_frame, 200, 240);
@@ -533,19 +533,19 @@ fn text_opacity_layer_does_not_clip_overflowing_glyphs() {
 fn transparent_fills_and_closed_gradients_are_not_skipped() {
     let mut list = DisplayList::new(ListSize::new(80.0, 80.0), 1.0, Rgba::new(10, 20, 30, 255));
     list.push(DisplayItem::FillRect { rect: Rect::new(0.0, 0.0, 80.0, 80.0), paint: Paint::solid(Rgba::TRANSPARENT) });
-    list.push(DisplayItem::FillRRect {
+    list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
         rect: Rect::new(0.0, 0.0, 60.0, 60.0),
         radii: Radii::uniform(8.0),
         paint: Paint::solid(Rgba::TRANSPARENT),
-    });
+    })));
     list.push(DisplayItem::FillRect {
         rect: Rect::new(20.0, 20.0, 40.0, 40.0),
-        paint: Paint::Linear(LinearGradient {
+        paint: Paint::Linear(Box::new(LinearGradient {
             start: Point::new(40.0, 40.0),
             end: Point::new(40.0, 40.0),
             stops: vec![GradientStop::new(0.0, Rgba::new(255, 0, 0, 255)), GradientStop::new(1.0, Rgba::TRANSPARENT)],
             repeat: None,
-        }),
+        })),
     });
     let mut frame = vec![0; 80 * 80 * 4];
     let mut painter = Painter::new();
@@ -561,7 +561,7 @@ fn frame_too_large_is_a_frame_size_error_not_an_overflow() {
     let mut frame = Vec::new();
     let error = painter.paint(&list, &mut frame).unwrap_err();
     assert_eq!(error.code(), code::FRAME_SIZE);
-    assert_eq!(error, RenderError::FrameSize { expected: 40_000_000_000, actual: 0 });
+    assert_eq!(error, RenderError::frame_size(40_000_000_000, 0));
 }
 
 #[test]
@@ -578,7 +578,7 @@ fn images_load_from_the_asset_root_and_file_uris() {
     let errors = without_root.preload(&asset_list);
     assert_eq!(errors.len(), 1);
     assert!(
-        matches!(&errors[0], RenderError::ImageDecode { message, .. } if message.contains("set_asset_root")),
+        errors[0].code() == code::IMAGE_DECODE && errors[0].to_string().contains("set_asset_root"),
         "a missing root names the fix: {errors:?}"
     );
     painter.set_asset_root(Some(root.clone()));
@@ -603,7 +603,7 @@ fn images_load_from_the_asset_root_and_file_uris() {
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].code(), code::IMAGE_DECODE);
     assert!(
-        matches!(&errors[0], RenderError::ImageDecode { message, .. } if message.contains("not supported in v1")),
+        errors[0].code() == code::IMAGE_DECODE && errors[0].to_string().contains("not supported in v1"),
         "{errors:?}"
     );
 }
@@ -646,7 +646,7 @@ fn nested_text_background_is_painted_behind_the_glyphs() {
         fill: None,
     };
     let mut list = DisplayList::new(ListSize::new(220.0, 90.0), 1.0, Rgba::BLACK);
-    list.push(DisplayItem::Text(item));
+    list.push(DisplayItem::Text(Box::new(item)));
     let frame = paint_any(&list);
     let mut green = 0;
     let mut white = 0;
@@ -669,7 +669,7 @@ fn writes_the_gradients_evidence() {
     let mut list = DisplayList::new(ListSize::new(480.0, 240.0), 1.0, Rgba::new(16, 16, 20, 255));
     list.push(DisplayItem::FillRect {
         rect: Rect::new(40.0, 40.0, 160.0, 120.0),
-        paint: Paint::Radial(RadialGradient {
+        paint: Paint::Radial(Box::new(RadialGradient {
             center: Point::new(120.0, 100.0),
             radius_x: 80.0,
             radius_y: 60.0,
@@ -679,11 +679,11 @@ fn writes_the_gradients_evidence() {
                 GradientStop::new(1.0, Rgba::new(32, 40, 220, 255)),
             ],
             repeat: None,
-        }),
+        })),
     });
     list.push(DisplayItem::FillRect {
         rect: Rect::new(260.0, 20.0, 200.0, 160.0),
-        paint: Paint::Conic(ConicGradient {
+        paint: Paint::Conic(Box::new(ConicGradient {
             center: Point::new(360.0, 100.0),
             start_angle: 0.0,
             stops: vec![
@@ -694,11 +694,11 @@ fn writes_the_gradients_evidence() {
                 GradientStop::new(1.0, Rgba::new(255, 64, 64, 255)),
             ],
             repeat: None,
-        }),
+        })),
     });
     let mut heading = text_item_in("Centered nowrap heading", 28.0, Layout::nowrap(TextAlign::Center), 440.0, 40.0);
     heading.origin = Point::new(20.0, 192.0);
-    list.push(DisplayItem::Text(heading));
+    list.push(DisplayItem::Text(Box::new(heading)));
     let frame = paint_any(&list);
     assert_close(pixel_at(&frame, 480, 120, 100), [255, 64, 64, 255], 16, "the radial centre");
     assert_eq!(pixel_at(&frame, 480, 5, 5), [16, 16, 20, 255], "the background");
@@ -797,12 +797,12 @@ fn a_mask_keeps_the_content_where_the_gradient_is_opaque() {
     list.push(DisplayItem::SaveLayerBlend { alpha: 1.0, blend: LayerBlend::DestinationIn });
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 100.0, 100.0),
-        paint: Paint::Linear(LinearGradient {
+        paint: Paint::Linear(Box::new(LinearGradient {
             start: Point::new(0.0, 0.0),
             end: Point::new(100.0, 0.0),
             stops: vec![GradientStop::new(0.0, Rgba::BLACK), GradientStop::new(1.0, Rgba::TRANSPARENT)],
             repeat: None,
-        }),
+        })),
     });
     list.push(DisplayItem::Restore);
     list.push(DisplayItem::Restore);
@@ -863,12 +863,12 @@ fn seam_backdrop(alpha: f32, masked: bool) -> Vec<u8> {
         list.push(DisplayItem::SaveLayerBlend { alpha: 1.0, blend: LayerBlend::DestinationIn });
         list.push(DisplayItem::FillRect {
             rect: Rect::new(0.0, 0.0, 100.0, 100.0),
-            paint: Paint::Linear(LinearGradient {
+            paint: Paint::Linear(Box::new(LinearGradient {
                 start: Point::new(0.0, 0.0),
                 end: Point::new(100.0, 0.0),
                 stops,
                 repeat: None,
-            }),
+            })),
         });
         list.push(DisplayItem::Restore);
     }
@@ -909,12 +909,12 @@ fn a_repeating_linear_gradient_repeats_its_span() {
         let mut list = plain(Rgba::BLACK, 100.0);
         list.push(DisplayItem::FillRect {
             rect: Rect::new(0.0, 0.0, 100.0, 100.0),
-            paint: Paint::Linear(LinearGradient {
+            paint: Paint::Linear(Box::new(LinearGradient {
                 start: Point::new(0.0, 0.0),
                 end: Point::new(100.0, 0.0),
                 stops: stops.clone(),
                 repeat,
-            }),
+            })),
         });
         paint_any(&list)
     };
@@ -928,7 +928,7 @@ fn a_repeating_radial_gradient_repeats_its_span_from_the_first_stop() {
     let mut list = plain(Rgba::BLACK, 200.0);
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 200.0, 200.0),
-        paint: Paint::Radial(RadialGradient {
+        paint: Paint::Radial(Box::new(RadialGradient {
             center: Point::new(100.0, 100.0),
             radius_x: 100.0,
             radius_y: 100.0,
@@ -937,7 +937,7 @@ fn a_repeating_radial_gradient_repeats_its_span_from_the_first_stop() {
                 GradientStop::new(0.5, Rgba::new(0, 0, 255, 255)),
             ],
             repeat: Some((0.0, 0.5)),
-        }),
+        })),
     });
     let p = pixel_at(&paint_any(&list), 200, 175, 99);
     assert!(p[0] > 100 && p[0] < 155 && p[2] > 100 && p[2] < 155, "mid-period color {p:?}");
@@ -948,7 +948,7 @@ fn a_repeating_conic_gradient_repeats_its_span_from_the_top() {
     let mut list = plain(Rgba::BLACK, 200.0);
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 200.0, 200.0),
-        paint: Paint::Conic(ConicGradient {
+        paint: Paint::Conic(Box::new(ConicGradient {
             center: Point::new(100.0, 100.0),
             start_angle: 0.0,
             stops: vec![
@@ -956,7 +956,7 @@ fn a_repeating_conic_gradient_repeats_its_span_from_the_top() {
                 GradientStop::new(0.25, Rgba::new(0, 0, 255, 255)),
             ],
             repeat: Some((0.0, 0.25)),
-        }),
+        })),
     });
     let p = pixel_at(&paint_any(&list), 200, 135, 135);
     assert!(p[0] > 100 && p[0] < 155 && p[2] > 100 && p[2] < 155, "mid-period color {p:?}");
@@ -966,11 +966,11 @@ fn a_repeating_conic_gradient_repeats_its_span_from_the_top() {
 fn an_outline_band_sits_beyond_the_box_with_a_gap() {
     let mut list = plain(Rgba::BLACK, 100.0);
     list.push(solid_rect(20.0, 20.0, 40.0, 40.0, Rgba::WHITE));
-    list.push(DisplayItem::StrokeRRect {
+    list.push(DisplayItem::StrokeRRect(Box::new(StrokeRRectItem {
         rect: Rect::new(14.0, 14.0, 52.0, 52.0),
         radii: Radii::default(),
         stroke: BorderStroke::uniform(4.0, Rgba::new(0, 255, 0, 255)),
-    });
+    })));
     let frame = paint_any(&list);
     assert_eq!(pixel_at(&frame, 100, 25, 30), [255, 255, 255, 255], "the box");
     assert_eq!(pixel_at(&frame, 100, 15, 30), [0, 255, 0, 255], "the outline band");
@@ -1001,10 +1001,10 @@ fn continuous_or_circular(continuous: bool) -> ClipShape {
 fn continuous_corners_start_their_straight_edge_further_from_the_corner() {
     let covered = |continuous: bool| {
         let mut list = plain(Rgba::BLACK, 100.0);
-        list.push(DisplayItem::FillPath {
+        list.push(DisplayItem::FillPath(Box::new(FillPathItem {
             shape: continuous_or_circular(continuous),
             paint: Paint::solid(Rgba::WHITE),
-        });
+        })));
         let frame = paint_any(&list);
         (0..32u32)
             .flat_map(|y| (0..32u32).map(move |x| (x, y)))
@@ -1020,7 +1020,7 @@ fn a_conic_repeat_restarts_at_twelve_oclock_not_three() {
     let mut list = plain(Rgba::BLACK, 200.0);
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 200.0, 200.0),
-        paint: Paint::Conic(ConicGradient {
+        paint: Paint::Conic(Box::new(ConicGradient {
             center: Point::new(100.0, 100.0),
             start_angle: 0.0,
             stops: vec![
@@ -1030,7 +1030,7 @@ fn a_conic_repeat_restarts_at_twelve_oclock_not_three() {
                 GradientStop::new(0.6, Rgba::new(0, 0, 255, 255)),
             ],
             repeat: Some((0.0, 0.6)),
-        }),
+        })),
     });
     let frame = paint_any(&list);
     let after = pixel_at(&frame, 200, 101, 20);
@@ -1044,7 +1044,7 @@ fn a_conic_without_repeat_blends_between_twelve_and_three_oclock() {
     let mut list = plain(Rgba::BLACK, 200.0);
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 200.0, 200.0),
-        paint: Paint::Conic(ConicGradient {
+        paint: Paint::Conic(Box::new(ConicGradient {
             center: Point::new(100.0, 100.0),
             start_angle: 0.0,
             stops: vec![
@@ -1052,7 +1052,7 @@ fn a_conic_without_repeat_blends_between_twelve_and_three_oclock() {
                 GradientStop::new(0.25, Rgba::new(0, 0, 255, 255)),
             ],
             repeat: None,
-        }),
+        })),
     });
     let p = pixel_at(&paint_any(&list), 200, 156, 43);
     assert!(p[0] > 110 && p[0] < 145 && p[2] > 110 && p[2] < 145, "halfway at 1:30: {p:?}");
@@ -1063,7 +1063,7 @@ fn a_radial_repeat_with_a_negative_first_stop_draws_its_periods() {
     let mut list = plain(Rgba::BLACK, 200.0);
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 200.0, 200.0),
-        paint: Paint::Radial(RadialGradient {
+        paint: Paint::Radial(Box::new(RadialGradient {
             center: Point::new(100.0, 100.0),
             radius_x: 100.0,
             radius_y: 100.0,
@@ -1072,7 +1072,7 @@ fn a_radial_repeat_with_a_negative_first_stop_draws_its_periods() {
                 GradientStop::new(0.1, Rgba::new(0, 0, 255, 255)),
             ],
             repeat: Some((-0.1, 0.1)),
-        }),
+        })),
     });
     let p = pixel_at(&paint_any(&list), 200, 175, 99);
     assert!(p[0] > 165 && p[0] < 205 && p[2] > 55 && p[2] < 85, "period position 0.275: {p:?}");
@@ -1339,7 +1339,7 @@ fn styled_list(
     let layout = engine.layout(&prepared, Size::new(px(300.0), px(80.0)));
     let mut list = DisplayList::new(ListSize::new(320.0, 100.0), 1.0, Rgba::BLACK);
     list.set_fonts(version);
-    list.push(DisplayItem::Text(TextItem {
+    list.push(DisplayItem::Text(Box::new(TextItem {
         center_y: false,
         outline: None,
         fill: None,
@@ -1350,7 +1350,7 @@ fn styled_list(
         text: Arc::new(text),
         color: None,
         opacity: 1.0,
-    }));
+    })));
     list
 }
 
@@ -1401,7 +1401,7 @@ fn a_list_built_with_fonts_its_painter_lacks_is_refused() {
     list.set_fonts(2);
     let mut frame = vec![0; 8 * 8 * 4];
     let error = Painter::new().paint(&list, &mut frame).expect_err("the registry is empty");
-    assert_eq!(error, RenderError::Fonts { version: 2, registered: 0 });
+    assert_eq!(error, RenderError::fonts(2, 0));
     assert_eq!(error.code(), code::FONTS);
 }
 
@@ -1623,7 +1623,7 @@ fn a_stop_outside_the_range_shapes_the_colors_at_the_ends() {
     let mut list = plain(Rgba::BLACK, 100.0);
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 100.0, 100.0),
-        paint: Paint::Linear(LinearGradient {
+        paint: Paint::Linear(Box::new(LinearGradient {
             start: Point::new(0.0, 0.0),
             end: Point::new(100.0, 0.0),
             stops: vec![
@@ -1631,7 +1631,7 @@ fn a_stop_outside_the_range_shapes_the_colors_at_the_ends() {
                 GradientStop::new(1.5, Rgba::new(0, 255, 0, 0)),
             ],
             repeat: None,
-        }),
+        })),
     });
     let frame = paint_any(&list);
     assert_near(pixel_at(&frame, 100, 0, 50), [191, 0, 0, 255], 4);
@@ -1724,12 +1724,12 @@ fn linear_across(stops: Vec<GradientStop>) -> Vec<u8> {
     let mut list = plain(Rgba::BLACK, 100.0);
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 100.0, 100.0),
-        paint: Paint::Linear(LinearGradient {
+        paint: Paint::Linear(Box::new(LinearGradient {
             start: Point::new(0.0, 0.0),
             end: Point::new(100.0, 0.0),
             stops,
             repeat: None,
-        }),
+        })),
     });
     paint_any(&list)
 }
@@ -1739,12 +1739,12 @@ fn a_css_gradient_interpolates_premultiplied() {
     let mut list = plain(Rgba::WHITE, 100.0);
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 100.0, 100.0),
-        paint: Paint::Linear(LinearGradient {
+        paint: Paint::Linear(Box::new(LinearGradient {
             start: Point::new(0.0, 0.0),
             end: Point::new(100.0, 0.0),
             stops: vec![GradientStop::new(0.0, Rgba::new(255, 0, 0, 255)), GradientStop::new(1.0, Rgba::TRANSPARENT)],
             repeat: None,
-        }),
+        })),
     });
     assert_near(pixel_at(&paint_any(&list), 100, 50, 50), [255, 128, 128, 255], 3);
 }
@@ -1796,7 +1796,7 @@ fn a_run_after_an_attachment_keeps_its_own_color() {
     let prepared = engine.prepare(&text);
     let layout = engine.layout(&prepared, Size::new(px(200.0), px(60.0)));
     let mut list = DisplayList::new(ListSize::new(200.0, 60.0), 1.0, Rgba::BLACK);
-    list.push(DisplayItem::Text(TextItem {
+    list.push(DisplayItem::Text(Box::new(TextItem {
         origin: Point::new(0.0, 0.0),
         size: ListSize::new(200.0, 60.0),
         scale: 1.0,
@@ -1807,7 +1807,7 @@ fn a_run_after_an_attachment_keeps_its_own_color() {
         center_y: false,
         outline: None,
         fill: None,
-    }));
+    })));
     let frame = paint_any(&list);
     let columns = |is_color: fn([u8; 4]) -> bool| -> Vec<u32> {
         (0..200).filter(|&x| (0..60).any(|y| is_color(pixel_at(&frame, 200, x, y)))).collect()
@@ -1825,7 +1825,7 @@ fn paragraph_frame(registry: &Arc<FontRegistry>, text: AttributedText) -> Vec<u8
     let prepared = engine.prepare(&text);
     let layout = engine.layout(&prepared, Size::new(px(320.0), px(100.0)));
     let mut list = DisplayList::new(ListSize::new(320.0, 100.0), 1.0, Rgba::BLACK);
-    list.push(DisplayItem::Text(TextItem {
+    list.push(DisplayItem::Text(Box::new(TextItem {
         origin: Point::new(0.0, 0.0),
         size: ListSize::new(320.0, 100.0),
         scale: 1.0,
@@ -1836,7 +1836,7 @@ fn paragraph_frame(registry: &Arc<FontRegistry>, text: AttributedText) -> Vec<u8
         center_y: false,
         outline: None,
         fill: None,
-    }));
+    })));
     paint_with(registry, &list)
 }
 
@@ -1984,7 +1984,7 @@ fn painters_on_many_threads_draw_system_fallback_text_identically() {
 
 fn text_frame(item: TextItem) -> Vec<u8> {
     let mut list = DisplayList::new(ListSize::new(WIDTH as f32, HEIGHT as f32), 1.0, Rgba::BLACK);
-    list.push(DisplayItem::Text(item));
+    list.push(DisplayItem::Text(Box::new(item)));
     paint_any(&list)
 }
 
@@ -2042,7 +2042,7 @@ fn a_hidden_run_keeps_its_place_and_paints_neither_ink_nor_shadow() {
 fn a_shadow_of_a_huge_box_has_the_edge_of_a_small_one() {
     let shadow_of = |side: f32| {
         let mut list = DisplayList::new(ListSize::new(WIDTH as f32, HEIGHT as f32), 1.0, Rgba::WHITE);
-        list.push(DisplayItem::BoxShadow(Shadow {
+        list.push(DisplayItem::BoxShadow(Box::new(Shadow {
             rect: Rect::new(40.0, 50.0, side, side),
             radii: Radii::uniform(8.0),
             offset_x: 0.0,
@@ -2051,7 +2051,7 @@ fn a_shadow_of_a_huge_box_has_the_edge_of_a_small_one() {
             spread: 0.0,
             color: Rgba::BLACK,
             inset: false,
-        }));
+        })));
         paint(&list)
     };
     let (small, huge) = (shadow_of(600.0), shadow_of(4.0e9));
@@ -2073,7 +2073,7 @@ fn a_painter_repaints_a_text_whose_clipped_fill_changed() {
         let item = text_item(Point::new(20.0, 20.0));
         let rect = Rect::new(0.0, 0.0, 200.0, 60.0);
         let fill = TextFill { rect, radii: Radii::default(), paints: vec![Paint::solid(color)] };
-        list.push(DisplayItem::Text(TextItem { fill: Some(Arc::new(fill)), ..item }));
+        list.push(DisplayItem::Text(Box::new(TextItem { fill: Some(Arc::new(fill)), ..item })));
         let rect = Rect::new(at, 150.0, 8.0, 8.0);
         list.push(DisplayItem::FillRect { rect, paint: Paint::solid(Rgba::new(0, 0, 255, 255)) });
         list

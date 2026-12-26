@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     time::SystemTime,
 };
 
@@ -12,7 +12,69 @@ use nsh_scene::{DisplayItem, DisplayList};
 
 use crate::{Error, assets::AssetResolver, remote, suggest::nearest};
 
-static FILES: Mutex<BTreeMap<(PathBuf, String), PathBuf>> = Mutex::new(BTreeMap::new());
+type CacheKey = (PathBuf, String);
+
+struct Flight {
+    outcome: Mutex<Option<Result<PathBuf, String>>>,
+    done: Condvar,
+}
+
+impl Default for Flight {
+    fn default() -> Self {
+        Self { outcome: Mutex::new(None), done: Condvar::new() }
+    }
+}
+
+struct CacheState {
+    files: BTreeMap<CacheKey, PathBuf>,
+    flights: BTreeMap<CacheKey, Arc<Flight>>,
+}
+
+impl CacheState {
+    const fn new() -> Self {
+        Self { files: BTreeMap::new(), flights: BTreeMap::new() }
+    }
+}
+
+struct FlightGuard<'a> {
+    cache: &'a Mutex<CacheState>,
+    key: CacheKey,
+    flight: Arc<Flight>,
+    finished: bool,
+}
+
+impl FlightGuard<'_> {
+    fn finish(mut self, outcome: Result<PathBuf, String>) -> Result<PathBuf, String> {
+        {
+            let mut state = lock(self.cache);
+            state.flights.remove(&self.key);
+            if let Ok(path) = &outcome {
+                state.files.insert(self.key.clone(), path.clone());
+            }
+        }
+        *lock(&self.flight.outcome) = Some(outcome.clone());
+        self.flight.done.notify_all();
+        self.finished = true;
+        outcome
+    }
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        lock(self.cache).flights.remove(&self.key);
+        *lock(&self.flight.outcome) = Some(Err(format!("materializing {} panicked", self.key.1)));
+        self.flight.done.notify_all();
+    }
+}
+
+static CACHE: Mutex<CacheState> = Mutex::new(CacheState::new());
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 const HEAD_BYTES: usize = 16;
 
@@ -171,15 +233,45 @@ fn still_from_file(path: &Path) -> Result<PathBuf, String> {
 
 fn made_once(key: String, make: impl FnOnce(&Path) -> Result<PathBuf, String>) -> Result<PathBuf, String> {
     let directory = remote::media_directory()?;
+    made_once_in(&CACHE, directory, key, make)
+}
+
+fn made_once_in(
+    cache: &Mutex<CacheState>,
+    directory: PathBuf,
+    key: String,
+    make: impl FnOnce(&Path) -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
     let memo = (directory.clone(), key);
-    let mut files = FILES.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(path) = files.get(&memo).filter(|path| path.is_file()) {
-        return Ok(path.clone());
+    let (flight, leader) = {
+        let mut state = lock(cache);
+        if let Some(path) = state.files.get(&memo).filter(|path| path.is_file()) {
+            return Ok(path.clone());
+        }
+        match state.flights.get(&memo) {
+            Some(flight) => (flight.clone(), false),
+            None => {
+                let flight = Arc::new(Flight::default());
+                state.flights.insert(memo.clone(), flight.clone());
+                (flight, true)
+            }
+        }
+    };
+    if !leader {
+        let mut outcome = lock(&flight.outcome);
+        loop {
+            if let Some(found) = outcome.as_ref() {
+                return found.clone();
+            }
+            outcome = flight.done.wait(outcome).unwrap_or_else(PoisonError::into_inner);
+        }
     }
-    std::fs::create_dir_all(&directory).map_err(|error| format!("creating {}: {error}", directory.display()))?;
-    let path = make(&directory.join(&memo.1))?;
-    files.insert(memo, path.clone());
-    Ok(path)
+    let guard = FlightGuard { cache, key: memo.clone(), flight, finished: false };
+    let outcome = (|| {
+        std::fs::create_dir_all(&directory).map_err(|error| format!("creating {}: {error}", directory.display()))?;
+        make(&directory.join(&memo.1))
+    })();
+    guard.finish(outcome)
 }
 
 fn publish(path: &Path, fill: impl FnOnce(&mut tempfile::NamedTempFile) -> Result<(), String>) -> Result<(), String> {
@@ -196,7 +288,25 @@ fn publish(path: &Path, fill: impl FnOnce(&mut tempfile::NamedTempFile) -> Resul
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
     use super::*;
+
+    fn wait_for_waiter(cache: &Mutex<CacheState>, key: &CacheKey) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let count = lock(cache).flights.get(key).map(Arc::strong_count).unwrap_or(0);
+            if count >= 3 {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!("waiter never joined flight");
+    }
 
     #[test]
     fn a_data_uri_becomes_one_file_with_the_extension_of_its_bytes() {
@@ -221,5 +331,158 @@ mod tests {
         assert!(names_heif("asset:/a/B.HEIC") && names_heif("x.avif") && !names_heif("x.png") && !names_heif("heic"));
         assert!(is_heif(b"\0\0\0\x1cftypavif\0\0\0\0") && is_heif(b"\0\0\0\x18ftypheic\0\0\0\0"));
         assert!(!is_heif(b"\0\0\0\x18ftypisom\0\0\0\0"));
+    }
+
+    #[test]
+    fn singleflight_deduplicates_same_key_and_shares_outcome() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
+        let cache = Mutex::new(CacheState::new());
+        let calls = AtomicUsize::new(0);
+        let memo = (dir.clone(), "same".to_owned());
+
+        let (first, second) = std::thread::scope(|scope| {
+            let leader = scope.spawn(|| {
+                made_once_in(&cache, dir.clone(), "same".to_owned(), |stem| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    wait_for_waiter(&cache, &memo);
+                    let path = stem.with_extension("bin");
+                    std::fs::write(&path, b"shared").unwrap();
+                    Ok(path)
+                })
+            });
+            while !lock(&cache).flights.contains_key(&memo) {
+                std::thread::yield_now();
+            }
+            let waiter = scope.spawn(|| {
+                made_once_in(&cache, dir.clone(), "same".to_owned(), |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err("waiter should not build".to_owned())
+                })
+            });
+            (leader.join().unwrap().unwrap(), waiter.join().unwrap().unwrap())
+        });
+
+        assert_eq!(first, second);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(&first).unwrap(), b"shared");
+        let cached = made_once_in(&cache, dir, "same".to_owned(), |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err("cached entry should not rebuild".to_owned())
+        })
+        .unwrap();
+        assert_eq!(cached, first);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn singleflight_runs_distinct_keys_concurrently() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
+        let cache = Mutex::new(CacheState::new());
+        let barrier = Barrier::new(2);
+
+        let (first, second) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                made_once_in(&cache, dir.clone(), "a".to_owned(), |stem| {
+                    barrier.wait();
+                    let path = stem.with_extension("bin");
+                    std::fs::write(&path, b"a").unwrap();
+                    Ok(path)
+                })
+            });
+            let b = scope.spawn(|| {
+                made_once_in(&cache, dir.clone(), "b".to_owned(), |stem| {
+                    barrier.wait();
+                    let path = stem.with_extension("bin");
+                    std::fs::write(&path, b"b").unwrap();
+                    Ok(path)
+                })
+            });
+            (a.join().unwrap().unwrap(), b.join().unwrap().unwrap())
+        });
+
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), b"a");
+        assert_eq!(std::fs::read(&second).unwrap(), b"b");
+    }
+
+    #[test]
+    fn singleflight_propagates_errors_and_allows_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
+        let cache = Mutex::new(CacheState::new());
+        let calls = AtomicUsize::new(0);
+        let memo = (dir.clone(), "bad".to_owned());
+
+        let (first, second) = std::thread::scope(|scope| {
+            let leader = scope.spawn(|| {
+                made_once_in(&cache, dir.clone(), "bad".to_owned(), |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    wait_for_waiter(&cache, &memo);
+                    Err("boom".to_owned())
+                })
+            });
+            while !lock(&cache).flights.contains_key(&memo) {
+                std::thread::yield_now();
+            }
+            let waiter = scope.spawn(|| {
+                made_once_in(&cache, dir.clone(), "bad".to_owned(), |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err("waiter should not run".to_owned())
+                })
+            });
+            (leader.join().unwrap(), waiter.join().unwrap())
+        });
+
+        assert_eq!(first, Err("boom".to_owned()));
+        assert_eq!(second, Err("boom".to_owned()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let retried = made_once_in(&cache, dir, "bad".to_owned(), |stem| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let path = stem.with_extension("bin");
+            std::fs::write(&path, b"recovered").unwrap();
+            Ok(path)
+        })
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(std::fs::read(retried).unwrap(), b"recovered");
+    }
+
+    #[test]
+    fn singleflight_releases_waiters_when_leader_panics() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
+        let cache = Mutex::new(CacheState::new());
+        let memo = (dir.clone(), "panic".to_owned());
+
+        let (leader, waiter) = std::thread::scope(|scope| {
+            let leader = scope.spawn(|| {
+                made_once_in(&cache, dir.clone(), "panic".to_owned(), |_| {
+                    wait_for_waiter(&cache, &memo);
+                    panic!("leader failed");
+                })
+            });
+            while !lock(&cache).flights.contains_key(&memo) {
+                std::thread::yield_now();
+            }
+            let waiter = scope.spawn(|| {
+                made_once_in(&cache, dir.clone(), "panic".to_owned(), |_| Err("waiter should not run".to_owned()))
+            });
+            (leader.join(), waiter.join().unwrap())
+        });
+
+        assert!(leader.is_err());
+        assert!(waiter.is_err());
+        assert!(lock(&cache).flights.is_empty());
+
+        let recovered = made_once_in(&cache, dir, "panic".to_owned(), |stem| {
+            let path = stem.with_extension("bin");
+            std::fs::write(&path, b"ok").unwrap();
+            Ok(path)
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(recovered).unwrap(), b"ok");
     }
 }

@@ -16,6 +16,7 @@ use crate::{Error, assets::Reads, remote::system_font_dirs};
 
 const OS_VERSION_FILE: &str = "/System/Library/CoreServices/SystemVersion.plist";
 const MAX_FONT_DIR_DEPTH: u32 = 3;
+const MMAP_HASH_THRESHOLD: u64 = 128 << 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Stamp {
@@ -43,8 +44,6 @@ impl Dependencies {
     }
 }
 
-/// Finished segments on disk. A `.json` file named by a segment's key and this environment lists the files its frames
-/// read, and the segment is named by both and the content of those files.
 pub(crate) struct SegmentStore {
     dir: PathBuf,
     extension: String,
@@ -66,7 +65,6 @@ impl SegmentStore {
         is_segment(&path).then_some(path)
     }
 
-    /// Moves `encoded` into the store, or leaves it alone when a file its frames read has changed since.
     pub(crate) fn store(
         &self,
         key: &str,
@@ -159,8 +157,15 @@ fn is_segment(path: &Path) -> bool {
 }
 
 pub(crate) fn hash_file(path: &Path) -> std::io::Result<[u8; 32]> {
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
     let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(File::open(path)?)?;
+    if len >= MMAP_HASH_THRESHOLD {
+        drop(file);
+        hasher.update_mmap_rayon(path)?;
+    } else {
+        hasher.update_reader(file)?;
+    }
     Ok(*hasher.finalize().as_bytes())
 }
 
@@ -253,5 +258,20 @@ mod tests {
         std::fs::write(&read, "changed while rendering").expect("writes the file");
         assert_eq!(store.store("key", &encoded, &[reads], false).expect("no error"), None);
         assert!(encoded.is_file() && store.find("key").is_none());
+    }
+
+    #[test]
+    fn hash_file_matches_blake3_hash_for_small_and_large_files() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let small = dir.path().join("small.bin");
+        let small_bytes: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&small, &small_bytes).expect("writes small file");
+        assert_eq!(hash_file(&small).expect("hashes small"), *blake3::hash(&small_bytes).as_bytes());
+
+        let large = dir.path().join("large.bin");
+        let large_len = (MMAP_HASH_THRESHOLD as usize) * 2 + 13;
+        let large_bytes: Vec<u8> = (0..large_len).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&large, &large_bytes).expect("writes large file");
+        assert_eq!(hash_file(&large).expect("hashes large"), *blake3::hash(&large_bytes).as_bytes());
     }
 }

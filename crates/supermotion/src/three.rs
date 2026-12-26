@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
-    Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock, Weak,
+    Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError, RwLock, Weak,
     atomic::{AtomicUsize, Ordering},
 };
 
@@ -83,6 +83,11 @@ impl LazyScene {
     }
 
     fn get_traced(&self) -> Result<Arc<[Arc<Scene>]>, String> {
+        if let Some(Ok(scenes)) = self.parsed_gpu.get()
+            && traced(scenes)
+        {
+            return Ok(scenes.clone());
+        }
         self.get(None).or_else(|error| match self.parsed_gpu.get() {
             Some(Ok(scenes)) if traced(scenes) => Ok(scenes.clone()),
             _ => Err(error),
@@ -341,12 +346,102 @@ impl TextureCache {
     }
 }
 
+struct MeshFlight {
+    outcome: Mutex<Option<supermotion_3d::Result<Arc<Mesh>>>>,
+    done: Condvar,
+}
+
+impl Default for MeshFlight {
+    fn default() -> Self {
+        Self { outcome: Mutex::new(None), done: Condvar::new() }
+    }
+}
+
+struct MeshCacheState {
+    cache: MeshCache,
+    flights: FxHashMap<MeshKey, Arc<MeshFlight>>,
+}
+
+impl MeshCacheState {
+    fn new(limit: usize) -> Self {
+        Self { cache: MeshCache::new(limit), flights: FxHashMap::default() }
+    }
+}
+
+struct MeshFlightGuard<'a> {
+    state: &'a Mutex<MeshCacheState>,
+    key: MeshKey,
+    flight: Arc<MeshFlight>,
+    finished: bool,
+}
+
+impl MeshFlightGuard<'_> {
+    fn finish(mut self, outcome: supermotion_3d::Result<Arc<Mesh>>) -> supermotion_3d::Result<Arc<Mesh>> {
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.flights.remove(&self.key);
+            if let Ok(mesh) = &outcome {
+                state.cache.insert(self.key.clone(), mesh.clone());
+            }
+        }
+        *self.flight.outcome.lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome.clone());
+        self.flight.done.notify_all();
+        self.finished = true;
+        outcome
+    }
+}
+
+impl Drop for MeshFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).flights.remove(&self.key);
+        *self.flight.outcome.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(Err(supermotion_3d::Error::new("building mesh panicked")));
+        self.flight.done.notify_all();
+    }
+}
+
+fn mesh_get_or_build(
+    state: &Mutex<MeshCacheState>,
+    key: MeshKey,
+    build: &mut dyn FnMut() -> supermotion_3d::Result<Mesh>,
+) -> supermotion_3d::Result<Arc<Mesh>> {
+    let (flight, leader) = {
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(mesh) = guard.cache.get(&key) {
+            return Ok(mesh);
+        }
+        match guard.flights.get(&key) {
+            Some(flight) => (flight.clone(), false),
+            None => {
+                let flight = Arc::new(MeshFlight::default());
+                guard.flights.insert(key.clone(), flight.clone());
+                (flight, true)
+            }
+        }
+    };
+    if !leader {
+        let mut outcome = flight.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(found) = outcome.as_ref() {
+                return found.clone();
+            }
+            outcome = flight.done.wait(outcome).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+    let guard = MeshFlightGuard { state, key, flight, finished: false };
+    let outcome = build().map(Arc::new);
+    guard.finish(outcome)
+}
+
 pub(crate) struct SceneAssets {
     assets: Arc<AssetResolver>,
     fonts: OnceLock<SharedFonts>,
     fallback_fonts: OnceLock<Arc<FontRegistry>>,
     outlines: RwLock<FxHashMap<String, Outline>>,
-    meshes: Mutex<MeshCache>,
+    meshes: Mutex<MeshCacheState>,
     models: Mutex<Lru<Arc<Vec<ModelPart>>>>,
     model_assets: Mutex<Lru<Arc<ModelAsset>>>,
     textures: Mutex<Lru<Arc<Texture>>>,
@@ -363,7 +458,7 @@ impl SceneAssets {
             fonts: OnceLock::new(),
             fallback_fonts: OnceLock::new(),
             outlines: RwLock::default(),
-            meshes: Mutex::new(MeshCache::new(MAX_MESHES)),
+            meshes: Mutex::new(MeshCacheState::new(MAX_MESHES)),
             models: Mutex::default(),
             model_assets: Mutex::default(),
             textures: Mutex::default(),
@@ -709,7 +804,7 @@ impl ThreeScenes {
             cpu_renders.fetch_add(1, Ordering::Relaxed);
             let busy = rendering.fetch_add(1, Ordering::Relaxed) + 1;
             let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-            let threads = (cores / busy).max(1);
+            let threads = cpu_render_threads(cores, busy);
             let refs: Vec<&Scene> = scenes.iter().map(Arc::as_ref).collect();
             let image = supermotion_3d::render_window(&refs, (width, height), window, threads);
             rendering.fetch_sub(1, Ordering::Relaxed);
@@ -741,6 +836,10 @@ impl State {
             self.description_bytes -= text.len();
         }
     }
+}
+
+fn cpu_render_threads(cores: usize, busy: usize) -> usize {
+    if busy > 1 { 1 } else { cores.max(1) }
 }
 
 fn slot_token(token: &str) -> &str {
@@ -1066,7 +1165,7 @@ impl Assets for SharedLoader<'_> {
         key: MeshKey,
         build: &mut dyn FnMut() -> supermotion_3d::Result<Mesh>,
     ) -> supermotion_3d::Result<Arc<Mesh>> {
-        self.assets.meshes.lock().unwrap_or_else(PoisonError::into_inner).get_or_build(key, build)
+        mesh_get_or_build(&self.assets.meshes, key, build)
     }
 
     fn svg_texture(
@@ -1884,14 +1983,25 @@ mod tests {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16" fill="#000000"/><image href="{blocked}" x="0" y="0" width="16" height="16"/></svg>"##
             );
             let tex = loader.svg_texture(&svg, 16, 16, &[]).expect("renders without leaking outside file");
-            let center = tex.texels[8 * 16 + 8];
+            let center = tex.texels()[8 * 16 + 8];
             assert!(center.y < 0.1, "blocked href {blocked:?} must not load outside image: {center:?}");
         }
 
         let allowed_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16" fill="#000000"/><image href="ok.png" x="0" y="0" width="16" height="16"/></svg>"##;
         let tex = loader.svg_texture(allowed_svg, 16, 16, &[]).expect("allowed relative path renders");
-        let center = tex.texels[8 * 16 + 8];
+        let center = tex.texels()[8 * 16 + 8];
         assert!(center.y > 0.5, "confined in-root ok.png renders green: {center:?}");
+    }
+
+    #[test]
+    fn cpu_render_threads_uses_one_thread_when_multiple_workers_render() {
+        assert_eq!(super::cpu_render_threads(16, 1), 16);
+        assert_eq!(super::cpu_render_threads(1, 1), 1);
+        assert_eq!(super::cpu_render_threads(0, 1), 1);
+        assert_eq!(super::cpu_render_threads(16, 2), 1);
+        assert_eq!(super::cpu_render_threads(16, 4), 1);
+        assert_eq!(super::cpu_render_threads(8, 3), 1);
+        assert_eq!(super::cpu_render_threads(8, 0), 8);
     }
 
     #[test]
@@ -1906,5 +2016,195 @@ mod tests {
         assert!(cache.get("k0").is_none(), "oldest texture evicted by byte budget");
         assert!(cache.get("k1").is_none(), "second oldest evicted by byte budget");
         assert!(cache.get("k2").is_some() && cache.get("k3").is_some(), "newest textures retained");
+    }
+
+    fn wait_for_mesh_waiter(state: &std::sync::Mutex<super::MeshCacheState>, key: &supermotion_3d::MeshKey) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let count = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .flights
+                .get(key)
+                .map(Arc::strong_count)
+                .unwrap_or(0);
+            if count >= 3 {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!("waiter never joined mesh flight");
+    }
+
+    #[test]
+    fn mesh_singleflight_deduplicates_concurrent_same_key_builds() {
+        use std::sync::{Barrier, Mutex, atomic::AtomicUsize};
+
+        let state = Arc::new(Mutex::new(super::MeshCacheState::new(16)));
+        let key = supermotion_3d::MeshKey::hashed("dedup", [1; 32]);
+        let started = Arc::new(Barrier::new(2));
+        let builds = Arc::new(AtomicUsize::new(0));
+
+        let leader = {
+            let state = state.clone();
+            let key = key.clone();
+            let started = started.clone();
+            let builds = builds.clone();
+            std::thread::spawn(move || {
+                super::mesh_get_or_build(&state, key.clone(), &mut || {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    started.wait();
+                    wait_for_mesh_waiter(&state, &key);
+                    Ok(supermotion_3d::Mesh::default())
+                })
+                .expect("leader builds mesh")
+            })
+        };
+
+        let follower = {
+            let state = state.clone();
+            let key = key.clone();
+            let started = started.clone();
+            let builds = builds.clone();
+            std::thread::spawn(move || {
+                started.wait();
+                super::mesh_get_or_build(&state, key, &mut || {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    Ok(supermotion_3d::Mesh::default())
+                })
+                .expect("follower receives shared mesh")
+            })
+        };
+
+        let first = leader.join().expect("leader thread");
+        let second = follower.join().expect("follower thread");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        let third = super::mesh_get_or_build(&state, key, &mut || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            Ok(supermotion_3d::Mesh::default())
+        })
+        .expect("cached hit");
+        assert!(Arc::ptr_eq(&first, &third));
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn mesh_singleflight_allows_distinct_keys_to_build_concurrently() {
+        use std::sync::{Barrier, Mutex};
+
+        let state = Arc::new(Mutex::new(super::MeshCacheState::new(16)));
+        let both_building = Arc::new(Barrier::new(2));
+        let key_a = supermotion_3d::MeshKey::hashed("a", [1; 32]);
+        let key_b = supermotion_3d::MeshKey::hashed("b", [2; 32]);
+
+        let spawn_build = |key: supermotion_3d::MeshKey| {
+            let state = state.clone();
+            let both_building = both_building.clone();
+            std::thread::spawn(move || {
+                super::mesh_get_or_build(&state, key, &mut || {
+                    both_building.wait();
+                    Ok(supermotion_3d::Mesh::default())
+                })
+                .expect("distinct key builds")
+            })
+        };
+
+        let thread_a = spawn_build(key_a);
+        let thread_b = spawn_build(key_b);
+        let a = thread_a.join().expect("thread a");
+        let b = thread_b.join().expect("thread b");
+        assert!(!Arc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn mesh_singleflight_propagates_error_and_retries_next_call() {
+        use std::sync::{Barrier, Mutex, atomic::AtomicUsize};
+
+        let state = Arc::new(Mutex::new(super::MeshCacheState::new(16)));
+        let key = supermotion_3d::MeshKey::hashed("retry", [3; 32]);
+        let started = Arc::new(Barrier::new(2));
+        let builds = Arc::new(AtomicUsize::new(0));
+
+        let leader = {
+            let state = state.clone();
+            let key = key.clone();
+            let started = started.clone();
+            let builds = builds.clone();
+            std::thread::spawn(move || {
+                super::mesh_get_or_build(&state, key.clone(), &mut || {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    started.wait();
+                    wait_for_mesh_waiter(&state, &key);
+                    Err(supermotion_3d::Error::new("boom"))
+                })
+            })
+        };
+
+        let follower = {
+            let state = state.clone();
+            let key = key.clone();
+            let started = started.clone();
+            let builds = builds.clone();
+            std::thread::spawn(move || {
+                started.wait();
+                super::mesh_get_or_build(&state, key, &mut || {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    Ok(supermotion_3d::Mesh::default())
+                })
+            })
+        };
+
+        assert!(leader.join().expect("leader").unwrap_err().message().contains("boom"));
+        assert!(follower.join().expect("follower").unwrap_err().message().contains("boom"));
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        super::mesh_get_or_build(&state, key, &mut || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            Ok(supermotion_3d::Mesh::default())
+        })
+        .expect("retry succeeds after error");
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn mesh_singleflight_recovers_from_leader_panic_and_notifies_waiters() {
+        use std::sync::{Barrier, Mutex};
+
+        let state = Arc::new(Mutex::new(super::MeshCacheState::new(16)));
+        let key = supermotion_3d::MeshKey::hashed("panic", [4; 32]);
+        let started = Arc::new(Barrier::new(2));
+
+        let leader = {
+            let state = state.clone();
+            let key = key.clone();
+            let started = started.clone();
+            std::thread::spawn(move || {
+                super::mesh_get_or_build(&state, key.clone(), &mut || {
+                    started.wait();
+                    wait_for_mesh_waiter(&state, &key);
+                    panic!("mesh boom");
+                })
+            })
+        };
+
+        let follower = {
+            let state = state.clone();
+            let key = key.clone();
+            let started = started.clone();
+            std::thread::spawn(move || {
+                started.wait();
+                super::mesh_get_or_build(&state, key, &mut || Ok(supermotion_3d::Mesh::default()))
+            })
+        };
+
+        assert!(leader.join().is_err());
+        let follower_err = follower.join().expect("follower did not panic").unwrap_err();
+        assert!(follower_err.message().contains("panicked"), "unexpected error: {follower_err}");
+        assert!(state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).flights.is_empty());
+
+        super::mesh_get_or_build(&state, key, &mut || Ok(supermotion_3d::Mesh::default()))
+            .expect("next call builds cleanly after panic");
     }
 }

@@ -194,14 +194,10 @@ fn solve(
     let branch = multibody.kinematic_branch(link);
     let centre = bodies[reach.body].mass_properties().local_mprops.local_com;
     let mut moved = vec![false; multibody.ndofs()];
-    let mut aim = |displacement: &DVector| {
-        let mut jacobian = Jacobian::zeros(0);
-        let pose = multibody.forward_kinematics_single_branch(
-            bodies,
-            &branch,
-            Some(displacement.as_slice()),
-            Some(&mut jacobian),
-        );
+    let mut aim = |displacement: &DVector, jacobian: &mut Jacobian<f32>| {
+        jacobian.fill(0.0);
+        let pose =
+            multibody.forward_kinematics_single_branch(bodies, &branch, Some(displacement.as_slice()), Some(jacobian));
         let point = pose.transform_point(anchor);
         let arm = point - pose.transform_point(centre);
         for (dof, mut column) in jacobian.column_iter_mut().enumerate() {
@@ -213,9 +209,12 @@ fn solve(
             }
             moved[dof] |= dof >= fixed && (column[0] != 0.0 || column[1] != 0.0 || column[2] != 0.0);
         }
-        (reach.target - point, jacobian)
+        reach.target - point
     };
-    let (mut off, mut jacobian) = aim(displacement);
+    let mut jacobian = Jacobian::zeros(0);
+    let mut turned = Jacobian::zeros(0);
+    let mut tried = displacement.clone();
+    let mut off = aim(displacement, &mut jacobian);
     let mut damping = DAMPING;
     for _ in 0..ITERATIONS {
         if off.length() <= REACHED {
@@ -223,13 +222,14 @@ fn solve(
         }
         let step = off * (STRIDE / off.length()).min(1.0);
         let wanted = SVector::<f32, 6>::from([step.x, step.y, step.z, 0.0, 0.0, 0.0]);
-        let mut tried = displacement.clone();
+        tried.copy_from(displacement);
         Multibody::inverse_kinematics_delta_with_jacobian(&jacobian, &wanted, damping, &mut tried);
-        let (left, turned) = aim(&tried);
+        let left = aim(&tried, &mut turned);
         // why: near a straight arm an undamped step overshoots and swings it from side to side.
         if left.length() < off.length() {
             displacement.copy_from(&tried);
-            (off, jacobian) = (left, turned);
+            off = left;
+            std::mem::swap(&mut jacobian, &mut turned);
             damping = (damping / 4.0).max(DAMPING);
         } else {
             damping *= 4.0;

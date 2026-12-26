@@ -657,12 +657,16 @@ impl<'a> Replay<'a> {
                 let shape = self.shape(path.as_ref(), FillRule::NonZero);
                 self.draw(shape, true);
             }
-            CanvasOp::Clip(path, rule) => {
-                if let Shape::Path(path) = self.shape(path.as_ref(), *rule) {
+            CanvasOp::Clip(path, rule) => match self.shape(path.as_ref(), *rule) {
+                Shape::Path(path) => {
                     self.enter();
                     self.canvas.clip_path(&path, ClipOp::Intersect, true);
                 }
-            }
+                Shape::Rect(rect) => {
+                    self.enter();
+                    self.canvas.clip_rect(rect, ClipOp::Intersect, true);
+                }
+            },
             CanvasOp::FillRect(rect) => {
                 if let Some(rect) = self.rect(rect) {
                     self.draw(Shape::Rect(rect), false);
@@ -763,6 +767,12 @@ impl<'a> Replay<'a> {
     }
 
     fn shape(&self, path: Option<&Arc<[PathOp]>>, rule: FillRule) -> Shape {
+        if let Some([PathOp::Rect(values)]) = path.map(Arc::as_ref) {
+            let v = read(&|num| number(self.slots, num), values);
+            if all_finite(&v) && v[2] >= 0.0 && v[3] >= 0.0 {
+                return Shape::Rect(SkRect::new(v[0], v[1], v[0] + v[2], v[1] + v[3]));
+            }
+        }
         let mut shape = match path {
             Some(ops) => {
                 let mut sub = Sub::new();

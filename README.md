@@ -790,7 +790,7 @@ just test     # cargo test --workspace
 just types    # type checks tsx/, the templates and the examples; needs jq and nsh 0.11.0
 ```
 
-Skia comes from the vendored `nsh-skia-safe = "=0.158.0"` with `textlayout`, `svg` and `webp`, plus `ganesh`
+Skia comes from the vendored `nsh-skia-safe = "=0.158.1"` with `textlayout`, `svg` and `webp`, plus `ganesh`
 and `metal` on macOS and `ganesh` and `vulkan` on Linux and Windows. It moves back to upstream `skia-safe` once the
 fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/upstream-switches.md).
 

@@ -43,24 +43,33 @@ function seeds({ width, height, pieces, seed, impact }: ShatterOptions): Vec2[] 
 }
 
 function cut(ring: Vec2[], [ax, ay]: Vec2, [bx, by]: Vec2, near: number): Vec2[] {
-  const beyond = ([x, y]: Vec2) => (x - (ax + bx) / 2) * (bx - ax) + (y - (ay + by) / 2) * (by - ay);
+  const mx = (ax + bx) / 2;
+  const my = (ay + by) / 2;
+  const nx = bx - ax;
+  const ny = by - ay;
   const kept: Vec2[] = [];
-  const keep = (point: Vec2) => {
-    const last = kept[kept.length - 1];
-    if (last === undefined || Math.abs(last[0] - point[0]) > near || Math.abs(last[1] - point[1]) > near) {
-      kept.push(point);
+  const len = ring.length;
+  for (let index = 0; index < len; index++) {
+    const from = ring[index];
+    const to = ring[(index + 1) % len];
+    const start = (from[0] - mx) * nx + (from[1] - my) * ny;
+    const end = (to[0] - mx) * nx + (to[1] - my) * ny;
+    if (start <= 0) {
+      const last = kept[kept.length - 1];
+      if (last === undefined || Math.abs(last[0] - from[0]) > near || Math.abs(last[1] - from[1]) > near) {
+        kept.push(from);
+      }
     }
-  };
-  ring.forEach((from, index) => {
-    const to = ring[(index + 1) % ring.length];
-    const start = beyond(from);
-    const end = beyond(to);
-    if (start <= 0) keep(from);
     if (start < 0 !== end < 0 && start !== 0 && end !== 0) {
       const part = start / (start - end);
-      keep([from[0] + (to[0] - from[0]) * part, from[1] + (to[1] - from[1]) * part]);
+      const px = from[0] + (to[0] - from[0]) * part;
+      const py = from[1] + (to[1] - from[1]) * part;
+      const last = kept[kept.length - 1];
+      if (last === undefined || Math.abs(last[0] - px) > near || Math.abs(last[1] - py) > near) {
+        kept.push([px, py]);
+      }
     }
-  });
+  }
   const first = kept[0];
   const last = kept[kept.length - 1];
   if (kept.length > 1 && Math.abs(first[0] - last[0]) <= near && Math.abs(first[1] - last[1]) <= near) kept.pop();

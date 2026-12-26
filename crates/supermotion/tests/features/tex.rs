@@ -51,7 +51,7 @@ fn red_centre(picture: &Picture) -> Option<(f64, f64)> {
             total.2 += 1;
         }
     }
-    (total.2 > 0).then(|| (total.0 / total.2 as f64, total.1 / total.2 as f64))
+    (total.2 > 0).then_some((total.0 / total.2 as f64, total.1 / total.2 as f64))
 }
 
 #[test]

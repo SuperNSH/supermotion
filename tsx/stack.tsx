@@ -62,30 +62,62 @@ export function Banded(props: {
   );
 }
 
+const PROGRAM_CACHE_CAP = 64;
+
+function cacheGet(cache: Map<string, string>, key: string): string | undefined {
+  return cache.get(key);
+}
+
+function cacheSet(cache: Map<string, string>, key: string, value: string): string {
+  if (cache.size >= PROGRAM_CACHE_CAP) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+  return value;
+}
+
+const entryNamedCache = new Map<string, string>();
+const bandedProgramCache = new Map<string, string>();
+const stackedProgramCache = new Map<string, string>();
+
 function withEntryNamed(source: string, name: string): string {
+  const key = `${name}\0${source}`;
+  const cached = cacheGet(entryNamedCache, key);
+  if (cached !== undefined) return cached;
   const entry = /\bfn\s+shade\b/.exec(blankWgslComments(source));
-  return entry
+  const result = entry
     ? `${source.slice(0, entry.index)}${entry[0].replace("shade", name)}${source.slice(entry.index + entry[0].length)}`
     : source;
+  return cacheSet(entryNamedCache, key, result);
 }
 
 export function bandedProgram(source: string): string {
-  return `${withEntryNamed(source, "fx_band_shade")}
+  const cached = cacheGet(bandedProgramCache, source);
+  if (cached !== undefined) return cached;
+  const result = `${withEntryNamed(source, "fx_band_shade")}
 fn shade(uv: vec2f) -> vec4f {
   let rows = round(nsh.size.y * nsh.scale);
   let content = rows * (1.0 - uniforms.band / nsh.size.y);
+  let y = uv.y * rows;
+  if (y > content + 2.0) {
+    return vec4f(0.0);
+  }
   let last = (content - 0.5) / rows;
-  return fx_band_shade(vec2f(uv.x, select(uv.y, last, uv.y * rows > content)));
+  return fx_band_shade(vec2f(uv.x, select(uv.y, last, y > content)));
 }
 `;
+  return cacheSet(bandedProgramCache, source, result);
 }
 
 export function stackedProgram(source: string): string {
+  const cached = cacheGet(stackedProgramCache, source);
+  if (cached !== undefined) return cached;
   const body = withEntryNamed(source, "fx_stack_shade")
     .replace(/\bsample_content\b/g, "fx_stack_content")
     .replace(/\bsample_map\b/g, "fx_stack_map")
     .replace(/\bnsh\.size\b/g, "fx_stack_size()");
-  return `${body}
+  const result = `${body}
 fn fx_stack_size() -> vec2f {
   return nsh.size * vec2f(1.0, 0.5);
 }
@@ -109,4 +141,5 @@ fn shade(uv: vec2f) -> vec4f {
   return fx_stack_shade(vec2f(uv.x, uv.y * 2.0));
 }
 `;
+  return cacheSet(stackedProgramCache, source, result);
 }

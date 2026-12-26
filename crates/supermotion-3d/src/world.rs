@@ -67,30 +67,52 @@ impl World {
         casts_shadow: bool,
     ) -> Result<()> {
         check_transform(matrix)?;
-        let normal_matrix = Mat3::from_mat4(*matrix).inverse().transpose();
         let mirrored = matrix.determinant() < 0.0;
         let first = self.positions.len();
-        self.positions.extend(mesh.positions.iter().map(|&position| matrix.transform_point3(position)));
-        self.attributes.extend((0..mesh.positions.len()).map(|index| Attributes {
-            normal: (normal_matrix * mesh.normals[index]).normalize_or(Vec3::Y),
-            uv: mesh.uvs.get(index).copied().unwrap_or(Vec2::ZERO),
-            uv1: mesh.uvs1.get(index).copied().unwrap_or(Vec2::ZERO),
-            color: mesh.colors.get(index).copied().unwrap_or(Vec4::ONE) * tint,
-        }));
-        let bounds = bounds_of(&self.positions[first..]);
-        let faces = mesh.indices.as_chunks::<3>().0.iter();
         let start = self.corners.len();
-        let base = first as u32;
-        self.corners.extend(
-            faces.map(
-                |&[a, b, c]| {
-                    if mirrored { [base + a, base + c, base + b] } else { [base + a, base + b, base + c] }
-                },
-            ),
-        );
-        if flat {
-            self.split_corners(first, start);
-        }
+        let faces = mesh.indices.as_chunks::<3>().0;
+        let bounds = if flat {
+            let transformed: Vec<Vec3> = mesh.positions.iter().map(|&p| matrix.transform_point3(p)).collect();
+            let bounds = bounds_of(&transformed);
+            let new_corners = faces.len() * 3;
+            self.positions.reserve(new_corners);
+            self.attributes.reserve(new_corners);
+            self.corners.reserve(faces.len());
+            for &[a, b, c] in faces {
+                let local =
+                    if mirrored { [a as usize, c as usize, b as usize] } else { [a as usize, b as usize, c as usize] };
+                let [pa, pb, pc] = local.map(|index| transformed[index]);
+                let normal = face_normal(pa, pb, pc);
+                let next = self.positions.len() as u32;
+                self.positions.extend([pa, pb, pc]);
+                self.attributes.extend(local.map(|index| Attributes {
+                    normal,
+                    uv: mesh.uvs.get(index).copied().unwrap_or(Vec2::ZERO),
+                    uv1: mesh.uvs1.get(index).copied().unwrap_or(Vec2::ZERO),
+                    color: mesh.colors.get(index).copied().unwrap_or(Vec4::ONE) * tint,
+                }));
+                self.corners.push([next, next + 1, next + 2]);
+            }
+            bounds
+        } else {
+            let normal_matrix = Mat3::from_mat4(*matrix).inverse().transpose();
+            self.positions.reserve(mesh.positions.len());
+            self.attributes.reserve(mesh.positions.len());
+            self.positions.extend(mesh.positions.iter().map(|&position| matrix.transform_point3(position)));
+            self.attributes.extend((0..mesh.positions.len()).map(|index| Attributes {
+                normal: (normal_matrix * mesh.normals[index]).normalize_or(Vec3::Y),
+                uv: mesh.uvs.get(index).copied().unwrap_or(Vec2::ZERO),
+                uv1: mesh.uvs1.get(index).copied().unwrap_or(Vec2::ZERO),
+                color: mesh.colors.get(index).copied().unwrap_or(Vec4::ONE) * tint,
+            }));
+            let bounds = bounds_of(&self.positions[first..]);
+            let base = first as u32;
+            self.corners.reserve(faces.len());
+            self.corners.extend(faces.iter().map(|&[a, b, c]| {
+                if mirrored { [base + a, base + c, base + b] } else { [base + a, base + b, base + c] }
+            }));
+            bounds
+        };
         let anchors = self.laid_on.len();
         self.laid_on.extend(mesh.laid_on.iter().map(|&point| matrix.transform_point3(point)));
         self.parts.push(Part {
@@ -105,20 +127,6 @@ impl World {
             object_space: ObjectSpace::of(matrix),
         });
         Ok(())
-    }
-
-    fn split_corners(&mut self, first: usize, start: usize) {
-        let positions = self.positions.split_off(first);
-        let attributes = self.attributes.split_off(first);
-        for face in &mut self.corners[start..] {
-            let local = face.map(|index| index as usize - first);
-            let [a, b, c] = local.map(|index| positions[index]);
-            let normal = face_normal(a, b, c);
-            let next = self.positions.len() as u32;
-            self.positions.extend([a, b, c]);
-            self.attributes.extend(local.map(|index| Attributes { normal, ..attributes[index] }));
-            *face = [next, next + 1, next + 2];
-        }
     }
 
     pub(crate) fn add_triangle(

@@ -164,7 +164,9 @@ fn backdrop_pixel(position: vec4f) -> vec4f {
         rgb += tone.background.xyz * tone.background.w * behind;
         alpha += tone.background.w * behind;
     } else if tone.info.x == 2u {
-        rgb += sky_radiance(position.xy * f32(tone.info.y) / vec2f(textureDimensions(radiance))) * (1.0 - alpha);
+        if alpha < 1.0 {
+            rgb += sky_radiance(position.xy * f32(tone.info.y) / vec2f(textureDimensions(radiance))) * (1.0 - alpha);
+        }
         alpha = 1.0;
     }
     return vec4f(rgb, alpha);
@@ -224,7 +226,9 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
         rgb += tone.background.xyz * tone.background.w * behind;
         alpha += tone.background.w * behind;
     } else if tone.info.x == 2u {
-        rgb += tone_map(sky_radiance(uv) * tone.grade.x) * (1.0 - alpha);
+        if alpha < 1.0 {
+            rgb += tone_map(sky_radiance(uv) * tone.grade.x) * (1.0 - alpha);
+        }
         alpha = 1.0;
     }
     var straight = vec3f(0.0);

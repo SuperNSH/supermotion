@@ -1254,7 +1254,69 @@ export function Layer(props: LayerProps): JSX.Element {
     content = <Effects chain={resolveEffectChain(props.filters)} style={STRETCH}>{content}</Effects>;
   }
 
-  const outerStyle = (): ViewStyle => applyCompositing(splitOuterStyle(props.style, fillByDefault));
+  let hasOuter = false;
+  let lastOwn: ViewStyle | undefined;
+  let lastOuterBase: ViewStyle | undefined;
+  let lastOuter: ViewStyle | undefined;
+  let lastOpacity: number | AnimatedNode | undefined;
+  let lastBlend: ViewStyle["mixBlendMode"] | undefined;
+  let lastOutlineWidth: ViewStyle["outlineWidth"] | undefined;
+  let lastOutlineStyle: ViewStyle["outlineStyle"] | undefined;
+  let lastOutlineColor: ViewStyle["outlineColor"] | undefined;
+  let lastOutlineOffset: ViewStyle["outlineOffset"] | undefined;
+  let lastHadOutline = false;
+  const outerStyle = (): ViewStyle => {
+    const own = props.style;
+    let base: ViewStyle;
+    if (hasOuter && own === lastOwn) {
+      base = lastOuterBase!;
+    } else {
+      base = splitOuterStyle(own, fillByDefault);
+      lastOuterBase = base;
+    }
+    const opacity = resolveOpacity(props.opacity, base.opacity);
+    const blend = resolveBlend(props.blend, base.mixBlendMode as LayerBlendMode | undefined);
+    const outline = resolveOutline(props.outline);
+    const nextHadOutline = outline !== null ? true : hadOutline;
+    const ow = outline?.outlineWidth;
+    const os = outline?.outlineStyle;
+    const oc = outline?.outlineColor;
+    const oo = outline?.outlineOffset;
+    if (
+      hasOuter &&
+      own === lastOwn &&
+      opacity === lastOpacity &&
+      blend === lastBlend &&
+      ow === lastOutlineWidth &&
+      os === lastOutlineStyle &&
+      oc === lastOutlineColor &&
+      oo === lastOutlineOffset &&
+      nextHadOutline === lastHadOutline
+    ) {
+      return lastOuter!;
+    }
+    hasOuter = true;
+    lastOwn = own;
+    lastOpacity = opacity;
+    lastBlend = blend;
+    lastOutlineWidth = ow;
+    lastOutlineStyle = os;
+    lastOutlineColor = oc;
+    lastOutlineOffset = oo;
+    lastHadOutline = nextHadOutline;
+    if (outline !== null) hadOutline = true;
+    const out: Record<string, unknown> = { ...base };
+    if (opacity !== undefined) out.opacity = opacity;
+    if (blend !== undefined) out.mixBlendMode = blend;
+    if (outline !== null) {
+      Object.assign(out, outline);
+    } else if (hadOutline && base.outlineWidth === undefined && base.outlineStyle === undefined) {
+      out.outlineWidth = 0;
+      out.outlineStyle = "none";
+    }
+    lastOuter = out as ViewStyle;
+    return lastOuter;
+  };
 
   if (measured !== null) {
     return (
@@ -1262,7 +1324,10 @@ export function Layer(props: LayerProps): JSX.Element {
         onLayout={({ bounds }) => {
           const { width, height } = bounds.size;
           if (Number.isFinite(width) && Number.isFinite(height)) {
-            measured.set({ width, height });
+            const prev = untracked(measured);
+            if (prev === null || prev.width !== width || prev.height !== height) {
+              measured.set({ width, height });
+            }
           }
         }}
         style={outerStyle()}

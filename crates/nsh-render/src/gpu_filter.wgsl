@@ -1,3 +1,5 @@
+alias Texel = f32;
+
 struct DispatchInfo {
     inv_src_w: f32,
     inv_src_h: f32,
@@ -39,7 +41,44 @@ struct TileJob {
 @group(0) @binding(4) var<storage, read> jobs: array<TileJob>;
 @group(0) @binding(5) var<storage, read> taps: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read> matrices: array<vec4<f32>>;
-@group(0) @binding(7) var<uniform> info: DispatchInfo;
+var<immediate> info: DispatchInfo;
+
+const BLUR_H_WG_X: u32 = 64u;
+const BLUR_H_HALO: i32 = 40;
+const BLUR_H_TILE_W: u32 = 144u;
+const BLUR_V_WG_X: u32 = 4u;
+const BLUR_V_WG_Y: u32 = 32u;
+const BLUR_V_HALO: i32 = 40;
+const BLUR_V_TILE_H: u32 = 112u;
+
+var<workgroup> blur_h_tile: array<vec4<Texel>, 144>;
+var<workgroup> ds_h_tile: array<Texel, 144>;
+var<workgroup> blur_v_tile: array<vec4<Texel>, 448>;
+var<workgroup> ds_v_tile: array<Texel, 448>;
+
+fn sample_blur_h_tile(idx: f32) -> vec4<f32> {
+    let f = floor(idx);
+    let i = u32(f);
+    return vec4<f32>(mix(blur_h_tile[i], blur_h_tile[i + 1u], Texel(idx - f)));
+}
+
+fn sample_ds_h_tile(idx: f32) -> f32 {
+    let f = floor(idx);
+    let i = u32(f);
+    return f32(mix(ds_h_tile[i], ds_h_tile[i + 1u], Texel(idx - f)));
+}
+
+fn sample_blur_v_tile(col_base: u32, idx: f32) -> vec4<f32> {
+    let f = floor(idx);
+    let i = col_base + u32(f);
+    return vec4<f32>(mix(blur_v_tile[i], blur_v_tile[i + 1u], Texel(idx - f)));
+}
+
+fn sample_ds_v_tile(col_base: u32, idx: f32) -> f32 {
+    let f = floor(idx);
+    let i = col_base + u32(f);
+    return f32(mix(ds_v_tile[i], ds_v_tile[i + 1u], Texel(idx - f)));
+}
 
 fn sample_clamped_x(x: f32, y_uv: f32, py: i32, lo: f32, hi: f32, lo_i: i32, hi_i: i32) -> vec4<f32> {
     if (x >= lo && x <= hi) {
@@ -125,7 +164,7 @@ fn down_box(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (ds == 2u) {
             let uv = vec2<f32>((f32(bx) + 1.0) * info.inv_src_w, (f32(by) + 1.0) * info.inv_src_h);
             acc = textureSampleLevel(src_tex, linear_sampler, uv, 0.0);
-        } else {
+        } else if (ds == 4u) {
             let u0 = (f32(bx) + 1.0) * info.inv_src_w;
             let u1 = (f32(bx) + 3.0) * info.inv_src_w;
             let v0 = (f32(by) + 1.0) * info.inv_src_h;
@@ -134,6 +173,18 @@ fn down_box(@builtin(global_invocation_id) gid: vec3<u32>) {
                 + textureSampleLevel(src_tex, linear_sampler, vec2<f32>(u1, v0), 0.0)
                 + textureSampleLevel(src_tex, linear_sampler, vec2<f32>(u0, v1), 0.0)
                 + textureSampleLevel(src_tex, linear_sampler, vec2<f32>(u1, v1), 0.0)) * 0.25;
+        } else {
+            let fbx = f32(bx);
+            let fby = f32(by);
+            var sum = vec4<f32>(0.0);
+            for (var sy = 0u; sy < 4u; sy++) {
+                let v = (fby + f32(sy * 2u + 1u)) * info.inv_src_h;
+                for (var sx = 0u; sx < 4u; sx++) {
+                    let u = (fbx + f32(sx * 2u + 1u)) * info.inv_src_w;
+                    sum += textureSampleLevel(src_tex, linear_sampler, vec2<f32>(u, v), 0.0);
+                }
+            }
+            acc = sum * 0.0625;
         }
     } else {
         let inv_n = 1.0 / f32(ds * ds);
@@ -154,22 +205,54 @@ fn down_box(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(dst_tex, vec2<i32>(i32(job.dst_x + gid.x), i32(job.dst_y + gid.y)), acc);
 }
 
-@compute @workgroup_size(16, 8)
-fn blur_h(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let job = jobs[gid.z];
-    if (gid.x >= job.dst_w || gid.y >= job.dst_h) {
-        return;
-    }
-    let px = i32(job.src_x + gid.x);
-    let py = i32(job.src_y + gid.y);
-    let fpx = f32(px);
-    let y_uv = (f32(py) + 0.5) * info.inv_src_h;
+@compute @workgroup_size(64, 1)
+fn blur_h(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let job = jobs[wgid.z];
+    let gx = wgid.x * BLUR_H_WG_X + lid.x;
+    let gy = wgid.y;
+    let py = i32(job.src_y + gy);
     let lo_i = i32(job.src_x);
     let hi_i = i32(job.src_x + job.src_w - 1u);
+    let base_x = i32(job.src_x + wgid.x * BLUR_H_WG_X) - BLUR_H_HALO;
+    let use_shared = job.max_delta <= f32(BLUR_H_HALO - 1);
+    let valid_row = gy < job.dst_h;
+    if (use_shared && valid_row) {
+        for (var i = lid.x; i < BLUR_H_TILE_W; i += BLUR_H_WG_X) {
+            let sx = base_x + i32(i);
+            var c = vec4<f32>(0.0);
+            if (sx >= lo_i && sx <= hi_i) {
+                c = textureLoad(src_tex, vec2<i32>(sx, py), 0);
+            }
+            blur_h_tile[i] = vec4<Texel>(c);
+        }
+    }
+    workgroupBarrier();
+    if (gx >= job.dst_w || !valid_row) {
+        return;
+    }
+    let groups = (job.tap_count + 1u) >> 1u;
+    if (use_shared) {
+        let c_idx = f32(i32(lid.x) + BLUR_H_HALO);
+        var acc = vec4<f32>(blur_h_tile[lid.x + u32(BLUR_H_HALO)]) * job.center_weight;
+        for (var g = 0u; g < groups; g++) {
+            let pack = taps[job.tap_offset + g];
+            acc += (sample_blur_h_tile(c_idx + pack.x) + sample_blur_h_tile(c_idx - pack.x)) * pack.y;
+            if (pack.w > 0.0) {
+                acc += (sample_blur_h_tile(c_idx + pack.z) + sample_blur_h_tile(c_idx - pack.z)) * pack.w;
+            }
+        }
+        textureStore(dst_tex, vec2<i32>(i32(job.dst_x + gx), i32(job.dst_y + gy)), acc);
+        return;
+    }
+    let px = i32(job.src_x + gx);
+    let fpx = f32(px);
+    let y_uv = (f32(py) + 0.5) * info.inv_src_h;
     let lo = f32(lo_i);
     let hi = f32(hi_i);
     var acc = textureLoad(src_tex, vec2<i32>(px, py), 0) * job.center_weight;
-    let groups = (job.tap_count + 1u) >> 1u;
     if (fpx - job.max_delta >= lo && fpx + job.max_delta <= hi) {
         let base_u = (fpx + 0.5) * info.inv_src_w;
         for (var g = 0u; g < groups; g++) {
@@ -194,25 +277,58 @@ fn blur_h(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
-    textureStore(dst_tex, vec2<i32>(i32(job.dst_x + gid.x), i32(job.dst_y + gid.y)), acc);
+    textureStore(dst_tex, vec2<i32>(i32(job.dst_x + gx), i32(job.dst_y + gy)), acc);
 }
 
-@compute @workgroup_size(16, 8)
-fn blur_v(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let job = jobs[gid.z];
-    if (gid.x >= job.dst_w || gid.y >= job.dst_h) {
-        return;
-    }
-    let px = i32(job.src_x + gid.x);
-    let py = i32(job.src_y + gid.y);
-    let fpy = f32(py);
-    let x_uv = (f32(px) + 0.5) * info.inv_src_w;
+@compute @workgroup_size(4, 32)
+fn blur_v(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let job = jobs[wgid.z];
+    let gx = wgid.x * BLUR_V_WG_X + lid.x;
+    let gy = wgid.y * BLUR_V_WG_Y + lid.y;
+    let px = i32(job.src_x + gx);
     let lo_i = i32(job.src_y);
     let hi_i = i32(job.src_y + job.src_h - 1u);
+    let base_y = i32(job.src_y + wgid.y * BLUR_V_WG_Y) - BLUR_V_HALO;
+    let col_base = lid.x * BLUR_V_TILE_H;
+    let use_shared = job.max_delta <= f32(BLUR_V_HALO - 1);
+    let valid_col = gx < job.dst_w;
+    if (use_shared && valid_col) {
+        for (var i = lid.y; i < BLUR_V_TILE_H; i += BLUR_V_WG_Y) {
+            let sy = base_y + i32(i);
+            var c = vec4<f32>(0.0);
+            if (sy >= lo_i && sy <= hi_i) {
+                c = textureLoad(src_tex, vec2<i32>(px, sy), 0);
+            }
+            blur_v_tile[col_base + i] = vec4<Texel>(c);
+        }
+    }
+    workgroupBarrier();
+    if (!valid_col || gy >= job.dst_h) {
+        return;
+    }
+    let groups = (job.tap_count + 1u) >> 1u;
+    if (use_shared) {
+        let c_idx = f32(i32(lid.y) + BLUR_V_HALO);
+        var acc = vec4<f32>(blur_v_tile[col_base + lid.y + u32(BLUR_V_HALO)]) * job.center_weight;
+        for (var g = 0u; g < groups; g++) {
+            let pack = taps[job.tap_offset + g];
+            acc += (sample_blur_v_tile(col_base, c_idx + pack.x) + sample_blur_v_tile(col_base, c_idx - pack.x)) * pack.y;
+            if (pack.w > 0.0) {
+                acc += (sample_blur_v_tile(col_base, c_idx + pack.z) + sample_blur_v_tile(col_base, c_idx - pack.z)) * pack.w;
+            }
+        }
+        textureStore(dst_tex, vec2<i32>(i32(job.dst_x + gx), i32(job.dst_y + gy)), acc);
+        return;
+    }
+    let py = i32(job.src_y + gy);
+    let fpy = f32(py);
+    let x_uv = (f32(px) + 0.5) * info.inv_src_w;
     let lo = f32(lo_i);
     let hi = f32(hi_i);
     var acc = textureLoad(src_tex, vec2<i32>(px, py), 0) * job.center_weight;
-    let groups = (job.tap_count + 1u) >> 1u;
     if (fpy - job.max_delta >= lo && fpy + job.max_delta <= hi) {
         let base_v = (fpy + 0.5) * info.inv_src_h;
         for (var g = 0u; g < groups; g++) {
@@ -237,7 +353,7 @@ fn blur_v(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
-    textureStore(dst_tex, vec2<i32>(i32(job.dst_x + gid.x), i32(job.dst_y + gid.y)), acc);
+    textureStore(dst_tex, vec2<i32>(i32(job.dst_x + gx), i32(job.dst_y + gy)), acc);
 }
 
 @compute @workgroup_size(16, 8)
@@ -260,22 +376,54 @@ fn up_rgba(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(dst_tex, vec2<i32>(i32(job.dst_x + gid.x), i32(job.dst_y + gid.y)), c);
 }
 
-@compute @workgroup_size(16, 8)
-fn ds_h(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let job = jobs[gid.z];
-    if (gid.x >= job.dst_w || gid.y >= job.dst_h) {
-        return;
-    }
-    let px = i32(job.src_x + gid.x);
-    let py = i32(job.src_y + gid.y);
-    let cx = f32(px) - job.offset_x;
-    let y_uv = (f32(py) + 0.5) * info.inv_src_h;
+@compute @workgroup_size(64, 1)
+fn ds_h(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let job = jobs[wgid.z];
+    let gx = wgid.x * BLUR_H_WG_X + lid.x;
+    let gy = wgid.y;
+    let py = i32(job.src_y + gy);
     let lo_i = i32(job.src_x);
     let hi_i = i32(job.src_x + job.src_w - 1u);
-    let lo = f32(lo_i);
-    let hi = f32(hi_i);
+    let base_x = i32(job.src_x + wgid.x * BLUR_H_WG_X) - BLUR_H_HALO;
+    let use_shared = abs(job.offset_x) + job.max_delta <= f32(BLUR_H_HALO - 1);
+    let valid_row = gy < job.dst_h;
+    if (use_shared && valid_row) {
+        for (var i = lid.x; i < BLUR_H_TILE_W; i += BLUR_H_WG_X) {
+            let sx = base_x + i32(i);
+            var a = 0.0;
+            if (sx >= lo_i && sx <= hi_i) {
+                a = textureLoad(src_tex, vec2<i32>(sx, py), 0).a;
+            }
+            ds_h_tile[i] = Texel(a);
+        }
+    }
+    workgroupBarrier();
+    if (gx >= job.dst_w || !valid_row) {
+        return;
+    }
     let groups = (job.tap_count + 1u) >> 1u;
     var acc = 0.0;
+    if (use_shared) {
+        let c_idx = f32(i32(lid.x) + BLUR_H_HALO) - job.offset_x;
+        acc = sample_ds_h_tile(c_idx) * job.center_weight;
+        for (var g = 0u; g < groups; g++) {
+            let pack = taps[job.tap_offset + g];
+            acc += (sample_ds_h_tile(c_idx + pack.x) + sample_ds_h_tile(c_idx - pack.x)) * pack.y;
+            if (pack.w > 0.0) {
+                acc += (sample_ds_h_tile(c_idx + pack.z) + sample_ds_h_tile(c_idx - pack.z)) * pack.w;
+            }
+        }
+        textureStore(dst_tex, vec2<i32>(i32(job.dst_x + gx), i32(job.dst_y + gy)), vec4<f32>(0.0, 0.0, 0.0, acc));
+        return;
+    }
+    let px = i32(job.src_x + gx);
+    let cx = f32(px) - job.offset_x;
+    let y_uv = (f32(py) + 0.5) * info.inv_src_h;
+    let lo = f32(lo_i);
+    let hi = f32(hi_i);
     if (cx - job.max_delta >= lo && cx + job.max_delta <= hi) {
         let base_u = (cx + 0.5) * info.inv_src_w;
         acc = textureSampleLevel(src_tex, linear_sampler, vec2<f32>(base_u, y_uv), 0.0).a * job.center_weight;
@@ -302,25 +450,58 @@ fn ds_h(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
-    textureStore(dst_tex, vec2<i32>(i32(job.dst_x + gid.x), i32(job.dst_y + gid.y)), vec4<f32>(0.0, 0.0, 0.0, acc));
+    textureStore(dst_tex, vec2<i32>(i32(job.dst_x + gx), i32(job.dst_y + gy)), vec4<f32>(0.0, 0.0, 0.0, acc));
 }
 
-@compute @workgroup_size(16, 8)
-fn ds_v_alpha(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let job = jobs[gid.z];
-    if (gid.x >= job.dst_w || gid.y >= job.dst_h) {
-        return;
-    }
-    let px = i32(job.src_x + gid.x);
-    let py = i32(job.src_y + gid.y);
-    let cy = f32(py);
-    let x_uv = (f32(px) + 0.5) * info.inv_src_w;
+@compute @workgroup_size(4, 32)
+fn ds_v_alpha(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let job = jobs[wgid.z];
+    let gx = wgid.x * BLUR_V_WG_X + lid.x;
+    let gy = wgid.y * BLUR_V_WG_Y + lid.y;
+    let px = i32(job.src_x + gx);
     let lo_i = i32(job.src_y);
     let hi_i = i32(job.src_y + job.src_h - 1u);
-    let lo = f32(lo_i);
-    let hi = f32(hi_i);
+    let base_y = i32(job.src_y + wgid.y * BLUR_V_WG_Y) - BLUR_V_HALO;
+    let col_base = lid.x * BLUR_V_TILE_H;
+    let use_shared = job.max_delta <= f32(BLUR_V_HALO - 1);
+    let valid_col = gx < job.dst_w;
+    if (use_shared && valid_col) {
+        for (var i = lid.y; i < BLUR_V_TILE_H; i += BLUR_V_WG_Y) {
+            let sy = base_y + i32(i);
+            var a = 0.0;
+            if (sy >= lo_i && sy <= hi_i) {
+                a = textureLoad(src_tex, vec2<i32>(px, sy), 0).a;
+            }
+            ds_v_tile[col_base + i] = Texel(a);
+        }
+    }
+    workgroupBarrier();
+    if (!valid_col || gy >= job.dst_h) {
+        return;
+    }
     let groups = (job.tap_count + 1u) >> 1u;
     var acc = 0.0;
+    if (use_shared) {
+        let c_idx = f32(i32(lid.y) + BLUR_V_HALO);
+        acc = f32(ds_v_tile[col_base + lid.y + u32(BLUR_V_HALO)]) * job.center_weight;
+        for (var g = 0u; g < groups; g++) {
+            let pack = taps[job.tap_offset + g];
+            acc += (sample_ds_v_tile(col_base, c_idx + pack.x) + sample_ds_v_tile(col_base, c_idx - pack.x)) * pack.y;
+            if (pack.w > 0.0) {
+                acc += (sample_ds_v_tile(col_base, c_idx + pack.z) + sample_ds_v_tile(col_base, c_idx - pack.z)) * pack.w;
+            }
+        }
+        textureStore(dst_tex, vec2<i32>(i32(job.dst_x + gx), i32(job.dst_y + gy)), vec4<f32>(0.0, 0.0, 0.0, acc));
+        return;
+    }
+    let py = i32(job.src_y + gy);
+    let cy = f32(py);
+    let x_uv = (f32(px) + 0.5) * info.inv_src_w;
+    let lo = f32(lo_i);
+    let hi = f32(hi_i);
     if (cy - job.max_delta >= lo && cy + job.max_delta <= hi) {
         let base_v = (cy + 0.5) * info.inv_src_h;
         acc = textureSampleLevel(src_tex, linear_sampler, vec2<f32>(x_uv, base_v), 0.0).a * job.center_weight;
@@ -347,7 +528,7 @@ fn ds_v_alpha(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
-    textureStore(dst_tex, vec2<i32>(i32(job.dst_x + gid.x), i32(job.dst_y + gid.y)), vec4<f32>(0.0, 0.0, 0.0, acc));
+    textureStore(dst_tex, vec2<i32>(i32(job.dst_x + gx), i32(job.dst_y + gy)), vec4<f32>(0.0, 0.0, 0.0, acc));
 }
 
 @compute @workgroup_size(16, 8)
@@ -399,51 +580,83 @@ fn up_ds_composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(dst_tex, vec2<i32>(px, py), out);
 }
 
-@compute @workgroup_size(16, 8)
-fn ds_v_composite(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let job = jobs[gid.z];
-    if (gid.x >= job.dst_w || gid.y >= job.dst_h) {
+@compute @workgroup_size(4, 32)
+fn ds_v_composite(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let job = jobs[wgid.z];
+    let gx = wgid.x * BLUR_V_WG_X + lid.x;
+    let gy = wgid.y * BLUR_V_WG_Y + lid.y;
+    let sx_i = i32(job.src_x + gx);
+    let lo_i = i32(job.src_y);
+    let hi_i = i32(job.src_y + job.src_h - 1u);
+    let base_y = i32(job.src_y + wgid.y * BLUR_V_WG_Y) - BLUR_V_HALO;
+    let col_base = lid.x * BLUR_V_TILE_H;
+    let use_shared = abs(job.offset_y) + job.max_delta <= f32(BLUR_V_HALO - 1);
+    let valid_col = gx < job.dst_w;
+    if (use_shared && valid_col) {
+        for (var i = lid.y; i < BLUR_V_TILE_H; i += BLUR_V_WG_Y) {
+            let sy = base_y + i32(i);
+            var a = 0.0;
+            if (sy >= lo_i && sy <= hi_i) {
+                a = textureLoad(src_tex, vec2<i32>(sx_i, sy), 0).a;
+            }
+            ds_v_tile[col_base + i] = Texel(a);
+        }
+    }
+    workgroupBarrier();
+    if (!valid_col || gy >= job.dst_h) {
         return;
     }
-    let px = i32(job.dst_x + gid.x);
-    let py = i32(job.dst_y + gid.y);
+    let px = i32(job.dst_x + gx);
+    let py = i32(job.dst_y + gy);
     let fg = textureLoad(aux_tex, vec2<i32>(px, py), 0);
     if (fg.a >= 0.999) {
         textureStore(dst_tex, vec2<i32>(px, py), fg);
         return;
     }
-    let cy = f32(i32(job.src_y + gid.y)) - job.offset_y;
-    let sx_i = i32(job.src_x + gid.x);
-    let x_uv = (f32(sx_i) + 0.5) * info.inv_src_w;
-    let lo_i = i32(job.src_y);
-    let hi_i = i32(job.src_y + job.src_h - 1u);
-    let lo = f32(lo_i);
-    let hi = f32(hi_i);
     let groups = (job.tap_count + 1u) >> 1u;
     var acc = 0.0;
-    if (cy - job.max_delta >= lo && cy + job.max_delta <= hi) {
-        let base_v = (cy + 0.5) * info.inv_src_h;
-        acc = textureSampleLevel(src_tex, linear_sampler, vec2<f32>(x_uv, base_v), 0.0).a * job.center_weight;
+    if (use_shared) {
+        let c_idx = f32(i32(lid.y) + BLUR_V_HALO) - job.offset_y;
+        acc = sample_ds_v_tile(col_base, c_idx) * job.center_weight;
         for (var g = 0u; g < groups; g++) {
             let pack = taps[job.tap_offset + g];
-            let dv0 = pack.x * info.inv_src_h;
-            acc += (textureSampleLevel(src_tex, linear_sampler, vec2<f32>(x_uv, base_v + dv0), 0.0).a
-                + textureSampleLevel(src_tex, linear_sampler, vec2<f32>(x_uv, base_v - dv0), 0.0).a) * pack.y;
+            acc += (sample_ds_v_tile(col_base, c_idx + pack.x) + sample_ds_v_tile(col_base, c_idx - pack.x)) * pack.y;
             if (pack.w > 0.0) {
-                let dv1 = pack.z * info.inv_src_h;
-                acc += (textureSampleLevel(src_tex, linear_sampler, vec2<f32>(x_uv, base_v + dv1), 0.0).a
-                    + textureSampleLevel(src_tex, linear_sampler, vec2<f32>(x_uv, base_v - dv1), 0.0).a) * pack.w;
+                acc += (sample_ds_v_tile(col_base, c_idx + pack.z) + sample_ds_v_tile(col_base, c_idx - pack.z)) * pack.w;
             }
         }
     } else {
-        acc = sample_alpha_y(x_uv, sx_i, cy, lo, hi, lo_i, hi_i) * job.center_weight;
-        for (var g = 0u; g < groups; g++) {
-            let pack = taps[job.tap_offset + g];
-            acc += (sample_alpha_y(x_uv, sx_i, cy + pack.x, lo, hi, lo_i, hi_i)
-                + sample_alpha_y(x_uv, sx_i, cy - pack.x, lo, hi, lo_i, hi_i)) * pack.y;
-            if (pack.w > 0.0) {
-                acc += (sample_alpha_y(x_uv, sx_i, cy + pack.z, lo, hi, lo_i, hi_i)
-                    + sample_alpha_y(x_uv, sx_i, cy - pack.z, lo, hi, lo_i, hi_i)) * pack.w;
+        let cy = f32(i32(job.src_y + gy)) - job.offset_y;
+        let x_uv = (f32(sx_i) + 0.5) * info.inv_src_w;
+        let lo = f32(lo_i);
+        let hi = f32(hi_i);
+        if (cy - job.max_delta >= lo && cy + job.max_delta <= hi) {
+            let base_v = (cy + 0.5) * info.inv_src_h;
+            acc = textureSampleLevel(src_tex, linear_sampler, vec2<f32>(x_uv, base_v), 0.0).a * job.center_weight;
+            for (var g = 0u; g < groups; g++) {
+                let pack = taps[job.tap_offset + g];
+                let dv0 = pack.x * info.inv_src_h;
+                acc += (textureSampleLevel(src_tex, linear_sampler, vec2<f32>(x_uv, base_v + dv0), 0.0).a
+                    + textureSampleLevel(src_tex, linear_sampler, vec2<f32>(x_uv, base_v - dv0), 0.0).a) * pack.y;
+                if (pack.w > 0.0) {
+                    let dv1 = pack.z * info.inv_src_h;
+                    acc += (textureSampleLevel(src_tex, linear_sampler, vec2<f32>(x_uv, base_v + dv1), 0.0).a
+                        + textureSampleLevel(src_tex, linear_sampler, vec2<f32>(x_uv, base_v - dv1), 0.0).a) * pack.w;
+                }
+            }
+        } else {
+            acc = sample_alpha_y(x_uv, sx_i, cy, lo, hi, lo_i, hi_i) * job.center_weight;
+            for (var g = 0u; g < groups; g++) {
+                let pack = taps[job.tap_offset + g];
+                acc += (sample_alpha_y(x_uv, sx_i, cy + pack.x, lo, hi, lo_i, hi_i)
+                    + sample_alpha_y(x_uv, sx_i, cy - pack.x, lo, hi, lo_i, hi_i)) * pack.y;
+                if (pack.w > 0.0) {
+                    acc += (sample_alpha_y(x_uv, sx_i, cy + pack.z, lo, hi, lo_i, hi_i)
+                        + sample_alpha_y(x_uv, sx_i, cy - pack.z, lo, hi, lo_i, hi_i)) * pack.w;
+                }
             }
         }
     }

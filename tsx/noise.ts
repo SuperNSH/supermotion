@@ -63,6 +63,7 @@ const GRADIENTS_4D: readonly (readonly number[])[] = Array.from({ length: 32 }, 
 
 const OFF_LATTICE_PHASE = (Math.sqrt(5) - 1) / 2;
 
+const PERMUTATION_CACHE_CAP = 64;
 const permutations = new Map<number, number[]>();
 
 const MAX_SEED = 0xffffffff;
@@ -86,6 +87,10 @@ function permutationOf(seed: number): number[] {
     [base[i], base[j]] = [base[j], base[i]];
   }
   const table = Array.from({ length: 512 }, (_, index) => base[index & 255]);
+  if (permutations.size >= PERMUTATION_CACHE_CAP) {
+    const oldest = permutations.keys().next().value;
+    if (oldest !== undefined) permutations.delete(oldest);
+  }
   permutations.set(seed, table);
   return table;
 }

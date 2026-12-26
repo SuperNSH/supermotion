@@ -181,7 +181,7 @@ pub fn prepare(entry: &Path) -> Result<Prepared, Error> {
     write_files(&modules, bundle::TSX_FILES)?;
     write_files(&modules, bundle::PLAYER_FILES)?;
     write_files(&modules, PREVIEW_FILES)?;
-    write_text(&modules.join("icon-set.ts"), &icon_set_module()?)?;
+    write_text(&modules.join("icon-set.ts"), icon_set_module()?)?;
     let fonts = state.join(FONTS_DIR);
     for (name, bytes) in nsh_render::bundled_font_files() {
         write_bytes(&fonts.join(name), bytes)?;
@@ -199,9 +199,15 @@ pub fn prepare(entry: &Path) -> Result<Prepared, Error> {
     Ok(Prepared { entry: file, notice })
 }
 
-fn icon_set_module() -> Result<String, Error> {
+fn icon_set_module() -> Result<&'static str, Error> {
+    static MODULE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(module) = MODULE.get() {
+        return Ok(module.as_str());
+    }
     let icons = crate::kit::icons::unpacked().map_err(|error| Error::io("reading the icon set", error))?;
-    Ok(format!("import {{ setPreviewIcons }} from \"./icons\";\nsetPreviewIcons({});\n", json!(icons.trim_end())))
+    let module =
+        format!("import {{ setPreviewIcons }} from \"./icons\";\nsetPreviewIcons({});\n", json!(icons.trim_end()));
+    Ok(MODULE.get_or_init(|| module).as_str())
 }
 
 fn entry_stem(app: &Path, entry: &Path) -> String {
@@ -756,7 +762,6 @@ pub fn nsh_binary(
     })
 }
 
-/// Refuses an `nsh` whose TSX API is older than the one the editor is written for.
 pub fn require_nsh(binary: &Path) -> Result<(), Error> {
     let version = version_of(binary);
     // why: 0.0.0 stands for a version that could not be read, and such a binary may still be a wrapper that works.
@@ -1396,6 +1401,126 @@ fn atempo_filter(rate: f64) -> String {
     }
 }
 
+fn slice_wav_file_to_path(wav_path: &Path, start_s: f64, out_path: &Path) -> Result<bool, Error> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let mut file =
+        std::fs::File::open(wav_path).map_err(|e| Error::io(format!("reading {} for seek", wav_path.display()), e))?;
+    let mut riff = [0u8; 12];
+    file.read_exact(&mut riff).map_err(|_| Error::invalid("audio file is not a RIFF WAVE stream"))?;
+    if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+        return Err(Error::invalid("audio file is not a RIFF WAVE stream"));
+    }
+    let file_len = file.metadata().map_err(|e| Error::io(format!("reading {} metadata", wav_path.display()), e))?.len();
+    let mut format: Option<(u16, u16, u32, u16)> = None;
+    let mut data_span: Option<(u64, u64)> = None;
+    let mut at = 12u64;
+    while at + 8 <= file_len {
+        file.seek(SeekFrom::Start(at)).map_err(|e| Error::io(format!("seeking {}", wav_path.display()), e))?;
+        let mut header = [0u8; 8];
+        file.read_exact(&mut header)
+            .map_err(|e| Error::io(format!("reading {} chunk header", wav_path.display()), e))?;
+        let id = &header[0..4];
+        let size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as u64;
+        let payload_start = at + 8;
+        let Some(payload_end) = payload_start.checked_add(size) else {
+            return Err(Error::invalid("WAV chunk size overflows file bounds"));
+        };
+        if payload_end > file_len {
+            return Err(Error::invalid("WAV chunk is truncated"));
+        }
+        if id == b"fmt " {
+            if size < 16 {
+                return Err(Error::invalid("WAV fmt chunk is too short"));
+            }
+            let mut fmt = vec![0u8; size.min(40) as usize];
+            file.read_exact(&mut fmt).map_err(|e| Error::io(format!("reading {} fmt chunk", wav_path.display()), e))?;
+            let tag = u16::from_le_bytes([fmt[0], fmt[1]]);
+            let is_pcm = tag == 1 || (tag == 0xFFFE && fmt.len() >= 40 && fmt[24..28] == [0x01, 0x00, 0x00, 0x00]);
+            let is_float = tag == 3;
+            if !is_pcm && !is_float {
+                return Err(Error::invalid(format!(
+                    "unsupported WAV format tag {tag}; expected 16-bit PCM or 32-bit float"
+                )));
+            }
+            let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+            if !matches!(channels, 1 | 2) {
+                return Err(Error::invalid(format!("unsupported WAV channel count {channels}")));
+            }
+            let sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+            let bits = u16::from_le_bytes([fmt[14], fmt[15]]);
+            if sample_rate == 0 || bits != if is_float { 32 } else { 16 } {
+                return Err(Error::invalid(format!("unsupported WAV stream ({sample_rate} Hz, {bits}-bit)")));
+            }
+            format = Some((if is_float { 3 } else { 1 }, channels, sample_rate, bits));
+        } else if id == b"data" {
+            data_span = Some((payload_start, size));
+            if format.is_some() {
+                break;
+            }
+        }
+        at = payload_end + (size & 1);
+    }
+    let Some((fmt_tag, channels, sample_rate, bits)) = format else {
+        return Err(Error::invalid("WAV file is missing a fmt chunk"));
+    };
+    let Some((data_offset, data_len)) = data_span else {
+        return Err(Error::invalid("WAV file is missing a data chunk"));
+    };
+    let block_align = u64::from(channels) * u64::from(bits / 8);
+    if block_align == 0 {
+        return Ok(false);
+    }
+    let total_frames = data_len / block_align;
+    let start_frame = seek_sample_offset(start_s, sample_rate) as u64;
+    if start_frame >= total_frames {
+        return Ok(false);
+    }
+    let skip_bytes = start_frame * block_align;
+    let remaining_bytes = (total_frames - start_frame) * block_align;
+    let byte_rate = sample_rate * block_align as u32;
+    let riff_size = (36u64 + remaining_bytes).min(u32::MAX as u64) as u32;
+    file.seek(SeekFrom::Start(data_offset + skip_bytes))
+        .map_err(|e| Error::io(format!("seeking {}", wav_path.display()), e))?;
+    let out_file = std::fs::File::create(out_path)
+        .map_err(|e| Error::io(format!("writing seek slice {}", out_path.display()), e))?;
+    let mut writer = std::io::BufWriter::with_capacity(64 << 10, out_file);
+    writer.write_all(b"RIFF").map_err(|e| Error::io(format!("writing seek slice {}", out_path.display()), e))?;
+    writer
+        .write_all(&riff_size.to_le_bytes())
+        .map_err(|e| Error::io(format!("writing seek slice {}", out_path.display()), e))?;
+    writer.write_all(b"WAVEfmt ").map_err(|e| Error::io(format!("writing seek slice {}", out_path.display()), e))?;
+    writer
+        .write_all(&16u32.to_le_bytes())
+        .map_err(|e| Error::io(format!("writing seek slice {}", out_path.display()), e))?;
+    writer
+        .write_all(&fmt_tag.to_le_bytes())
+        .map_err(|e| Error::io(format!("writing seek slice {}", out_path.display()), e))?;
+    writer
+        .write_all(&channels.to_le_bytes())
+        .map_err(|e| Error::io(format!("writing seek slice {}", out_path.display()), e))?;
+    writer
+        .write_all(&sample_rate.to_le_bytes())
+        .map_err(|e| Error::io(format!("writing seek slice {}", out_path.display()), e))?;
+    writer
+        .write_all(&byte_rate.to_le_bytes())
+        .map_err(|e| Error::io(format!("writing seek slice {}", out_path.display()), e))?;
+    writer
+        .write_all(&(block_align as u16).to_le_bytes())
+        .map_err(|e| Error::io(format!("writing seek slice {}", out_path.display()), e))?;
+    writer
+        .write_all(&bits.to_le_bytes())
+        .map_err(|e| Error::io(format!("writing seek slice {}", out_path.display()), e))?;
+    writer.write_all(b"data").map_err(|e| Error::io(format!("writing seek slice {}", out_path.display()), e))?;
+    writer
+        .write_all(&(remaining_bytes.min(u32::MAX as u64) as u32).to_le_bytes())
+        .map_err(|e| Error::io(format!("writing seek slice {}", out_path.display()), e))?;
+    std::io::copy(&mut file.take(remaining_bytes), &mut writer)
+        .map_err(|e| Error::io(format!("writing seek slice {}", out_path.display()), e))?;
+    writer.flush().map_err(|e| Error::io(format!("writing seek slice {}", out_path.display()), e))?;
+    Ok(true)
+}
+
 pub fn build_play_command(
     backend: AudioBackend,
     program: &Path,
@@ -1413,15 +1538,11 @@ pub fn build_play_command(
         AudioBackend::Afplay => {
             // why: afplay has no seek offset flag, so seeking slices PCM frames from offset into a temp WAV.
             let (target_path, temp_wav) = if seek > MIN_SEEK_SLICE_S {
-                let bytes = std::fs::read(wav_path)
-                    .map_err(|e| Error::io(format!("reading {} for seek", wav_path.display()), e))?;
-                let Some(sliced) = slice_wav_pcm(&bytes, seek)? else {
-                    return Ok(None);
-                };
                 let dir = slice_dir.unwrap_or_else(|| wav_path.parent().unwrap_or(Path::new(".")));
                 let slice_path = dir.join(format!("seek-{}-{slice_id}.wav", std::process::id()));
-                std::fs::write(&slice_path, sliced)
-                    .map_err(|e| Error::io(format!("writing seek slice {}", slice_path.display()), e))?;
+                if !slice_wav_file_to_path(wav_path, seek, &slice_path)? {
+                    return Ok(None);
+                }
                 (slice_path.clone(), Some(slice_path))
             } else {
                 (wav_path.to_path_buf(), None)

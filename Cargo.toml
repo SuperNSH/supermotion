@@ -14,7 +14,7 @@ homepage = "https://supermotion.fyi"
 
 [workspace.dependencies]
 # why: vendored until rust-skia#1405 and #1406 are released; see docs/plans/upstream-switches.md.
-skia-safe = { package = "nsh-skia-safe", version = "=0.158.0", features = ["textlayout", "svg", "webp"] }
+skia-safe = { package = "nsh-skia-safe", version = "=0.158.1", features = ["textlayout", "svg", "webp"] }
 # why: exact, so a newer NSH does not change the build; nsh-webgpu's requirement must accept this version (docs/plans/upstream-switches.md).
 nsh-base = { version = "=0.11.0" }
 nsh-bundler = { version = "=0.11.0" }
@@ -25,24 +25,24 @@ nsh-js = { version = "=0.11.0" }
 nsh-webgpu = { version = "=0.4.0", default-features = false }
 # why: oxc must be the version nsh-bundler uses, so one parser is linked and both read the same syntax.
 oxc = { version = "=0.153.0", default-features = false, features = ["ast_visit"] }
-base64 = "0.22"
-blake3 = "1"
+base64 = "0.23"
+blake3 = { version = "1", features = ["rayon", "mmap"] }
 imara-diff = "0.2"
 hyphenation = { version = "=0.8.4", features = ["embed_en-us"] }
-flate2 = "1"
-rquickjs = { package = "quickjs-jit", version = "=0.15.3", default-features = false, features = ["std"] }
+flate2 = { version = "1", features = ["zlib-rs"] }
+rquickjs = { package = "quickjs-jit", version = "=0.15.3", default-features = false, features = ["std", "disable-assertions"] }
 ctrlc = { version = "3", features = ["termination"] }
-log = "0.4"
+log = { version = "0.4", features = ["release_max_level_info"] }
 libc = "0.2"
 libm = "0.2"
-toml = "0.8"
+toml = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
-png = "0.18"
+png = { version = "0.18", features = ["zlib-rs"] }
 same-file = "1"
 pollster = "0.4"
-wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "dx12", "metal", "vulkan", "gles"] }
-jpeg-encoder = "0.7"
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "dx12", "metal", "vulkan", "gles", "parking_lot"] }
+jpeg-encoder = { version = "0.7", features = ["simd"] }
 block2 = { version = "0.6", default-features = false }
 objc2 = { version = "0.6", features = ["exception"] }
 objc2-av-foundation = { version = "0.3", default-features = false }
@@ -54,6 +54,7 @@ objc2-core-video = { version = "0.3", default-features = false }
 objc2-foundation = { version = "0.3", default-features = false }
 objc2-metal = { version = "0.3", default-features = false }
 objc2-io-surface = { version = "0.3", default-features = false }
+objc2-video-toolbox = { version = "0.3", default-features = false }
 # why: ash must be the version wgpu-hal uses, or the shared device's Vulkan handles do not convert.
 ash = { version = "0.38", default-features = false }
 serde_json = "1"
@@ -66,7 +67,7 @@ ratex-font = "0.1.15"
 ratex-layout = "0.1.15"
 ratex-parser = "0.1.15"
 ratex-types = "0.1.15"
-skrifa = "0.44"
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
 zstd = "0.14"
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "vorbis", "ogg", "wav", "pcm", "adpcm", "alac"] }
 # why: windows must be the version nsh-engine already uses.
@@ -76,8 +77,10 @@ rustc-hash = "2"
 unicode-properties = { version = "0.1.5", default-features = false, features = ["emoji"] }
 unicode-segmentation = "1.14"
 roxmltree = "0.21"
-mimalloc = { version = "0.1.52", default-features = false }
+memmap2 = "0.9.12"
+mimalloc = { version = "0.1.52", default-features = false, features = ["override"] }
 bytemuck = "1"
+glam = "0.33"
 # why: exact, because a new version of the solver moves bodies differently.
 rapier3d = { version = "=0.36.1", features = ["enhanced-determinism"] }
 

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::f32::consts::{PI, TAU};
+use std::ops::{Add, Div, Mul, Neg, Sub};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use glam::{Mat3, Vec2, Vec3, Vec4};
@@ -1389,6 +1390,194 @@ fn compile_node(node: &SdfNode, depth: usize, count: &mut usize, lip: &mut f32) 
     }
 }
 
+#[derive(Clone, Copy)]
+struct F32x4([f32; 4]);
+
+impl F32x4 {
+    const ZERO: Self = Self([0.0; 4]);
+    const ONE: Self = Self([1.0; 4]);
+
+    #[inline]
+    fn splat(v: f32) -> Self {
+        Self([v; 4])
+    }
+
+    #[inline]
+    fn map(self, f: impl Fn(f32) -> f32) -> Self {
+        Self([f(self.0[0]), f(self.0[1]), f(self.0[2]), f(self.0[3])])
+    }
+
+    #[inline]
+    fn zip_map(self, rhs: Self, f: impl Fn(f32, f32) -> f32) -> Self {
+        Self([f(self.0[0], rhs.0[0]), f(self.0[1], rhs.0[1]), f(self.0[2], rhs.0[2]), f(self.0[3], rhs.0[3])])
+    }
+
+    #[inline]
+    fn abs(self) -> Self {
+        self.map(f32::abs)
+    }
+
+    #[inline]
+    fn sqrt(self) -> Self {
+        self.map(f32::sqrt)
+    }
+
+    #[inline]
+    fn sin(self) -> Self {
+        self.map(f32::sin)
+    }
+
+    #[inline]
+    fn cos(self) -> Self {
+        self.map(f32::cos)
+    }
+
+    #[inline]
+    fn sin_cos(self) -> (Self, Self) {
+        let (s0, c0) = self.0[0].sin_cos();
+        let (s1, c1) = self.0[1].sin_cos();
+        let (s2, c2) = self.0[2].sin_cos();
+        let (s3, c3) = self.0[3].sin_cos();
+        (Self([s0, s1, s2, s3]), Self([c0, c1, c2, c3]))
+    }
+
+    #[inline]
+    fn min(self, rhs: Self) -> Self {
+        self.zip_map(rhs, f32::min)
+    }
+
+    #[inline]
+    fn max(self, rhs: Self) -> Self {
+        self.zip_map(rhs, f32::max)
+    }
+
+    #[inline]
+    fn clamp(self, lo: f32, hi: f32) -> Self {
+        self.map(|v| v.clamp(lo, hi))
+    }
+
+    #[inline]
+    fn select_lt(self, threshold: f32, if_lt: Self, if_ge: Self) -> Self {
+        Self([
+            if self.0[0] < threshold { if_lt.0[0] } else { if_ge.0[0] },
+            if self.0[1] < threshold { if_lt.0[1] } else { if_ge.0[1] },
+            if self.0[2] < threshold { if_lt.0[2] } else { if_ge.0[2] },
+            if self.0[3] < threshold { if_lt.0[3] } else { if_ge.0[3] },
+        ])
+    }
+}
+
+impl Add for F32x4 {
+    type Output = Self;
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        self.zip_map(rhs, |a, b| a + b)
+    }
+}
+
+impl Sub for F32x4 {
+    type Output = Self;
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        self.zip_map(rhs, |a, b| a - b)
+    }
+}
+
+impl Mul for F32x4 {
+    type Output = Self;
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        self.zip_map(rhs, |a, b| a * b)
+    }
+}
+
+impl Div for F32x4 {
+    type Output = Self;
+    #[inline]
+    fn div(self, rhs: Self) -> Self {
+        self.zip_map(rhs, |a, b| a / b)
+    }
+}
+
+impl Neg for F32x4 {
+    type Output = Self;
+    #[inline]
+    fn neg(self) -> Self {
+        self.map(|a| -a)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Vec3x4 {
+    x: F32x4,
+    y: F32x4,
+    z: F32x4,
+}
+
+impl Vec3x4 {
+    const ZERO: Self = Self { x: F32x4::ZERO, y: F32x4::ZERO, z: F32x4::ZERO };
+
+    #[inline]
+    fn new(x: F32x4, y: F32x4, z: F32x4) -> Self {
+        Self { x, y, z }
+    }
+
+    #[inline]
+    fn splat(v: Vec3) -> Self {
+        Self { x: F32x4::splat(v.x), y: F32x4::splat(v.y), z: F32x4::splat(v.z) }
+    }
+
+    #[inline]
+    fn from_points(pts: [Vec3; 4]) -> Self {
+        Self {
+            x: F32x4([pts[0].x, pts[1].x, pts[2].x, pts[3].x]),
+            y: F32x4([pts[0].y, pts[1].y, pts[2].y, pts[3].y]),
+            z: F32x4([pts[0].z, pts[1].z, pts[2].z, pts[3].z]),
+        }
+    }
+
+    #[inline]
+    fn abs(self) -> Self {
+        Self { x: self.x.abs(), y: self.y.abs(), z: self.z.abs() }
+    }
+
+    #[inline]
+    fn max(self, rhs: Self) -> Self {
+        Self { x: self.x.max(rhs.x), y: self.y.max(rhs.y), z: self.z.max(rhs.z) }
+    }
+
+    #[inline]
+    fn dot(self, rhs: Self) -> F32x4 {
+        self.x * rhs.x + self.y * rhs.y + self.z * rhs.z
+    }
+
+    #[inline]
+    fn length(self) -> F32x4 {
+        self.dot(self).sqrt()
+    }
+
+    #[inline]
+    fn scale(self, s: F32x4) -> Self {
+        Self { x: self.x * s, y: self.y * s, z: self.z * s }
+    }
+}
+
+impl Sub for Vec3x4 {
+    type Output = Self;
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        Self { x: self.x - rhs.x, y: self.y - rhs.y, z: self.z - rhs.z }
+    }
+}
+
+impl Mul for Vec3x4 {
+    type Output = Self;
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        Self { x: self.x * rhs.x, y: self.y * rhs.y, z: self.z * rhs.z }
+    }
+}
+
 #[inline]
 fn smin(a: f32, b: f32, k: f32) -> f32 {
     if k <= 1e-5 {
@@ -1399,8 +1588,25 @@ fn smin(a: f32, b: f32, k: f32) -> f32 {
 }
 
 #[inline]
+fn smin4(a: F32x4, b: F32x4, k: f32) -> F32x4 {
+    if k <= 1e-5 {
+        return a.min(b);
+    }
+    let kv = F32x4::splat(k);
+    let half = F32x4::splat(0.5);
+    let h = (half + half * (b - a) / kv).clamp(0.0, 1.0);
+    let one_minus_h = F32x4::ONE - h;
+    b * one_minus_h + a * h - kv * h * one_minus_h
+}
+
+#[inline]
 fn smax(a: f32, b: f32, k: f32) -> f32 {
     -smin(-a, -b, k)
+}
+
+#[inline]
+fn smax4(a: F32x4, b: F32x4, k: f32) -> F32x4 {
+    -smin4(-a, -b, k)
 }
 
 #[inline]
@@ -1427,6 +1633,25 @@ fn twist_point(p: Vec3, axis: TwistAxis, angle: f32) -> Vec3 {
     }
 }
 
+#[inline]
+fn twist_point4(p: Vec3x4, axis: TwistAxis, angle: f32) -> Vec3x4 {
+    let av = F32x4::splat(angle);
+    match axis {
+        TwistAxis::X => {
+            let (s, c) = (av * p.x).sin_cos();
+            Vec3x4::new(p.x, c * p.y - s * p.z, s * p.y + c * p.z)
+        }
+        TwistAxis::Y => {
+            let (s, c) = (av * p.y).sin_cos();
+            Vec3x4::new(c * p.x + s * p.z, p.y, -s * p.x + c * p.z)
+        }
+        TwistAxis::Z => {
+            let (s, c) = (av * p.z).sin_cos();
+            Vec3x4::new(c * p.x - s * p.y, s * p.x + c * p.y, p.z)
+        }
+    }
+}
+
 impl CompiledNode {
     fn eval_d(&self, p: Vec3) -> f32 {
         match self {
@@ -1443,13 +1668,13 @@ impl CompiledNode {
                 (pa - ba * h).length() - *radius
             }
             Self::Torus { major, minor, .. } => {
-                let q = Vec2::new(p.x.hypot(p.y) - *major, p.z);
+                let q = Vec2::new((p.x * p.x + p.y * p.y).sqrt() - *major, p.z);
                 q.length() - *minor
             }
             Self::Cylinder { radius, half_height, bevel, .. } => {
                 let r = *radius - *bevel;
                 let hh = *half_height - *bevel;
-                let d = Vec2::new(p.x.hypot(p.z) - r, p.y.abs() - hh);
+                let d = Vec2::new((p.x * p.x + p.z * p.z).sqrt() - r, p.y.abs() - hh);
                 d.x.max(d.y).min(0.0) + d.max(Vec2::ZERO).length() - *bevel
             }
             Self::Ellipsoid { inv_r, inv_r2, .. } => {
@@ -1627,16 +1852,134 @@ impl CompiledNode {
     }
 
     #[inline]
+    fn eval_d4(&self, pts: [Vec3; 4]) -> [f32; 4] {
+        self.eval_d4_lanes(Vec3x4::from_points(pts)).0
+    }
+
+    fn eval_d4_lanes(&self, p: Vec3x4) -> F32x4 {
+        match self {
+            Self::Sphere { radius, .. } => p.length() - F32x4::splat(*radius),
+            Self::Box { half, radius, .. } => {
+                let q = p.abs() - Vec3x4::splat(*half - Vec3::splat(*radius));
+                q.max(Vec3x4::ZERO).length() + q.x.max(q.y.max(q.z)).min(F32x4::ZERO) - F32x4::splat(*radius)
+            }
+            Self::Capsule { from, to, radius, .. } => {
+                let pa = p - Vec3x4::splat(*from);
+                let ba_scalar = *to - *from;
+                let ba = Vec3x4::splat(ba_scalar);
+                let denom = ba_scalar.length_squared();
+                let h = if denom > 1e-10 { (pa.dot(ba) / F32x4::splat(denom)).clamp(0.0, 1.0) } else { F32x4::ZERO };
+                (pa - ba.scale(h)).length() - F32x4::splat(*radius)
+            }
+            Self::Torus { major, minor, .. } => {
+                let qx = (p.x * p.x + p.y * p.y).sqrt() - F32x4::splat(*major);
+                let qy = p.z;
+                (qx * qx + qy * qy).sqrt() - F32x4::splat(*minor)
+            }
+            Self::Cylinder { radius, half_height, bevel, .. } => {
+                let r = F32x4::splat(*radius - *bevel);
+                let hh = F32x4::splat(*half_height - *bevel);
+                let dx = (p.x * p.x + p.z * p.z).sqrt() - r;
+                let dy = p.y.abs() - hh;
+                let mx = dx.max(F32x4::ZERO);
+                let my = dy.max(F32x4::ZERO);
+                dx.max(dy).min(F32x4::ZERO) + (mx * mx + my * my).sqrt() - F32x4::splat(*bevel)
+            }
+            Self::Ellipsoid { inv_r, inv_r2, .. } => {
+                let k0 = (p * Vec3x4::splat(*inv_r)).length();
+                let k1 = (p * Vec3x4::splat(*inv_r2)).length();
+                let fall = F32x4::splat(-1.0 / inv_r.max_element());
+                let val = k0 * (k0 - F32x4::ONE) / k1.max(F32x4::splat(1e-6));
+                k0.select_lt(1e-6, fall, val)
+            }
+            Self::Extrude { grid, half_depth, bevel, dome, .. } => {
+                let d2 = F32x4([
+                    grid.sample(Vec2::new(p.x.0[0], p.y.0[0])),
+                    grid.sample(Vec2::new(p.x.0[1], p.y.0[1])),
+                    grid.sample(Vec2::new(p.x.0[2], p.y.0[2])),
+                    grid.sample(Vec2::new(p.x.0[3], p.y.0[3])),
+                ]);
+                let pillow = if *dome > 0.0 {
+                    let u = (-d2 / F32x4::splat(grid.max_interior)).clamp(0.0, 1.0);
+                    let one_minus_u = F32x4::ONE - u;
+                    F32x4::splat(*dome) * (F32x4::ONE - one_minus_u * one_minus_u)
+                } else {
+                    F32x4::ZERO
+                };
+                let h = F32x4::splat(*half_depth) + pillow;
+                let r = F32x4::splat(*bevel).min((h - F32x4::splat(0.002)).max(F32x4::splat(0.001)));
+                let dr = d2 + r;
+                let wy = p.z.abs() - (h - r).max(F32x4::splat(0.001));
+                let md = dr.max(F32x4::ZERO);
+                let mw = wy.max(F32x4::ZERO);
+                let raw = dr.max(wy).min(F32x4::ZERO) + (md * md + mw * mw).sqrt() - r;
+                if *dome > 0.0 { raw * F32x4::splat(0.88) } else { raw }
+            }
+            Self::Transform { translate, inv_rot, inv_scale, min_scale, child, .. } => {
+                let v = p - Vec3x4::splat(*translate);
+                let rx = F32x4::splat(inv_rot.x_axis.x) * v.x
+                    + F32x4::splat(inv_rot.y_axis.x) * v.y
+                    + F32x4::splat(inv_rot.z_axis.x) * v.z;
+                let ry = F32x4::splat(inv_rot.x_axis.y) * v.x
+                    + F32x4::splat(inv_rot.y_axis.y) * v.y
+                    + F32x4::splat(inv_rot.z_axis.y) * v.z;
+                let rz = F32x4::splat(inv_rot.x_axis.z) * v.x
+                    + F32x4::splat(inv_rot.y_axis.z) * v.y
+                    + F32x4::splat(inv_rot.z_axis.z) * v.z;
+                let q = Vec3x4::new(rx, ry, rz) * Vec3x4::splat(*inv_scale);
+                child.eval_d4_lanes(q) * F32x4::splat(*min_scale)
+            }
+            Self::Twist { axis, angle, child, .. } => child.eval_d4_lanes(twist_point4(p, *axis, *angle)),
+            Self::Round { radius, child, .. } => child.eval_d4_lanes(p) - F32x4::splat(*radius),
+            Self::Union { children, smooth, .. } => {
+                let mut d = children[0].eval_d4_lanes(p);
+                for child in &children[1..] {
+                    d = smin4(d, child.eval_d4_lanes(p), *smooth);
+                }
+                d
+            }
+            Self::Subtract { base, cut, smooth, .. } => smax4(base.eval_d4_lanes(p), -cut.eval_d4_lanes(p), *smooth),
+            Self::Intersect { a, b, smooth, .. } => smax4(a.eval_d4_lanes(p), b.eval_d4_lanes(p), *smooth),
+            Self::Morph { from, to, t, bulge, orb_radius, .. } => {
+                if *t <= 1e-5 {
+                    return from.eval_d4_lanes(p);
+                }
+                if *t >= 1.0 - 1e-5 {
+                    return to.eval_d4_lanes(p);
+                }
+                if *bulge <= 1e-5 {
+                    let da = from.eval_d4_lanes(p);
+                    let db = to.eval_d4_lanes(p);
+                    return da + (db - da) * F32x4::splat(*t);
+                }
+                let bell = (PI * *t).sin().max(0.0);
+                let b_clamped = bulge.min(1.5);
+                let pa = twist_point4(p, TwistAxis::Y, bell * 0.48 * b_clamped);
+                let pb = twist_point4(p, TwistAxis::Y, -bell * 0.48 * b_clamped);
+                let da = from.eval_d4_lanes(pa);
+                let db = to.eval_d4_lanes(pb);
+                let shape_t = F32x4::splat(smoothstep(0.06, 0.94, *t));
+                let d_direct = da + (db - da) * shape_t;
+                let ripple = F32x4::splat(0.032 * bell)
+                    * (p.x * F32x4::splat(3.6) + F32x4::splat(*t * TAU)).sin()
+                    * (p.y * F32x4::splat(3.6) - F32x4::splat(*t * 4.5)).cos();
+                let d_orb = p.length() - (F32x4::splat(*orb_radius) + ripple);
+                let orb_w = F32x4::splat((bell * bell) * (bulge * 0.62).clamp(0.0, 0.88));
+                let d_mix = d_direct + (d_orb - d_direct) * orb_w;
+                let d_soft = smin4(d_direct, d_orb, 0.18 * b_clamped);
+                d_mix + (d_soft - d_mix) * F32x4::splat(0.28 * bell * b_clamped.min(1.0))
+            }
+        }
+    }
+
+    #[inline]
     fn gradient(&self, p: Vec3, eps: f32) -> Vec3 {
         let k0 = Vec3::new(1.0, -1.0, -1.0);
         let k1 = Vec3::new(-1.0, -1.0, 1.0);
         let k2 = Vec3::new(-1.0, 1.0, -1.0);
         let k3 = Vec3::new(1.0, 1.0, 1.0);
-        (k0 * self.eval_d(p + k0 * eps)
-            + k1 * self.eval_d(p + k1 * eps)
-            + k2 * self.eval_d(p + k2 * eps)
-            + k3 * self.eval_d(p + k3 * eps))
-            * (0.25 / eps)
+        let [d0, d1, d2, d3] = self.eval_d4([p + k0 * eps, p + k1 * eps, p + k2 * eps, p + k3 * eps]);
+        (k0 * d0 + k1 * d1 + k2 * d2 + k3 * d3) * (0.25 / eps)
     }
 }
 
@@ -1720,11 +2063,46 @@ pub fn sdf_to_mesh(node: &SdfNode, options: SdfOptions) -> Result<Mesh> {
         for y in 0..gy {
             let py = origin.y + y as f32 * cell;
             let oy = oz + y * g_stride_y;
-            for x in 0..gx {
+            let mut x = 0;
+            while x + 4 <= gx {
+                let idx = oy + x;
+                let a0 = active_verts[idx];
+                let a1 = active_verts[idx + 1];
+                let a2 = active_verts[idx + 2];
+                let a3 = active_verts[idx + 3];
+                if a0 && a1 && a2 && a3 {
+                    let vals = compiled.eval_d4([
+                        Vec3::new(origin.x + x as f32 * cell, py, pz),
+                        Vec3::new(origin.x + (x + 1) as f32 * cell, py, pz),
+                        Vec3::new(origin.x + (x + 2) as f32 * cell, py, pz),
+                        Vec3::new(origin.x + (x + 3) as f32 * cell, py, pz),
+                    ]);
+                    field[idx] = vals[0];
+                    field[idx + 1] = vals[1];
+                    field[idx + 2] = vals[2];
+                    field[idx + 3] = vals[3];
+                } else {
+                    if a0 {
+                        field[idx] = compiled.eval_d(Vec3::new(origin.x + x as f32 * cell, py, pz));
+                    }
+                    if a1 {
+                        field[idx + 1] = compiled.eval_d(Vec3::new(origin.x + (x + 1) as f32 * cell, py, pz));
+                    }
+                    if a2 {
+                        field[idx + 2] = compiled.eval_d(Vec3::new(origin.x + (x + 2) as f32 * cell, py, pz));
+                    }
+                    if a3 {
+                        field[idx + 3] = compiled.eval_d(Vec3::new(origin.x + (x + 3) as f32 * cell, py, pz));
+                    }
+                }
+                x += 4;
+            }
+            while x < gx {
                 let idx = oy + x;
                 if active_verts[idx] {
                     field[idx] = compiled.eval_d(Vec3::new(origin.x + x as f32 * cell, py, pz));
                 }
+                x += 1;
             }
         }
     }
@@ -2162,6 +2540,166 @@ mod tests {
             let avg_n =
                 (mesh.normals[tri[0] as usize] + mesh.normals[tri[1] as usize] + mesh.normals[tri[2] as usize]) / 3.0;
             assert!(geo_n.dot(avg_n) >= -1e-4, "refined triangle winding inverted");
+        }
+    }
+
+    #[test]
+    fn eval_d4_matches_scalar_eval_d_bit_for_bit() {
+        let pts = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.37, -0.82, 1.15),
+            Vec3::new(-1.42, 0.55, -0.29),
+            Vec3::new(0.91, 0.73, 0.14),
+        ];
+        let nodes = vec![
+            SdfNode::Sphere { radius: 0.9, color: None },
+            SdfNode::Box { size: Vec3::new(1.2, 0.7, 1.5), radius: 0.12, color: None },
+            SdfNode::Capsule {
+                from: Vec3::new(-0.5, 0.0, 0.2),
+                to: Vec3::new(0.6, 0.4, -0.1),
+                radius: 0.3,
+                color: None,
+            },
+            SdfNode::Capsule { from: Vec3::ZERO, to: Vec3::ZERO, radius: 0.4, color: None },
+            SdfNode::Torus { major: 0.8, minor: 0.25, color: None },
+            SdfNode::Cylinder { radius: 0.5, height: 1.4, bevel: 0.08, color: None },
+            SdfNode::Ellipsoid { radii: Vec3::new(1.2, 0.6, 0.8), color: None },
+            SdfNode::ExtrudePolygon {
+                points: vec![Vec2::new(-1.0, -1.0), Vec2::new(1.0, -1.0), Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0)],
+                holes: vec![],
+                depth: 0.5,
+                bevel: 0.05,
+                dome: 0.0,
+                color: None,
+            },
+            SdfNode::ExtrudePolygon {
+                points: vec![Vec2::new(-1.0, -1.0), Vec2::new(1.0, -1.0), Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0)],
+                holes: vec![vec![
+                    Vec2::new(-0.3, -0.3),
+                    Vec2::new(0.3, -0.3),
+                    Vec2::new(0.3, 0.3),
+                    Vec2::new(-0.3, 0.3),
+                ]],
+                depth: 0.4,
+                bevel: 0.06,
+                dome: 0.12,
+                color: None,
+            },
+            SdfNode::Transform {
+                translate: Vec3::new(0.2, -0.3, 0.1),
+                rotate: Vec3::new(25.0, -40.0, 15.0),
+                scale: Vec3::new(0.8, 1.2, 0.9),
+                child: Box::new(SdfNode::Box { size: Vec3::new(0.8, 1.0, 0.6), radius: 0.05, color: None }),
+                color: None,
+            },
+            SdfNode::Twist {
+                axis: TwistAxis::X,
+                angle: 0.8,
+                child: Box::new(SdfNode::Box { size: Vec3::new(1.0, 0.5, 0.7), radius: 0.04, color: None }),
+                color: None,
+            },
+            SdfNode::Twist {
+                axis: TwistAxis::Y,
+                angle: -1.1,
+                child: Box::new(SdfNode::Cylinder { radius: 0.4, height: 1.2, bevel: 0.03, color: None }),
+                color: None,
+            },
+            SdfNode::Twist {
+                axis: TwistAxis::Z,
+                angle: 0.6,
+                child: Box::new(SdfNode::Torus { major: 0.6, minor: 0.2, color: None }),
+                color: None,
+            },
+            SdfNode::Round {
+                radius: 0.15,
+                child: Box::new(SdfNode::Box { size: Vec3::splat(0.8), radius: 0.0, color: None }),
+                color: None,
+            },
+            SdfNode::Union {
+                children: vec![
+                    SdfNode::Sphere { radius: 0.6, color: None },
+                    SdfNode::Transform {
+                        translate: Vec3::new(0.4, 0.1, -0.2),
+                        rotate: Vec3::ZERO,
+                        scale: Vec3::ONE,
+                        child: Box::new(SdfNode::Box { size: Vec3::splat(0.7), radius: 0.05, color: None }),
+                        color: None,
+                    },
+                ],
+                smooth: 0.2,
+                color_blend: 0.1,
+                color: None,
+            },
+            SdfNode::Union {
+                children: vec![
+                    SdfNode::Sphere { radius: 0.5, color: None },
+                    SdfNode::Torus { major: 0.7, minor: 0.2, color: None },
+                ],
+                smooth: 0.0,
+                color_blend: 0.0,
+                color: None,
+            },
+            SdfNode::Subtract {
+                base: Box::new(SdfNode::Sphere { radius: 0.9, color: None }),
+                cut: Box::new(SdfNode::Box { size: Vec3::splat(0.9), radius: 0.05, color: None }),
+                smooth: 0.15,
+                color: None,
+            },
+            SdfNode::Intersect {
+                a: Box::new(SdfNode::Sphere { radius: 0.9, color: None }),
+                b: Box::new(SdfNode::Cylinder { radius: 0.55, height: 1.6, bevel: 0.04, color: None }),
+                smooth: 0.12,
+                color_blend: 0.05,
+                color: None,
+            },
+            SdfNode::Morph {
+                from: Box::new(SdfNode::Sphere { radius: 0.8, color: None }),
+                to: Box::new(SdfNode::Box { size: Vec3::splat(1.2), radius: 0.1, color: None }),
+                t: 0.0,
+                bulge: 0.6,
+                color_blend: 0.1,
+                color: None,
+            },
+            SdfNode::Morph {
+                from: Box::new(SdfNode::Sphere { radius: 0.8, color: None }),
+                to: Box::new(SdfNode::Box { size: Vec3::splat(1.2), radius: 0.1, color: None }),
+                t: 1.0,
+                bulge: 0.6,
+                color_blend: 0.1,
+                color: None,
+            },
+            SdfNode::Morph {
+                from: Box::new(SdfNode::Sphere { radius: 0.8, color: None }),
+                to: Box::new(SdfNode::Box { size: Vec3::splat(1.2), radius: 0.1, color: None }),
+                t: 0.45,
+                bulge: 0.0,
+                color_blend: 0.1,
+                color: None,
+            },
+            SdfNode::Morph {
+                from: Box::new(SdfNode::Sphere { radius: 0.8, color: None }),
+                to: Box::new(SdfNode::Box { size: Vec3::splat(1.2), radius: 0.1, color: None }),
+                t: 0.45,
+                bulge: 0.85,
+                color_blend: 0.1,
+                color: None,
+            },
+        ];
+        for (idx, node) in nodes.iter().enumerate() {
+            let mut count = 0usize;
+            let mut lip = 1.0f32;
+            let (compiled, _, _) = compile_node(node, 0, &mut count, &mut lip).expect("compile node");
+            let got = compiled.eval_d4(pts);
+            let expected = pts.map(|p| compiled.eval_d(p));
+            for lane in 0..4 {
+                assert_eq!(
+                    got[lane].to_bits(),
+                    expected[lane].to_bits(),
+                    "node {idx} lane {lane}: got {}, expected {}",
+                    got[lane],
+                    expected[lane]
+                );
+            }
         }
     }
 }

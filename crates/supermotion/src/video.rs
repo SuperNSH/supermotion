@@ -413,7 +413,7 @@ mod tests {
     fn half(scale: f32) -> DisplayItem {
         let mut matrix = Matrix::IDENTITY;
         (matrix.0[0], matrix.0[5]) = (scale, scale);
-        DisplayItem::Concat(matrix)
+        DisplayItem::Concat(Box::new(matrix))
     }
 
     #[test]

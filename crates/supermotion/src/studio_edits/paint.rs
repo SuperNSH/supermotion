@@ -6,9 +6,9 @@ use nsh_media::ToneMapping;
 use nsh_render::SkiaTextEngine;
 use nsh_scene::display::GradientStop as SceneStop;
 use nsh_scene::display::{
-    AxisOffset, AxisPosition, BorderStroke, CanvasItem, ClipSegment, ClipShape, DisplayItem, DisplayList, ImageItem,
-    LayerBlend, LayerFilter, LinearGradient, Matrix, Paint, Point as ScenePoint, Radii, Rect, Rgba,
-    Shadow as ShadowItem, Size as DSize,
+    AxisOffset, AxisPosition, BorderStroke, CanvasItem, ClipSegment, ClipShape, DisplayItem, DisplayList, FillPathItem,
+    FillRRectItem, ImageItem, LayerBlend, LayerFilter, LinearGradient, Matrix, Paint, Point as ScenePoint, Radii, Rect,
+    Rgba, Shadow as ShadowItem, Size as DSize, StrokeRRectItem,
 };
 
 use super::{
@@ -148,7 +148,7 @@ impl Overlay<'_> {
         list.push(DisplayItem::Save);
         let matrix = transform(&placed, pr);
         if !matrix.is_identity() {
-            list.push(DisplayItem::Concat(matrix));
+            list.push(DisplayItem::Concat(Box::new(matrix)));
         }
         for clip in placed.clips.into_iter().flatten() {
             match clip {
@@ -348,10 +348,10 @@ fn paint_mask(list: &mut DisplayList, mask: Mask, rect: Rect, pr: f32) {
     if soft {
         list.push(DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: mask.feather / 2.0 * pr }] });
     }
-    list.push(DisplayItem::FillPath {
+    list.push(DisplayItem::FillPath(Box::new(FillPathItem {
         shape: ClipShape { segments, even_odd: true, anti_alias: true },
         paint: Paint::solid(Rgba::WHITE),
-    });
+    })));
     if soft {
         list.push(DisplayItem::Restore);
     }
@@ -447,17 +447,17 @@ fn linear_paint(gradient: &Gradient, rect: Rect) -> Paint {
     let length = (rect.width * sin.abs() + rect.height * cos.abs()).max(f32::EPSILON);
     let (cx, cy) = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
     let (dx, dy) = (sin, -cos);
-    Paint::Linear(LinearGradient {
+    Paint::Linear(Box::new(LinearGradient {
         start: ScenePoint::new(cx - dx * length / 2.0, cy - dy * length / 2.0),
         end: ScenePoint::new(cx + dx * length / 2.0, cy + dy * length / 2.0),
         stops: gradient.stops.iter().map(|stop| SceneStop::new(stop.at, stop.color.rgba())).collect(),
         repeat: None,
-    })
+    }))
 }
 
 fn push_box_shadows(list: &mut DisplayList, layer: &Layer, inset: bool, rect: Rect, radii: Radii, pr: f32) {
     for shadow in layer.shadows.iter().rev().filter(|shadow| shadow.inset == inset) {
-        list.push(DisplayItem::BoxShadow(ShadowItem {
+        list.push(DisplayItem::BoxShadow(Box::new(ShadowItem {
             rect,
             radii,
             offset_x: shadow.x * pr,
@@ -466,7 +466,7 @@ fn push_box_shadows(list: &mut DisplayList, layer: &Layer, inset: bool, rect: Re
             spread: 0.0,
             color: shadow.color.rgba(),
             inset,
-        }));
+        })));
     }
 }
 
@@ -476,10 +476,12 @@ fn border_width(layer: &Layer, pr: f32) -> f32 {
 }
 
 fn border(layer: &Layer, rect: Rect, radii: Radii, pr: f32) -> Option<DisplayItem> {
-    layer.border().map(|(color, _)| DisplayItem::StrokeRRect {
-        rect,
-        radii,
-        stroke: BorderStroke::uniform(border_width(layer, pr), color.rgba()),
+    layer.border().map(|(color, _)| {
+        DisplayItem::StrokeRRect(Box::new(StrokeRRectItem {
+            rect,
+            radii,
+            stroke: BorderStroke::uniform(border_width(layer, pr), color.rgba()),
+        }))
     })
 }
 
@@ -495,7 +497,7 @@ fn paint_box(list: &mut DisplayList, layer: &Layer, rect: Rect, pr: f32) {
         if radii.is_zero() {
             list.push(DisplayItem::FillRect { rect, paint });
         } else {
-            list.push(DisplayItem::FillRRect { rect, radii, paint });
+            list.push(DisplayItem::FillRRect(Box::new(FillRRectItem { rect, radii, paint })));
         }
     }
     push_box_shadows(list, layer, true, rect, radii, pr);
@@ -535,7 +537,10 @@ fn paint_picture(list: &mut DisplayList, layer: &Layer, rect: &Rect, pr: f32, pi
     if zoom != 1.0 {
         list.push(DisplayItem::Save);
         push_clip(list, inner, inner_radii);
-        list.push(DisplayItem::Concat(zoomed(zoom, (inner.x + inner.width * at.x, inner.y + inner.height * at.y))));
+        list.push(DisplayItem::Concat(Box::new(zoomed(
+            zoom,
+            (inner.x + inner.width * at.x, inner.y + inner.height * at.y),
+        ))));
     }
     let across = |fraction: f32| AxisPosition { from_end: false, offset: AxisOffset::Fraction(fraction) };
     list.push(DisplayItem::Image(Box::new(ImageItem {

@@ -1,3 +1,4 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use supermotion_3d::bake::{Bake, Track, TrackKind};
 
@@ -26,12 +27,14 @@ fn numbers(bake: &Bake, track: &Track) -> Result<Value, String> {
             "track \"{name}\" holds {count} numbers; useTrack reads at most {MAX_NUMBERS}: lower the count or the duration"
         ));
     }
-    let mut values = Vec::with_capacity(count as usize);
+    let mut bytes = Vec::with_capacity(count as usize * size_of::<f32>());
     let mut row = vec![0.0; track.channels as usize];
     for frame in 0..bake.frames() {
         for item in 0..track.items {
             bake.row(track, item, frame, &mut row);
-            values.extend_from_slice(&row);
+            for value in &row {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
         }
     }
     Ok(json!({
@@ -40,6 +43,6 @@ fn numbers(bake: &Bake, track: &Track) -> Result<Value, String> {
         "channels": track.channels,
         "pose": pose,
         "start": track.start,
-        "values": values,
+        "values": STANDARD.encode(&bytes),
     }))
 }

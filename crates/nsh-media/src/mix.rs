@@ -1,7 +1,9 @@
 use std::{
+    collections::HashMap,
     f64::consts::{FRAC_1_SQRT_2, PI},
     ffi::OsString,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use symphonia::core::audio::Channels;
@@ -65,7 +67,7 @@ impl Mixer {
         Ok(mixer)
     }
 
-    fn measure(mut self) -> Result<Option<LoudnessMeasure>, MediaError> {
+    pub(crate) fn measure(mut self) -> Result<Option<LoudnessMeasure>, MediaError> {
         let mut meter = Meter::new();
         let mut block = Vec::new();
         while self.next_block(&mut block)? > 0 {
@@ -95,6 +97,9 @@ impl Mixer {
         let total = frames_at(duration_s);
         let mut mixed = Vec::with_capacity(clips.len());
         for (clip, &(mono, _)) in clips.iter().zip(&shapes) {
+            if clip.volume == 0.0 {
+                continue;
+            }
             let first = frames_at(clip.trim_start_s);
             let start = frames_at(clip.start_s);
             let span = match clip.trim_end_s {
@@ -451,7 +456,7 @@ pub(crate) fn decode_whole(path: &Path, stream: usize) -> Result<(Vec<[f64; 2]>,
 
 pub(crate) fn decode_capped(path: &Path, stream: usize, cap: u64) -> Result<(Vec<[f64; 2]>, bool), MediaError> {
     let decoded = match decode_source(path, stream, cap) {
-        Err(error) if !matches!(error, MediaError::Io { .. }) && ffmpeg_installed() => {
+        Err(error) if error.code() != crate::code::IO && ffmpeg_installed() => {
             decode_through_ffmpeg(path, stream, cap).map_err(|_| error)?
         }
         read => read?,
@@ -478,7 +483,12 @@ fn decode_source(path: &Path, stream: usize, cap: u64) -> Result<Decoded, MediaE
     let mut source = Source::open(path, stream)?;
     let mono = source.is_mono();
     let gain = if mono { std::f64::consts::SQRT_2 } else { 1.0 };
-    let mut frames = Vec::new();
+    let mut frames = match source.seconds() {
+        Some(seconds) if seconds.is_finite() && seconds > 0.0 => {
+            Vec::with_capacity(frames_at(seconds).min(cap) as usize)
+        }
+        _ => Vec::new(),
+    };
     while let Some(frame) = source.frame(frames.len() as u64)? {
         if frames.len() as u64 == cap {
             return Ok(None);
@@ -496,7 +506,7 @@ struct FileSource {
     window_start: u64,
     decoded: u64,
     ended: bool,
-    kernel: Option<Kernel>,
+    kernel: Option<Arc<Kernel>>,
     rate: u32,
     keep_from: u64,
 }
@@ -519,7 +529,7 @@ impl FileSource {
         source.decode_packet()?;
         if let Some((rate, _)) = source.packets.format {
             source.rate = rate;
-            source.kernel = (rate != MIX_RATE).then(|| Kernel::new(rate));
+            source.kernel = (rate != MIX_RATE).then(|| cached_kernel(rate));
         }
         Ok(source)
     }
@@ -606,15 +616,24 @@ impl FileSource {
             Packet::End => self.ended = true,
             Packet::Silence(frames) => self.window.resize(self.window.len() + frames as usize, [0.0; 2]),
             Packet::Samples(range) => {
-                let frames = self.packets.samples(range).chunks_exact(self.mix.len());
-                self.window.extend(frames.map(|frame| {
-                    let (mut left, mut right) = (0.0f32, 0.0f32);
-                    for (sample, (weight_left, weight_right)) in frame.iter().zip(&self.mix) {
-                        left += sample * weight_left;
-                        right += sample * weight_right;
-                    }
-                    [left, right]
-                }));
+                let channels = self.mix.len();
+                let frames = self.packets.samples(range).chunks_exact(channels);
+                self.window.reserve(frames.len());
+                if channels == 2 && self.mix == [(1.0, 0.0), (0.0, 1.0)] {
+                    self.window.extend(frames.map(|frame| [frame[0], frame[1]]));
+                } else if channels == 1 {
+                    let (weight_left, weight_right) = self.mix[0];
+                    self.window.extend(frames.map(|frame| [frame[0] * weight_left, frame[0] * weight_right]));
+                } else {
+                    self.window.extend(frames.map(|frame| {
+                        let (mut left, mut right) = (0.0f32, 0.0f32);
+                        for (sample, (weight_left, weight_right)) in frame.iter().zip(&self.mix) {
+                            left += sample * weight_left;
+                            right += sample * weight_right;
+                        }
+                        [left, right]
+                    }));
+                }
             }
         }
         self.decoded = self.window_start + (self.window.len() - self.head) as u64;
@@ -654,6 +673,13 @@ fn downmix_weights(channels: Channels) -> Option<Vec<(f32, f32)>> {
             })
             .collect(),
     )
+}
+
+fn cached_kernel(rate: u32) -> Arc<Kernel> {
+    static KERNELS: OnceLock<Mutex<HashMap<u32, Arc<Kernel>>>> = OnceLock::new();
+    let cache = KERNELS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(map.entry(rate).or_insert_with(|| Arc::new(Kernel::new(rate))))
 }
 
 struct Kernel {

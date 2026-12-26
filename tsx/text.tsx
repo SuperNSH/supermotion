@@ -231,7 +231,29 @@ function textPreset(component: string, value: string): TextPreset {
 }
 
 function colored(font: Font, props: TextFont): () => Font {
-  return () => ({ ...font, color: props.color });
+  let hasLast = false;
+  let lastColor: string | undefined;
+  let cached: Font | undefined;
+  return () => {
+    const color = props.color;
+    if (hasLast && color === lastColor) return cached!;
+    hasLast = true;
+    lastColor = color;
+    cached = { ...font, color };
+    return cached;
+  };
+}
+
+function cachedTextStyle(painted: () => Font): () => TextStyle {
+  let lastFont: Font | undefined;
+  let lastStyle: TextStyle | undefined;
+  return () => {
+    const current = painted();
+    if (lastStyle !== undefined && lastFont === current) return lastStyle;
+    lastFont = current;
+    lastStyle = textStyle(current);
+    return lastStyle;
+  };
 }
 
 function estimateWidth(font: Font, line: string): number {
@@ -436,12 +458,37 @@ export function FitText(props: FitTextProps): JSX.Element {
     { fontSize: smallest },
   );
   const painted = colored(font, props);
-  const box = (): TextStyle => {
-    const width = fit().width ?? within;
+  let lastFont: Font | undefined;
+  let lastWidth = NaN;
+  let lastFontSize = NaN;
+  let lastStyle: TextStyle | undefined;
+  const style = (): TextStyle => {
+    const currentFont = painted();
+    const answer = fit();
+    const width = answer.width ?? within;
+    const fontSize = answer.fontSize;
+    if (
+      lastStyle !== undefined &&
+      lastFont === currentFont &&
+      lastWidth === width &&
+      lastFontSize === fontSize
+    ) {
+      return lastStyle;
+    }
+    lastFont = currentFont;
+    lastWidth = width;
+    lastFontSize = fontSize;
     const marginLeft = (within - width) * ALIGN_SHARE[font.align];
-    return { width, marginLeft, marginRight: within - width - marginLeft };
+    lastStyle = {
+      ...textStyle(currentFont),
+      width,
+      marginLeft,
+      marginRight: within - width - marginLeft,
+      fontSize,
+    };
+    return lastStyle;
   };
-  return <Text style={{ ...textStyle(painted()), ...box(), fontSize: fit().fontSize }}>{text}</Text>;
+  return <Text style={style()}>{text}</Text>;
 }
 
 export function AnimatedText(props: AnimatedTextProps): JSX.Element {
@@ -455,6 +502,7 @@ export function AnimatedText(props: AnimatedTextProps): JSX.Element {
   const delay = atLeast(component, "delay", props.delay ?? 0, 0);
   const frame = FrameContext().frame;
   const painted = colored(font, props);
+  const fallbackStyle = cachedTextStyle(painted);
   const layout = useKit<TextLayout | null>(
     "text-units",
     kitArgs(font, text, {
@@ -464,21 +512,39 @@ export function AnimatedText(props: AnimatedTextProps): JSX.Element {
     }),
     null,
   );
+  const styleCache: { unit: TextUnit; font: Font; pose: Pose; style: TextStyle }[] = [];
+  const styleAt = (unit: TextUnit, index: number): TextStyle => {
+    const currentFont = painted();
+    const pose = poseFor(preset, frame(), delay + index * stagger, duration, font.fontSize);
+    const cached = styleCache[index];
+    if (
+      cached !== undefined &&
+      cached.unit === unit &&
+      cached.font === currentFont &&
+      cached.pose.opacity === pose.opacity &&
+      cached.pose.x === pose.x &&
+      cached.pose.y === pose.y &&
+      cached.pose.scale === pose.scale &&
+      cached.pose.rotateX === pose.rotateX &&
+      cached.pose.blur === pose.blur
+    ) {
+      return cached.style;
+    }
+    const next: TextStyle = {
+      ...placedStyle(unit, currentFont),
+      ...poseStyle(pose, font.fontSize),
+    };
+    styleCache[index] = { unit, font: currentFont, pose, style: next };
+    return next;
+  };
   return (
     <View nativeID={ONE_TEXT} style={containerStyle(layout())}>
-      <If when={layout() === null}>{() => <Text style={textStyle(painted())}>{text}</Text>}</If>
+      <If when={layout() === null}>{() => <Text style={fallbackStyle()}>{text}</Text>}</If>
       <If when={layout() !== null}>
         {() => (
           <View style={FILL}>
             {inked(layout()).map(({ unit, index }) => (
-              <Text
-                style={{
-                  ...placedStyle(unit, painted()),
-                  ...poseStyle(poseFor(preset, frame(), delay + index * stagger, duration, font.fontSize), font.fontSize),
-                }}
-              >
-                {unit.text}
-              </Text>
+              <Text style={styleAt(unit, index)}>{unit.text}</Text>
             ))}
           </View>
         )}
@@ -529,25 +595,61 @@ export function Typewriter(props: TypewriterProps): JSX.Element {
   const blink = Math.max(1, Math.round(fps / 2));
   const frame = FrameContext().frame;
   const painted = colored(font, props);
+  const fallbackStyle = cachedTextStyle(painted);
   const layout = useKit<TextLayout | null>(
     "text-units",
     kitArgs(font, text, { by: "char", maxWidth: optionalPositive(component, "maxWidth", props.maxWidth) }),
     null,
   );
+  const charCache: { unit: TextUnit; font: Font; opacity: number; style: TextStyle }[] = [];
+  const charStyleAt = (unit: TextUnit, index: number): TextStyle => {
+    const currentFont = painted();
+    const opacity = frame() >= delay + index * perCharacter ? 1 : 0;
+    const cached = charCache[index];
+    if (cached !== undefined && cached.unit === unit && cached.font === currentFont && cached.opacity === opacity) {
+      return cached.style;
+    }
+    const next: TextStyle = { ...placedStyle(unit, currentFont), opacity };
+    charCache[index] = { unit, font: currentFont, opacity, style: next };
+    return next;
+  };
+  let lastCursorFont: Font | undefined;
+  let lastCursorLayout: TextLayout | null | undefined;
+  let lastCursorTyped = -1;
+  let lastCursorOpacity = -1;
+  let lastCursorStyle: TextStyle | undefined;
+  const cachedCursorStyle = (): TextStyle => {
+    const currentFont = painted();
+    const currentLayout = layout();
+    const now = frame();
+    const typed = typedCount(currentLayout?.units ?? [], now, delay, perCharacter);
+    const opacity = Math.floor(now / blink) % 2 === 0 ? 1 : 0;
+    if (
+      lastCursorStyle !== undefined &&
+      lastCursorFont === currentFont &&
+      lastCursorLayout === currentLayout &&
+      lastCursorTyped === typed &&
+      lastCursorOpacity === opacity
+    ) {
+      return lastCursorStyle;
+    }
+    lastCursorFont = currentFont;
+    lastCursorLayout = currentLayout;
+    lastCursorTyped = typed;
+    lastCursorOpacity = opacity;
+    lastCursorStyle = cursorStyle(currentLayout, now, delay, perCharacter, blink, currentFont);
+    return lastCursorStyle;
+  };
   return (
     <View nativeID={ONE_TEXT} style={containerStyle(layout())}>
-      <If when={layout() === null}>{() => <Text style={textStyle(painted())}>{text}</Text>}</If>
+      <If when={layout() === null}>{() => <Text style={fallbackStyle()}>{text}</Text>}</If>
       <If when={layout() !== null}>
         {() => (
           <View style={FILL}>
             {inked(layout()).map(({ unit, index }) => (
-              <Text style={{ ...placedStyle(unit, painted()), opacity: frame() >= delay + index * perCharacter ? 1 : 0 }}>
-                {unit.text}
-              </Text>
+              <Text style={charStyleAt(unit, index)}>{unit.text}</Text>
             ))}
-            {cursor === false ? null : (
-              <Text style={cursorStyle(layout(), frame(), delay, perCharacter, blink, painted())}>{cursor}</Text>
-            )}
+            {cursor === false ? null : <Text style={cachedCursorStyle()}>{cursor}</Text>}
           </View>
         )}
       </If>
@@ -566,7 +668,7 @@ function formatCount(value: number, decimals: number, separators: string, prefix
 export function Counter(props: CounterProps): JSX.Element {
   const component = "Counter";
   const font = resolveFont(component, props, "tabular-nums");
-  const painted = colored(font, props);
+  const styled = cachedTextStyle(colored(font, props));
   const from = (): number => finite(component, "from", props.from ?? 0);
   const to = (): number => finite(component, "to", props.to);
   const duration = positive(component, "durationInFrames", props.durationInFrames ?? 60);
@@ -580,7 +682,7 @@ export function Counter(props: CounterProps): JSX.Element {
   const frame = FrameContext().frame;
   const show = props.format ?? ((value: number) => formatCount(value, decimals, separators, prefix, suffix));
   return (
-    <Text style={textStyle(painted())}>
+    <Text style={styled()}>
       {show(interpolate(frame(), [delay, delay + duration], [from(), to()], { easing, extrapolateLeft: "clamp", extrapolateRight: "clamp" }))}
     </Text>
   );
@@ -637,29 +739,57 @@ export function NumberWheel(props: NumberWheelProps): JSX.Element {
       extrapolateRight: "clamp",
     });
   };
-  const digitStyle = (): TextStyle => ({
-    ...textStyle(painted()),
-    width: digitWidth,
-    height: lineHeight,
-    lineHeight,
-    textAlign: "center",
-  });
+  let lastDigitFont: Font | undefined;
+  let lastDigitStyle: TextStyle | undefined;
+  const digitStyle = (): TextStyle => {
+    const currentFont = painted();
+    if (lastDigitStyle !== undefined && lastDigitFont === currentFont) return lastDigitStyle;
+    lastDigitFont = currentFont;
+    lastDigitStyle = {
+      ...textStyle(currentFont),
+      width: digitWidth,
+      height: lineHeight,
+      lineHeight,
+      textAlign: "center",
+    };
+    return lastDigitStyle;
+  };
+  let lastSepFont: Font | undefined;
+  let lastSepStyle: TextStyle | undefined;
+  const sepStyle = (): TextStyle => {
+    const currentFont = paintedSeparator();
+    if (lastSepStyle !== undefined && lastSepFont === currentFont) return lastSepStyle;
+    lastSepFont = currentFont;
+    lastSepStyle = { ...textStyle(currentFont), width: font.fontSize * 0.3 };
+    return lastSepStyle;
+  };
   const digits = Array.from({ length: 11 }, (_, index) => index % 10);
-  const column = (place: number): JSX.Element => (
-    <View style={{ width: digitWidth, height: lineHeight, overflow: "hidden" }}>
-      <View style={{ width: digitWidth, translate: [0, -wrapBy(wheelPosition(scaledAt(), place), 10) * lineHeight] }}>
-        {digits.map((digit) => (
-          <Text style={digitStyle()}>{String(digit)}</Text>
-        ))}
+  const column = (place: number): JSX.Element => {
+    let lastY = NaN;
+    let lastStripStyle: ViewStyle | undefined;
+    const stripStyle = (): ViewStyle => {
+      const y = -wrapBy(wheelPosition(scaledAt(), place), 10) * lineHeight;
+      if (lastStripStyle !== undefined && lastY === y) return lastStripStyle;
+      lastY = y;
+      lastStripStyle = { width: digitWidth, translate: [0, y] };
+      return lastStripStyle;
+    };
+    return (
+      <View style={{ width: digitWidth, height: lineHeight, overflow: "hidden" }}>
+        <View style={stripStyle()}>
+          {digits.map((digit) => (
+            <Text style={digitStyle()}>{String(digit)}</Text>
+          ))}
+        </View>
       </View>
-    </View>
-  );
+    );
+  };
   const cells: JSX.Element[] = [];
   for (let place = top; place >= 0; place--) {
     const exponent = place - decimals;
-    if (exponent === -1) cells.push(<Text style={{ ...textStyle(paintedSeparator()), width: font.fontSize * 0.3 }}>.</Text>);
+    if (exponent === -1) cells.push(<Text style={sepStyle()}>.</Text>);
     if (exponent >= 0 && exponent % 3 === 2 && place < top && separators !== "") {
-      cells.push(<Text style={{ ...textStyle(paintedSeparator()), width: font.fontSize * 0.3 }}>{separators}</Text>);
+      cells.push(<Text style={sepStyle()}>{separators}</Text>);
     }
     cells.push(column(place));
   }
@@ -719,8 +849,8 @@ export function Scramble(props: ScrambleProps): JSX.Element {
   const steps = Math.max(...ranks, -1) + 1;
   const resolveAt = units.map((unit) => delay + ((ranks[unit] + 1) * duration) / steps);
   const frame = FrameContext().frame;
-  const painted = colored(font, props);
-  return <Text style={textStyle(painted())}>{scrambled(characters, resolveAt, charset, frame(), seed)}</Text>;
+  const styled = cachedTextStyle(colored(font, props));
+  return <Text style={styled()}>{scrambled(characters, resolveAt, charset, frame(), seed)}</Text>;
 }
 
 function canvasSize(layout: TextLayout, pad: number): ViewStyle {
@@ -827,9 +957,14 @@ export function LayeredText(props: LayeredTextProps): JSX.Element {
 }
 
 const LOOPED_AS_GIVEN = 3;
+const LOOP_STOPS_CAP = 64;
+const loopStopsCache = new Map<string, string[]>();
 
 function loopStops(colors: string[]): string[] {
   if (colors.length <= LOOPED_AS_GIVEN) return colors;
+  const key = colors.join("\0");
+  const cached = loopStopsCache.get(key);
+  if (cached !== undefined) return cached;
   let points: number[][];
   try {
     points = colors.map((color) => {
@@ -842,10 +977,21 @@ function loopStops(colors: string[]): string[] {
   const apart = (a: number[], b: number[]): number => Math.hypot(...a.map((value, index) => value - b[index]));
   const widest = Math.max(...points.slice(1).map((point, index) => apart(points[index], point)));
   const steps = widest === 0 ? 1 : Math.round(apart(points[points.length - 1], points[0]) / widest);
-  if (steps < LOOPED_AS_GIVEN) return colors;
-  const ends = [colors[colors.length - 1], colors[0]];
-  const back = Array.from({ length: steps - 1 }, (_, step) => interpolateColors((step + 1) / steps, [0, 1], ends, { space: "oklab" }));
-  return [...colors, ...back];
+  const result =
+    steps < LOOPED_AS_GIVEN
+      ? colors
+      : [
+          ...colors,
+          ...Array.from({ length: steps - 1 }, (_, step) =>
+            interpolateColors((step + 1) / steps, [0, 1], [colors[colors.length - 1], colors[0]], { space: "oklab" }),
+          ),
+        ];
+  if (loopStopsCache.size >= LOOP_STOPS_CAP) {
+    const oldest = loopStopsCache.keys().next().value;
+    if (oldest !== undefined) loopStopsCache.delete(oldest);
+  }
+  loopStopsCache.set(key, result);
+  return result;
 }
 
 export function GradientText(props: GradientTextProps): JSX.Element {
@@ -915,24 +1061,43 @@ export function HighlightText(props: HighlightTextProps): JSX.Element {
   const frame = FrameContext().frame;
   const painted = colored(font, props);
   const layout = geometry(font, text, "word", {});
+  const barCache: { unit: TextUnit; width: number; bg: string; style: ViewStyle }[] = [];
+  const barStyleAt = (unit: TextUnit, index: number): ViewStyle => {
+    const width = (unit.width + pad * 2) * easeOutCubic(clamp01((frame() - delay - index * stagger) / duration));
+    const bg = props.highlight ?? "#facc15";
+    const cached = barCache[index];
+    if (cached !== undefined && cached.unit === unit && cached.width === width && cached.bg === bg) {
+      return cached.style;
+    }
+    const next: ViewStyle = {
+      position: "absolute",
+      left: unit.x - pad,
+      top: unit.y + unit.height * 0.14,
+      width,
+      height: unit.height * 0.72,
+      borderRadius: unit.height * 0.2,
+      backgroundColor: bg,
+    };
+    barCache[index] = { unit, width, bg, style: next };
+    return next;
+  };
+  const wordCache: { unit: TextUnit; font: Font; style: TextStyle }[] = [];
+  const wordStyleAt = (unit: TextUnit, index: number): TextStyle => {
+    const currentFont = painted();
+    const cached = wordCache[index];
+    if (cached !== undefined && cached.unit === unit && cached.font === currentFont) return cached.style;
+    const next = placedStyle(unit, currentFont);
+    wordCache[index] = { unit, font: currentFont, style: next };
+    return next;
+  };
   return (
     <View nativeID={ONE_TEXT} style={containerStyle(layout())}>
       <View style={FILL}>
         {inked(layout()).map(({ unit, index }) => (
-          <View
-            style={{
-              position: "absolute",
-              left: unit.x - pad,
-              top: unit.y + unit.height * 0.14,
-              width: (unit.width + pad * 2) * easeOutCubic(clamp01((frame() - delay - index * stagger) / duration)),
-              height: unit.height * 0.72,
-              borderRadius: unit.height * 0.2,
-              backgroundColor: props.highlight ?? "#facc15",
-            }}
-          />
+          <View style={barStyleAt(unit, index)} />
         ))}
-        {inked(layout()).map(({ unit }) => (
-          <Text style={placedStyle(unit, painted())}>{unit.text}</Text>
+        {inked(layout()).map(({ unit, index }) => (
+          <Text style={wordStyleAt(unit, index)}>{unit.text}</Text>
         ))}
       </View>
     </View>
@@ -1061,24 +1226,50 @@ export function UnderlineText(props: UnderlineTextProps): JSX.Element {
   const frame = FrameContext().frame;
   const painted = colored(font, props);
   const layout = geometry(font, text, "word", {});
+  const wordCache: { unit: TextUnit; font: Font; style: TextStyle }[] = [];
+  const wordStyleAt = (unit: TextUnit, index: number): TextStyle => {
+    const currentFont = painted();
+    const cached = wordCache[index];
+    if (cached !== undefined && cached.unit === unit && cached.font === currentFont) return cached.style;
+    const next = placedStyle(unit, currentFont);
+    wordCache[index] = { unit, font: currentFont, style: next };
+    return next;
+  };
+  const lineCache: { unit: TextUnit; ascent: number; width: number; bg: string; style: ViewStyle }[] = [];
+  const lineStyleAt = (unit: TextUnit, index: number): ViewStyle => {
+    const ascent = layout().ascent;
+    const width = unit.width * easeOutCubic(clamp01((frame() - delay - index * stagger) / duration));
+    const bg = props.lineColor ?? "#38bdf8";
+    const cached = lineCache[index];
+    if (
+      cached !== undefined &&
+      cached.unit === unit &&
+      cached.ascent === ascent &&
+      cached.width === width &&
+      cached.bg === bg
+    ) {
+      return cached.style;
+    }
+    const next: ViewStyle = {
+      position: "absolute",
+      left: unit.x,
+      top: unit.y + ascent + offset,
+      width,
+      height: thickness,
+      borderRadius: thickness / 2,
+      backgroundColor: bg,
+    };
+    lineCache[index] = { unit, ascent, width, bg, style: next };
+    return next;
+  };
   return (
     <View nativeID={ONE_TEXT} style={containerStyle(layout())}>
       <View style={FILL}>
-        {inked(layout()).map(({ unit }) => (
-          <Text style={placedStyle(unit, painted())}>{unit.text}</Text>
+        {inked(layout()).map(({ unit, index }) => (
+          <Text style={wordStyleAt(unit, index)}>{unit.text}</Text>
         ))}
         {inked(layout()).map(({ unit, index }) => (
-          <View
-            style={{
-              position: "absolute",
-              left: unit.x,
-              top: unit.y + layout().ascent + offset,
-              width: unit.width * easeOutCubic(clamp01((frame() - delay - index * stagger) / duration)),
-              height: thickness,
-              borderRadius: thickness / 2,
-              backgroundColor: props.lineColor ?? "#38bdf8",
-            }}
-          />
+          <View style={lineStyleAt(unit, index)} />
         ))}
       </View>
     </View>
@@ -1090,22 +1281,59 @@ function extentStyle(width: number, height: number): ViewStyle {
 }
 
 function rollCell(unit: TextUnit, font: () => Font, before: string, after: string, progress: () => number): JSX.Element {
-  const slot = (): TextStyle => placedStyle({ ...unit, x: 0, y: 0 }, font());
+  let lastSlotFont: Font | undefined;
+  let lastSlot: TextStyle | undefined;
+  const slot = (): TextStyle => {
+    const current = font();
+    if (lastSlot !== undefined && lastSlotFont === current) return lastSlot;
+    lastSlotFont = current;
+    lastSlot = placedStyle({ ...unit, x: 0, y: 0 }, current);
+    return lastSlot;
+  };
+  let lastBoxSize = NaN;
+  let lastBoxStyle: ViewStyle | undefined;
+  const boxStyle = (): ViewStyle => {
+    const fontSize = font().fontSize;
+    if (lastBoxStyle !== undefined && lastBoxSize === fontSize) return lastBoxStyle;
+    lastBoxSize = fontSize;
+    lastBoxStyle = {
+      position: "absolute",
+      left: unit.x,
+      top: unit.y,
+      width: unit.width + fontSize,
+      height: unit.height,
+      overflow: "hidden",
+    };
+    return lastBoxStyle;
+  };
+  let lastBeforeBase: TextStyle | undefined;
+  let lastBeforeProgress = NaN;
+  let lastBeforeStyle: TextStyle | undefined;
+  const beforeStyle = (): TextStyle => {
+    const base = slot();
+    const p = progress();
+    if (lastBeforeStyle !== undefined && lastBeforeBase === base && lastBeforeProgress === p) return lastBeforeStyle;
+    lastBeforeBase = base;
+    lastBeforeProgress = p;
+    lastBeforeStyle = { ...base, translate: [0, -p * unit.height], opacity: 1 - p };
+    return lastBeforeStyle;
+  };
+  let lastAfterBase: TextStyle | undefined;
+  let lastAfterProgress = NaN;
+  let lastAfterStyle: TextStyle | undefined;
+  const afterStyle = (): TextStyle => {
+    const base = slot();
+    const p = progress();
+    if (lastAfterStyle !== undefined && lastAfterBase === base && lastAfterProgress === p) return lastAfterStyle;
+    lastAfterBase = base;
+    lastAfterProgress = p;
+    lastAfterStyle = { ...base, translate: [0, (1 - p) * unit.height] };
+    return lastAfterStyle;
+  };
   return (
-    <View
-      style={{
-        position: "absolute",
-        left: unit.x,
-        top: unit.y,
-        width: unit.width + font().fontSize,
-        height: unit.height,
-        overflow: "hidden",
-      }}
-    >
-      {before === "" ? null : (
-        <Text style={{ ...slot(), translate: [0, -progress() * unit.height], opacity: 1 - progress() }}>{before}</Text>
-      )}
-      {after === "" ? null : <Text style={{ ...slot(), translate: [0, (1 - progress()) * unit.height] }}>{after}</Text>}
+    <View style={boxStyle()}>
+      {before === "" ? null : <Text style={beforeStyle()}>{before}</Text>}
+      {after === "" ? null : <Text style={afterStyle()}>{after}</Text>}
     </View>
   );
 }
@@ -1200,32 +1428,53 @@ export function TextPath(props: TextPathProps): JSX.Element {
     if (answer !== null) checkOnPath(answer, length, offset);
     return inked(answer ?? estimate);
   };
+  const styleCache: {
+    font: Font;
+    trackData: PathData;
+    along: number;
+    opacity: number;
+    unit: TextUnit;
+    style: TextStyle;
+  }[] = [];
+  const glyphStyleAt = (unit: TextUnit, index: number): TextStyle => {
+    const currentFont = painted();
+    const trackData = track().data;
+    const along = offset + unit.x + unit.width / 2;
+    const opacity = along <= revealed() ? 1 : 0;
+    const cached = styleCache[index];
+    if (
+      cached !== undefined &&
+      cached.font === currentFont &&
+      cached.trackData === trackData &&
+      cached.unit === unit &&
+      cached.along === along &&
+      cached.opacity === opacity
+    ) {
+      return cached.style;
+    }
+    const sample = pointAtLength(trackData, along);
+    const { angle } = tangentAtLength(trackData, along);
+    const boxWidth = unit.width + font.fontSize;
+    const next: TextStyle = {
+      ...textStyle(currentFont),
+      position: "absolute",
+      left: sample.x - boxWidth / 2,
+      top: sample.y - unit.height / 2,
+      width: boxWidth,
+      height: unit.height,
+      numberOfLines: 1,
+      textAlign: "center",
+      transform: `rotate(${angle}deg)`,
+      opacity,
+    };
+    styleCache[index] = { font: currentFont, trackData, along, opacity, unit, style: next };
+    return next;
+  };
   return (
     <View nativeID={ONE_TEXT} style={{ position: "relative", width, height }}>
-      {placed().map(({ unit }) => {
-        const along = offset + unit.x + unit.width / 2;
-        const sample = pointAtLength(track().data, along);
-        const { angle } = tangentAtLength(track().data, along);
-        const boxWidth = unit.width + font.fontSize;
-        return (
-          <Text
-            style={{
-              ...textStyle(painted()),
-              position: "absolute",
-              left: sample.x - boxWidth / 2,
-              top: sample.y - unit.height / 2,
-              width: boxWidth,
-              height: unit.height,
-              numberOfLines: 1,
-              textAlign: "center",
-              transform: `rotate(${angle}deg)`,
-              opacity: along <= revealed() ? 1 : 0,
-            }}
-          >
-            {unit.text}
-          </Text>
-        );
-      })}
+      {placed().map(({ unit, index }) => (
+        <Text style={glyphStyleAt(unit, index)}>{unit.text}</Text>
+      ))}
     </View>
   );
 }

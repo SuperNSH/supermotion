@@ -17,8 +17,19 @@ type TrackNumbers = {
   channels: number;
   pose: boolean;
   start: number[] | null;
-  values: number[];
+  values: Float32Array;
 };
+
+type TrackWire = Omit<TrackNumbers, "values"> & { values: string };
+
+function decodeTrack(wire: TrackWire): TrackNumbers {
+  const bytes = Buffer.from(wire.values, "base64");
+  const values =
+    bytes.byteOffset % 4 === 0
+      ? new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 2)
+      : new Float32Array(bytes.slice().buffer);
+  return { ...wire, values };
+}
 
 export type BakeHandle = {
   ready: boolean;
@@ -57,23 +68,34 @@ function rowsAt(data: TrackNumbers, at: number): (number[] | null)[] {
   const frame = Math.floor(held);
   const next = Math.min(frame + 1, frames - 1);
   const t = held - frame;
-  return Array.from({ length: items }, (_, item) => {
-    if (start !== null && frame < start[item]) return null;
+  const rows: (number[] | null)[] = new Array(items);
+  for (let item = 0; item < items; item++) {
+    if (start !== null && frame < start[item]) {
+      rows[item] = null;
+      continue;
+    }
     const from = (frame * items + item) * channels;
-    const row = values.slice(from, from + channels);
-    if (t === 0) return row;
-    const to = (next * items + item) * channels;
-    const turned = pose && row.slice(3).reduce((dot, value, i) => dot + value * values[to + 3 + i], 0) < 0;
-    for (let i = 0; i < channels; i++) {
-      const goal = turned && i >= 3 ? -values[to + i] : values[to + i];
-      row[i] += (goal - row[i]) * t;
+    const row = Array.from(values.subarray(from, from + channels));
+    if (t !== 0) {
+      const to = (next * items + item) * channels;
+      let turned = false;
+      if (pose) {
+        let dot = 0;
+        for (let i = 3; i < channels; i++) dot += row[i] * values[to + i];
+        turned = dot < 0;
+      }
+      for (let i = 0; i < channels; i++) {
+        const goal = turned && i >= 3 ? -values[to + i] : values[to + i];
+        row[i] += (goal - row[i]) * t;
+      }
+      if (pose) {
+        const length = Math.hypot(row[3], row[4], row[5], row[6]);
+        if (length > 0) for (let i = 3; i < 7; i++) row[i] /= length;
+      }
     }
-    if (pose) {
-      const length = Math.hypot(row[3], row[4], row[5], row[6]);
-      if (length > 0) for (let i = 3; i < 7; i++) row[i] /= length;
-    }
-    return row;
-  });
+    rows[item] = row;
+  }
+  return rows;
 }
 
 function quoted(names: string[]): string {
@@ -137,10 +159,13 @@ export function useBake(name: string): BakeHandle {
       return `asset:/.supermotion-bake/${bake.key}/${at}/${found.name}`;
     },
     useTrack: (wanted) => {
-      const answer = useKit<TrackNumbers | null>("bake-track", { key: bake.key, track: track(wanted).name }, null);
+      const answer = useKit<TrackWire | null>("bake-track", { key: bake.key, track: track(wanted).name }, null);
+      let decoded: { wire: TrackWire; data: TrackNumbers } | undefined;
       return (at) => {
-        const data = answer();
-        return data === null ? [] : rowsAt(data, at);
+        const wire = answer();
+        if (wire === null) return [];
+        if (decoded?.wire !== wire) decoded = { wire, data: decodeTrack(wire) };
+        return rowsAt(decoded.data, at);
       };
     },
     points: (wanted, at) => ({ baked: { key: bake.key, track: track(wanted).name, at } }),

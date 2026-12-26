@@ -272,7 +272,7 @@ impl SkslShaders {
             .ok_or_else(|| Error::invalid("RuntimeShader: `source` must be a non-empty SkSL string"))?;
 
         let (uniform_descs, _child_names) =
-            inspect_uniforms(source).map_err(|message| Error::Render(nsh_render::RenderError::Shader { message }))?;
+            inspect_uniforms(source).map_err(|message| Error::Render(nsh_render::RenderError::shader(message)))?;
         let uniforms = parse_uniforms(parsed.get("uniforms"), &uniform_descs)?;
         let (children, input_hashes) = self.resolve_children(parsed.get("images"), videos, fonts)?;
 
@@ -283,7 +283,7 @@ impl SkslShaders {
             uniforms,
             children,
         });
-        validate(&spec).map_err(|message| Error::Render(nsh_render::RenderError::Shader { message }))?;
+        validate(&spec).map_err(|message| Error::Render(nsh_render::RenderError::shader(message)))?;
 
         let combined_hash = compute_combined_hash(&payload_hash, logical_w, logical_h, pixel_w, pixel_h, &input_hashes);
         let cache_key = format!("{combined_hash}@{pixel_w}x{pixel_h}");

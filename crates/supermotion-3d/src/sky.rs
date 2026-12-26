@@ -1,4 +1,4 @@
-use std::f32::consts::{FRAC_PI_2, PI};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use glam::Vec3;
 
@@ -39,16 +39,36 @@ impl Sky {
         let disc = transmittance(self.turbidity, self.sun_elevation) * DISC_RADIANCE;
         let (inner, outer) = (DISC_INNER_DEGREES.to_radians().cos(), DISC_OUTER_DEGREES.to_radians().cos());
         let mut texels = Vec::with_capacity((WIDTH * HEIGHT) as usize);
+        let mut horizon: Option<Vec<Vec3>> = None;
         for row in 0..HEIGHT {
-            for column in 0..WIDTH {
-                let view = direction((column as f32 + 0.5) / WIDTH as f32, (row as f32 + 0.5) / HEIGHT as f32);
-                let above = Vec3::new(view.x, view.y.max(0.0), view.z).normalize_or(Vec3::X);
-                let ground = 1.0 - 0.8 * (-view.y * 8.0).clamp(0.0, 1.0);
-                let mut radiance = dome.radiance(above, model_sun) * (twilight * ground);
-                if view.y >= 0.0 {
-                    radiance += disc * smoothstep(outer, inner, view.dot(sun));
+            let v = (row as f32 + 0.5) / HEIGHT as f32;
+            let (sin_theta, cos_theta) = (v * PI).sin_cos();
+            let ground = 1.0 - 0.8 * (-cos_theta * 8.0).clamp(0.0, 1.0);
+            let scale = twilight * ground;
+            if cos_theta < 0.0 {
+                let cached = horizon.get_or_insert_with(|| {
+                    let horizon_terms = dome.horizon_terms(0.01);
+                    (0..WIDTH)
+                        .map(|column| {
+                            let phi = ((column as f32 + 0.5) / WIDTH as f32 - 0.5) * TAU;
+                            let (sin_phi, cos_phi) = phi.sin_cos();
+                            let above = Vec3::new(sin_theta * cos_phi, 0.0, sin_theta * sin_phi).normalize_or(Vec3::X);
+                            dome.radiance_with(above, model_sun, horizon_terms)
+                        })
+                        .collect()
+                });
+                for &radiance in cached.iter() {
+                    texels.push(radiance * scale);
                 }
-                texels.push(radiance);
+            } else {
+                let horizon_terms = dome.horizon_terms(cos_theta.max(0.01));
+                for column in 0..WIDTH {
+                    let view = direction((column as f32 + 0.5) / WIDTH as f32, v);
+                    let above = Vec3::new(view.x, view.y, view.z).normalize_or(Vec3::X);
+                    let mut radiance = dome.radiance_with(above, model_sun, horizon_terms) * scale;
+                    radiance += disc * smoothstep(outer, inner, view.dot(sun));
+                    texels.push(radiance);
+                }
             }
         }
         EnvMap::from_texels(WIDTH, HEIGHT, texels)
@@ -78,9 +98,19 @@ fn transmittance(turbidity: f32, sun_elevation_degrees: f32) -> Vec3 {
 struct Perez([f32; 5]);
 
 impl Perez {
+    fn horizon_term(&self, cos_view: f32) -> f32 {
+        let [a, b, ..] = self.0;
+        1.0 + a * (b / cos_view).exp()
+    }
+
+    fn at_with(&self, horizon: f32, sun_angle: f32, cos_sun_sq: f32) -> f32 {
+        let [_, _, c, d, e] = self.0;
+        horizon * (1.0 + c * (d * sun_angle).exp() + e * cos_sun_sq)
+    }
+
     fn at(&self, cos_view: f32, sun_angle: f32) -> f32 {
-        let [a, b, c, d, e] = self.0;
-        (1.0 + a * (b / cos_view).exp()) * (1.0 + c * (d * sun_angle).exp() + e * sun_angle.cos().powi(2))
+        let cos_sun = sun_angle.cos();
+        self.at_with(self.horizon_term(cos_view), sun_angle, cos_sun * cos_sun)
     }
 }
 
@@ -137,11 +167,17 @@ impl Preetham {
         Self { distributions, zenith_over_reference }
     }
 
-    fn radiance(&self, view: Vec3, sun: Vec3) -> Vec3 {
-        let cos_view = view.y.max(0.01);
-        let sun_angle = view.dot(sun).clamp(-1.0, 1.0).acos();
-        let [luminance, x, y] =
-            std::array::from_fn(|i| self.zenith_over_reference[i] * self.distributions[i].at(cos_view, sun_angle));
+    fn horizon_terms(&self, cos_view: f32) -> [f32; 3] {
+        std::array::from_fn(|i| self.distributions[i].horizon_term(cos_view))
+    }
+
+    fn radiance_with(&self, view: Vec3, sun: Vec3, horizon_terms: [f32; 3]) -> Vec3 {
+        let cos_sun = view.dot(sun).clamp(-1.0, 1.0);
+        let sun_angle = cos_sun.acos();
+        let cos_sun_sq = cos_sun * cos_sun;
+        let [luminance, x, y] = std::array::from_fn(|i| {
+            self.zenith_over_reference[i] * self.distributions[i].at_with(horizon_terms[i], sun_angle, cos_sun_sq)
+        });
         let luminance = luminance.max(0.0) * RADIANCE_PER_KCD;
         let (big_x, big_z) = (luminance * x / y, luminance * (1.0 - x - y) / y);
         Vec3::new(

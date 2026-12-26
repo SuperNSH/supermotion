@@ -98,10 +98,7 @@ pub(crate) fn fetch_fresh(url: &str, limit: u64) -> Result<Fetched, String> {
     if !access.network {
         return Err(format!("{url} needs --allow-network"));
     }
-    let dir = tempfile::tempdir().map_err(|error| format!("a temporary folder: {error}"))?;
-    let found = download(url, &access, dir.path(), limit)?;
-    let bytes = std::fs::read(found.file.path()).map_err(|error| format!("reading {url}: {error}"))?;
-    Ok(Fetched { url: found.url, bytes })
+    download_bytes(url, &access, limit)
 }
 
 pub(crate) fn media_directory() -> Result<PathBuf, String> {
@@ -209,7 +206,6 @@ enum Attempt {
 }
 
 struct Download {
-    url: String,
     file: tempfile::NamedTempFile,
     head: Vec<u8>,
     content_type: Option<String>,
@@ -295,7 +291,7 @@ fn get(url: &str, access: &RemoteAccess, dir: &Path, limit: u64) -> Result<Downl
         let mut file = tempfile::NamedTempFile::new_in(dir)
             .map_err(|error| Attempt::Fail(format!("writing {}: {error}", dir.display())))?;
         let head = read_body(response.into_body().into_reader(), &mut file, url, access, limit)?;
-        return Ok(Download { url: current, file, head, content_type });
+        return Ok(Download { file, head, content_type });
     }
     Err(Attempt::Fail(format!("{url}: more than {MAX_REDIRECTS} redirects")))
 }
@@ -389,9 +385,72 @@ fn transport_failure(url: &str, error: ureq::Error) -> Attempt {
     if matches!(error, ureq::Error::Timeout(_)) { Attempt::Retry(message) } else { Attempt::Fail(message) }
 }
 
+fn download_bytes(url: &str, access: &RemoteAccess, limit: u64) -> Result<Fetched, String> {
+    let mut retries: u32 = 0;
+    loop {
+        match get_bytes(url, access, limit) {
+            Ok(found) => return Ok(found),
+            Err(Attempt::Retry(_)) if retries < RETRIES && !access.cancel.is_cancelled() => {
+                retries += 1;
+                std::thread::sleep(RETRY_DELAY * retries);
+            }
+            Err(Attempt::Retry(message) | Attempt::Fail(message)) => return Err(message),
+        }
+    }
+}
+
+fn get_bytes(url: &str, access: &RemoteAccess, limit: u64) -> Result<Fetched, Attempt> {
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .user_agent(USER_AGENT)
+            .proxy(None)
+            .tls_config(tls_config())
+            .timeout_connect(Some(TIMEOUT))
+            .timeout_resolve(Some(TIMEOUT))
+            .timeout_recv_response(Some(TIMEOUT))
+            .timeout_per_read(Some(TIMEOUT))
+            .build(),
+    );
+    let mut current = url.to_owned();
+    for _ in 0..=MAX_REDIRECTS {
+        let (host, port) = origin(&current).map_err(Attempt::Fail)?;
+        check_address(&host, port, access).map_err(Attempt::Fail)?;
+        let response = agent.get(current.as_str()).call().map_err(|error| transport_failure(&current, error))?;
+        let status = response.status().as_u16();
+        if (300..400).contains(&status) {
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| Attempt::Fail(format!("{current}: HTTP {status} without a location")))?;
+            current = redirect_target(&current, location).map_err(Attempt::Fail)?;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            let message = format!("{url}: HTTP {status}");
+            return Err(if (500..600).contains(&status) { Attempt::Retry(message) } else { Attempt::Fail(message) });
+        }
+        let declared = response
+            .headers()
+            .get("content-length")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        if declared.is_some_and(|length| length > limit) {
+            return Err(Attempt::Fail(too_large(url, limit)));
+        }
+        let cap = declared.map_or(0, |length| length.min(limit) as usize);
+        let mut bytes = Vec::with_capacity(cap);
+        read_body(response.into_body().into_reader(), &mut bytes, url, access, limit)?;
+        return Ok(Fetched { url: current, bytes });
+    }
+    Err(Attempt::Fail(format!("{url}: more than {MAX_REDIRECTS} redirects")))
+}
+
 fn read_body(
     mut body: impl Read,
-    file: &mut tempfile::NamedTempFile,
+    out: &mut impl Write,
     url: &str,
     access: &RemoteAccess,
     limit: u64,
@@ -413,7 +472,7 @@ fn read_body(
         }
         let room = HEAD_BYTES - head.len();
         head.extend_from_slice(&chunk[..read.min(room)]);
-        file.write_all(&chunk[..read]).map_err(|error| Attempt::Fail(format!("writing {url}: {error}")))?;
+        out.write_all(&chunk[..read]).map_err(|error| Attempt::Fail(format!("writing {url}: {error}")))?;
     }
 }
 
@@ -615,7 +674,6 @@ pub fn cache_info(cache: &Path) -> Result<CacheInfo, Error> {
     folder_info(cache.join(MEDIA))
 }
 
-/// The segments `render --cache` keeps under the cache folder.
 pub fn segment_cache_info(cache: &Path) -> Result<CacheInfo, Error> {
     folder_info(cache.join(SEGMENTS))
 }
@@ -638,7 +696,6 @@ pub fn clear_cache(cache: &Path) -> Result<u64, Error> {
     clear_folder(&cache.join(MEDIA))
 }
 
-/// Removes the segments `render --cache` keeps under the cache folder and returns how many files that was.
 pub fn clear_segment_cache(cache: &Path) -> Result<u64, Error> {
     clear_folder(&cache.join(SEGMENTS))
 }

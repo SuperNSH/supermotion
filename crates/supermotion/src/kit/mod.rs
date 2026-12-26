@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex, MutexGuard, OnceLock, PoisonError,
     atomic::{AtomicBool, Ordering},
@@ -6,6 +5,7 @@ use std::sync::{
 
 use nsh_engine::HostChannel;
 use nsh_render::FontRegistry;
+use rustc_hash::FxHashMap;
 use serde_json::{Value, json};
 
 use crate::assets::{AssetResolver, Reads};
@@ -26,32 +26,38 @@ pub(crate) mod three;
 
 const KIT_CALL: &str = "supermotion:kit";
 
-const SHARED_CALLS: &[&str] = &[
-    "audio-data",
-    "audio-waveform",
-    "audio-beats",
-    "audio-silences",
-    "code-tokenize",
-    "tex-layout",
-    "media-info",
-    "model-info",
-    "scatter",
-    "image-grid",
-    "lottie-info",
-    "read-gzip-text",
-    "read-text-file",
-    "read-csv",
-    "cast-frames",
-    "bake-track",
-    "icon",
-];
+fn is_shared_call(name: &str) -> bool {
+    matches!(
+        name,
+        "audio-data"
+            | "audio-waveform"
+            | "audio-beats"
+            | "audio-silences"
+            | "code-tokenize"
+            | "tex-layout"
+            | "media-info"
+            | "model-info"
+            | "scatter"
+            | "image-grid"
+            | "lottie-info"
+            | "read-gzip-text"
+            | "read-text-file"
+            | "read-csv"
+            | "cast-frames"
+            | "bake-track"
+            | "icon"
+            | "path-tool"
+    )
+}
 
-const FONT_SHARED_CALLS: &[&str] = &["measure-text", "text-units", "fit-text", "text-fit", "text-outline"];
+fn is_font_shared_call(name: &str) -> bool {
+    matches!(name, "measure-text" | "text-units" | "fit-text" | "text-fit" | "text-outline")
+}
 
 type Answer = Result<Value, String>;
 
 #[derive(Clone, Default)]
-pub(crate) struct KitAnswers(Arc<Mutex<HashMap<String, Arc<OnceLock<Answer>>>>>, Reads);
+pub(crate) struct KitAnswers(Arc<Mutex<FxHashMap<String, Arc<OnceLock<Answer>>>>>, Reads);
 
 impl KitAnswers {
     fn get_or_run(&self, key: String, run: impl FnOnce() -> Answer) -> Answer {
@@ -168,7 +174,7 @@ impl Kit {
                 _ => {}
             }
         }
-        if SHARED_CALLS.contains(&name) {
+        if is_shared_call(name) {
             let answers = lock(&self.answers).clone();
             let source = args.get("src").or_else(|| args.get("path")).and_then(Value::as_str);
             if let Some(path) = source.and_then(|src| self.assets.source_path(src)) {
@@ -176,7 +182,7 @@ impl Kit {
             }
             return answers.get_or_run(format!("{name}\n{args}"), || self.run(name, args));
         }
-        if FONT_SHARED_CALLS.contains(&name)
+        if is_font_shared_call(name)
             && let Some(fonts) = self.fonts.get()
         {
             let version = fonts.get().version();
@@ -297,6 +303,30 @@ mod tests {
             assert_eq!(handle.join().unwrap(), Ok(json!(42)));
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1, "concurrent callers share one execution");
+    }
+
+    #[test]
+    fn path_tool_is_shared_and_cached() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        std::fs::write(dir.path().join("nsh.json"), "{}").expect("an app file");
+        let answers = KitAnswers::default();
+        let (first, second) = (kit(dir.path()), kit(dir.path()));
+        first.share_answers(answers.clone());
+        second.share_answers(answers.clone());
+
+        let args = json!({
+            "tool": "round",
+            "radius": 2.0,
+            "a": [{
+                "x": 0.0,
+                "y": 0.0,
+                "curves": [[0.0, 0.0, 10.0, 0.0, 10.0, 0.0], [10.0, 0.0, 10.0, 10.0, 10.0, 10.0]],
+                "closed": true
+            }]
+        });
+        let out = first.answer("path-tool", &args).expect("path-tool succeeds");
+        assert_eq!(second.answer("path-tool", &args), Ok(out));
+        assert!(lock(&answers.0).keys().any(|k| k.starts_with("path-tool\n")), "path-tool is cached in KitAnswers");
     }
 
     #[test]

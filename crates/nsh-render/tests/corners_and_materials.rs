@@ -272,7 +272,7 @@ fn a_raised_run_of_text_is_painted_higher_and_hashed() {
         let layout = engine.layout(&engine.prepare(&text), Size::new(px(120.0), px(120.0)));
         let mut list =
             DisplayList::new(nsh_scene::display::Size::new(120.0, 120.0), 1.0, nsh_scene::display::Rgba::TRANSPARENT);
-        list.push(DisplayItem::Text(TextItem {
+        list.push(DisplayItem::Text(Box::new(TextItem {
             origin: nsh_scene::display::Point::new(10.0, 30.0),
             size: nsh_scene::display::Size::new(100.0, 80.0),
             scale: 1.0,
@@ -283,7 +283,7 @@ fn a_raised_run_of_text_is_painted_higher_and_hashed() {
             center_y: false,
             outline: None,
             fill: None,
-        }));
+        })));
         list
     };
     let top = |frame: &[u8], columns: std::ops::Range<u32>| {

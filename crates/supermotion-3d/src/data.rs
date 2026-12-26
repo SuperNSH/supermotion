@@ -45,7 +45,9 @@ impl DataShade {
 
     #[cfg(feature = "gpu")]
     fn shader(&self, disc: bool, cutoff: f32) -> crate::scene::ShaderMaterial {
-        let mut shader = crate::scene::ShaderMaterial::new(WGSL);
+        static SOURCE: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+        let source = SOURCE.get_or_init(|| Arc::from(WGSL)).clone();
+        let mut shader = crate::scene::ShaderMaterial::new(source);
         shader.uniforms[..3].copy_from_slice(&self.rows);
         let flag = |on: bool| f32::from(u8::from(on));
         shader.uniforms[3] = Vec4::new(flag(self.from_normal), flag(disc), cutoff, 0.0);
@@ -75,25 +77,36 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
         return Ok(None);
     }
     scene.output.check()?;
-    let mut out = scene.clone();
-    out.lights = Vec::new();
-    out.shadows = false;
-    out.env_map = None;
-    out.background_environment = false;
-    out.background = None;
-    out.exposure = 1.0;
-    out.fog = None;
-    out.bloom = None;
-    out.ssao = None;
-    out.dof = None;
-    out.god_rays = None;
-    out.post = None;
-    out.motion_blur = None;
-    if scene.output == Output::ObjectId {
-        out.antialias = 1;
-    }
-    out.objects = Vec::with_capacity(scene.objects.len());
-    out.object_ids = Vec::new();
+    let mut out = Scene {
+        camera: scene.camera,
+        layout_height: scene.layout_height,
+        background: None,
+        environment: scene.environment,
+        env_map: None,
+        background_environment: false,
+        env_intensity: scene.env_intensity,
+        env_rotation: scene.env_rotation,
+        background_rotation: scene.background_rotation,
+        background_blurriness: scene.background_blurriness,
+        lights: Vec::new(),
+        gobos: scene.gobos.clone(),
+        shadows: false,
+        antialias: if scene.output == Output::ObjectId { 1 } else { scene.antialias },
+        objects: Vec::with_capacity(scene.objects.len()),
+        tone_mapping: scene.tone_mapping,
+        exposure: 1.0,
+        fog: None,
+        bloom: None,
+        ssao: None,
+        dof: None,
+        god_rays: None,
+        lens: scene.lens,
+        post: None,
+        motion_blur: None,
+        output: scene.output.clone(),
+        object_ids: Vec::new(),
+        path: scene.path,
+    };
     let camera = scene.camera;
     let layout_height = scene.layout_height.unwrap_or(height as f32);
     for (index, object) in scene.objects.iter().enumerate() {
@@ -189,7 +202,7 @@ fn surface(material: &Material, data: DataShade, gpu: bool) -> Result<Material> 
         point_disc: material.point_disc,
         alpha_mode: AlphaMode::Mask { cutoff: if clear { IGNORED_BELOW } else { cutoff } },
         unlit: true,
-        data: Some(data),
+        data: Some(Box::new(data)),
         ..Material::default()
     };
     if let Some(shader) = &material.shader {
@@ -202,7 +215,7 @@ fn surface(material: &Material, data: DataShade, gpu: bool) -> Result<Material> 
     }
     #[cfg(feature = "gpu")]
     let flat = Material {
-        shader: gpu.then(|| data.shader(flat.point_disc, if clear { IGNORED_BELOW } else { cutoff })),
+        shader: gpu.then(|| Box::new(data.shader(flat.point_disc, if clear { IGNORED_BELOW } else { cutoff }))),
         ..flat
     };
     Ok(flat)

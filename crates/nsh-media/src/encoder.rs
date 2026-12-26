@@ -43,7 +43,9 @@ impl Encoder {
                 fallback.input = FrameLayout::Rgba;
                 match FfmpegEncoder::spawn(config) {
                     Ok(encoder) => Ok(Self::Ffmpeg(Box::new(encoder))),
-                    Err(MediaError::FfmpegNotFound { .. }) if native_supported && ffmpeg_path_unset() => {
+                    Err(error)
+                        if error.code() == crate::code::FFMPEG_NOT_FOUND && native_supported && ffmpeg_path_unset() =>
+                    {
                         if fallback.hardware == Hardware::Auto {
                             reject_ffmpeg_only(&fallback)?;
                             native(fallback)
@@ -74,11 +76,19 @@ impl Encoder {
     pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
         match self {
             Self::Ffmpeg(encoder) => encoder.write_frame(frame),
+            #[cfg(target_os = "macos")]
+            Self::Apple(encoder) => {
+                let is_420v = frame.layout() == FrameLayout::Nv12
+                    && frame.apple_pixel_buffer().is_some_and(crate::apple::ApplePixelBuffer::is_420v);
+                if frame.layout() != FrameLayout::Rgba && !is_420v {
+                    return Err(MediaError::invalid_frame("the native encoders take straight RGBA frames"));
+                }
+                encoder.write_frame(frame)
+            }
+            #[cfg(not(target_os = "macos"))]
             _ if frame.layout() != FrameLayout::Rgba => {
                 Err(MediaError::invalid_frame("the native encoders take straight RGBA frames"))
             }
-            #[cfg(target_os = "macos")]
-            Self::Apple(encoder) => encoder.write_frame(frame),
             #[cfg(target_os = "windows")]
             Self::Windows(encoder) => encoder.write_frame(frame),
             #[cfg(target_os = "linux")]
@@ -102,6 +112,14 @@ impl Encoder {
     pub fn zero_copy_pool(&self) -> Option<crate::ApplePixelPool> {
         match self {
             Self::Apple(encoder) => encoder.zero_copy_pool(),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn zero_copy_420v_pool(&self) -> Option<crate::ApplePixelPool> {
+        match self {
+            Self::Apple(encoder) => encoder.zero_copy_420v_pool(),
             _ => None,
         }
     }

@@ -230,13 +230,56 @@ export function TextAnimator(props: TextAnimatorProps): JSX.Element {
   }
   const layout = measureTextUnits(component, props, text, by, font.fontVariationSettings);
   const frame = FrameContext().frame;
-  const painted = (): Font => ({ ...font, color: props.color });
+  let lastColor: string | undefined = props.color;
+  let paintedFont: Font = { ...font, color: lastColor };
+  const painted = (): Font => {
+    const color = props.color;
+    if (color !== lastColor) {
+      lastColor = color;
+      paintedFont = { ...font, color };
+    }
+    return paintedFont;
+  };
   const change = computed(() => checkChange(props.change, props.color, rest));
   const weighted = computed(() => place(layout().by, inked(layout()), props.selectors, change(), frame()));
+  const styleCache: {
+    unit: Weighted["unit"];
+    weight: number;
+    shift: number;
+    change: TextChange;
+    font: Font;
+    style: TextStyle;
+  }[] = [];
+  const styleAt = (position: number): TextStyle => {
+    const item = weighted()[position];
+    const currentChange = change();
+    const currentFont = painted();
+    const cached = styleCache[position];
+    if (
+      cached !== undefined &&
+      cached.unit === item.unit &&
+      cached.weight === item.weight &&
+      cached.shift === item.shift &&
+      cached.change === currentChange &&
+      cached.font === currentFont
+    ) {
+      return cached.style;
+    }
+    const next = posed(item, currentFont, currentChange, rest);
+    styleCache[position] = {
+      unit: item.unit,
+      weight: item.weight,
+      shift: item.shift,
+      change: currentChange,
+      font: currentFont,
+      style: next,
+    };
+    return next;
+  };
   return (
     <View nativeID={ONE_TEXT} style={containerStyle(layout())}>
       {inked(layout()).map((_, position) => (
-        <Text style={posed(weighted()[position], painted(), change(), rest)}>{weighted()[position].unit.text}</Text>
+        <Text style={styleAt(position)}>{weighted()[position].unit.text}</Text>
       ))}
     </View>
   );

@@ -302,7 +302,7 @@ fn a_backdrop_behind_a_scaled_or_turned_box_is_in_its_place() {
         let fill = item(layer(INVERT_BACKDROP, ShaderRole::Fill), BOX.0, BOX.1);
         let mut list = behind();
         list.push(DisplayItem::Save);
-        list.push(DisplayItem::Concat(matrix));
+        list.push(DisplayItem::Concat(Box::new(matrix)));
         list.push(DisplayItem::ShaderBackdrop { item: Box::new(fill.clone()) });
         list.push(DisplayItem::ShaderFill { item: Box::new(fill), radii: Radii::uniform(0.0) });
         list.push(DisplayItem::Restore);
@@ -346,8 +346,8 @@ fn a_transition_inside_a_group_reads_the_scene_it_leaves_and_not_the_page() {
     let blend = |alpha, mode| DisplayItem::SaveLayerBlend { alpha, blend: LayerBlend::Css(mode) };
     let half = || DisplayItem::SaveLayerAlpha { alpha: 0.5 };
     let blur = || DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 1.0 }] };
-    let small = || DisplayItem::Concat(placed((0.5, 0.5), 0.0, (10.0, 10.0)));
-    let turned = || DisplayItem::Concat(placed((1.0, 1.0), 90.0, (40.0, 0.0)));
+    let small = || DisplayItem::Concat(Box::new(placed((0.5, 0.5), 0.0, (10.0, 10.0))));
+    let turned = || DisplayItem::Concat(Box::new(placed((1.0, 1.0), 90.0, (40.0, 0.0))));
     for (what, groups, expected) in [
         ("opacity", vec![half()], [178, 120, 50, 255]),
         ("blend", vec![blend(1.0, BlendMode::Multiply)], [100, 0, 0, 255]),
@@ -381,7 +381,7 @@ fn a_group_with_a_transition_blurs_what_lies_past_the_frame() {
         rect: Rect::new(-40.0, -40.0, 120.0, 120.0),
         paint: Paint::solid(Rgba::new(0, 200, 0, 255)),
     });
-    list.push(DisplayItem::Concat(placed((0.1, 0.1), 0.0, (30.0, 30.0))));
+    list.push(DisplayItem::Concat(Box::new(placed((0.1, 0.1), 0.0, (30.0, 30.0)))));
     crossing(&mut list);
     list.push(DisplayItem::Restore);
     for (renderer, out) in on_both(&gpu, &list) {
@@ -416,7 +416,7 @@ fn a_scaled_effect_that_reads_the_backdrop_has_solid_edges() {
     let effect = item(layer(corner, ShaderRole::Effect), BOX.0, BOX.1);
     for matrix in [placed((0.77, 0.77), 0.0, (20.3, 11.6)), placed((1.23, 1.23), 20.0, (30.0, 10.0))] {
         let mut list = list(120, 90, Rgba::BLACK);
-        list.push(DisplayItem::Concat(matrix));
+        list.push(DisplayItem::Concat(Box::new(matrix)));
         list.push(DisplayItem::ShaderBackdrop { item: Box::new(effect.clone()) });
         list.push(DisplayItem::SaveLayerShader { item: Box::new(effect.clone()) });
         list.push(DisplayItem::FillRect {

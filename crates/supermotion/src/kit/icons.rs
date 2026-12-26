@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Read};
+use std::{collections::HashMap, io::Read, sync::OnceLock};
 
 use flate2::read::GzDecoder;
 use serde_json::{Value, json};
@@ -9,29 +9,52 @@ use crate::suggest::closest;
 const PACKED: &[u8] = include_bytes!("../../assets/icons.tsv.gz");
 const SUGGESTED: usize = 3;
 
+struct IconIndex {
+    text: &'static str,
+    entries: HashMap<&'static str, (&'static str, &'static str)>,
+    names: Vec<&'static str>,
+}
+
+fn index() -> Result<&'static IconIndex, String> {
+    static INDEX: OnceLock<Result<IconIndex, String>> = OnceLock::new();
+    INDEX
+        .get_or_init(|| {
+            let mut text = String::new();
+            GzDecoder::new(PACKED)
+                .read_to_string(&mut text)
+                .map_err(|error| format!("Icon: reading the icon set: {error}"))?;
+            let text: &'static str = Box::leak(text.into_boxed_str());
+            let mut entries = HashMap::new();
+            let mut names = Vec::new();
+            for line in text.lines() {
+                let mut fields = line.split('\t');
+                let mut field = || fields.next().unwrap_or_default();
+                let (aliases, path, dots) = (field(), field(), field());
+                for alias in aliases.split(',') {
+                    entries.insert(alias, (path, dots));
+                    names.push(alias);
+                }
+            }
+            Ok(IconIndex { text, entries, names })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
 pub(super) fn run(name: &str, args: &Value, _: &Kit) -> Option<Result<Value, String>> {
     (name == "icon").then(|| icon(args["name"].as_str().unwrap_or_default()))
 }
 
-pub(crate) fn unpacked() -> std::io::Result<String> {
-    let mut text = String::new();
-    GzDecoder::new(PACKED).read_to_string(&mut text)?;
-    Ok(text)
+pub(crate) fn unpacked() -> std::io::Result<&'static str> {
+    index().map(|index| index.text).map_err(std::io::Error::other)
 }
 
 fn icon(asked: &str) -> Result<Value, String> {
-    let mut known = Vec::new();
-    for line in BufReader::new(GzDecoder::new(PACKED)).lines() {
-        let line = line.map_err(|error| format!("Icon: reading the icon set: {error}"))?;
-        let mut fields = line.split('\t');
-        let mut field = || fields.next().unwrap_or_default();
-        let (names, path, dots) = (field(), field(), field());
-        if names.split(',').any(|name| name == asked) {
-            return Ok(json!({ "path": path, "dots": dots }));
-        }
-        known.extend(names.split(',').map(str::to_owned));
+    let index = index()?;
+    if let Some(&(path, dots)) = index.entries.get(asked) {
+        return Ok(json!({ "path": path, "dots": dots }));
     }
-    let near = closest(asked, known.iter().map(String::as_str), SUGGESTED);
+    let near = closest(asked, index.names.iter().copied(), SUGGESTED);
     let hint = match near.as_slice() {
         [] => "the names are at https://lucide.dev/icons".to_owned(),
         [only] => format!("did you mean {only:?}?"),

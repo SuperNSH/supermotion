@@ -29,6 +29,7 @@ use crate::{
     Backend, Duck, Fps, Frame, FrameLayout, FrameSize, LoopCurve, MediaError, USER_LOG_TARGET,
     duck::{MIN_RAMP_S, ducker_for, voice_spans},
     loudness::{LOUDNESS_TRUE_PEAK_DBTP, LoudnessMeasure, silent_mix},
+    mix::Mixer,
     probe::{StreamShape, audio_stream},
     util::{env_binary, stderr_tail},
 };
@@ -533,6 +534,9 @@ pub struct EncoderConfig {
     pub draft: bool,
     pub threads: Option<u32>,
     pub faststart: bool,
+    pub frames_before: bool,
+    pub frames_after: bool,
+    pub subtitles: Vec<SubtitleTrack>,
 }
 
 impl EncoderConfig {
@@ -563,6 +567,9 @@ impl EncoderConfig {
             draft: false,
             threads: None,
             faststart: true,
+            frames_before: false,
+            frames_after: false,
+            subtitles: Vec::new(),
         }
     }
 
@@ -594,6 +601,8 @@ impl EncoderConfig {
             Some("--loop-count")
         } else if self.pix_fmt.is_some_and(|format| format != self.codec.default_pix_fmt()) && !vp9_alpha {
             Some("--pixel-format")
+        } else if !self.subtitles.is_empty() {
+            Some("--subtitles")
         } else {
             None
         }
@@ -757,6 +766,9 @@ impl EncoderConfig {
             )));
         }
         validate_audio_inputs(&self.audio)?;
+        if !self.subtitles.is_empty() {
+            subtitle_codec(container)?;
+        }
         self.loudness.as_ref().map_or(Ok(()), Loudness::validate)?;
         self.effective_hardware()?;
         Ok(())
@@ -795,6 +807,7 @@ impl EncoderConfig {
         pair(&mut args, "-r", self.fps.as_arg());
         pair(&mut args, "-i", "pipe:0");
         push_audio_inputs(&mut args, &self.audio);
+        push_subtitle_inputs(&mut args, &self.subtitles);
         if self.audio.is_empty() {
             flag(&mut args, "-an");
         }
@@ -809,13 +822,15 @@ impl EncoderConfig {
                 pair(&mut args, "-pix_fmt", pix_fmt.as_str());
             }
             _ => {
-                pair(&mut args, "-vf", video_filter(self.codec, pix_fmt, self.input));
+                let out_pix_fmt = out_pix_fmt(self.codec, pix_fmt, self.input, hardware);
+                let color_range = color_range_for(out_pix_fmt);
+                pair(&mut args, "-vf", video_filter(self.codec, out_pix_fmt, self.input, hardware));
                 self.push_codec_args(&mut args, hardware);
-                pair(&mut args, "-pix_fmt", pix_fmt.as_str());
+                pair(&mut args, "-pix_fmt", out_pix_fmt);
                 pair(&mut args, "-colorspace", "bt709");
                 pair(&mut args, "-color_primaries", "bt709");
                 pair(&mut args, "-color_trc", "bt709");
-                pair(&mut args, "-color_range", "tv");
+                pair(&mut args, "-color_range", color_range);
             }
         }
 
@@ -830,9 +845,22 @@ impl EncoderConfig {
                 self.audio_bitrate.map_or_else(|| container.audio_bitrate().to_owned(), |rate| rate.to_string()),
             );
             pair(&mut args, "-t", seconds(self.duration_s()));
+        } else if !self.subtitles.is_empty() {
+            pair(&mut args, "-map", "0:v:0");
         }
+        let first_subtitle_input = 1 + audio_files(&self.audio).0.len();
+        push_subtitle_args(&mut args, &self.subtitles, first_subtitle_input, container)?;
         if self.faststart && container.supports_faststart() {
-            pair(&mut args, "-movflags", "+faststart");
+            if container == Container::Mp4 && self.frames > 0 && self.subtitles.is_empty() {
+                // why: movenc.c silently ignores -moov_size alongside -movflags +faststart and aborts if reserved - actual < 8.
+                pair(
+                    &mut args,
+                    "-moov_size",
+                    reserved_moov_size(self.frames, filter.is_some(), self.duration_s()).to_string(),
+                );
+            } else {
+                pair(&mut args, "-movflags", "+faststart");
+            }
         }
         args.push(self.output.as_os_str().to_owned());
         Ok(args)
@@ -848,10 +876,12 @@ impl EncoderConfig {
         pair(&mut args, "-safe", "0");
         pair(&mut args, "-i", list.as_os_str().to_owned());
         pair(&mut args, "-i", audio.as_os_str().to_owned());
+        push_subtitle_inputs(&mut args, &self.subtitles);
         pair(&mut args, "-map", "0:v:0");
         pair(&mut args, "-map", "1:a:0");
         pair(&mut args, "-c:v", "copy");
         pair(&mut args, "-c:a", "copy");
+        push_subtitle_args(&mut args, &self.subtitles, 2, container)?;
         if self.faststart && container.supports_faststart() {
             pair(&mut args, "-movflags", "+faststart");
         }
@@ -869,6 +899,7 @@ impl EncoderConfig {
         pair(&mut args, "-safe", "0");
         pair(&mut args, "-i", list.as_os_str().to_owned());
         push_audio_inputs(&mut args, &self.audio);
+        push_subtitle_inputs(&mut args, &self.subtitles);
         pair(&mut args, "-c:v", "copy");
         if let Some(filter) = filter {
             filter.push(&mut args);
@@ -881,8 +912,12 @@ impl EncoderConfig {
                 self.audio_bitrate.map_or_else(|| container.audio_bitrate().to_owned(), |rate| rate.to_string()),
             );
             pair(&mut args, "-t", seconds(self.duration_s()));
+        } else if !self.subtitles.is_empty() {
+            pair(&mut args, "-map", "0:v:0");
         }
-        if container.supports_faststart() {
+        let first_subtitle_input = 1 + audio_files(&self.audio).0.len();
+        push_subtitle_args(&mut args, &self.subtitles, first_subtitle_input, container)?;
+        if self.faststart && container.supports_faststart() {
             pair(&mut args, "-movflags", "+faststart");
         }
         args.push(self.output.as_os_str().to_owned());
@@ -948,11 +983,12 @@ impl EncoderConfig {
             Codec::H264 if videotoolbox => {
                 pair(args, "-c:v", "h264_videotoolbox");
                 pair(args, "-b:v", self.videotoolbox_bitrate());
+                self.push_videotoolbox_args(args);
             }
             Codec::H264 => {
                 pair(args, "-c:v", "libx264");
                 pair(args, "-preset", self.preset_or(Preset::VeryFast).name());
-                self.push_threads(args);
+                pair(args, "-threads", self.threads.unwrap_or_else(x264_default_threads).to_string());
                 self.push_tune(args);
                 self.push_gop(args);
                 self.push_rate_args(args);
@@ -960,12 +996,22 @@ impl EncoderConfig {
             Codec::Hevc if videotoolbox => {
                 pair(args, "-c:v", "hevc_videotoolbox");
                 pair(args, "-b:v", self.videotoolbox_bitrate());
+                self.push_videotoolbox_args(args);
                 pair(args, "-tag:v", "hvc1");
             }
             Codec::Hevc => {
                 pair(args, "-c:v", "libx265");
                 pair(args, "-preset", self.preset_or(Preset::VeryFast).name());
-                self.push_threads(args);
+                let mut params = Vec::new();
+                if let Some(threads) = self.threads {
+                    params.push(format!("pools={threads}"));
+                }
+                if self.draft && self.preset.is_none() {
+                    params.extend(["bframes=0", "rc-lookahead=0", "aq-mode=0"].into_iter().map(str::to_owned));
+                }
+                if !params.is_empty() {
+                    pair(args, "-x265-params", params.join(":"));
+                }
                 self.push_tune(args);
                 self.push_gop(args);
                 self.push_rate_args(args);
@@ -975,13 +1021,14 @@ impl EncoderConfig {
                 pair(args, "-c:v", "hevc_videotoolbox");
                 pair(args, "-alpha_quality", "1");
                 pair(args, "-b:v", self.videotoolbox_bitrate());
+                pair(args, "-power_efficient", "0");
                 pair(args, "-tag:v", "hvc1");
             }
-            Codec::ProResProxy => push_prores(args, "0"),
-            Codec::ProResLt => push_prores(args, "1"),
-            Codec::ProRes422Standard => push_prores(args, "2"),
-            Codec::ProRes422 => push_prores(args, "3"),
-            Codec::ProRes4444 => push_prores(args, "4"),
+            Codec::ProResProxy => push_prores(args, "0", hardware),
+            Codec::ProResLt => push_prores(args, "1", hardware),
+            Codec::ProRes422Standard => push_prores(args, "2", hardware),
+            Codec::ProRes422 => push_prores(args, "3", hardware),
+            Codec::ProRes4444 => push_prores(args, "4", hardware),
             Codec::Vp9 => {
                 pair(args, "-c:v", "libvpx-vp9");
                 pair(args, "-row-mt", "1");
@@ -997,13 +1044,16 @@ impl EncoderConfig {
                         pair(args, "-c:v", "libaom-av1");
                         pair(args, "-cpu-used", self.preset_or(Preset::Fast).cpu_used().to_string());
                         pair(args, "-row-mt", "1");
+                        self.push_threads(args);
                     }
                     _ => {
                         pair(args, "-c:v", "libsvtav1");
                         pair(args, "-preset", self.preset_or(Preset::Fast).svt_av1().to_string());
+                        if let Some(threads) = self.threads {
+                            pair(args, "-svtav1-params", format!("lp={threads}"));
+                        }
                     }
                 }
-                self.push_threads(args);
                 self.push_gop(args);
                 self.push_rate_args(args);
             }
@@ -1064,11 +1114,26 @@ impl EncoderConfig {
     fn videotoolbox_bitrate(&self) -> String {
         self.bitrate.unwrap_or(12_000_000).to_string()
     }
+
+    fn push_videotoolbox_args(&self, args: &mut Vec<OsString>) {
+        pair(args, "-power_efficient", "0");
+        if self.frames_before {
+            pair(args, "-frames_before", "1");
+        }
+        if self.frames_after {
+            pair(args, "-frames_after", "1");
+        }
+    }
 }
 
-fn push_prores(args: &mut Vec<OsString>, profile: &str) {
-    pair(args, "-c:v", "prores_ks");
+fn push_prores(args: &mut Vec<OsString>, profile: &str, hardware: Hardware) {
+    let encoder = if hardware == Hardware::VideoToolbox { "prores_videotoolbox" } else { "prores_ks" };
+    pair(args, "-c:v", encoder);
     pair(args, "-profile:v", profile);
+    if hardware == Hardware::VideoToolbox {
+        // why: virtualized macOS runners lack hardware ProRes encoders and fail with -12908 without -allow_sw 1.
+        pair(args, "-allow_sw", "1");
+    }
 }
 
 fn av1_encoder() -> Option<&'static str> {
@@ -1103,19 +1168,67 @@ fn requested_hardware(codec: Codec, hardware: Hardware) -> Result<Hardware, Medi
             if !cfg!(target_os = "macos") {
                 return Err(MediaError::invalid_config("VideoToolbox is only available on macOS"));
             }
-            if !matches!(codec, Codec::H264 | Codec::Hevc) {
+            if videotoolbox_encoder(codec).is_none() {
                 return Err(MediaError::invalid_config(format!("VideoToolbox cannot encode {codec}; use software")));
             }
             Ok(Hardware::VideoToolbox)
         }
         Hardware::Auto => {
-            if cfg!(target_os = "macos") && matches!(codec, Codec::H264 | Codec::Hevc) {
+            if cfg!(target_os = "macos") && videotoolbox_encoder(codec).is_some() {
                 Ok(Hardware::VideoToolbox)
             } else {
                 Ok(Hardware::Software)
             }
         }
     }
+}
+
+fn clamp_x264_threads(p_cores: Option<u32>, fallback_cores: usize) -> u32 {
+    let fallback = u32::try_from(fallback_cores).unwrap_or(u32::MAX).max(1);
+    match p_cores {
+        Some(cores) if cores > 0 => cores.min(fallback),
+        _ => fallback,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn perflevel0_physicalcpu() -> Option<u32> {
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *mut std::ffi::c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+
+    let mut value: i32 = 0;
+    let mut len = std::mem::size_of::<i32>();
+    // SAFETY: name is a valid NUL-terminated C string, and oldp/oldlenp point to live stack storage of size len.
+    let status = unsafe {
+        sysctlbyname(
+            c"hw.perflevel0.physicalcpu".as_ptr(),
+            (&raw mut value).cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status == 0 && len == std::mem::size_of::<i32>() && value > 0 { u32::try_from(value).ok() } else { None }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn perflevel0_physicalcpu() -> Option<u32> {
+    None
+}
+
+fn x264_default_threads() -> u32 {
+    static THREADS: OnceLock<u32> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let fallback = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        clamp_x264_threads(perflevel0_physicalcpu(), fallback)
+    })
 }
 
 const X264_OUTRUNS_HARDWARE_CORES: usize = 8;
@@ -1144,16 +1257,10 @@ fn videotoolbox_encoder(codec: Codec) -> Option<&'static str> {
     match codec {
         Codec::H264 => Some("h264_videotoolbox"),
         Codec::Hevc | Codec::HevcAlpha => Some("hevc_videotoolbox"),
-        Codec::ProRes422
-        | Codec::ProRes422Standard
-        | Codec::ProResLt
-        | Codec::ProResProxy
-        | Codec::ProRes4444
-        | Codec::Vp9
-        | Codec::Av1
-        | Codec::WebpAnim
-        | Codec::Apng
-        | Codec::Gif => None,
+        Codec::ProRes422 | Codec::ProRes422Standard | Codec::ProResLt | Codec::ProResProxy | Codec::ProRes4444 => {
+            Some("prores_videotoolbox")
+        }
+        Codec::Vp9 | Codec::Av1 | Codec::WebpAnim | Codec::Apng | Codec::Gif => None,
     }
 }
 
@@ -1224,24 +1331,16 @@ fn open_socket_stdin() -> Option<(FfmpegStdin, Stdio)> {
     const SO_SNDBUF: i32 = 0x1001;
     const SO_RCVBUF: i32 = 0x1002;
     const SO_NOSIGPIPE: i32 = 0x1022;
-    const SOCKET_BUF_BYTES: i32 = 1 << 20;
+    const SOCKET_BUF_SIZES: [i32; 3] = [4 << 20, 2 << 20, 1 << 20];
 
     unsafe extern "C" {
         fn setsockopt(socket: i32, level: i32, name: i32, value: *const std::ffi::c_void, len: u32) -> i32;
     }
 
     let (writer, reader) = UnixStream::pair().ok()?;
-    let buf_size = SOCKET_BUF_BYTES;
     let no_sigpipe = 1i32;
     // SAFETY: writer and reader are valid open socket file descriptors; pointers reference live stack i32 values.
     unsafe {
-        setsockopt(
-            writer.as_raw_fd(),
-            SOL_SOCKET,
-            SO_SNDBUF,
-            (&raw const buf_size).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
         setsockopt(
             writer.as_raw_fd(),
             SOL_SOCKET,
@@ -1249,13 +1348,30 @@ fn open_socket_stdin() -> Option<(FfmpegStdin, Stdio)> {
             (&raw const no_sigpipe).cast(),
             std::mem::size_of::<i32>() as u32,
         );
-        setsockopt(
-            reader.as_raw_fd(),
-            SOL_SOCKET,
-            SO_RCVBUF,
-            (&raw const buf_size).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
+        for buf_size in SOCKET_BUF_SIZES {
+            if setsockopt(
+                writer.as_raw_fd(),
+                SOL_SOCKET,
+                SO_SNDBUF,
+                (&raw const buf_size).cast(),
+                std::mem::size_of::<i32>() as u32,
+            ) == 0
+            {
+                break;
+            }
+        }
+        for buf_size in SOCKET_BUF_SIZES {
+            if setsockopt(
+                reader.as_raw_fd(),
+                SOL_SOCKET,
+                SO_RCVBUF,
+                (&raw const buf_size).cast(),
+                std::mem::size_of::<i32>() as u32,
+            ) == 0
+            {
+                break;
+            }
+        }
     }
     let _ = writer.shutdown(Shutdown::Read);
     let _ = reader.shutdown(Shutdown::Write);
@@ -1266,7 +1382,7 @@ fn open_socket_stdin() -> Option<(FfmpegStdin, Stdio)> {
 #[cfg(target_os = "linux")]
 fn enlarge_linux_pipe(pipe: &ChildStdin) {
     const F_SETPIPE_SZ: i32 = 1031;
-    const PIPE_BUF_BYTES: i32 = 1 << 20;
+    const PIPE_BUF_SIZES: [i32; 3] = [4 << 20, 2 << 20, 1 << 20];
 
     unsafe extern "C" {
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
@@ -1274,7 +1390,11 @@ fn enlarge_linux_pipe(pipe: &ChildStdin) {
 
     // SAFETY: pipe is an open pipe fd and F_SETPIPE_SZ takes a single c_int buffer size argument.
     unsafe {
-        let _ = fcntl(pipe.as_raw_fd(), F_SETPIPE_SZ, PIPE_BUF_BYTES);
+        for size in PIPE_BUF_SIZES {
+            if fcntl(pipe.as_raw_fd(), F_SETPIPE_SZ, size) >= 0 {
+                break;
+            }
+        }
     }
 }
 
@@ -1381,7 +1501,7 @@ impl FfmpegEncoder {
 
     pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
         if self.frames_written >= self.config.frames {
-            return Err(MediaError::Writer(format!(
+            return Err(MediaError::writer(format!(
                 "frame {} exceeds the configured {} frames",
                 self.frames_written, self.config.frames
             )));
@@ -1397,7 +1517,7 @@ impl FfmpegEncoder {
             )));
         }
         let Some(stdin) = self.stdin.as_mut() else {
-            return Err(MediaError::Writer("the encoder is already finishing".into()));
+            return Err(MediaError::writer("the encoder is already finishing"));
         };
         match stdin.write_all(frame.data()) {
             Ok(()) => {
@@ -1417,7 +1537,7 @@ impl FfmpegEncoder {
             return Err(self.failure(status, &stderr));
         }
         if self.frames_written != self.config.frames {
-            return Err(MediaError::Writer(format!(
+            return Err(MediaError::writer(format!(
                 "the encoder received {} of {} frames",
                 self.frames_written, self.config.frames
             )));
@@ -1449,7 +1569,7 @@ impl FfmpegEncoder {
         if refused_the_encoder && let Err(missing) = self.config.ensure_software_encoder() {
             return missing;
         }
-        MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(stderr) }
+        MediaError::ffmpeg_failed(status.to_string(), stderr_tail(stderr))
     }
 
     fn take_stderr(&mut self) -> String {
@@ -1558,10 +1678,10 @@ pub fn join_segments_with_audio(
             }
         })?;
     if !output.status.success() {
-        return Err(MediaError::FfmpegFailed {
-            status: output.status.to_string(),
-            stderr_tail: stderr_tail(&String::from_utf8_lossy(&output.stderr)),
-        });
+        return Err(MediaError::ffmpeg_failed(
+            output.status.to_string(),
+            stderr_tail(&String::from_utf8_lossy(&output.stderr)),
+        ));
     }
     Ok(())
 }
@@ -1633,7 +1753,7 @@ fn run_cancellable(
             process.kill();
             let _ = process.wait(None);
             let _ = stderr.join();
-            return Err(MediaError::FfmpegFailed { status: "cancelled".into(), stderr_tail: String::new() });
+            return Err(MediaError::ffmpeg_failed("cancelled", String::new()));
         }
         let polled = process.lock().try_wait().map_err(|error| MediaError::io("wait for ffmpeg", error))?;
         if let Some(status) = polled {
@@ -1645,7 +1765,7 @@ fn run_cancellable(
     if status.success() {
         return Ok(());
     }
-    Err(MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(&stderr) })
+    Err(MediaError::ffmpeg_failed(status.to_string(), stderr_tail(&stderr)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1698,31 +1818,49 @@ pub fn add_subtitles(
     run_cancellable(&ffmpeg_binary(), &args, "nsh-media-ffmpeg-subtitles", cancelled)
 }
 
+fn push_subtitle_inputs(args: &mut Vec<OsString>, tracks: &[SubtitleTrack]) {
+    for track in tracks {
+        pair(args, "-i", &track.path);
+    }
+}
+
+fn push_subtitle_args(
+    args: &mut Vec<OsString>,
+    tracks: &[SubtitleTrack],
+    first_input: usize,
+    container: Container,
+) -> Result<(), MediaError> {
+    if tracks.is_empty() {
+        return Ok(());
+    }
+    let codec = subtitle_codec(container)?;
+    for (index, track) in tracks.iter().enumerate() {
+        pair(args, "-map", format!("{}:s", first_input + index));
+        pair(args, &format!("-metadata:s:s:{index}"), format!("language={}", track.language));
+    }
+    pair(args, "-c:s", codec);
+    pair(args, "-fflags", "+bitexact");
+    pair(args, "-flags:s", "+bitexact");
+    Ok(())
+}
+
 fn subtitle_arguments(
     video: &Path,
     output: &Path,
     tracks: &[SubtitleTrack],
     container: Container,
 ) -> Result<Vec<OsString>, MediaError> {
-    let codec = subtitle_codec(container)?;
+    subtitle_codec(container)?;
     let mut args = Vec::new();
     for name in ["-hide_banner", "-loglevel", "error", "-y"] {
         flag(&mut args, name);
     }
     pair(&mut args, "-i", video);
-    for track in tracks {
-        pair(&mut args, "-i", &track.path);
-    }
+    push_subtitle_inputs(&mut args, tracks);
     pair(&mut args, "-map", "0:v");
     pair(&mut args, "-map", "0:a?");
-    for (index, track) in tracks.iter().enumerate() {
-        pair(&mut args, "-map", format!("{}:s", index + 1));
-        pair(&mut args, &format!("-metadata:s:s:{index}"), format!("language={}", track.language));
-    }
     pair(&mut args, "-c", "copy");
-    pair(&mut args, "-c:s", codec);
-    pair(&mut args, "-fflags", "+bitexact");
-    pair(&mut args, "-flags:s", "+bitexact");
+    push_subtitle_args(&mut args, tracks, 1, container)?;
     if container.supports_faststart() {
         pair(&mut args, "-movflags", "+faststart");
     }
@@ -1730,21 +1868,55 @@ fn subtitle_arguments(
     Ok(args)
 }
 
-fn video_filter(codec: Codec, pix_fmt: PixelFormat, input: FrameLayout) -> String {
+fn out_pix_fmt(codec: Codec, pix_fmt: PixelFormat, input: FrameLayout, hardware: Hardware) -> &'static str {
+    if hardware == Hardware::VideoToolbox {
+        // why: prores_videotoolbox expects p210le for 422 and bgra for 4444, never yuv422p10le.
+        match codec {
+            Codec::ProRes422 | Codec::ProRes422Standard | Codec::ProResLt | Codec::ProResProxy => return "p210le",
+            Codec::ProRes4444 => return "bgra",
+            _ if input == FrameLayout::Nv12 && pix_fmt == PixelFormat::Yuv420p => return "nv12",
+            _ => {}
+        }
+    }
+    pix_fmt.as_str()
+}
+
+// why: VideoToolbox has no tv-range BGRA pixel format, so prores_videotoolbox rejects bgra tagged with range tv.
+fn color_range_for(out_pix_fmt: &str) -> &'static str {
+    if out_pix_fmt == "bgra" { "pc" } else { "tv" }
+}
+
+fn video_filter(codec: Codec, out_pix_fmt: &str, input: FrameLayout, hardware: Hardware) -> String {
+    // why: output -colorspace/-color_range flags do not tag rawvideo input frames, so setparams is required to avoid BT.601 mismatch.
     const TAGS: &str = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
     match input {
         FrameLayout::Yuv420p => return TAGS.to_owned(),
-        FrameLayout::Nv12 => return format!("{TAGS},format={}", pix_fmt.as_str()),
+        FrameLayout::Nv12 if hardware == Hardware::VideoToolbox && out_pix_fmt == "nv12" => {
+            return TAGS.to_owned();
+        }
+        FrameLayout::Nv12 => return format!("{TAGS},format={out_pix_fmt}"),
         FrameLayout::Rgba => {}
     }
+    let range = color_range_for(out_pix_fmt);
     let chain = format!(
-        "scale=out_color_matrix=bt709:out_range=tv,format={},setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
-        pix_fmt.as_str()
+        "scale=out_color_matrix=bt709:out_range={range},format={out_pix_fmt},setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range={range}"
     );
     if codec == Codec::HevcAlpha {
         return format!("premultiply=inplace=1,{chain}");
     }
     chain
+}
+
+fn reserved_moov_size(frames: u64, has_audio: bool, duration_s: f64) -> u64 {
+    let base = 32 * 1024u64;
+    let video = frames.saturating_mul(64);
+    let audio = if has_audio {
+        let secs = if duration_s.is_finite() && duration_s > 0.0 { duration_s.ceil() as u64 } else { 0 };
+        (16 * 1024u64).saturating_add(secs.saturating_mul(2048))
+    } else {
+        0
+    };
+    base.saturating_add(video).saturating_add(audio)
 }
 
 fn audio_graph(
@@ -1753,6 +1925,17 @@ fn audio_graph(
     duration_s: f64,
     first_input: usize,
     normalize: Option<&str>,
+) -> String {
+    audio_graph_inner(audio, shapes, duration_s, first_input, normalize, true)
+}
+
+fn audio_graph_inner(
+    audio: &[AudioInput],
+    shapes: &[StreamShape],
+    duration_s: f64,
+    first_input: usize,
+    normalize: Option<&str>,
+    limit_tail: bool,
 ) -> String {
     let (_, file_of_clip) = audio_files(audio);
     let mut streams: Vec<(usize, usize)> = Vec::new();
@@ -1836,11 +2019,15 @@ fn audio_graph(
     }
     let inputs: String = (0..audio.len()).map(|index| format!("[a{index}]")).collect();
     let mix = format!("{inputs}amix=inputs={}:normalize=0:dropout_transition=0", audio.len());
-    match normalize {
-        None => chains.push(format!("{mix},{MASTER_LIMITER}[aout]")),
-        Some(filter) => {
+    match (normalize, limit_tail) {
+        (None, _) => chains.push(format!("{mix},{MASTER_LIMITER}[aout]")),
+        (Some(filter), true) => {
             chains.push(format!("{mix}{}[mix]", silence_until(duration_s)));
             chains.push(format!("[mix]{filter},{MASTER_LIMITER}[aout]"));
+        }
+        (Some(filter), false) => {
+            chains.push(format!("{mix}{}[mix]", silence_until(duration_s)));
+            chains.push(format!("[mix]{filter}[aout]"));
         }
     }
     chains.join(";")
@@ -2122,19 +2309,32 @@ fn loudness_apply_filter(target: f64, measured: LoudnessMeasure) -> String {
 fn measure_loudness(audio: &[AudioInput], duration_s: f64, loudness: &Loudness) -> Result<LoudnessMeasure, MediaError> {
     let target = loudness.target;
     let (audio, duration_s) = loudness.measured_mix(audio, duration_s);
-    let measured = match run_loudness_measure(audio, duration_s, &loudness_measure_filter(target, 0.0))? {
-        Some(measured) => measured,
-        None => run_loudness_measure(
-            audio,
-            duration_s.max(SHORT_MIX_PAD_S),
-            &loudness_measure_filter(target, SHORT_MIX_PAD_S),
-        )?
-        .ok_or_else(silent_mix)?,
+    let measured = match measure_loudness_in_process(audio, duration_s) {
+        Ok(Some(measured)) => measured,
+        Ok(None) => return Err(silent_mix()),
+        Err(error) if error.code() == crate::error::code::AUDIO => measure_loudness_ffmpeg(audio, duration_s, target)?,
+        Err(error) => return Err(error),
     };
     if let Some(message) = measured.shortfall(target) {
         log::warn!(target: USER_LOG_TARGET, "{message}");
     }
     Ok(measured)
+}
+
+fn measure_loudness_in_process(audio: &[AudioInput], duration_s: f64) -> Result<Option<LoudnessMeasure>, MediaError> {
+    Mixer::new(audio, duration_s)?.measure()
+}
+
+fn measure_loudness_ffmpeg(audio: &[AudioInput], duration_s: f64, target: f64) -> Result<LoudnessMeasure, MediaError> {
+    match run_loudness_measure(audio, duration_s, &loudness_measure_filter(target, 0.0))? {
+        Some(measured) => Ok(measured),
+        None => run_loudness_measure(
+            audio,
+            duration_s.max(SHORT_MIX_PAD_S),
+            &loudness_measure_filter(target, SHORT_MIX_PAD_S),
+        )?
+        .ok_or_else(silent_mix),
+    }
 }
 
 fn run_loudness_measure(
@@ -2144,7 +2344,7 @@ fn run_loudness_measure(
 ) -> Result<Option<LoudnessMeasure>, MediaError> {
     let binary = ffmpeg_binary();
     let filter = format!("{MASTER_LIMITER},aresample=192000,{filter}{COUNT_ALL_ONCE}");
-    let graph = AudioFilter::new(audio_graph(audio, &stream_shapes(audio), duration_s, 0, Some(&filter)))?;
+    let graph = AudioFilter::new(audio_graph_inner(audio, &stream_shapes(audio), duration_s, 0, Some(&filter), false))?;
     let mut args: Vec<OsString> = Vec::new();
     for name in ["-hide_banner", "-nostats", "-v", "info", "-y"] {
         flag(&mut args, name);
@@ -2166,14 +2366,13 @@ fn run_loudness_measure(
         })?;
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() {
-        return Err(MediaError::FfmpegFailed { status: output.status.to_string(), stderr_tail: stderr_tail(&stderr) });
+        return Err(MediaError::ffmpeg_failed(output.status.to_string(), stderr_tail(&stderr)));
     }
     parse_loudness(&stderr)
 }
 
 fn parse_loudness(stderr: &str) -> Result<Option<LoudnessMeasure>, MediaError> {
-    let unreadable =
-        || MediaError::FfmpegFailed { status: "the loudness measurement".into(), stderr_tail: stderr_tail(stderr) };
+    let unreadable = || MediaError::ffmpeg_failed("the loudness measurement", stderr_tail(stderr));
     let block = stderr
         .rfind('{')
         .and_then(|open| stderr[open..].find('}').map(|close| &stderr[open..=open + close]))
@@ -2266,7 +2465,9 @@ pub fn encode_audio(
     };
     let binary = ffmpeg_binary();
     let mix = audio_graph(audio, &stream_shapes(audio), duration_s, 0, normalize.as_deref());
-    let filter = AudioFilter::new(mix.replace("[aout]", &format!("{}[aout]", silence_until(duration_s))))?;
+    let graph =
+        if normalize.is_none() { mix.replace("[aout]", &format!("{}[aout]", silence_until(duration_s))) } else { mix };
+    let filter = AudioFilter::new(graph)?;
     let args = audio_only_arguments(output, audio, duration_s, container, bitrate, &filter);
     run_cancellable(&binary, &args, "nsh-media-ffmpeg-audio", cancelled)
 }
@@ -2327,7 +2528,7 @@ pub fn encode_webp(frame: &Frame, quality: u8) -> Result<Vec<u8>, MediaError> {
     let output = child.wait_with_output().map_err(|error| MediaError::io("wait for ffmpeg", error))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        return Err(MediaError::FfmpegFailed { status: output.status.to_string(), stderr_tail: stderr_tail(&stderr) });
+        return Err(MediaError::ffmpeg_failed(output.status.to_string(), stderr_tail(&stderr)));
     }
     written.map_err(|error| MediaError::io("write to ffmpeg's stdin", error))?;
     Ok(output.stdout)
@@ -2370,10 +2571,29 @@ mod tests {
         assert!(has_pair(&args, "-color_primaries", "bt709"));
         assert!(has_pair(&args, "-color_trc", "bt709"));
         assert!(has_pair(&args, "-color_range", "tv"));
-        assert!(has_pair(&args, "-movflags", "+faststart"));
+        assert!(has_pair(&args, "-moov_size", &reserved_moov_size(30, false, 1.0).to_string()));
+        assert!(!args.contains(&"-movflags".to_string()));
         assert!(args.contains(&"-an".to_string()));
         assert!(has_pair(&args, "-pix_fmt", "rgba"));
         assert_eq!(args.last().unwrap(), "out.mp4");
+    }
+
+    #[test]
+    fn x264_thread_cap_clamps_to_p_cores_and_emits_threads() {
+        assert_eq!(clamp_x264_threads(Some(8), 14), 8);
+        assert_eq!(clamp_x264_threads(Some(16), 8), 8);
+        assert_eq!(clamp_x264_threads(Some(0), 6), 6);
+        assert_eq!(clamp_x264_threads(None, 6), 6);
+        assert_eq!(clamp_x264_threads(None, 0), 1);
+
+        let default_args = args(&config(Codec::H264, "out.mp4"));
+        assert!(has_pair(&default_args, "-c:v", "libx264"));
+        assert!(has_pair(&default_args, "-threads", &x264_default_threads().to_string()));
+
+        let mut explicit = config(Codec::H264, "out.mp4");
+        explicit.threads = Some(3);
+        let explicit_args = args(&explicit);
+        assert!(has_pair(&explicit_args, "-threads", "3"));
     }
 
     #[test]
@@ -2399,6 +2619,41 @@ mod tests {
         let args = args(&config(Codec::ProRes4444, "out.mov"));
         assert!(has_pair(&args, "-profile:v", "4"));
         assert!(has_pair(&args, "-pix_fmt", "yuva444p10le"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prores_videotoolbox_uses_p210le_for_422_and_bgra_for_4444() {
+        for (codec, profile) in [
+            (Codec::ProResProxy, "0"),
+            (Codec::ProResLt, "1"),
+            (Codec::ProRes422Standard, "2"),
+            (Codec::ProRes422, "3"),
+        ] {
+            let mut config = EncoderConfig::new("out.mov", FrameSize::new(320, 240), Fps::new(30, 1), 30, codec);
+            config.hardware = Hardware::VideoToolbox;
+            let args = args(&config);
+            assert!(has_pair(&args, "-c:v", "prores_videotoolbox"), "{codec}: {args:?}");
+            assert!(has_pair(&args, "-profile:v", profile), "{codec}: {args:?}");
+            assert!(has_pair(&args, "-allow_sw", "1"), "{codec}: {args:?}");
+            assert!(has_pair(&args, "-pix_fmt", "p210le"), "{codec}: {args:?}");
+            assert!(has_pair(&args, "-color_range", "tv"), "{codec}: {args:?}");
+            assert!(value_of(&args, "-vf").contains("format=p210le"), "{codec}: {args:?}");
+            assert!(value_of(&args, "-vf").contains("range=tv"), "{codec}: {args:?}");
+            assert!(!args.iter().any(|arg| arg.contains("yuv422p10le")), "{codec}: {args:?}");
+        }
+        let mut prores_4444 =
+            EncoderConfig::new("out.mov", FrameSize::new(320, 240), Fps::new(30, 1), 30, Codec::ProRes4444);
+        prores_4444.hardware = Hardware::VideoToolbox;
+        let args = args(&prores_4444);
+        assert!(has_pair(&args, "-c:v", "prores_videotoolbox"), "{args:?}");
+        assert!(has_pair(&args, "-profile:v", "4"), "{args:?}");
+        assert!(has_pair(&args, "-allow_sw", "1"), "{args:?}");
+        assert!(has_pair(&args, "-pix_fmt", "bgra"), "{args:?}");
+        assert!(has_pair(&args, "-color_range", "pc"), "{args:?}");
+        assert!(value_of(&args, "-vf").contains("format=bgra"), "{args:?}");
+        assert!(value_of(&args, "-vf").contains("range=pc"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg.contains("yuva444p10le")), "{args:?}");
     }
 
     #[test]
@@ -2802,6 +3057,45 @@ mod tests {
     fn a_short_mix_is_measured_with_silence_after_it() {
         assert_eq!(loudness_measure_filter(-14.0, 0.0), "loudnorm=I=-14.00:TP=-1.50:LRA=11.00:print_format=json");
         assert!(loudness_measure_filter(-14.0, SHORT_MIX_PAD_S).starts_with("apad=pad_dur=1.00,loudnorm=I=-14.00"));
+    }
+
+    #[test]
+    fn in_process_loudness_matches_ebu_r128_and_caps_at_true_peak() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        let amplitude = 10f64.powf(-23.0 / 20.0);
+        let frames = 48_000 * 2;
+        let samples: Vec<i16> = (0..frames)
+            .flat_map(|index| {
+                let value =
+                    (amplitude * (2.0 * std::f64::consts::PI * 1_000.0 * index as f64 / 48_000.0).sin() * 32_767.0)
+                        .round() as i16;
+                [value, value]
+            })
+            .collect();
+        crate::mix::tests::write_wav(&path, 48_000, 2, &samples);
+        let clips = [AudioInput::new(&path)];
+
+        let measured = measure_loudness(&clips, 2.0, &(-14.0).into()).unwrap();
+        assert!((measured.integrated_lufs + 23.0).abs() < 0.1, "{measured:?}");
+        assert!((measured.true_peak_dbtp + 23.0).abs() < 0.1, "{measured:?}");
+        assert!((measured.gain_db(-14.0) - 9.0).abs() < 0.1, "{measured:?}");
+
+        let capped = measure_loudness(&clips, 2.0, &(-1.0).into()).unwrap();
+        assert!((capped.gain_db(-1.0) - 21.5).abs() < 0.1, "{capped:?}");
+    }
+
+    #[test]
+    fn in_process_loudness_refuses_silence_and_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let silence = dir.path().join("silence.wav");
+        crate::mix::tests::write_wav(&silence, 48_000, 2, &vec![0; 48_000 * 2]);
+        let error = measure_loudness(&[AudioInput::new(&silence)], 1.0, &(-14.0).into()).unwrap_err();
+        assert!(error.to_string().contains("the mix is silent"), "{error}");
+
+        let missing = AudioInput::new("/nonexistent/nsh-media/missing-loudness.wav");
+        let error = measure_loudness(&[missing], 1.0, &(-14.0).into()).unwrap_err();
+        assert_eq!(error.code(), crate::code::IO, "{error}");
     }
 
     #[test]
@@ -3381,6 +3675,59 @@ mod tests {
         assert_eq!(Container::from_path("a.m4a").unwrap(), Container::M4a);
         assert!(Container::Wav.is_audio_only() && !Container::Mp4.is_audio_only());
     }
+
+    #[test]
+    fn inline_subtitles_mux_into_encode_pass_without_moov_size() {
+        let mut cfg = config(Codec::H264, "out.mp4");
+        cfg.hardware = Hardware::Software;
+        cfg.audio = vec![AudioInput::new("/tmp/a.wav"), AudioInput::new("/tmp/a.wav")];
+        cfg.subtitles = vec![
+            "eng=/tmp/en.srt".parse().expect("valid english subtitle"),
+            "spa=/tmp/es.vtt".parse().expect("valid spanish subtitle"),
+        ];
+        assert_eq!(cfg.ffmpeg_only_option(), Some("--subtitles"));
+        let args = args(&cfg);
+        assert!(has_pair(&args, "-i", "/tmp/a.wav"));
+        assert!(has_pair(&args, "-i", "/tmp/en.srt"));
+        assert!(has_pair(&args, "-i", "/tmp/es.vtt"));
+        assert!(has_pair(&args, "-map", "0:v:0"));
+        assert!(has_pair(&args, "-map", "[aout]"));
+        assert!(has_pair(&args, "-map", "2:s"));
+        assert!(has_pair(&args, "-metadata:s:s:0", "language=eng"));
+        assert!(has_pair(&args, "-map", "3:s"));
+        assert!(has_pair(&args, "-metadata:s:s:1", "language=spa"));
+        assert!(has_pair(&args, "-c:s", "mov_text"));
+        assert!(has_pair(&args, "-fflags", "+bitexact"));
+        assert!(has_pair(&args, "-flags:s", "+bitexact"));
+        assert!(has_pair(&args, "-movflags", "+faststart"));
+        assert!(!args.iter().any(|arg| arg == "-moov_size"));
+        assert!(value_of(&args, "-vf").contains("format=yuv420p"));
+    }
+
+    #[test]
+    fn inline_subtitles_without_audio_map_video_stream_explicitly() {
+        let mut cfg = config(Codec::H264, "out.mkv");
+        cfg.hardware = Hardware::Software;
+        cfg.subtitles = vec!["eng=/tmp/en.srt".parse().expect("valid subtitle")];
+        let args = args(&cfg);
+        assert!(has_pair(&args, "-i", "/tmp/en.srt"));
+        assert!(has_pair(&args, "-map", "0:v:0"));
+        assert!(has_pair(&args, "-map", "1:s"));
+        assert!(has_pair(&args, "-metadata:s:s:0", "language=eng"));
+        assert!(has_pair(&args, "-c:s", "srt"));
+        assert!(has_pair(&args, "-fflags", "+bitexact"));
+        assert!(has_pair(&args, "-flags:s", "+bitexact"));
+        assert!(!args.iter().any(|arg| arg == "-moov_size"));
+        assert!(!args.iter().any(|arg| arg == "-movflags"));
+    }
+
+    #[test]
+    fn inline_subtitles_refuse_unsupported_container() {
+        let mut cfg = config(Codec::Gif, "out.gif");
+        cfg.subtitles = vec!["eng=/tmp/en.srt".parse().expect("valid subtitle")];
+        let error = cfg.validate().expect_err("gif does not support subtitle tracks");
+        assert!(error.to_string().contains("subtitle tracks"), "{error}");
+    }
 }
 
 #[cfg(test)]
@@ -3557,6 +3904,46 @@ mod nv12_and_segment_tests {
         assert!(has_pair(&join_args, "-c:v", "copy"));
         assert!(has_pair(&join_args, "-c:a", "copy"));
         assert!(has_pair(&join_args, "-movflags", "+faststart"));
+        assert!(!join_args.iter().any(|arg| arg == "-moov_size"), "{join_args:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_segment_flags_and_power_efficient() {
+        for codec in [Codec::H264, Codec::Hevc] {
+            let mut single = EncoderConfig::new("single.mp4", FrameSize::new(320, 240), Fps::new(30, 1), 30, codec);
+            single.hardware = Hardware::VideoToolbox;
+            let single_args = strings(single.arguments().expect("arguments"));
+            assert!(has_pair(&single_args, "-power_efficient", "0"), "{single_args:?}");
+            assert!(!single_args.iter().any(|arg| arg == "-frames_before"), "{single_args:?}");
+            assert!(!single_args.iter().any(|arg| arg == "-frames_after"), "{single_args:?}");
+            assert!(
+                !(single_args.iter().any(|arg| arg == "-moov_size")
+                    && single_args.iter().any(|arg| arg == "-movflags")),
+                "{single_args:?}"
+            );
+
+            let mut middle = EncoderConfig::new("seg.mp4", FrameSize::new(320, 240), Fps::new(30, 1), 30, codec);
+            middle.hardware = Hardware::VideoToolbox;
+            middle.faststart = false;
+            middle.frames_before = true;
+            middle.frames_after = true;
+            let middle_args = strings(middle.arguments().expect("arguments"));
+            assert!(has_pair(&middle_args, "-power_efficient", "0"), "{middle_args:?}");
+            assert!(has_pair(&middle_args, "-frames_before", "1"), "{middle_args:?}");
+            assert!(has_pair(&middle_args, "-frames_after", "1"), "{middle_args:?}");
+            assert!(!middle_args.iter().any(|arg| arg == "-movflags"), "{middle_args:?}");
+            assert!(!middle_args.iter().any(|arg| arg == "-moov_size"), "{middle_args:?}");
+        }
+
+        let mut software = h264("sw.mp4");
+        software.frames_before = true;
+        software.frames_after = true;
+        let sw_args = strings(software.arguments().expect("arguments"));
+        assert!(has_pair(&sw_args, "-pix_fmt", "yuv420p"), "{sw_args:?}");
+        assert!(!sw_args.iter().any(|arg| arg == "-frames_before"), "{sw_args:?}");
+        assert!(!sw_args.iter().any(|arg| arg == "-frames_after"), "{sw_args:?}");
+        assert!(!sw_args.iter().any(|arg| arg == "-power_efficient"), "{sw_args:?}");
     }
 
     #[test]
@@ -3571,9 +3958,36 @@ mod nv12_and_segment_tests {
         assert!(has_pair(&args, "-c:v", "copy"));
         assert!(has_pair(&args, "-map", "[aout]"));
         assert!(has_pair(&args, "-t", "1.000000"));
+        assert!(has_pair(&args, "-movflags", "+faststart"));
+        assert!(!args.iter().any(|arg| arg == "-moov_size"), "{args:?}");
         assert_eq!(args.iter().filter(|arg| arg.as_str() == "-c:v").count(), 1);
         assert_eq!(args.last().map(String::as_str), Some("out.mp4"));
         assert!(audio_graph(&joined.audio, &[], f64::INFINITY, 1, None).contains("[1:a]"));
+    }
+
+    #[test]
+    fn join_arguments_respect_faststart_without_moov_size() {
+        let silent = h264("out.mp4");
+        let args = strings(silent.join_arguments(Path::new("segments.txt"), None).expect("arguments"));
+        assert!(has_pair(&args, "-movflags", "+faststart"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "-moov_size"), "{args:?}");
+
+        let mut no_faststart = h264("out.mp4");
+        no_faststart.faststart = false;
+        let args = strings(no_faststart.join_arguments(Path::new("segments.txt"), None).expect("arguments"));
+        assert!(!args.iter().any(|arg| arg == "-moov_size" || arg == "-movflags"), "{args:?}");
+        let args = strings(
+            no_faststart
+                .join_arguments_with_audio(Path::new("segments.txt"), Path::new("audio.m4a"))
+                .expect("arguments"),
+        );
+        assert!(!args.iter().any(|arg| arg == "-moov_size" || arg == "-movflags"), "{args:?}");
+
+        let mut mov = EncoderConfig::new("out.mov", FrameSize::new(320, 240), Fps::new(30, 1), 30, Codec::ProRes422);
+        mov.hardware = Hardware::Software;
+        let args = strings(mov.join_arguments(Path::new("segments.txt"), None).expect("arguments"));
+        assert!(has_pair(&args, "-movflags", "+faststart"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "-moov_size"), "{args:?}");
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
 };
 
@@ -62,16 +62,18 @@ pub(crate) struct RegisteredFont {
     pub(crate) data: Data,
     pub(crate) typeface: Typeface,
     drawable: bool,
+    has_colour: bool,
 }
 
 pub struct FontRegistry {
     system_fonts: bool,
     fonts: Mutex<Vec<RegisteredFont>>,
+    version: AtomicU32,
 }
 
 impl FontRegistry {
     pub fn new(system_fonts: bool) -> Self {
-        Self { system_fonts, fonts: Mutex::new(Vec::new()) }
+        Self { system_fonts, fonts: Mutex::new(Vec::new()), version: AtomicU32::new(0) }
     }
 
     pub fn system_fonts(&self) -> bool {
@@ -86,7 +88,7 @@ impl FontRegistry {
     }
 
     pub fn version(&self) -> u32 {
-        self.lock().len() as u32
+        self.version.load(Ordering::Acquire)
     }
 
     pub fn register(&self, data: &[u8]) -> Result<(), String> {
@@ -98,13 +100,16 @@ impl FontRegistry {
             return Err("not a TrueType or OpenType font".to_owned());
         };
         let family = nsh_core::font_family(data)?;
-        let drawable = draws_its_colours(&typeface);
+        let has_colour = has_colour_glyphs(&typeface);
+        let drawable = draws_its_colours(&typeface, has_colour);
         if !drawable && !UNDRAWN_WARNED.swap(true, Ordering::Relaxed) {
             eprintln!(
                 "warning: this system cannot draw the colour glyphs of {family}, so other fonts draw its characters. macOS 27 can draw them."
             );
         }
-        self.lock().push(RegisteredFont { family: family.into(), data: shared, typeface, drawable });
+        let mut fonts = self.lock();
+        fonts.push(RegisteredFont { family: family.into(), data: shared, typeface, drawable, has_colour });
+        self.version.store(fonts.len() as u32, Ordering::Release);
         Ok(())
     }
 
@@ -139,10 +144,7 @@ impl FontRegistry {
     }
 
     pub(crate) fn emoji_family(&self) -> Option<Arc<str>> {
-        self.lock()
-            .iter()
-            .find(|font| font.drawable && has_colour_glyphs(&font.typeface))
-            .map(|font| font.family.clone())
+        self.lock().iter().find(|font| font.drawable && font.has_colour).map(|font| font.family.clone())
     }
 
     pub(crate) fn range(&self, from: usize, to: usize) -> Vec<RegisteredFont> {
@@ -556,7 +558,7 @@ impl FontSet {
             if weight_axis(&typeface).is_some() {
                 self.weight_axis.push((name.clone(), typeface.font_style().weight()));
             }
-            if has_colour_glyphs(&typeface) {
+            if font.has_colour {
                 push_unique(&mut self.colour, &name);
             }
             self.faces.push((name, typeface));
@@ -622,8 +624,10 @@ impl FontSet {
             push_unique(&mut families, family);
         }
         let emoji = (!self.colour.is_empty()).then(|| {
-            let (colour, plain): (Vec<_>, Vec<_>) = families.iter().cloned().partition(is_colour);
-            [colour, plain].concat()
+            let mut ordered = Vec::with_capacity(families.len());
+            ordered.extend(families.iter().filter(|family| is_colour(family)).cloned());
+            ordered.extend(families.iter().filter(|family| !is_colour(family)).cloned());
+            ordered
         });
         Resolved { families, emoji, unknown }
     }
@@ -652,11 +656,15 @@ fn has_colour_glyphs(face: &Typeface) -> bool {
     face.read_table_tags().is_some_and(|tags| tags.iter().any(|tag| colour.contains(tag)))
 }
 
-fn draws_its_colours(face: &Typeface) -> bool {
+fn draws_its_colours(face: &Typeface, has_colour: bool) -> bool {
     const COMMON_EMOJI: [char; 4] = ['\u{1F600}', '\u{2764}', '\u{1F44D}', '\u{2B50}'];
     const SIDE: i32 = 32;
-    let glyph = COMMON_EMOJI.iter().map(|&c| face.unichar_to_glyph(c as Unichar)).find(|&glyph| glyph != 0);
-    let Some(glyph) = glyph.filter(|_| has_colour_glyphs(face)) else {
+    let Some(glyph) = COMMON_EMOJI
+        .iter()
+        .filter(|_| has_colour)
+        .map(|&c| face.unichar_to_glyph(c as Unichar))
+        .find(|&glyph| glyph != 0)
+    else {
         return true;
     };
     let Some(mut surface) = raster_n32_premul((2 * SIDE, 2 * SIDE)) else {

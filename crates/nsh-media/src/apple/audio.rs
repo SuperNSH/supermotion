@@ -44,7 +44,7 @@ pub(super) fn prepare(writer: &AVAssetWriter, config: &EncoderConfig) -> Result<
     let aac = aac_settings()?;
     // SAFETY: the settings are checked by canApply before the input is created, so the writer does not raise.
     if !unsafe { writer.canApplyOutputSettings_forMediaType(Some(&aac), media_type) } {
-        return Err(MediaError::Native { message: "AVAssetWriter refuses the AAC audio settings".into() });
+        return Err(MediaError::native("AVAssetWriter refuses the AAC audio settings"));
     }
     // SAFETY: the media type and the settings were just checked.
     let input = unsafe { AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings(media_type, Some(&aac)) };
@@ -52,7 +52,7 @@ pub(super) fn prepare(writer: &AVAssetWriter, config: &EncoderConfig) -> Result<
     unsafe { input.setExpectsMediaDataInRealTime(false) };
     // SAFETY: canAddInput is checked before addInput, and the writer has not started.
     if !unsafe { writer.canAddInput(&input) } {
-        return Err(MediaError::Native { message: "AVAssetWriter does not accept the audio input".into() });
+        return Err(MediaError::native("AVAssetWriter does not accept the audio input"));
     }
     // SAFETY: canAddInput was checked above, and the writer has not started.
     unsafe { writer.addInput(&input) };
@@ -134,11 +134,11 @@ fn pcm_sample(format: &CMFormatDescription, pcm: &[f32], first: i64) -> Result<C
         .filter(|_| status == 0)
         // SAFETY: a block created above with a +1 retain count, which CFRetained takes over.
         .map(|block| unsafe { CFRetained::from_raw(block) })
-        .ok_or_else(|| MediaError::Native { message: format!("allocating an audio block failed ({status})") })?;
+        .ok_or_else(|| MediaError::native(format!("allocating an audio block failed ({status})")))?;
     // SAFETY: the block holds exactly `bytes`, and the source is the live slice.
     let status = unsafe { CMBlockBuffer::replace_data_bytes(NonNull::from(pcm).cast(), &block, 0, bytes) };
     if status != 0 {
-        return Err(MediaError::Native { message: format!("filling an audio block failed ({status})") });
+        return Err(MediaError::native(format!("filling an audio block failed ({status})")));
     }
     let mut sample: *mut CMSampleBuffer = ptr::null_mut();
     // SAFETY: the block and the format are live; linear PCM needs no packet descriptions.
@@ -157,7 +157,7 @@ fn pcm_sample(format: &CMFormatDescription, pcm: &[f32], first: i64) -> Result<C
         .filter(|_| status == 0)
         // SAFETY: a sample created above with a +1 retain count, which CFRetained takes over.
         .map(|sample| unsafe { CFRetained::from_raw(sample) })
-        .ok_or_else(|| MediaError::Native { message: format!("creating an audio sample failed ({status})") })
+        .ok_or_else(|| MediaError::native(format!("creating an audio sample failed ({status})")))
 }
 
 fn pcm_format() -> Result<CFRetained<CMFormatDescription>, MediaError> {
@@ -190,7 +190,7 @@ fn pcm_format() -> Result<CFRetained<CMFormatDescription>, MediaError> {
         .filter(|_| status == 0)
         // SAFETY: a description created above with a +1 retain count, which CFRetained takes over.
         .map(|format| unsafe { CFRetained::from_raw(format) })
-        .ok_or_else(|| MediaError::Native { message: format!("creating the audio format failed ({status})") })
+        .ok_or_else(|| MediaError::native(format!("creating the audio format failed ({status})")))
 }
 
 pub(super) fn frames(seconds: f64) -> i64 {
