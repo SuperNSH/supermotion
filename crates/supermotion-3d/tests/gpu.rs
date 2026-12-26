@@ -863,8 +863,9 @@ fn a_point_lights_shadow_is_solid_where_two_cube_faces_meet() -> Result<()> {
         mesh("box", &[12.0, 0.1, 12.0], Mat4::from_translation(Vec3::new(0.0, -0.05, 0.0)), white.clone())?,
         mesh("box", &[1.0, 0.1, 1.0], slab, white)?,
     ];
-    let view = Mat4::look_at_rh(scene.camera.position, scene.camera.target, Vec3::Y);
-    let camera = Mat4::perspective_rh(scene.camera.fov_y_degrees.to_radians(), 1.0, 0.1, 100.0) * view;
+    let view = glam::camera::rh::view::look_at_mat4(scene.camera.position, scene.camera.target, Vec3::Y);
+    let camera =
+        glam::camera::rh::proj::directx::perspective(scene.camera.fov_y_degrees.to_radians(), 1.0, 0.1, 100.0) * view;
     let brightest_across_the_seam = |image: &Image| {
         let steps = (0..120).flat_map(|z| (0..120).map(move |x| (x as f32 / 50.0 - 1.2, z as f32 / 100.0 - 0.6)));
         steps
@@ -2884,7 +2885,7 @@ fn reflector_matches_cpu_orientation_clip_roughness_fresnel_and_determinism() ->
         Ok(scene)
     };
     let project_px = |cam: &supermotion_3d::Camera, size: (u32, u32), p: Vec3| {
-        let view = Mat4::look_at_rh(cam.position, cam.target, cam.up);
+        let view = glam::camera::rh::view::look_at_mat4(cam.position, cam.target, cam.up);
         let proj = cam.projection(size.0 as f32 / size.1 as f32);
         let clip = proj * view * p.extend(1.0);
         ((clip.x / clip.w * 0.5 + 0.5) * size.0 as f32, (0.5 - clip.y / clip.w * 0.5) * size.1 as f32)

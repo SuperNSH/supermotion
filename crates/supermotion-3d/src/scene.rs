@@ -44,9 +44,9 @@ impl Camera {
         if let Some(height) = self.ortho_height {
             let half_h = height * 0.5;
             let half_w = half_h * aspect;
-            Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, self.near, self.far)
+            glam::camera::rh::proj::directx::orthographic(-half_w, half_w, -half_h, half_h, self.near, self.far)
         } else {
-            Mat4::perspective_rh(self.fov_y_degrees.to_radians(), aspect, self.near, self.far)
+            glam::camera::rh::proj::directx::perspective(self.fov_y_degrees.to_radians(), aspect, self.near, self.far)
         }
     }
 }

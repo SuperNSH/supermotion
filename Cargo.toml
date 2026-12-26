@@ -78,6 +78,7 @@ unicode-segmentation = "1.14"
 roxmltree = "0.21"
 mimalloc = { version = "0.1.52", default-features = false }
 bytemuck = "1"
+glam = "0.33"
 # why: exact, because a new version of the solver moves bodies differently.
 rapier3d = { version = "=0.36.1", features = ["enhanced-determinism"] }
 
