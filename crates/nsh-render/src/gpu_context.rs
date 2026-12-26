@@ -4,7 +4,11 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
 };
 
-use skia_safe::{Canvas, IRect, Rect, RoundOut, gpu::DirectContext, surfaces::raster_n32_premul};
+use skia_safe::{
+    Canvas, IRect, Rect, RoundOut,
+    gpu::{DirectContext, ganesh::context_options::PersistentCacheHandle},
+    surfaces::raster_n32_premul,
+};
 
 use crate::gpu::{NO_ADAPTER, device_limits, open_device};
 
@@ -16,6 +20,7 @@ pub struct SharedGpuContext {
     queue: wgpu::Queue,
     backend: wgpu::Backend,
     native: Option<Native>,
+    persistent_cache: Option<PersistentCacheHandle>,
     queue_lock: Mutex<()>,
 }
 
@@ -81,7 +86,11 @@ impl SharedGpuContext {
         device.on_uncaptured_error(Arc::new(|error: wgpu::Error| log::warn!("wgpu uncaptured error: {error}")));
         let backend = adapter.get_info().backend;
         let native = Native::of(&device, &queue);
-        Ok(Self { adapter, device, queue, backend, native, queue_lock: Mutex::new(()) })
+        let persistent_cache = native
+            .as_ref()
+            .and_then(Native::cache_namespace)
+            .and_then(|namespace| crate::shader_cache::open_persistent_cache(&namespace));
+        Ok(Self { adapter, device, queue, backend, native, persistent_cache, queue_lock: Mutex::new(()) })
     }
 
     pub fn adapter(&self) -> &wgpu::Adapter {
@@ -107,7 +116,7 @@ impl SharedGpuContext {
 
     pub fn direct_context(&self) -> Result<GaneshContext<'_>, String> {
         let native = self.native.as_ref().ok_or_else(|| format!("{NO_GANESH}, not {:?}", self.backend))?;
-        Ok(GaneshContext { shared: self, context: native.direct_context()? })
+        Ok(GaneshContext { shared: self, context: native.direct_context(self.persistent_cache.as_ref())? })
     }
 
     // why: vkQueueSubmit needs external synchronization, and Skia and wgpu submit to the same VkQueue.
@@ -152,7 +161,7 @@ pub(crate) fn paint_text(canvas: &Canvas, ink: Rect, paint: impl Fn(&Canvas)) {
     canvas.restore();
 }
 
-fn context_options() -> skia_safe::gpu::ContextOptions {
+fn context_options(persistent_cache: Option<&PersistentCacheHandle>) -> skia_safe::gpu::ContextOptions {
     let mut options = skia_safe::gpu::ContextOptions::new();
     // why: Skia Ganesh's glyph atlas and path caches shift UV/mask packing between warm and cold contexts.
     options.allow_path_mask_caching = false;
@@ -161,6 +170,8 @@ fn context_options() -> skia_safe::gpu::ContextOptions {
     options.glyphs_as_paths_font_size = 128.0;
     // why: reduced_shader_variations drops Skia Ganesh's specialized rrect shaders, shifting cached vs direct stroked corners by up to 14 LSB.
     options.reduced_shader_variations = false;
+    // why: GrContextOptions holds a raw non-owning pointer, so SharedGpuContext keeps the handle alive for every DirectContext built from it.
+    options.set_persistent_cache(persistent_cache);
     options
 }
 
@@ -181,7 +192,11 @@ impl Native {
         Some(Self { device, queue })
     }
 
-    fn direct_context(&self) -> Result<DirectContext, String> {
+    fn cache_namespace(&self) -> Option<crate::shader_cache::CacheNamespace> {
+        Some(crate::shader_cache::CacheNamespace::metal(&self.device))
+    }
+
+    fn direct_context(&self, persistent_cache: Option<&PersistentCacheHandle>) -> Result<DirectContext, String> {
         use skia_safe::gpu::{direct_contexts, mtl};
         // SAFETY: both handles are live Metal objects; Skia retains its own references to them.
         let backend = unsafe {
@@ -190,7 +205,7 @@ impl Native {
                 objc2::rc::Retained::as_ptr(&self.queue).cast(),
             )
         };
-        let options = context_options();
+        let options = context_options(persistent_cache);
         direct_contexts::make_metal(&backend, Some(&options)).ok_or_else(|| "Skia refused the Metal device".to_owned())
     }
 }
@@ -221,7 +236,11 @@ impl Native {
         })
     }
 
-    fn direct_context(&self) -> Result<DirectContext, String> {
+    fn cache_namespace(&self) -> Option<crate::shader_cache::CacheNamespace> {
+        Some(crate::shader_cache::CacheNamespace::vulkan(&self.instance, self.physical))
+    }
+
+    fn direct_context(&self, persistent_cache: Option<&PersistentCacheHandle>) -> Result<DirectContext, String> {
         use ash::vk::Handle;
         use skia_safe::gpu::{direct_contexts, vk};
         let entry = self.entry.clone();
@@ -253,7 +272,7 @@ impl Native {
             )
             .build()
         };
-        let options = context_options();
+        let options = context_options(persistent_cache);
         direct_contexts::make_vulkan(&backend, Some(&options))
             .ok_or_else(|| "Skia refused the Vulkan device".to_owned())
     }
@@ -268,7 +287,11 @@ impl Native {
         None
     }
 
-    fn direct_context(&self) -> Result<DirectContext, String> {
+    fn cache_namespace(&self) -> Option<crate::shader_cache::CacheNamespace> {
+        None
+    }
+
+    fn direct_context(&self, _persistent_cache: Option<&PersistentCacheHandle>) -> Result<DirectContext, String> {
         Err(NO_GANESH.to_owned())
     }
 }
@@ -335,11 +358,101 @@ mod tests {
 
     #[test]
     fn context_options_disables_reduced_shader_variations_and_path_mask_caching() {
-        let options = context_options();
+        let options = context_options(None);
         assert!(!options.reduced_shader_variations);
         assert!(!options.allow_path_mask_caching);
         assert!(options.disable_distance_field_paths);
         assert_eq!(options.min_distance_field_font_size, 128.0);
         assert_eq!(options.glyphs_as_paths_font_size, 128.0);
+    }
+
+    #[test]
+    fn a_second_direct_context_reuses_persistent_cache() {
+        use std::{
+            fs,
+            path::PathBuf,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+
+        use skia_safe::{Color4f, Paint, TileMode, gradient, image_filters};
+
+        use crate::shader_cache::{DiskShaderCache, MAX_ENTRY_BYTES, MAX_TOTAL_BYTES, SharedDiskCache};
+
+        struct TempDir(PathBuf);
+
+        impl TempDir {
+            fn new() -> Self {
+                static COUNTER: AtomicU64 = AtomicU64::new(0);
+                let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!("supermotion-gpu-cache-{}-{n}", std::process::id()));
+                let _ = fs::remove_dir_all(&path);
+                fs::create_dir_all(&path).unwrap();
+                Self(path)
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn draw_shaded_scene(context: &mut DirectContext) {
+            let info = ImageInfo::new((64, 64), ColorType::RGBA8888, AlphaType::Premul, None);
+            let mut surface =
+                gpu::surfaces::render_target(context, gpu::Budgeted::Yes, &info, None, None, None, None, None)
+                    .expect("a Ganesh render target");
+            let colors = [Color4f::new(1.0, 0.2, 0.1, 1.0), Color4f::new(0.1, 0.4, 1.0, 1.0)];
+            let grad_colors = gradient::Colors::new(&colors, None, TileMode::Clamp, None);
+            let grad = gradient::Gradient::new(grad_colors, gradient::Interpolation::default());
+            let shader = gradient::shaders::linear_gradient(((0.0, 0.0), (64.0, 64.0)), &grad, None).expect("gradient");
+            let mut paint = Paint::default();
+            paint.set_anti_alias(true);
+            paint.set_shader(shader);
+            paint.set_image_filter(image_filters::blur((3.0, 3.0), TileMode::Decal, None, None));
+            let canvas = surface.canvas();
+            canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
+            canvas.draw_round_rect(Rect::from_xywh(8.0, 8.0, 48.0, 48.0), 8.0, 8.0, &paint);
+            context.flush_submit_and_sync_cpu().expect("flush");
+        }
+
+        let shared = shared();
+        let Some(native) = shared.native.as_ref() else {
+            return;
+        };
+        let Some(namespace) = native.cache_namespace() else {
+            return;
+        };
+
+        let temp = TempDir::new();
+        let cache = DiskShaderCache::with_limits(&temp.0, &namespace, MAX_TOTAL_BYTES, MAX_ENTRY_BYTES).unwrap();
+
+        let handle1 = PersistentCacheHandle::new(SharedDiskCache(Arc::clone(&cache)));
+        let raw1 = match native.direct_context(Some(&handle1)) {
+            Ok(context) => context,
+            Err(_) => return,
+        };
+        let mut ctx1 = GaneshContext { shared, context: raw1 };
+        {
+            let _queue = shared.lock_queue();
+            draw_shaded_scene(&mut ctx1);
+        }
+        drop(ctx1);
+        drop(handle1);
+        let after_first = cache.stats();
+        assert!(after_first.stores > 0, "expected stores > 0 after first context, got {after_first:?}");
+
+        let handle2 = PersistentCacheHandle::new(SharedDiskCache(Arc::clone(&cache)));
+        let raw2 = native.direct_context(Some(&handle2)).expect("second Ganesh context");
+        let mut ctx2 = GaneshContext { shared, context: raw2 };
+        {
+            let _queue = shared.lock_queue();
+            draw_shaded_scene(&mut ctx2);
+        }
+        drop(ctx2);
+        drop(handle2);
+        let after_second = cache.stats();
+        assert!(after_second.loads > after_first.loads, "expected loads to increase, got {after_second:?}");
+        assert!(after_second.hits > 0, "expected cache hit on second context, got {after_second:?}");
     }
 }

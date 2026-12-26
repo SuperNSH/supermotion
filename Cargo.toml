@@ -14,7 +14,7 @@ homepage = "https://supermotion.fyi"
 
 [workspace.dependencies]
 # why: vendored until rust-skia#1405 and #1406 are released; see docs/plans/upstream-switches.md.
-skia-safe = { package = "nsh-skia-safe", version = "=0.158.1", features = ["textlayout", "svg", "webp"] }
+skia-safe = { package = "nsh-skia-safe", version = "=0.158.2", features = ["textlayout", "svg", "webp"] }
 # why: exact, so a newer NSH does not change the build; nsh-webgpu's requirement must accept this version (docs/plans/upstream-switches.md).
 nsh-base = { version = "=0.11.0" }
 nsh-bundler = { version = "=0.11.0" }

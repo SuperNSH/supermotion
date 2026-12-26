@@ -3152,9 +3152,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-skia-bindings"
-version = "0.158.0"
+version = "0.158.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efe43d11c849b4bd298fd4b85b7b259c869e3e9a7e4d0d3f90b63610418f4130"
+checksum = "9c585b419de9e42ba1f98a3ee9b696ded3ab15956c08cb7bc78ab8e212695f9f"
 dependencies = [
  "bindgen",
  "cc",
@@ -3169,9 +3169,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-skia-safe"
-version = "0.158.1"
+version = "0.158.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a72c339359b3a30fabfd2f963d9dc84252d4f936c8cb3077b6c6218d41a3a4c"
+checksum = "d8d5fc198a04314f7012db8692a15bc0f6a7d0fd719780115b41be071ac99fa4"
 dependencies = [
  "base64 0.23.1",
  "bitflags 2.13.2",

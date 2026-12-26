@@ -20,6 +20,7 @@ pub mod lottie;
 mod painter;
 mod path_tools;
 pub mod runtime_shader;
+mod shader_cache;
 mod svg_cost;
 mod svg_motion;
 mod text;
