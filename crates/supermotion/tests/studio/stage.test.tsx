@@ -415,18 +415,21 @@ test("a line shape draws its shadow, a press maps from the page position, and th
   expect(["Move right 1 px", "Next frame", "Deselect"].map((title) => app.texts().includes(title))).toEqual([true, true, true]);
 });
 
+const NO_FONTS = "Fonts: system fallback (no fonts directory was published)";
+
 test("the stage says why it falls back to the system font, and never throws", async () => {
   const app = await stage();
   expect(app.count("id:stage-fonts")).toBe(0);
   await app.press("label:Use no fonts dir");
-  expect(text(app, "id:stage-fonts")).toBe("Fonts: system fallback (no fonts directory was published)");
+  expect(text(app, "id:stage-fonts")).toBe(NO_FONTS);
   await app.press("label:Use fake fonts dir");
+  await app.waitUntil(() => text(app, "id:stage-fonts") !== NO_FONTS, { timeout: 5000 });
   const pill = text(app, "id:stage-fonts");
   if (pill === "") expect(await real(app), "only a host with a filesystem can register the fake font").toBe(true);
   else expect(pill.startsWith("Fonts: system fallback (") && !pill.includes("no fonts directory")).toBe(true);
   await shot(app, "fonts");
   await app.press("label:Remove fake fonts dir");
-  expect(text(app, "id:stage-fonts")).toBe("Fonts: system fallback (no fonts directory was published)");
+  await app.waitUntil(() => text(app, "id:stage-fonts") === NO_FONTS, { timeout: 5000 });
 });
 
 test("the caption shows the tool and the pointer position, and a double-click on a text layer edits it", async () => {
