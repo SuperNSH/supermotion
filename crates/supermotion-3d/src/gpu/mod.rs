@@ -1480,15 +1480,8 @@ impl GpuRenderer {
     fn ssao_pipelines(&self) -> &[wgpu::RenderPipeline; 3] {
         self.ssao_pipelines.get_or_init(|| {
             let use_imm = self.supports_immediates(SSAO_BYTES);
-            let source = if use_imm {
-                Cow::Owned(immediate_wgsl(
-                    include_str!("ssao.wgsl"),
-                    "@group(0) @binding(0) var<uniform> params: SsaoParams;",
-                    "var<immediate> params: SsaoParams;",
-                ))
-            } else {
-                Cow::Borrowed(include_str!("ssao.wgsl"))
-            };
+            let use_subgroups = self.device.features().contains(wgpu::Features::SUBGROUP);
+            let source = ssao_wgsl(use_imm, use_subgroups);
             // SAFETY: ssao.wgsl indexes KERNEL[16] with i < 16u, clamps all textureLoad coords, and guards divisions.
             let module = unsafe {
                 self.device.create_shader_module_trusted(
@@ -6515,6 +6508,49 @@ fn immediate_wgsl(source: &str, uniform_decl: &str, immediate_decl: &str) -> Str
     source.replacen(uniform_decl, immediate_decl, 1)
 }
 
+fn replace_once(source: &str, target: &str, replacement: &str, label: &str) -> String {
+    assert!(source.contains(target), "missing {label} for ssao subgroup rewrite");
+    source.replacen(target, replacement, 1)
+}
+
+fn ssao_wgsl(use_imm: bool, use_subgroups: bool) -> Cow<'static, str> {
+    let base = include_str!("ssao.wgsl");
+    if !use_imm && !use_subgroups {
+        return Cow::Borrowed(base);
+    }
+    let mut source = if use_imm {
+        immediate_wgsl(
+            base,
+            "@group(0) @binding(0) var<uniform> params: SsaoParams;",
+            "var<immediate> params: SsaoParams;",
+        )
+    } else {
+        base.to_owned()
+    };
+    if use_subgroups {
+        source = replace_once(
+            &source,
+            "    let dc = load_depth(px, py);\n    if dc >= 1.0 {",
+            "    let dc = load_depth(px, py);\n    let qx = quadSwapX(dc);\n    let qy = quadSwapY(dc);\n    if dc >= 1.0 {",
+            "early depth check",
+        );
+        source = replace_once(
+            &source,
+            "    let dl = select(1.0, load_depth(px - 1, py), valid_l);\n    let dr = select(1.0, load_depth(px + 1, py), valid_r);",
+            "    var dl = 1.0;\n    var dr = 1.0;\n    if (px & 1) != 0 {\n        dl = qx;\n        if valid_r {\n            dr = load_depth(px + 1, py);\n        }\n    } else {\n        dr = select(1.0, qx, valid_r);\n        if valid_l {\n            dl = load_depth(px - 1, py);\n        }\n    }",
+            "horizontal neighbor depth loads",
+        );
+        source = replace_once(
+            &source,
+            "    let du = select(1.0, load_depth(px, py - 1), valid_u);\n    let dd = select(1.0, load_depth(px, py + 1), valid_d);",
+            "    var du = 1.0;\n    var dd = 1.0;\n    if (py & 1) != 0 {\n        du = qy;\n        if valid_d {\n            dd = load_depth(px, py + 1);\n        }\n    } else {\n        dd = select(1.0, qy, valid_d);\n        if valid_u {\n            du = load_depth(px, py - 1);\n        }\n    }",
+            "vertical neighbor depth loads",
+        );
+        source.insert_str(0, "enable subgroups;\n");
+    }
+    Cow::Owned(source)
+}
+
 impl Cache {
     fn maybe_prune(&mut self) {
         if self.meshes.len() >= self.prune_meshes_at.max(FIRST_PRUNE) {
@@ -8427,7 +8463,7 @@ mod tests {
 
     use glam::{Mat4, Vec3, Vec4};
 
-    use super::GpuRenderer;
+    use super::{GpuRenderer, ssao_wgsl};
     use crate::graphics_card::{adapter, open_device};
     use crate::{Light, LightKind, Material, Object, Scene, primitive};
 
@@ -9162,5 +9198,29 @@ mod tests {
         let lanes = renderer.lanes.lock().unwrap_or_else(PoisonError::into_inner);
         let lane = lanes.front().expect("lane");
         assert!(lane.draw_groups.len() <= 128, "draw_groups exceeded hard cap: {}", lane.draw_groups.len());
+    }
+
+    #[test]
+    fn ssao_wgsl_gates_subgroups_and_composes_with_immediates() {
+        let base = ssao_wgsl(false, false);
+        assert_eq!(base.as_ref(), include_str!("ssao.wgsl"));
+        assert!(!base.contains("enable subgroups;"));
+        assert!(!base.contains("quadSwap"));
+
+        let imm_only = ssao_wgsl(true, false);
+        assert!(imm_only.contains("var<immediate> params: SsaoParams;"));
+        assert!(!imm_only.contains("@group(0) @binding(0) var<uniform> params: SsaoParams;"));
+        assert!(!imm_only.contains("enable subgroups;"));
+
+        for use_imm in [false, true] {
+            let src = ssao_wgsl(use_imm, true);
+            assert!(src.starts_with("enable subgroups;\n"));
+            assert_eq!(src.contains("var<immediate> params: SsaoParams;"), use_imm);
+            assert_eq!(src.contains("@group(0) @binding(0) var<uniform> params: SsaoParams;"), !use_imm);
+            let qx = src.find("quadSwapX(dc)").expect("quadSwapX");
+            let qy = src.find("quadSwapY(dc)").expect("quadSwapY");
+            let early = src.find("if dc >= 1.0").expect("early depth exit");
+            assert!(qx < early && qy < early);
+        }
     }
 }
