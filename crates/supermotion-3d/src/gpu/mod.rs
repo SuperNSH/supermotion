@@ -65,6 +65,7 @@ const MAX_TARGETS: usize = 8;
 const MAX_LANES: usize = 16;
 const MAX_POOLED_OUTPUTS: usize = 16;
 const MAX_POOLED_READBACKS: usize = 4;
+const STAGING_CHUNK_BYTES: u64 = 256 * 1024;
 const FIRST_PRUNE: usize = 32;
 const CONTACT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 const CONTACT_BLUR_BYTES: u64 = 16;
@@ -217,6 +218,8 @@ pub struct GpuRenderer {
     lanes: Mutex<VecDeque<Lane>>,
     outputs: Mutex<Vec<(wgpu::Texture, wgpu::TextureView)>>,
     readbacks: Mutex<Vec<(wgpu::Buffer, u64)>>,
+    direct_mappable_ring: bool,
+    pipeline_cache: Option<wgpu::PipelineCache>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -387,6 +390,7 @@ struct Lane {
     post_sources: FxHashMap<(u32, u32), wgpu::TextureView>,
     post_buffer: Option<wgpu::Buffer>,
     post_groups: FxHashMap<PostGroupKey, PostGroupEntry>,
+    staging_belt: Option<wgpu::util::StagingBelt>,
 }
 
 #[derive(Clone)]
@@ -600,9 +604,21 @@ struct WorldTriangle {
     material: usize,
 }
 
+struct BufferSpan {
+    buffer: wgpu::Buffer,
+    offset: u64,
+    size: u64,
+}
+
+impl BufferSpan {
+    fn slice(&self) -> wgpu::BufferSlice<'_> {
+        self.buffer.slice(self.offset..self.offset + self.size)
+    }
+}
+
 struct WorldBuffers {
-    vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
+    vertices: BufferSpan,
+    indices: BufferSpan,
 }
 
 struct WorldScene {
@@ -625,6 +641,25 @@ impl GpuRenderer {
     }
 
     fn build(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let adapter_info = device.adapter_info();
+        let features = device.features();
+        // why: MAPPABLE_PRIMARY_BUFFERS direct-bind is only fast on unified-memory Metal; discrete Vulkan/DX12 stay on staging.
+        let direct_mappable_ring = adapter_info.backend == wgpu::Backend::Metal
+            && adapter_info.device_type == wgpu::DeviceType::IntegratedGpu
+            && features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        // why: wgpu::PipelineCache is only backed on Vulkan; other backends ignore or reject it.
+        let pipeline_cache = (adapter_info.backend == wgpu::Backend::Vulkan
+            && features.contains(wgpu::Features::PIPELINE_CACHE))
+        .then(|| {
+            // SAFETY: creating an empty pipeline cache with no persisted bytes cannot load untrusted data.
+            unsafe {
+                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                    label: Some("supermotion-3d pipeline cache"),
+                    data: None,
+                    fallback: true,
+                })
+            }
+        });
         let entry = |binding: u32, visibility: wgpu::ShaderStages, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
             binding,
             visibility,
@@ -880,7 +915,7 @@ impl GpuRenderer {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             })
         };
         let (
@@ -923,7 +958,7 @@ impl GpuRenderer {
                         })],
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: pipeline_cache.as_ref(),
                 });
                 let tone_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("supermotion-3d tone"),
@@ -948,7 +983,7 @@ impl GpuRenderer {
                         })],
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: pipeline_cache.as_ref(),
                 });
                 (backdrop_pipeline, accum_pipeline, tone_pipeline)
             });
@@ -966,7 +1001,7 @@ impl GpuRenderer {
                 multisample: wgpu::MultisampleState::default(),
                 fragment: None,
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             let shadow_instanced_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("supermotion-3d shadow instanced"),
@@ -982,7 +1017,7 @@ impl GpuRenderer {
                 multisample: wgpu::MultisampleState::default(),
                 fragment: None,
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             let shadow_clip_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("supermotion-3d shadow clip"),
@@ -1003,7 +1038,7 @@ impl GpuRenderer {
                     targets: &[],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             let shadow_clip_instanced_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("supermotion-3d shadow clip instanced"),
@@ -1024,7 +1059,7 @@ impl GpuRenderer {
                     targets: &[],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             let tone = tone_handle.join().expect("tone pipeline thread");
             ((shadow_pipeline, shadow_instanced_pipeline, shadow_clip_pipeline, shadow_clip_instanced_pipeline), tone)
@@ -1210,6 +1245,8 @@ impl GpuRenderer {
             lanes: Mutex::new(VecDeque::new()),
             outputs: Mutex::new(Vec::new()),
             readbacks: Mutex::new(Vec::new()),
+            direct_mappable_ring,
+            pipeline_cache,
             shadow_stride: SHADOW_LAYER_BYTES
                 .next_multiple_of(u64::from(device.limits().min_uniform_buffer_offset_alignment)),
         }
@@ -1241,7 +1278,7 @@ impl GpuRenderer {
                 targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: self.pipeline_cache.as_ref(),
         })
     }
 
@@ -1307,7 +1344,7 @@ impl GpuRenderer {
                         module: &module,
                         entry_point: Some("cs_down_bright"),
                         compilation_options: Default::default(),
-                        cache: None,
+                        cache: self.pipeline_cache.as_ref(),
                     });
                     (layout, pipeline)
                 })
@@ -1375,7 +1412,7 @@ impl GpuRenderer {
                     targets: &[],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: self.pipeline_cache.as_ref(),
             });
             let occ_pipeline = self.fullscreen_pipeline(&module, "fs_ssao", &occ_layout, wgpu::TextureFormat::R8Unorm);
             let blur_pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1412,7 +1449,7 @@ impl GpuRenderer {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: self.pipeline_cache.as_ref(),
             });
             [depth_pipeline, occ_pipeline, blur_pipeline]
         })
@@ -1676,8 +1713,6 @@ impl GpuRenderer {
         for (index, (scene, samples, factor, prepared)) in prepared_scenes.iter().enumerate() {
             let mut encoder =
                 self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("supermotion-3d") });
-            let (post_radiance, target_key, dof_active) =
-                self.encode_scene_radiance(&mut encoder, prepared, (width, height), *samples, *factor, &mut lane);
             let accum_tone_bytes = tone_uniform_with_opts(
                 scene,
                 *factor,
@@ -1688,7 +1723,17 @@ impl GpuRenderer {
                 weight,
             );
             let tone_buffer = lane.tone_buffer(&self.device).clone();
-            self.queue.write_buffer(&tone_buffer, 0, &accum_tone_bytes);
+            // why: transmission backdrop inside encode_scene_radiance reads tone_buffer before accum draws.
+            lane.write_buffer(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                self.direct_mappable_ring,
+                &tone_buffer,
+                &accum_tone_bytes,
+            );
+            let (post_radiance, target_key, dof_active) =
+                self.encode_scene_radiance(&mut encoder, prepared, (width, height), *samples, *factor, &mut lane);
             let tone_group =
                 lane.tone_group(self, target_key, None, false, dof_active, &post_radiance, &self.no_glow.clone());
             let tone_env = prepared.env.as_ref().map_or(&self.env_dummy_group, |env| &env.tone_group);
@@ -1713,15 +1758,23 @@ impl GpuRenderer {
                 pass.draw(0..3, 0..1);
             }
             // why: subsequent subframes overwrite shared lane uniform and vertex buffers, so each subframe submits before the next writes.
+            lane.finish_staging(&encoder);
             self.queue.submit([encoder.finish()]);
         }
         let mut finish_encoder =
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("supermotion-3d") });
         let glow_size_and_view = final_bloom.as_ref().map(|bloom| {
             let [first, second] = lane.glows(&self.device, self.glow_format, bloom.glow_size);
-            let buffers = lane.bloom_buffers(&self.device);
+            let buffers = lane.bloom_buffers(&self.device).clone();
             for (buffer, bytes) in buffers.iter().zip(&bloom.bytes) {
-                self.queue.write_buffer(buffer, 0, bytes);
+                lane.write_buffer(
+                    &self.device,
+                    &self.queue,
+                    &mut finish_encoder,
+                    self.direct_mappable_ring,
+                    buffer,
+                    bytes,
+                );
             }
             let groups = lane.accum_bloom_groups(self, (width, height), bloom.glow_size, &accum_view, &first, &second);
             let [bright_pipeline, blur_pipeline] = self.bloom_pipelines();
@@ -1739,7 +1792,14 @@ impl GpuRenderer {
         });
         let post_source_view = final_post.is_some().then(|| lane.post_source(&self.device, (width, height)));
         let tone_buffer = lane.tone_buffer(&self.device).clone();
-        self.queue.write_buffer(&tone_buffer, 0, &final_tone_bytes);
+        lane.write_buffer(
+            &self.device,
+            &self.queue,
+            &mut finish_encoder,
+            self.direct_mappable_ring,
+            &tone_buffer,
+            &final_tone_bytes,
+        );
         {
             let (glow_key, glow_view) = match glow_size_and_view {
                 Some((size, view)) => (Some(size), view),
@@ -1757,6 +1817,7 @@ impl GpuRenderer {
             let views = (post_source, &output.1);
             self.encode_post(&mut finish_encoder, &mut lane, (width, height), views, post_bytes, final_post_lut);
         }
+        lane.finish_staging(&finish_encoder);
         self.queue.submit([finish_encoder.finish()]);
         let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
         if lanes.len() < MAX_LANES {
@@ -1827,7 +1888,7 @@ impl GpuRenderer {
         lut: Option<&([u8; 32], Weak<Lut3D>, wgpu::TextureView)>,
     ) {
         let buffer = lane.post_buffer(&self.device).clone();
-        self.queue.write_buffer(&buffer, 0, bytes);
+        lane.write_buffer(&self.device, &self.queue, encoder, self.direct_mappable_ring, &buffer, bytes);
         let group = lane.post_group(self, size, source, lut);
         let mut pass = fullscreen_pass(encoder, "supermotion-3d post", target);
         pass.set_pipeline(self.post_pipeline());
@@ -1866,6 +1927,7 @@ impl GpuRenderer {
         if let (Some((bytes, lut)), Some(source)) = (&post, source.as_ref()) {
             self.encode_post(&mut encoder, &mut lane, (width, height), (source, &output.1), bytes, lut.as_ref());
         }
+        lane.finish_staging(&encoder);
         self.queue.submit([encoder.finish()]);
         let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
         if lanes.len() < MAX_LANES {
@@ -3006,10 +3068,18 @@ impl GpuRenderer {
     ) -> (GpuImage, wgpu::CommandBuffer) {
         let mut encoder =
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("supermotion-3d") });
+        let tone_buffer = lane.tone_buffer(&self.device).clone();
+        // why: transmission backdrop inside encode_scene_radiance reads tone_buffer before the final tone pass.
+        lane.write_buffer(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            self.direct_mappable_ring,
+            &tone_buffer,
+            &prepared.tone_bytes,
+        );
         let (post_radiance, target_key, dof_active) =
             self.encode_scene_radiance(&mut encoder, prepared, (width, height), samples, factor, lane);
-        let tone_buffer = lane.tone_buffer(&self.device).clone();
-        self.queue.write_buffer(&tone_buffer, 0, &prepared.tone_bytes);
         let mut tone_radiance = post_radiance.clone();
         let mut downsampled = false;
         let glow_size_and_view = prepared.bloom.as_ref().map(|bloom| {
@@ -3018,10 +3088,31 @@ impl GpuRenderer {
                 (self.down_bright(), &bloom.down_bright_bytes)
             {
                 let down_buf = lane.down_bright_buffer(&self.device).clone();
-                self.queue.write_buffer(&down_buf, 0, down_bytes);
-                let buffers = lane.bloom_buffers(&self.device);
-                self.queue.write_buffer(&buffers[1], 0, &bloom.bytes[1]);
-                self.queue.write_buffer(&buffers[2], 0, &bloom.bytes[2]);
+                lane.write_buffer(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    self.direct_mappable_ring,
+                    &down_buf,
+                    down_bytes,
+                );
+                let buffers = lane.bloom_buffers(&self.device).clone();
+                lane.write_buffer(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    self.direct_mappable_ring,
+                    &buffers[1],
+                    &bloom.bytes[1],
+                );
+                lane.write_buffer(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    self.direct_mappable_ring,
+                    &buffers[2],
+                    &bloom.bytes[2],
+                );
                 let down_rad = lane.down_rad(&self.device, (width, height));
                 let bright_storage = lane.bright_storage(&self.device, bloom.glow_size);
                 let down_group = lane.down_bright_group(
@@ -3069,9 +3160,16 @@ impl GpuRenderer {
                 downsampled = true;
                 (bloom.glow_size, first)
             } else {
-                let buffers = lane.bloom_buffers(&self.device);
+                let buffers = lane.bloom_buffers(&self.device).clone();
                 for (buffer, bytes) in buffers.iter().zip(&bloom.bytes) {
-                    self.queue.write_buffer(buffer, 0, bytes);
+                    lane.write_buffer(
+                        &self.device,
+                        &self.queue,
+                        &mut encoder,
+                        self.direct_mappable_ring,
+                        buffer,
+                        bytes,
+                    );
                 }
                 let groups =
                     lane.bloom_groups(self, target_key, bloom.glow_size, dof_active, &post_radiance, &first, &second);
@@ -3142,6 +3240,7 @@ impl GpuRenderer {
             let views = (post_source, &output_view);
             self.encode_post(&mut encoder, lane, (width, height), views, post_bytes, prepared.post_lut.as_ref());
         }
+        lane.finish_staging(&encoder);
         (GpuImage { texture: output, width, height }, encoder.finish())
     }
 
@@ -3155,31 +3254,67 @@ impl GpuRenderer {
         lane: &mut Lane,
     ) -> (wgpu::TextureView, (u32, u32, u32), bool) {
         let frame_buffer = lane.frame_buffer(&self.device).clone();
-        self.queue.write_buffer(&frame_buffer, 0, &prepared.frame_bytes[..prepared.frame_write_len]);
+        lane.write_buffer(
+            &self.device,
+            &self.queue,
+            encoder,
+            self.direct_mappable_ring,
+            &frame_buffer,
+            &prepared.frame_bytes[..prepared.frame_write_len],
+        );
         if !prepared.draw_bytes.is_empty() {
             let draw_buffer = lane.draw_buffer(&self.device, prepared.draw_bytes.len() as u64).clone();
-            self.queue.write_buffer(&draw_buffer, 0, &prepared.draw_bytes);
+            lane.write_buffer(
+                &self.device,
+                &self.queue,
+                encoder,
+                self.direct_mappable_ring,
+                &draw_buffer,
+                &prepared.draw_bytes,
+            );
         }
         let shader_group = (!prepared.shader_bytes.is_empty()).then(|| {
             let (buffer, group) =
                 lane.shader_buffer(&self.device, &self.shader_params_layout, prepared.shader_bytes.len() as u64);
-            self.queue.write_buffer(buffer, 0, &prepared.shader_bytes);
-            group.clone()
+            let (buffer, group) = (buffer.clone(), group.clone());
+            lane.write_buffer(
+                &self.device,
+                &self.queue,
+                encoder,
+                self.direct_mappable_ring,
+                &buffer,
+                &prepared.shader_bytes,
+            );
+            group
         });
         let world_buffer = (!prepared.world_floats.is_empty()).then(|| {
-            let bytes = bytemuck::cast_slice(&prepared.world_floats);
-            let vertices = lane.world_buffer(&self.device, bytes.len() as u64).clone();
-            self.queue.write_buffer(&vertices, 0, bytes);
-            let bytes = bytemuck::cast_slice(&prepared.world_indices);
-            let indices = lane.world_indices(&self.device, bytes.len() as u64).clone();
-            self.queue.write_buffer(&indices, 0, bytes);
+            let vertices = lane.upload_direct_or_staged(
+                &self.device,
+                &self.queue,
+                encoder,
+                self.direct_mappable_ring,
+                bytemuck::cast_slice(&prepared.world_floats),
+                |lane, device, len| lane.world_buffer(device, len).clone(),
+            );
+            let indices = lane.upload_direct_or_staged(
+                &self.device,
+                &self.queue,
+                encoder,
+                self.direct_mappable_ring,
+                bytemuck::cast_slice(&prepared.world_indices),
+                |lane, device, len| lane.world_indices(device, len).clone(),
+            );
             WorldBuffers { vertices, indices }
         });
         let instance_buffer = (!prepared.instance_floats.is_empty()).then(|| {
-            let bytes = bytemuck::cast_slice(&prepared.instance_floats);
-            let buffer = lane.instance_buffer(&self.device, bytes.len() as u64).clone();
-            self.queue.write_buffer(&buffer, 0, bytes);
-            buffer
+            lane.upload_direct_or_staged(
+                &self.device,
+                &self.queue,
+                encoder,
+                self.direct_mappable_ring,
+                bytemuck::cast_slice(&prepared.instance_floats),
+                |lane, device, len| lane.instance_buffer(device, len).clone(),
+            )
         });
         let default_group = (!prepared.draws.is_empty()
             || !prepared.reflectors.is_empty()
@@ -3214,7 +3349,14 @@ impl GpuRenderer {
         let frame_group = lane.frame_group(self, maps.is_some(), shadow_view, env_view, &prepared.gobos);
 
         if let (Some(maps), Some(set), Some(default_group)) = (maps.as_ref(), &prepared.shadow, &default_group) {
-            self.queue.write_buffer(&shadow_layer_buffer, 0, &set.bytes);
+            lane.write_buffer(
+                &self.device,
+                &self.queue,
+                encoder,
+                self.direct_mappable_ring,
+                &shadow_layer_buffer,
+                &set.bytes,
+            );
             for (index, layer) in set.layers.iter().enumerate() {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("supermotion-3d shadow"),
@@ -3251,16 +3393,26 @@ impl GpuRenderer {
         if let Some(default_group) = &default_group {
             for (index, PreparedContact { contact, casters, .. }) in prepared.contacts.iter().enumerate() {
                 let slot = lane.contact_slot(self, index, contact.side as u32);
+                let layer_buffer = slot.layer_buffer.clone();
+                let blur_buffers = slot.blur_buffers.clone();
                 let matrix = contact.view_projection.to_cols_array();
-                self.queue.write_buffer(&slot.layer_buffer, 0, bytemuck::cast_slice(&matrix));
-                for (buffer, sigma) in slot.blur_buffers.iter().zip(contact.sigma_texels().to_array()) {
+                lane.write_buffer(
+                    &self.device,
+                    &self.queue,
+                    encoder,
+                    self.direct_mappable_ring,
+                    &layer_buffer,
+                    bytemuck::cast_slice(&matrix),
+                );
+                for (buffer, sigma) in blur_buffers.iter().zip(contact.sigma_texels().to_array()) {
                     let mut bytes = [0u8; CONTACT_BLUR_BYTES as usize];
                     let mut out = SliceBytes::new(&mut bytes);
                     out.f32s(&[sigma]);
                     out.u32s(&[contact::blur_reach(sigma, contact.side) as u32]);
                     out.f32s(&[contact::SINK_HEIGHTS]);
-                    self.queue.write_buffer(buffer, 0, &bytes);
+                    lane.write_buffer(&self.device, &self.queue, encoder, self.direct_mappable_ring, buffer, &bytes);
                 }
+                let slot = &lane.contact_slots[index];
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("supermotion-3d contact depth"),
@@ -3324,9 +3476,27 @@ impl GpuRenderer {
                     snapshot: None,
                 });
             }
+            let (reflect_frame_buffer, reflect_tone_buffer) = {
+                let slot = &lane.reflect_slots[index];
+                (slot.frame_buffer.clone(), slot.tone_buffer.clone())
+            };
+            lane.write_buffer(
+                &self.device,
+                &self.queue,
+                encoder,
+                self.direct_mappable_ring,
+                &reflect_frame_buffer,
+                &reflector.frame_bytes[..reflector.frame_write_len],
+            );
+            lane.write_buffer(
+                &self.device,
+                &self.queue,
+                encoder,
+                self.direct_mappable_ring,
+                &reflect_tone_buffer,
+                &reflector.tone_bytes,
+            );
             let slot = &mut lane.reflect_slots[index];
-            self.queue.write_buffer(&slot.frame_buffer, 0, &reflector.frame_bytes[..reflector.frame_write_len]);
-            self.queue.write_buffer(&slot.tone_buffer, 0, &reflector.tone_bytes);
             let r_frame_group = {
                 let cached = if maps.is_some() {
                     slot.frame_group_shadowed.as_ref().and_then(|(held_shadow, held_env, held_gobos, group)| {
@@ -3761,7 +3931,7 @@ impl GpuRenderer {
         let mut resolved_depth_1x: Option<wgpu::TextureView> = None;
         if let Some(ssao_bytes) = &prepared.ssao_bytes {
             let ssao_buffer = lane.ssao_buffer(&self.device).clone();
-            self.queue.write_buffer(&ssao_buffer, 0, ssao_bytes);
+            lane.write_buffer(&self.device, &self.queue, encoder, self.direct_mappable_ring, &ssao_buffer, ssao_bytes);
             let depth_1x = if samples > 1 {
                 let resolved = self.resolve_depth(encoder, lane, target_key, &depth, full_size);
                 resolved_depth_1x = Some(resolved.clone());
@@ -3830,7 +4000,7 @@ impl GpuRenderer {
                 depth.clone()
             };
             let dof_buf = lane.dof_buffer(&self.device).clone();
-            self.queue.write_buffer(&dof_buf, 0, dof_bytes);
+            lane.write_buffer(&self.device, &self.queue, encoder, self.direct_mappable_ring, &dof_buf, dof_bytes);
             let dof_view = lane.dof_radiance(&self.device, full_size);
             let layers = layers.as_ref().map_or(&self.no_glow, |layers| &layers.resolved);
             let dof_group = lane.dof_group(self, (target_key, prepared.layered), &radiance_view, &depth_1x, layers);
@@ -3931,7 +4101,7 @@ impl GpuRenderer {
         casters: impl Iterator<Item = (&'a PreparedDraw, std::ops::Range<u32>)>,
         default_group: &wgpu::BindGroup,
         shader_group: Option<&wgpu::BindGroup>,
-        (world_buffer, instance_buffer): (Option<&WorldBuffers>, Option<&wgpu::Buffer>),
+        (world_buffer, instance_buffer): (Option<&WorldBuffers>, Option<&BufferSpan>),
     ) {
         let mut bound_mesh: Option<usize> = None;
         let mut active: Option<(bool, bool, Option<usize>)> = None;
@@ -4138,7 +4308,7 @@ impl GpuRenderer {
                 targets,
             }),
             multiview_mask: None,
-            cache: None,
+            cache: self.pipeline_cache.as_ref(),
         })
     }
 
@@ -4220,7 +4390,7 @@ impl GpuRenderer {
             multisample: wgpu::MultisampleState { count: key.samples, ..Default::default() },
             fragment,
             multiview_mask: None,
-            cache: None,
+            cache: self.pipeline_cache.as_ref(),
         });
         if let Some(error) = pollster::block_on(pipe_scope.pop()) {
             return Err(Error::new(format!("Material: custom shader pipeline rejected: {error}")));
@@ -5440,6 +5610,73 @@ impl Lane {
         Targets { radiance: entry.radiance.clone(), multisampled, depth }
     }
 
+    fn staging_belt(&mut self, device: &wgpu::Device, direct_mappable_ring: bool) -> &mut wgpu::util::StagingBelt {
+        self.staging_belt.get_or_insert_with(|| {
+            // why: MAPPABLE_PRIMARY_BUFFERS direct-bind is only fast on unified-memory Metal; discrete Vulkan/DX12 stay on staging.
+            let usages = if direct_mappable_ring {
+                wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX
+            } else {
+                wgpu::BufferUsages::COPY_SRC
+            };
+            wgpu::util::StagingBelt::new_with_buffer_usages(device.clone(), STAGING_CHUNK_BYTES, usages)
+        })
+    }
+
+    fn write_buffer(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        direct_mappable_ring: bool,
+        target: &wgpu::Buffer,
+        bytes: &[u8],
+    ) {
+        if bytes.is_empty() {
+            return;
+        }
+        let len = bytes.len() as u64;
+        if let Some(size) = wgpu::BufferSize::new(len)
+            && len.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+        {
+            let mut view = self.staging_belt(device, direct_mappable_ring).write_buffer(encoder, target, 0, size);
+            view.copy_from_slice(bytes);
+        } else {
+            queue.write_buffer(target, 0, bytes);
+        }
+    }
+
+    fn upload_direct_or_staged(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        direct_mappable_ring: bool,
+        bytes: &[u8],
+        fallback: impl FnOnce(&mut Self, &wgpu::Device, u64) -> wgpu::Buffer,
+    ) -> BufferSpan {
+        let len = bytes.len() as u64;
+        if direct_mappable_ring
+            && let Some(size) = wgpu::BufferSize::new(len)
+            && len.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+        {
+            let align = const { wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).unwrap() };
+            let slice = self.staging_belt(device, true).allocate(size, align);
+            let buffer = slice.buffer().clone();
+            let offset = slice.offset();
+            slice.get_mapped_range_mut().expect("staging belt slice mapped").copy_from_slice(bytes);
+            return BufferSpan { buffer, offset, size: len };
+        }
+        let buffer = fallback(self, device, len);
+        self.write_buffer(device, queue, encoder, direct_mappable_ring, &buffer, bytes);
+        BufferSpan { buffer, offset: 0, size: len }
+    }
+
+    fn finish_staging(&mut self, encoder: &wgpu::CommandEncoder) {
+        if let Some(belt) = &mut self.staging_belt {
+            belt.finish_and_recall_on_submit(encoder);
+        }
+    }
+
     fn frame_buffer(&mut self, device: &wgpu::Device) -> &wgpu::Buffer {
         self.frame_buffer.get_or_insert_with(|| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -6526,7 +6763,7 @@ fn record(
     draw: &PreparedDraw,
     group: &wgpu::BindGroup,
     world_buffer: Option<&WorldBuffers>,
-    instance_buffer: Option<&wgpu::Buffer>,
+    instance_buffer: Option<&BufferSpan>,
     offset: u32,
     bound_mesh: &mut Option<usize>,
 ) {
@@ -6539,7 +6776,7 @@ fn record_instances(
     draw: &PreparedDraw,
     group: &wgpu::BindGroup,
     world_buffer: Option<&WorldBuffers>,
-    instance_buffer: Option<&wgpu::Buffer>,
+    instance_buffer: Option<&BufferSpan>,
     offset: u32,
     instances: std::ops::Range<u32>,
     bound_mesh: &mut Option<usize>,
@@ -6570,7 +6807,7 @@ fn record_instances(
                     }
                     *bound_mesh = Some(key);
                 }
-                pass.set_vertex_buffer(1, inst_buf.slice(..));
+                pass.set_vertex_buffer(1, inst_buf.slice());
                 match &geometry.indices {
                     Some(_) => pass.draw_indexed(draw.range.clone(), 0, instances),
                     None => pass.draw(draw.range.clone(), instances),
@@ -6580,8 +6817,8 @@ fn record_instances(
         DrawMesh::World => {
             if let Some(WorldBuffers { vertices, indices }) = world_buffer {
                 if *bound_mesh != Some(0) {
-                    pass.set_vertex_buffer(0, vertices.slice(..));
-                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.set_vertex_buffer(0, vertices.slice());
+                    pass.set_index_buffer(indices.slice(), wgpu::IndexFormat::Uint32);
                     *bound_mesh = Some(0);
                 }
                 pass.draw_indexed(draw.range.clone(), 0, 0..1);
