@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-29
+
+- `nsh-render`: Auto-probe Linux headless NVIDIA `libEGL_nvidia.so.0` Vulkan ICD (`prepare_vulkan_icd`), rank discrete GPUs ahead of integrated/CPU adapters, narrow `queue_lock` contention, add `VK_KHR_external_memory_fd` NV12 export on Linux, promote `layer_cache` hits, move `shader_cache` I/O off the index lock, skip redundant `gpu_lane` polls and release `gpu_view` validation scopes, and pipeline `gpu_yuv`/`gpu_blend`.
+- `nsh-media`: Add `--hardware nvenc` (`h264_nvenc`, `hevc_nvenc`, `av1_nvenc`) with live 256×256 probe, NV12/P010 passthrough, Linux direct CUDA/NVENC zero-copy encoding (`nvenc_direct.rs`), and fix duplicate `MASTER_LIMITER` insertion in ffmpeg audio filter graphs.
+- `supermotion`: Auto-select NVENC and parallel segments on Linux, add zero-copy NVENC buffer pooling, skip `work_counts()` without live text and during audio pre-pass, fix `StepWindow::try_claim_chunk` parallel-stepping deadlock, isolate `INJECTED_PAINT_FAILURE` per test root, stabilize `chunk_scheduler_unblocks_head_of_line_stall`, report GPU/optional-encoder checks in `doctor`, enable `nsh_render`/`nsh_media` warn logging, and update `install.sh` and CLI docs.
+
 - `supermotion`: `physics()` and `gridSim()` take `frames`, how long to simulate; the bake holds its last state after that.
 - `supermotion`: a bake that takes over 2 seconds prints its progress on stderr, unless `--quiet` is given.
 - `supermotion`: `<Spectrum>` and `useAudioData` read the whole sound file, so a `trimBefore` past the composition's length no longer draws flat bars.
