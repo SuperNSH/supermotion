@@ -1459,6 +1459,10 @@ pub fn resolve_hardware(codec: Codec, requested: Hardware) -> Result<Hardware, M
             && let Some(encoder) = nvenc_encoder(codec)
         {
             ensure_nvenc_available(encoder, "nv12")?;
+        } else if hardware == Hardware::VideoToolbox
+            && let Some(encoder) = videotoolbox_encoder(codec)
+        {
+            ensure_encoder(encoder, "VideoToolbox")?;
         }
         return Ok(hardware);
     }
@@ -1976,6 +1980,35 @@ impl FfmpegEncoder {
 
     pub fn config(&self) -> &EncoderConfig {
         &self.config
+    }
+
+    pub fn encoder_name(&self) -> &'static str {
+        let hardware = self.config.resolved_hardware().unwrap_or(Hardware::Software);
+        match self.config.codec {
+            Codec::H264 if hardware == Hardware::VideoToolbox => "h264_videotoolbox",
+            Codec::H264 if hardware == Hardware::Nvenc => "h264_nvenc",
+            Codec::H264 => "libx264",
+            Codec::Hevc if hardware == Hardware::VideoToolbox => "hevc_videotoolbox",
+            Codec::Hevc if hardware == Hardware::Nvenc => "hevc_nvenc",
+            Codec::Hevc => "libx265",
+            Codec::HevcAlpha => "hevc_videotoolbox",
+            Codec::ProResProxy | Codec::ProResLt | Codec::ProRes422Standard | Codec::ProRes422 | Codec::ProRes4444 => {
+                if hardware == Hardware::VideoToolbox {
+                    "prores_videotoolbox"
+                } else {
+                    "prores_ks"
+                }
+            }
+            Codec::Vp9 => "libvpx-vp9",
+            Codec::Av1 if hardware == Hardware::Nvenc => "av1_nvenc",
+            Codec::Av1 => match av1_encoder() {
+                Some("libaom-av1") => "libaom-av1",
+                _ => "libsvtav1",
+            },
+            Codec::WebpAnim => "libwebp_anim",
+            Codec::Apng => "apng",
+            Codec::Gif => "gif",
+        }
     }
 
     pub fn process(&self) -> FfmpegProcess {

@@ -152,6 +152,12 @@ fn a_mostly_clear_surface_is_ignored_and_lines_still_count() -> Result<()> {
         width: 0.3,
         color: Vec4::ONE,
         matrix: Mat4::IDENTITY,
+        closed: false,
+        dash_size: 0.0,
+        gap_size: 0.0,
+        dash_scale: 1.0,
+        dash_offset: 0.0,
+        colors: Vec::new(),
     });
     scene.object_ids.extend([3, 4]);
     let image = render(&scene, 64, 64, 1)?;

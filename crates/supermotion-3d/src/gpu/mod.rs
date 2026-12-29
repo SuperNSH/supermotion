@@ -1,7 +1,14 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak, mpsc},
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
 };
 
 use rustc_hash::FxHashMap;
@@ -20,58 +27,123 @@ use crate::raster::{WVertex, ordered_bits};
 use crate::rays::Beam;
 use crate::refraction::{Refraction, attenuation_ratio};
 use crate::render::{
-    BLOOM_TAPS, DOF_TAPS, Image, MAX_SIDE, aperture_taps, bloom_weights, camera_basis, camera_up, check_material,
-    face_normal, halation_steps, line_material, line_quads, point_quads, points_material, reflection_matrix,
-    reflector_plane, reflector_quad, render_path_with, render_scenes, sprite_material, sprite_quad,
+    BLOOM_TAPS, DOF_TAPS, Image, MAX_SIDE, aperture_taps, bloom_weights, camera_basis, camera_up, casts_shadow,
+    check_material, face_normal, halation_steps, line_material, line_quads, point_quads_indexed, points_material,
+    reflection_matrix, reflector_plane, reflector_quad, render_path_with, render_scenes, sprite_material, sprite_quad,
 };
 use crate::scene::{
-    AlphaMode, Blending, Dof, Environment, Fog, Instance, LensBend, LightKind, MAX_GOBOS, MAX_LIGHTS,
-    MAX_SHADER_UNIFORMS, Material, Mesh, Object, Output, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao,
-    Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_lights, check_points, check_sprite,
-    check_transform, linear_to_srgb, rect_area_basis,
+    AlphaMode, Blending, Dof, Environment, Fog, Instance, LensBend, LightKind, MAX_GOBOS, MAX_LIGHTS, MAX_SHADER_MAPS,
+    MAX_SHADER_UNIFORMS, Material, Mesh, Object, Output, OutputColorSpace, PathTrace, PostFx, Scene, ShaderMaterial,
+    ShaderUniformKind, ShadowMapType, Ssao, StencilFunc, StencilOp, StencilState, Texture, TextureFilter, TextureWrap,
+    ToneMapping, check_clip_plane, check_lights, check_points, check_sprite, check_transform, linear_to_srgb,
+    rect_area_basis,
 };
 use crate::shade::project;
 use crate::shadow::{self, DepthBias, MAX_LAYERS};
 use crate::surface_maps::SurfaceMap;
-use crate::world::distance_in_front;
+use crate::world::{World, distance_in_front};
 
+mod icd;
 mod lens;
 mod path;
 mod rays;
 mod volume;
+
+pub fn create_instance() -> wgpu::Instance {
+    create_instance_with(wgpu::Backends::PRIMARY | wgpu::Backends::GL)
+}
+
+pub fn create_instance_with(backends: wgpu::Backends) -> wgpu::Instance {
+    icd::prepare_vulkan_icd();
+    wgpu::Instance::new(wgpu::InstanceDescriptor { backends, ..wgpu::InstanceDescriptor::new_without_display_handle() })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathFallbackReason {
+    Lens,
+    Caustics,
+    Denoise,
+    EnvMap,
+    Gobos,
+    BackgroundEnvironment,
+    LightProbe,
+    MaterialTextures,
+    UnsupportedObject,
+    FrameTooLarge { width: u32, height: u32 },
+    DeviceUnsupported,
+    SceneBuildUnsupported,
+    RayQueryFallback,
+    NonColorOutput,
+}
+
+impl std::fmt::Display for PathFallbackReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Lens => write!(f, "Scene3D lens is active"),
+            Self::Caustics => write!(f, "path.caustics is enabled"),
+            Self::Denoise => write!(f, "path.denoise is enabled"),
+            Self::EnvMap => write!(f, "scene envMap is active"),
+            Self::Gobos => write!(f, "scene gobos are active"),
+            Self::BackgroundEnvironment => write!(f, "scene backgroundEnvironment is enabled"),
+            Self::LightProbe => write!(f, "scene lightProbeSh is active"),
+            Self::MaterialTextures => write!(f, "materials use textures unsupported by GPU path tracer"),
+            Self::UnsupportedObject => write!(f, "scene contains non-mesh objects"),
+            Self::FrameTooLarge { width, height } => {
+                write!(f, "frame {width}x{height} exceeds GPU path buffer limits")
+            }
+            Self::DeviceUnsupported => write!(f, "GPU device limits do not support path tracing"),
+            Self::SceneBuildUnsupported => write!(f, "scene could not be built for GPU path tracing"),
+            Self::RayQueryFallback => write!(f, "EXPERIMENTAL_RAY_QUERY unavailable; using software BVH"),
+            Self::NonColorOutput => write!(f, "non-color output pass requested"),
+        }
+    }
+}
+
+fn strict_gpu_enabled() -> bool {
+    std::env::var_os("SUPERMOTION_STRICT_GPU").is_some_and(|v| v == "1" || v == "true")
+}
 
 const LIGHT_BYTES: usize = 96;
 const SHADOW_LAYER_BYTES: u64 = 64;
 const FRAME_HEAD_BYTES: usize = 64 + 16 + 16 + 16 * 9 + 16 + 16 + 16 + 16 + 16;
 const SHADOWS_OFFSET: usize = FRAME_HEAD_BYTES;
 const LIGHTS_OFFSET: usize = SHADOWS_OFFSET + 96 * MAX_LAYERS;
-const FRAME_BYTES: usize = LIGHTS_OFFSET + LIGHT_BYTES * MAX_LIGHTS;
+const FRAME_TAIL_OFFSET: usize = LIGHTS_OFFSET + LIGHT_BYTES * MAX_LIGHTS;
+const FRAME_TAIL_BYTES: usize = 64 + 16 + 16;
+const FRAME_BYTES: usize = FRAME_TAIL_OFFSET + FRAME_TAIL_BYTES;
 const RADIANCE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const GLOW: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const DEPTH_STENCIL: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const VERTEX_FLOATS: usize = 17;
 const INSTANCE_FLOATS: usize = 29;
-const DRAW_BYTES: u64 = 480;
+const DRAW_BYTES: u64 = 560;
 const SURFACE_MAP_BYTES: usize = 48;
-const SHADER_PARAMS_BYTES: u64 = 16 + 16 * MAX_SHADER_UNIFORMS as u64;
+const SHADER_PARAMS_BYTES: u64 = 16 + 16 * (MAX_SHADER_MAPS as u64) * 2 + 16 * MAX_SHADER_UNIFORMS as u64;
 const MAX_CUSTOM_PIPELINES: usize = 64;
 const BLOOM_BYTES: usize = 16 * 3 + 16 * 8;
 const DOWN_BRIGHT_BYTES: usize = 32;
 const SSAO_BYTES: usize = 64;
 const DOF_BYTES: usize = 32 + DOF_TAPS * 16;
-const POST_BYTES: usize = 80;
-const TONE_BYTES: usize = 48 + 16 * 4;
+const POST_BYTES: usize = 176;
+const TONE_BYTES: usize = 48 + 16 * 5;
 const MAX_TARGETS: usize = 8;
 const MAX_LANES: usize = 16;
 const MAX_POOLED_OUTPUTS: usize = 16;
 const MAX_POOLED_READBACKS: usize = 4;
+const DRAW_GROUPS_CAP: usize = 1024;
 const STAGING_CHUNK_BYTES: u64 = 256 * 1024;
+const DISCRETE_VULKAN_STAGING_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+const PIPELINE_CACHE_MAGIC: &[u8; 4] = b"SMPC";
+const PIPELINE_CACHE_VERSION: u32 = 1;
+const PIPELINE_CACHE_HEADER_BYTES: usize = 4 + 4 + 32;
+const MAX_PIPELINE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const FIRST_PRUNE: usize = 32;
 const CONTACT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 const CONTACT_BLUR_BYTES: u64 = 16;
 
-type SamplerKey = (TextureWrap, TextureWrap, TextureFilter);
+type SamplerKey = (TextureWrap, TextureWrap, TextureFilter, u16);
 type DrawGroupKey = ([usize; 5], [SamplerKey; 5], u64);
 type SurfaceTextures = [Option<Arc<Texture>>; SurfaceMap::COUNT];
 type SurfaceKey = [usize; SurfaceMap::COUNT];
@@ -187,7 +259,7 @@ pub struct GpuRenderer {
     ray_passes: OnceLock<rays::RayPasses>,
     lens_pass: OnceLock<lens::LensPass>,
     volume_pass: OnceLock<volume::VolumePass>,
-    path_tracer: OnceLock<Option<path::GpuPathTracer>>,
+    path_tracer: OnceLock<path::GpuPathTracer>,
     post_pipeline: OnceLock<wgpu::RenderPipeline>,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_instanced_pipeline: wgpu::RenderPipeline,
@@ -223,8 +295,14 @@ pub struct GpuRenderer {
     readbacks: Mutex<Vec<(wgpu::Buffer, u64)>>,
     direct_mappable_ring: bool,
     bypass_staging_belt: bool,
+    staging_chunk_bytes: u64,
     pipeline_cache: Option<wgpu::PipelineCache>,
+    pipeline_cache_path: Option<PathBuf>,
+    pipeline_cache_digest: Mutex<[u8; 32]>,
     max_immediate_size: u32,
+    peak_vram_bytes: AtomicU64,
+    tracked_vram_bytes: AtomicU64,
+    last_path_fallback: Mutex<Option<PathFallbackReason>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -250,10 +328,14 @@ enum PipelineKind {
     Additive,
     AdditiveInstanced,
     AdditiveNoDepth,
+    Multiply,
+    MultiplyInstanced,
+    MultiplyNoDepth,
     ShadowCatcher,
     CustomOpaque,
     CustomTransparent,
     CustomAdditive,
+    CustomMultiply,
 }
 
 impl PipelineKind {
@@ -268,21 +350,46 @@ impl PipelineKind {
                 | Self::Additive
                 | Self::AdditiveInstanced
                 | Self::AdditiveNoDepth
+                | Self::Multiply
+                | Self::MultiplyInstanced
+                | Self::MultiplyNoDepth
                 | Self::ShadowCatcher
                 | Self::CustomTransparent
                 | Self::CustomAdditive
+                | Self::CustomMultiply
         )
     }
 
     fn is_layer(self) -> bool {
-        let additive =
-            matches!(self, Self::Additive | Self::AdditiveInstanced | Self::AdditiveNoDepth | Self::CustomAdditive);
-        self.is_transparent() && !additive
+        let non_layer = matches!(
+            self,
+            Self::Additive
+                | Self::AdditiveInstanced
+                | Self::AdditiveNoDepth
+                | Self::Multiply
+                | Self::MultiplyInstanced
+                | Self::MultiplyNoDepth
+                | Self::CustomAdditive
+                | Self::CustomMultiply
+        );
+        self.is_transparent() && !non_layer
     }
 
     fn sort_key(self) -> u8 {
         self as u8
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PipelineKey {
+    samples: u32,
+    kind: PipelineKind,
+    clipped: bool,
+    depth_write: bool,
+    color_write: bool,
+    polygon_offset: Option<(i32, i32)>,
+    stencil: Option<StencilState>,
+    depth_format: wgpu::TextureFormat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -293,6 +400,11 @@ struct CustomPipelineKey {
     cull_mode: u8,
     transparent: bool,
     instanced: bool,
+    depth_write: bool,
+    color_write: bool,
+    polygon_offset: Option<(i32, i32)>,
+    stencil: Option<StencilState>,
+    depth_format: wgpu::TextureFormat,
     pass: CustomPass,
 }
 
@@ -316,9 +428,9 @@ struct Cache {
     env_maps: FxHashMap<usize, (Weak<EnvMap>, GpuEnv)>,
     luts: FxHashMap<[u8; 32], (Weak<Lut3D>, wgpu::TextureView)>,
     samplers: FxHashMap<SamplerKey, wgpu::Sampler>,
-    pipelines: FxHashMap<(u32, PipelineKind, bool), wgpu::RenderPipeline>,
-    reflected_pipelines: FxHashMap<(u32, PipelineKind), wgpu::RenderPipeline>,
-    focus_pipelines: FxHashMap<(u32, PipelineKind, bool), wgpu::RenderPipeline>,
+    pipelines: FxHashMap<PipelineKey, wgpu::RenderPipeline>,
+    reflected_pipelines: FxHashMap<PipelineKey, wgpu::RenderPipeline>,
+    focus_pipelines: FxHashMap<PipelineKey, wgpu::RenderPipeline>,
     custom_pipelines: FxHashMap<CustomPipelineKey, (wgpu::RenderPipeline, u64)>,
     custom_order: BTreeMap<u64, CustomPipelineKey>,
     custom_clock: u64,
@@ -344,6 +456,8 @@ struct GpuEnv {
     tone_group: wgpu::BindGroup,
 }
 
+type ShaderGroupEntry = ([Option<Weak<Texture>>; MAX_SHADER_MAPS], wgpu::BindGroup);
+
 #[derive(Default)]
 struct Lane {
     shadow_maps: Option<ShadowMaps>,
@@ -366,11 +480,12 @@ struct Lane {
     frame_group_unshadowed: Option<(Option<wgpu::TextureView>, u64, wgpu::BindGroup)>,
     draw_buffer: Option<(wgpu::Buffer, u64)>,
     shader_buffer: Option<(wgpu::Buffer, u64)>,
-    shader_group: Option<wgpu::BindGroup>,
+    shader_groups: FxHashMap<ShaderGroupKey, ShaderGroupEntry>,
     default_draw_group: Option<wgpu::BindGroup>,
     draw_groups: FxHashMap<DrawGroupKey, DrawGroupEntry>,
     draw_group_clock: u64,
     frame_draw_groups: Vec<Option<wgpu::BindGroup>>,
+    frame_shader_groups: Vec<Option<wgpu::BindGroup>>,
     world_buffer: Option<(wgpu::Buffer, u64)>,
     world_indices: Option<(wgpu::Buffer, u64)>,
     instance_buffer: Option<(wgpu::Buffer, u64)>,
@@ -401,6 +516,7 @@ struct Lane {
     post_groups: FxHashMap<PostGroupKey, PostGroupEntry>,
     staging_belt: Option<wgpu::util::StagingBelt>,
     bypass_staging_belt: bool,
+    staging_chunk_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -417,6 +533,7 @@ struct TargetEntry {
     multisampled_retained: Option<wgpu::TextureView>,
     depth_transient: Option<wgpu::TextureView>,
     depth_retained: Option<wgpu::TextureView>,
+    depth_stencil: Option<wgpu::TextureView>,
 }
 
 #[derive(Clone)]
@@ -508,6 +625,15 @@ struct DrawMaps {
     surface: Option<GpuSurface>,
 }
 
+type ShaderGroupKey = ([usize; MAX_SHADER_MAPS], [SamplerKey; MAX_SHADER_MAPS]);
+
+#[derive(Clone)]
+struct ShaderMapBindings {
+    textures: [Option<(Arc<Texture>, wgpu::TextureView)>; MAX_SHADER_MAPS],
+    sampler_keys: [SamplerKey; MAX_SHADER_MAPS],
+    samplers: [wgpu::Sampler; MAX_SHADER_MAPS],
+}
+
 impl DrawMaps {
     fn has_any(&self) -> bool {
         self.surface.is_some() || self.textures.iter().any(Option::is_some)
@@ -518,7 +644,11 @@ struct PreparedDraw {
     mesh: DrawMesh,
     range: std::ops::Range<u32>,
     maps: DrawMaps,
+    shader_maps: Option<Box<ShaderMapBindings>>,
     pipeline: PipelineKind,
+    pipeline_key: PipelineKey,
+    stencil_ref: Option<u32>,
+    render_order: i32,
     casts_shadow: bool,
     clipped: bool,
     draw_offset: u32,
@@ -566,9 +696,10 @@ struct PreparedFrame {
     tone_bytes: [u8; TONE_BYTES],
     post: Option<[u8; POST_BYTES]>,
     post_lut: Option<([u8; 32], Weak<Lut3D>, wgpu::TextureView)>,
-    pipelines: FxHashMap<(PipelineKind, bool), wgpu::RenderPipeline>,
-    reflect_pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline>,
-    focus_pipelines: FxHashMap<(PipelineKind, bool), wgpu::RenderPipeline>,
+    has_stencil: bool,
+    pipelines: FxHashMap<PipelineKey, wgpu::RenderPipeline>,
+    reflect_pipelines: FxHashMap<PipelineKey, wgpu::RenderPipeline>,
+    focus_pipelines: FxHashMap<PipelineKey, wgpu::RenderPipeline>,
     custom_pipelines: Vec<wgpu::RenderPipeline>,
     custom_reflect_pipelines: Vec<Option<wgpu::RenderPipeline>>,
     custom_focus_pipelines: Vec<Option<wgpu::RenderPipeline>>,
@@ -677,15 +808,29 @@ impl GpuRenderer {
             && features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
         // why: wgpu's encoder.map_buffer_on_submit triggers DX12/WARP heap corruption (0xc0000374/0xc0000005).
         let bypass_staging_belt = adapter_info.backend == wgpu::Backend::Dx12;
+        let staging_chunk_bytes = if adapter_info.backend == wgpu::Backend::Vulkan
+            && adapter_info.device_type == wgpu::DeviceType::DiscreteGpu
+        {
+            DISCRETE_VULKAN_STAGING_CHUNK_BYTES.min(device.limits().max_buffer_size)
+        } else {
+            STAGING_CHUNK_BYTES
+        };
+        let pipeline_cache_path = (adapter_info.backend == wgpu::Backend::Vulkan
+            && features.contains(wgpu::Features::PIPELINE_CACHE))
+        .then(|| pipeline_cache_dir().map(|dir| dir.join(pipeline_cache_filename(&adapter_info))))
+        .flatten();
+        let initial_cache_bytes = pipeline_cache_path.as_deref().and_then(load_pipeline_cache_bytes);
+        let initial_cache_digest =
+            initial_cache_bytes.as_deref().map_or([0u8; 32], |bytes| *blake3::hash(bytes).as_bytes());
         // why: wgpu::PipelineCache is only backed on Vulkan; other backends ignore or reject it.
         let pipeline_cache = (adapter_info.backend == wgpu::Backend::Vulkan
             && features.contains(wgpu::Features::PIPELINE_CACHE))
         .then(|| {
-            // SAFETY: creating an empty pipeline cache with no persisted bytes cannot load untrusted data.
+            // SAFETY: persisted bytes were written by PipelineCache::get_data for this adapter key and verified by blake3 digest, with fallback enabled.
             unsafe {
                 device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
                     label: Some("supermotion-3d pipeline cache"),
-                    data: None,
+                    data: initial_cache_bytes.as_deref(),
                     fallback: true,
                 })
             }
@@ -928,9 +1073,14 @@ impl GpuRenderer {
             label: Some("supermotion-3d transmission"),
             entries: &[entry(0, fragment, filtered), entry(1, fragment, filtering_sampler)],
         });
+        let shader_params_entries: Vec<wgpu::BindGroupLayoutEntry> = std::iter::once(entry(0, both, uniform(true)))
+            .chain((0..MAX_SHADER_MAPS).flat_map(|i| {
+                [entry(1 + (i as u32) * 2, fragment, filtered), entry(2 + (i as u32) * 2, fragment, filtering_sampler)]
+            }))
+            .collect();
         let shader_params_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("supermotion-3d custom shader"),
-            entries: &[entry(0, both, uniform(true))],
+            entries: &shader_params_entries,
         });
         let mip_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("supermotion-3d transmission mip"),
@@ -1283,7 +1433,7 @@ impl GpuRenderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&env_sampler) },
             ],
         });
-        Self {
+        let renderer = Self {
             device: device.clone(),
             queue: queue.clone(),
             frame_layout,
@@ -1348,10 +1498,38 @@ impl GpuRenderer {
             readbacks: Mutex::new(Vec::new()),
             direct_mappable_ring,
             bypass_staging_belt,
+            staging_chunk_bytes,
             pipeline_cache,
+            pipeline_cache_path,
+            pipeline_cache_digest: Mutex::new(initial_cache_digest),
             max_immediate_size,
+            peak_vram_bytes: AtomicU64::new(0),
+            tracked_vram_bytes: AtomicU64::new(0),
+            last_path_fallback: Mutex::new(None),
             shadow_stride: SHADOW_LAYER_BYTES
                 .next_multiple_of(u64::from(device.limits().min_uniform_buffer_offset_alignment)),
+        };
+        renderer.save_pipeline_cache();
+        renderer
+    }
+
+    fn save_pipeline_cache(&self) {
+        let (Some(cache), Some(path)) = (&self.pipeline_cache, &self.pipeline_cache_path) else {
+            return;
+        };
+        let Some(data) = cache.get_data() else {
+            return;
+        };
+        if data.is_empty() || data.len() > MAX_PIPELINE_CACHE_BYTES {
+            return;
+        }
+        let digest = *blake3::hash(&data).as_bytes();
+        let mut saved = self.pipeline_cache_digest.lock().unwrap_or_else(PoisonError::into_inner);
+        if *saved == digest {
+            return;
+        }
+        if write_pipeline_cache_bytes(path, &data) {
+            *saved = digest;
         }
     }
 
@@ -1472,6 +1650,7 @@ impl GpuRenderer {
                         compilation_options: Default::default(),
                         cache: self.pipeline_cache.as_ref(),
                     });
+                    self.save_pipeline_cache();
                     (layout, pipeline)
                 })
             })
@@ -1480,7 +1659,13 @@ impl GpuRenderer {
 
     fn deform_pipelines(&self) -> Option<&DeformPipelines> {
         self.deform_pipelines
-            .get_or_init(|| compute_deform_supports(&self.device).then(|| DeformPipelines::new(&self.device)))
+            .get_or_init(|| {
+                compute_deform_supports(&self.device).then(|| {
+                    let pipelines = DeformPipelines::new(&self.device, self.pipeline_cache.as_ref());
+                    self.save_pipeline_cache();
+                    pipelines
+                })
+            })
             .as_ref()
     }
 
@@ -1491,18 +1676,21 @@ impl GpuRenderer {
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("bloom.wgsl"))),
             });
             let pipeline_layout = self.pipeline_layout(&[&self.bloom_layout]);
-            [
+            let pipelines = [
                 self.fullscreen_pipeline(&module, "fs_bright", &pipeline_layout, self.glow_format),
                 self.fullscreen_pipeline(&module, "fs_blur", &pipeline_layout, self.glow_format),
-            ]
+            ];
+            self.save_pipeline_cache();
+            pipelines
         })
     }
 
     fn ssao_pipelines(&self) -> &[wgpu::RenderPipeline; 3] {
         self.ssao_pipelines.get_or_init(|| {
             let use_imm = self.supports_immediates(SSAO_BYTES);
-            // why: Metal quadSwapX/quadSwapY in fs_ssao drops GPU/CPU parity to 5.96 dB when SUBGROUP is enabled.
-            let use_subgroups = false;
+            // why: Metal quadSwapX/quadSwapY in fs_ssao drops GPU/CPU parity to 5.96 dB, so subgroups stay Vulkan-only.
+            let use_subgroups = self.device.adapter_info().backend == wgpu::Backend::Vulkan
+                && self.device.features().contains(wgpu::Features::SUBGROUP);
             let source = ssao_wgsl(use_imm, use_subgroups);
             let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("supermotion-3d ssao"),
@@ -1576,6 +1764,7 @@ impl GpuRenderer {
                 multiview_mask: None,
                 cache: self.pipeline_cache.as_ref(),
             });
+            self.save_pipeline_cache();
             [depth_pipeline, occ_pipeline, blur_pipeline]
         })
     }
@@ -1588,11 +1777,13 @@ impl GpuRenderer {
             });
             let single_layout = self.pipeline_layout(&[&self.dof_single_layout]);
             let layered_layout = self.pipeline_layout(&[&self.dof_layered_layout]);
-            [
+            let pipelines = [
                 self.fullscreen_pipeline(&module, "fs_single", &single_layout, RADIANCE),
                 self.fullscreen_pipeline(&module, "fs_focus_map", &single_layout, wgpu::TextureFormat::Rg16Float),
                 self.fullscreen_pipeline(&module, "fs_single_layered", &layered_layout, RADIANCE),
-            ]
+            ];
+            self.save_pipeline_cache();
+            pipelines
         })
     }
 
@@ -1615,10 +1806,12 @@ impl GpuRenderer {
             let imm_size = if use_imm { CONTACT_BLUR_BYTES as u32 } else { 0 };
             let [across_layout, along_layout] =
                 [0, 1].map(|index| self.immediate_pipeline_layout(&[&self.contact_layouts[index]], imm_size));
-            [
+            let pipelines = [
                 self.fullscreen_pipeline(&module, "fs_across", &across_layout, CONTACT),
                 self.fullscreen_pipeline(&module, "fs_along", &along_layout, CONTACT),
-            ]
+            ];
+            self.save_pipeline_cache();
+            pipelines
         })
     }
 
@@ -1640,7 +1833,9 @@ impl GpuRenderer {
             });
             let pipeline_layout =
                 self.immediate_pipeline_layout(&[&self.post_layout], if use_imm { POST_BYTES as u32 } else { 0 });
-            self.fullscreen_pipeline(&module, "fs_main", &pipeline_layout, OUTPUT)
+            let pipeline = self.fullscreen_pipeline(&module, "fs_main", &pipeline_layout, OUTPUT);
+            self.save_pipeline_cache();
+            pipeline
         })
     }
 
@@ -1651,21 +1846,84 @@ impl GpuRenderer {
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("refraction.wgsl"))),
             });
             let pipeline_layout = self.pipeline_layout(&[&self.mip_layout]);
-            self.fullscreen_pipeline(&module, "fs_mip", &pipeline_layout, RADIANCE)
+            let pipeline = self.fullscreen_pipeline(&module, "fs_mip", &pipeline_layout, RADIANCE);
+            self.save_pipeline_cache();
+            pipeline
         })
     }
 
     fn ray_passes(&self) -> &rays::RayPasses {
-        self.ray_passes
-            .get_or_init(|| rays::RayPasses::new(&self.device, &self.tone_env_layout, self.max_immediate_size))
+        self.ray_passes.get_or_init(|| {
+            let passes = rays::RayPasses::new(
+                &self.device,
+                &self.tone_env_layout,
+                self.max_immediate_size,
+                self.pipeline_cache.as_ref(),
+            );
+            self.save_pipeline_cache();
+            passes
+        })
     }
 
     fn lens_pass(&self) -> &lens::LensPass {
-        self.lens_pass.get_or_init(|| lens::LensPass::new(&self.device))
+        self.lens_pass.get_or_init(|| {
+            let pass = lens::LensPass::new(&self.device, self.pipeline_cache.as_ref());
+            self.save_pipeline_cache();
+            pass
+        })
     }
 
     fn volume_pass(&self) -> &volume::VolumePass {
-        self.volume_pass.get_or_init(|| volume::VolumePass::new(&self.device))
+        self.volume_pass.get_or_init(|| {
+            let pass = volume::VolumePass::new(&self.device, self.pipeline_cache.as_ref());
+            self.save_pipeline_cache();
+            pass
+        })
+    }
+
+    fn path_tracer(&self) -> Option<&path::GpuPathTracer> {
+        if !path::device_supports(&self.device) {
+            return None;
+        }
+        Some(self.path_tracer.get_or_init(|| {
+            let tracer = path::GpuPathTracer::new(&self.device, self.pipeline_cache.as_ref());
+            self.save_pipeline_cache();
+            tracer
+        }))
+    }
+
+    fn record_tracked_vram(&self, bytes: u64) {
+        let total = self.tracked_vram_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.peak_vram_bytes.fetch_max(total, Ordering::Relaxed);
+    }
+
+    fn sample_vram_bytes(&self) -> u64 {
+        let reported = self.device.generate_allocator_report().map_or(0, |report| report.total_allocated_bytes);
+        let current = reported.max(self.tracked_vram_bytes.load(Ordering::Relaxed));
+        self.peak_vram_bytes.fetch_max(current, Ordering::Relaxed);
+        self.peak_vram_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn peak_vram_bytes(&self) -> u64 {
+        self.sample_vram_bytes()
+    }
+
+    pub fn reset_peak_vram_bytes(&self) {
+        let reported = self.device.generate_allocator_report().map_or(0, |report| report.total_allocated_bytes);
+        let current = reported.max(self.tracked_vram_bytes.load(Ordering::Relaxed));
+        self.peak_vram_bytes.store(current, Ordering::Relaxed);
+    }
+
+    pub fn take_path_fallback(&self) -> Option<PathFallbackReason> {
+        self.last_path_fallback.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    fn note_path_fallback(&self, reason: PathFallbackReason) -> Result<()> {
+        if strict_gpu_enabled() && !matches!(reason, PathFallbackReason::RayQueryFallback) {
+            return Err(Error::new(format!("Scene3D: GPU path tracing unavailable ({reason})")));
+        }
+        *self.last_path_fallback.lock().unwrap_or_else(PoisonError::into_inner) = Some(reason);
+        Ok(())
     }
 
     pub fn read_image(&self, image: &GpuImage) -> Result<Image> {
@@ -1731,6 +1989,7 @@ impl GpuRenderer {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+        self.record_tracked_vram(needed);
         (buffer, needed)
     }
 
@@ -1762,22 +2021,30 @@ impl GpuRenderer {
             })?;
             return Ok(self.upload(&joined));
         }
-        if scene.traced_path().is_some() {
+        if let Some(settings) = scene.traced_path() {
+            if scene.lens.is_none() {
+                match self.try_encode_path_gpu(scene, settings, (width, height))? {
+                    Ok(image) => {
+                        self.sample_vram_bytes();
+                        return Ok(image);
+                    }
+                    Err(reason) => {
+                        self.note_path_fallback(reason)?;
+                    }
+                }
+            } else {
+                self.note_path_fallback(PathFallbackReason::Lens)?;
+            }
             let image =
                 render_path_with(scene, (width, height), 0, &mut |world, materials, scene, lens, size, settings| {
                     if !path::can_trace(scene, materials, settings) || !path::frame_fits(&self.device, size) {
                         return Ok(None);
                     }
-                    let Some(tracer) = self
-                        .path_tracer
-                        .get_or_init(|| {
-                            path::device_supports(&self.device).then(|| path::GpuPathTracer::new(&self.device))
-                        })
-                        .as_ref()
-                    else {
+                    let Some(tracer) = self.path_tracer() else {
                         return Ok(None);
                     };
-                    tracer.render(&self.device, &self.queue, world, materials, scene, lens, size, settings).map(Some)
+                    let inputs = path::PathTraceInputs { world, materials, scene, lens, size, settings };
+                    tracer.render(&self.device, &self.queue, &inputs).map(Some)
                 })?;
             return Ok(self.upload(&image));
         }
@@ -1793,12 +2060,14 @@ impl GpuRenderer {
         let _encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
         let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_back().unwrap_or_default();
         lane.bypass_staging_belt = self.bypass_staging_belt;
+        lane.staging_chunk_bytes = self.staging_chunk_bytes;
         let (image, commands) = self.encode_prepared(&prepared, output, (width, height), samples, factor, &mut lane);
         self.queue.submit([commands]);
         let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
         if lanes.len() < MAX_LANES {
             lanes.push_back(lane);
         }
+        self.sample_vram_bytes();
         Ok(image)
     }
 
@@ -1817,6 +2086,21 @@ impl GpuRenderer {
             return self.encode_and_submit(center, width, height);
         }
         if scenes.iter().any(|scene| scene.traced_path().is_some()) {
+            if center.lens.is_some() {
+                self.note_path_fallback(PathFallbackReason::Lens)?;
+            } else if center.output != Output::Color {
+                self.note_path_fallback(PathFallbackReason::NonColorOutput)?;
+            } else {
+                match self.try_encode_path_scenes_gpu(scenes, (width, height))? {
+                    Ok(image) => {
+                        self.sample_vram_bytes();
+                        return Ok(image);
+                    }
+                    Err(reason) => {
+                        self.note_path_fallback(reason)?;
+                    }
+                }
+            }
             return Ok(self.upload(&render_scenes(scenes, width, height, 0)?));
         }
         if let Some(bend) = center.lens {
@@ -1844,13 +2128,14 @@ impl GpuRenderer {
             0.0,
         );
         let final_post =
-            center.post.as_ref().filter(|post| post.is_active()).map(|post| post_uniform(post, (width, height)));
+            center.post.as_ref().filter(|post| post_is_active(post)).map(|post| post_uniform(post, (width, height)));
         let final_post_lut = prepared_scenes[scenes.len() / 2].3.post_lut.as_ref();
         let output = self.output(width, height);
         // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
         let _encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
         let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_back().unwrap_or_default();
         lane.bypass_staging_belt = self.bypass_staging_belt;
+        lane.staging_chunk_bytes = self.staging_chunk_bytes;
         let accum_view = lane.accum_view(&self.device, (width, height));
         for (index, (scene, samples, factor, prepared)) in prepared_scenes.iter().enumerate() {
             let mut encoder =
@@ -2072,13 +2357,14 @@ impl GpuRenderer {
         let wide: Vec<Scene> = scenes.iter().map(|scene| bent.widen(scene, height)).collect();
         let wide: Vec<&Scene> = wide.iter().collect();
         let drawn = self.encode_and_submit_scenes(&wide, bent.wide.0, bent.wide.1)?;
-        let active_post = center.post.as_ref().filter(|post| post.is_active() && center.output == Output::Color);
+        let active_post = center.post.as_ref().filter(|post| post_is_active(post) && center.output == Output::Color);
         let post = active_post.map(|post| (post_uniform(post, (width, height)), self.post_lut(Some(post))));
         let output = self.output(width, height);
         // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
         let encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
         let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_back().unwrap_or_default();
         lane.bypass_staging_belt = self.bypass_staging_belt;
+        lane.staging_chunk_bytes = self.staging_chunk_bytes;
         let mut encoder =
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("supermotion-3d") });
         let source = post.is_some().then(|| lane.post_source(&self.device, (width, height)));
@@ -2103,6 +2389,228 @@ impl GpuRenderer {
         drop(encoding);
         self.recycle(drawn.texture);
         Ok(GpuImage { texture: output.0, width, height })
+    }
+
+    fn try_encode_path_gpu(
+        &self,
+        scene: &Scene,
+        settings: PathTrace,
+        (width, height): (u32, u32),
+    ) -> Result<std::result::Result<GpuImage, PathFallbackReason>> {
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        if width > max_dim || height > max_dim || !path::frame_fits(&self.device, (width, height)) {
+            return Ok(Err(PathFallbackReason::FrameTooLarge { width, height }));
+        }
+        if let Some(reason) = explain_scene_gpu_path(scene, settings) {
+            return Ok(Err(reason));
+        }
+        let Some(tracer) = self.path_tracer() else {
+            return Ok(Err(PathFallbackReason::DeviceUnsupported));
+        };
+        let Some((world, materials, lens)) = build_path_scene(scene, (width, height), settings)? else {
+            return Ok(Err(PathFallbackReason::SceneBuildUnsupported));
+        };
+        if !tracer.has_ray_query() {
+            *self.last_path_fallback.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(PathFallbackReason::RayQueryFallback);
+        }
+        let output = self.output(width, height);
+        // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
+        let _encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_back().unwrap_or_default();
+        lane.bypass_staging_belt = self.bypass_staging_belt;
+        lane.staging_chunk_bytes = self.staging_chunk_bytes;
+        let accum_view = lane.accum_view(&self.device, (width, height));
+        let mut encoder =
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("supermotion-3d path") });
+        let inputs = path::PathTraceInputs {
+            world: &world,
+            materials: &materials,
+            scene,
+            lens: &lens,
+            size: (width, height),
+            settings,
+        };
+        let scale = 1.0 / settings.samples as f32;
+        tracer.render_to_radiance_texture(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &inputs,
+            &accum_view,
+            scale,
+            false,
+        )?;
+        let image = self.finish_path_radiance(encoder, lane, &accum_view, output, scene, (width, height));
+        Ok(Ok(image))
+    }
+
+    fn try_encode_path_scenes_gpu(
+        &self,
+        scenes: &[&Scene],
+        (width, height): (u32, u32),
+    ) -> Result<std::result::Result<GpuImage, PathFallbackReason>> {
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        if width > max_dim || height > max_dim || !path::frame_fits(&self.device, (width, height)) {
+            return Ok(Err(PathFallbackReason::FrameTooLarge { width, height }));
+        }
+        let mut settings_list = Vec::with_capacity(scenes.len());
+        for &scene in scenes {
+            let Some(settings) = scene.traced_path() else {
+                return Ok(Err(PathFallbackReason::SceneBuildUnsupported));
+            };
+            if let Some(reason) = explain_scene_gpu_path(scene, settings) {
+                return Ok(Err(reason));
+            }
+            settings_list.push(settings);
+        }
+        let Some(tracer) = self.path_tracer() else {
+            return Ok(Err(PathFallbackReason::DeviceUnsupported));
+        };
+        let mut built = Vec::with_capacity(scenes.len());
+        for (&scene, &settings) in scenes.iter().zip(&settings_list) {
+            let Some(parts) = build_path_scene(scene, (width, height), settings)? else {
+                return Ok(Err(PathFallbackReason::SceneBuildUnsupported));
+            };
+            built.push((scene, settings, parts));
+        }
+        if !tracer.has_ray_query() {
+            *self.last_path_fallback.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(PathFallbackReason::RayQueryFallback);
+        }
+        let output = self.output(width, height);
+        // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
+        let _encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_back().unwrap_or_default();
+        lane.bypass_staging_belt = self.bypass_staging_belt;
+        lane.staging_chunk_bytes = self.staging_chunk_bytes;
+        let accum_view = lane.accum_view(&self.device, (width, height));
+        let weight = 1.0 / scenes.len() as f32;
+        let mut final_encoder = None;
+        for (index, (scene, settings, (world, materials, lens))) in built.iter().enumerate() {
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("supermotion-3d path") });
+            let inputs =
+                path::PathTraceInputs { world, materials, scene, lens, size: (width, height), settings: *settings };
+            let scale = weight / settings.samples as f32;
+            tracer.render_to_radiance_texture(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &inputs,
+                &accum_view,
+                scale,
+                index > 0,
+            )?;
+            if index + 1 == built.len() {
+                final_encoder = Some(encoder);
+            } else {
+                // why: wgpu runs queue.write_buffer before the next submit, so each subframe submits before the next overwrites pooled buffers.
+                self.queue.submit([encoder.finish()]);
+            }
+        }
+        let center = scenes[scenes.len() / 2];
+        let encoder = final_encoder.expect("at least one path scene");
+        let image = self.finish_path_radiance(encoder, lane, &accum_view, output, center, (width, height));
+        Ok(Ok(image))
+    }
+
+    fn finish_path_radiance(
+        &self,
+        mut finish_encoder: wgpu::CommandEncoder,
+        mut lane: Lane,
+        accum_view: &wgpu::TextureView,
+        output: (wgpu::Texture, wgpu::TextureView),
+        scene: &Scene,
+        (width, height): (u32, u32),
+    ) -> GpuImage {
+        let final_bloom = self.prepare_bloom(scene, (width, height), 1);
+        let final_tone_bytes = tone_uniform_with_opts(
+            scene,
+            1,
+            scene.bloom.map(|bloom| bloom.intensity),
+            (width, height),
+            camera_basis(&scene.camera),
+            false,
+            0.0,
+        );
+        let final_post =
+            scene.post.as_ref().filter(|post| post_is_active(post)).map(|post| post_uniform(post, (width, height)));
+        let final_post_lut = self.post_lut(scene.post.as_ref());
+        let glow_size_and_view = final_bloom.as_ref().map(|bloom| {
+            let [first, second] = lane.glows(&self.device, self.glow_format, bloom.glow_size);
+            let buffers = lane.bloom_buffers(&self.device).clone();
+            for (buffer, bytes) in buffers.iter().zip(&bloom.bytes) {
+                lane.write_buffer(
+                    &self.device,
+                    &self.queue,
+                    &mut finish_encoder,
+                    self.direct_mappable_ring,
+                    buffer,
+                    bytes,
+                );
+            }
+            let groups = lane.accum_bloom_groups(self, (width, height), bloom.glow_size, accum_view, &first, &second);
+            let [bright_pipeline, blur_pipeline] = self.bloom_pipelines();
+            for (pipeline, group, target) in [
+                (bright_pipeline, &groups[0], &first),
+                (blur_pipeline, &groups[1], &second),
+                (blur_pipeline, &groups[2], &first),
+            ] {
+                let mut pass = fullscreen_pass(&mut finish_encoder, "supermotion-3d bloom", target);
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            (bloom.glow_size, first)
+        });
+        let post_source_view = final_post.is_some().then(|| lane.post_source(&self.device, (width, height)));
+        if !self.supports_immediates(TONE_BYTES) {
+            let tone_buffer = lane.tone_buffer(&self.device).clone();
+            lane.write_buffer(
+                &self.device,
+                &self.queue,
+                &mut finish_encoder,
+                self.direct_mappable_ring,
+                &tone_buffer,
+                &final_tone_bytes,
+            );
+        }
+        {
+            let (glow_key, glow_view) = match glow_size_and_view {
+                Some((size, view)) => (Some(size), view),
+                None => (None, self.no_glow.clone()),
+            };
+            let tone_group = lane.accum_tone_group(self, (width, height), glow_key, accum_view, &glow_view);
+            let tone_target = post_source_view.as_ref().unwrap_or(&output.1);
+            let mut pass = fullscreen_pass(&mut finish_encoder, "supermotion-3d tone", tone_target);
+            pass.set_pipeline(&self.tone_pipeline);
+            if self.supports_immediates(TONE_BYTES) {
+                pass.set_immediates(0, &final_tone_bytes);
+            }
+            pass.set_bind_group(0, &tone_group, &[]);
+            pass.set_bind_group(1, &self.env_dummy_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        if let (Some(post_bytes), Some(post_source)) = (&final_post, post_source_view.as_ref()) {
+            let views = (post_source, &output.1);
+            self.encode_post(
+                &mut finish_encoder,
+                &mut lane,
+                (width, height),
+                views,
+                post_bytes,
+                final_post_lut.as_ref(),
+            );
+        }
+        lane.finish_staging(&finish_encoder);
+        self.queue.submit([finish_encoder.finish()]);
+        let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        if lanes.len() < MAX_LANES {
+            lanes.push_back(lane);
+        }
+        GpuImage { texture: output.0, width, height }
     }
 
     pub fn recycle(&self, texture: wgpu::Texture) {
@@ -2135,6 +2643,7 @@ impl GpuRenderer {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
+        self.record_tracked_vram(u64::from(width) * u64::from(height) * 4);
         (texture, view)
     }
 
@@ -2197,11 +2706,13 @@ impl GpuRenderer {
         let mut draw_bytes: Vec<u8> = Vec::with_capacity(scene.objects.len() * alignment as usize);
         let mut shader_bytes: Vec<u8> = Vec::new();
         let mut instance_floats: Vec<f32> = Vec::new();
-        let mut pipelines: FxHashMap<(PipelineKind, bool), wgpu::RenderPipeline> = FxHashMap::default();
+        let mut pipelines: FxHashMap<PipelineKey, wgpu::RenderPipeline> = FxHashMap::default();
         let mut custom_map: FxHashMap<CustomPipelineKey, usize> = FxHashMap::default();
         let mut custom_pipelines: Vec<wgpu::RenderPipeline> = Vec::new();
         let mut custom_shaders: Vec<(CustomPipelineKey, &ShaderMaterial)> = Vec::new();
         let has_normal_transparent = scene_has_normal_transparent(scene);
+        let has_stencil = scene_has_stencil(scene);
+        let depth_format = if has_stencil { DEPTH_STENCIL } else { DEPTH };
         let mut cache_hit_all = true;
         {
             let cache = self.cache_read();
@@ -2264,16 +2775,10 @@ impl GpuRenderer {
                             cache_hit_all = false;
                             break;
                         };
-                        let custom = if let Some(shader) = &material.shader {
-                            let key = custom_pipeline_key(
-                                shader,
-                                samples,
-                                material.blending,
-                                material.double_sided,
-                                mirrored,
-                                false,
-                                false,
-                            );
+                        let pipeline_key = draw_pipeline_key(samples, pipeline, material, depth_format);
+                        let (custom, shader_maps) = if let Some(shader) = &material.shader {
+                            let key =
+                                custom_pipeline_key(shader, material, samples, mirrored, false, false, depth_format);
                             let Some(idx) = lookup_custom_cached(
                                 &cache,
                                 key,
@@ -2285,6 +2790,10 @@ impl GpuRenderer {
                                 cache_hit_all = false;
                                 break;
                             };
+                            let Some(sm) = cache.get_shader_maps(shader) else {
+                                cache_hit_all = false;
+                                break;
+                            };
                             let offset = push_custom_params(
                                 &mut shader_bytes,
                                 shader,
@@ -2292,19 +2801,16 @@ impl GpuRenderer {
                                 material.blending,
                                 shader_alignment,
                             );
-                            Some((idx, offset))
+                            (Some((idx, offset)), sm)
                         } else {
-                            let clipped = material.clip_plane.is_some();
-                            if let std::collections::hash_map::Entry::Vacant(slot) =
-                                pipelines.entry((pipeline, clipped))
-                            {
-                                let Some(pipe) = cache.pipelines.get(&(samples, pipeline, clipped)).cloned() else {
+                            if let std::collections::hash_map::Entry::Vacant(slot) = pipelines.entry(pipeline_key) {
+                                let Some(pipe) = cache.pipelines.get(&pipeline_key).cloned() else {
                                     cache_hit_all = false;
                                     break;
                                 };
                                 slot.insert(pipe);
                             }
-                            None
+                            (None, None)
                         };
                         let draw_offset = draw_bytes.len() as u32;
                         let world_bounds = cull_bounds(material, geometry.local_bounds, matrix);
@@ -2313,9 +2819,13 @@ impl GpuRenderer {
                             mesh: DrawMesh::Static(geometry),
                             range: 0..count,
                             maps,
+                            shader_maps,
                             pipeline,
+                            pipeline_key,
+                            stencil_ref: material.stencil().map(|s| s.ref_value),
+                            render_order: material.render_order(),
                             casts_shadow,
-                            clipped: material.clip_plane.is_some(),
+                            clipped: pipeline_key.clipped,
                             draw_offset,
                             custom,
                             camera_dist_sq,
@@ -2369,17 +2879,19 @@ impl GpuRenderer {
                             break;
                         };
                         let pipeline = if material.shader.is_some() {
-                            if material.blending == Blending::Additive {
-                                PipelineKind::CustomAdditive
-                            } else {
-                                PipelineKind::CustomOpaque
+                            match material.blending {
+                                Blending::Additive => PipelineKind::CustomAdditive,
+                                Blending::Multiply => PipelineKind::CustomMultiply,
+                                Blending::Normal => PipelineKind::CustomOpaque,
                             }
-                        } else if material.blending == Blending::Additive {
-                            PipelineKind::AdditiveInstanced
                         } else {
-                            PipelineKind::OpaqueInstanced
+                            match material.blending {
+                                Blending::Additive => PipelineKind::AdditiveInstanced,
+                                Blending::Multiply => PipelineKind::MultiplyInstanced,
+                                Blending::Normal => PipelineKind::OpaqueInstanced,
+                            }
                         };
-                        let custom_batch = if let Some(shader) = &material.shader {
+                        let (custom_batch, shader_maps) = if let Some(shader) = &material.shader {
                             let transparent = material.is_transparent();
                             let (mut has_normal, mut has_mirrored) = (false, false);
                             for inst in instances {
@@ -2391,6 +2903,10 @@ impl GpuRenderer {
                                     has_normal = true;
                                 }
                             }
+                            let Some(sm) = cache.get_shader_maps(shader) else {
+                                cache_hit_all = false;
+                                break;
+                            };
                             let offset = push_custom_params(
                                 &mut shader_bytes,
                                 shader,
@@ -2408,12 +2924,12 @@ impl GpuRenderer {
                                 }
                                 let key = custom_pipeline_key(
                                     shader,
+                                    material,
                                     samples,
-                                    material.blending,
-                                    material.double_sided,
                                     mirrored,
                                     transparent,
                                     true,
+                                    depth_format,
                                 );
                                 let Some(idx) = lookup_custom_cached(
                                     &cache,
@@ -2432,19 +2948,17 @@ impl GpuRenderer {
                                 cache_hit_all = false;
                                 break;
                             }
-                            Some(pair)
+                            (Some(pair), sm)
                         } else {
-                            let clipped = material.clip_plane.is_some();
-                            if let std::collections::hash_map::Entry::Vacant(slot) =
-                                pipelines.entry((pipeline, clipped))
-                            {
-                                let Some(pipe) = cache.pipelines.get(&(samples, pipeline, clipped)).cloned() else {
+                            let pkey = draw_pipeline_key(samples, pipeline, material, depth_format);
+                            if let std::collections::hash_map::Entry::Vacant(slot) = pipelines.entry(pkey) {
+                                let Some(pipe) = cache.pipelines.get(&pkey).cloned() else {
                                     cache_hit_all = false;
                                     break;
                                 };
                                 slot.insert(pipe);
                             }
-                            None
+                            (None, None)
                         };
                         push_instanced_draws(
                             geometry,
@@ -2452,6 +2966,9 @@ impl GpuRenderer {
                             material,
                             instances,
                             maps,
+                            shader_maps,
+                            samples,
+                            depth_format,
                             pipeline,
                             custom_batch,
                             casts_shadow,
@@ -2465,8 +2982,29 @@ impl GpuRenderer {
                         )?;
                     }
                     Object::Line { .. } | Object::LineSegments { .. } => {}
-                    Object::Points { positions, colors, sizes, size, color, texture, matrix, .. } => {
-                        check_points(positions, colors, sizes, *size, *color, texture.as_deref(), matrix)?;
+                    Object::Points {
+                        positions,
+                        colors,
+                        sizes,
+                        size,
+                        color,
+                        texture,
+                        matrix,
+                        shader,
+                        attributes,
+                        ..
+                    } => {
+                        check_points(
+                            positions,
+                            colors,
+                            sizes,
+                            *size,
+                            *color,
+                            texture.as_deref(),
+                            matrix,
+                            shader.as_deref(),
+                            attributes,
+                        )?;
                     }
                     Object::Sprite { position, size, center, rotation, color, texture, matrix, .. } => {
                         check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix)?;
@@ -2544,16 +3082,10 @@ impl GpuRenderer {
                         );
                         let camera_dist_sq = draw_dist_sq(geometry.local_bounds, matrix, camera.position);
                         let maps = cache.draw_maps(&self.device, &self.queue, material);
-                        let custom = if let Some(shader) = &material.shader {
-                            let key = custom_pipeline_key(
-                                shader,
-                                samples,
-                                material.blending,
-                                material.double_sided,
-                                mirrored,
-                                false,
-                                false,
-                            );
+                        let pipeline_key = draw_pipeline_key(samples, pipeline, material, depth_format);
+                        let (custom, shader_maps) = if let Some(shader) = &material.shader {
+                            let key =
+                                custom_pipeline_key(shader, material, samples, mirrored, false, false, depth_format);
                             let idx = resolve_custom_pipeline(
                                 self,
                                 &mut cache,
@@ -2563,6 +3095,7 @@ impl GpuRenderer {
                                 &mut custom_pipelines,
                                 &mut custom_shaders,
                             )?;
+                            let sm = cache.shader_maps(&self.device, &self.queue, shader);
                             let offset = push_custom_params(
                                 &mut shader_bytes,
                                 shader,
@@ -2570,13 +3103,10 @@ impl GpuRenderer {
                                 material.blending,
                                 shader_alignment,
                             );
-                            Some((idx, offset))
+                            (Some((idx, offset)), sm)
                         } else {
-                            let clipped = material.clip_plane.is_some();
-                            pipelines
-                                .entry((pipeline, clipped))
-                                .or_insert_with(|| cache.pipeline(self, samples, pipeline, clipped));
-                            None
+                            pipelines.entry(pipeline_key).or_insert_with(|| cache.pipeline(self, pipeline_key));
+                            (None, None)
                         };
                         let draw_offset = draw_bytes.len() as u32;
                         let world_bounds = cull_bounds(material, geometry.local_bounds, matrix);
@@ -2585,9 +3115,13 @@ impl GpuRenderer {
                             mesh: DrawMesh::Static(geometry),
                             range: 0..count,
                             maps,
+                            shader_maps,
                             pipeline,
+                            pipeline_key,
+                            stencil_ref: material.stencil().map(|s| s.ref_value),
+                            render_order: material.render_order(),
                             casts_shadow,
-                            clipped: material.clip_plane.is_some(),
+                            clipped: pipeline_key.clipped,
                             draw_offset,
                             custom,
                             camera_dist_sq,
@@ -2629,17 +3163,19 @@ impl GpuRenderer {
                         let geometry = cache.geometry(&self.device, mesh, shape);
                         let maps = cache.draw_maps(&self.device, &self.queue, material);
                         let pipeline = if material.shader.is_some() {
-                            if material.blending == Blending::Additive {
-                                PipelineKind::CustomAdditive
-                            } else {
-                                PipelineKind::CustomOpaque
+                            match material.blending {
+                                Blending::Additive => PipelineKind::CustomAdditive,
+                                Blending::Multiply => PipelineKind::CustomMultiply,
+                                Blending::Normal => PipelineKind::CustomOpaque,
                             }
-                        } else if material.blending == Blending::Additive {
-                            PipelineKind::AdditiveInstanced
                         } else {
-                            PipelineKind::OpaqueInstanced
+                            match material.blending {
+                                Blending::Additive => PipelineKind::AdditiveInstanced,
+                                Blending::Multiply => PipelineKind::MultiplyInstanced,
+                                Blending::Normal => PipelineKind::OpaqueInstanced,
+                            }
                         };
-                        let custom_batch = if let Some(shader) = &material.shader {
+                        let (custom_batch, shader_maps) = if let Some(shader) = &material.shader {
                             let transparent = material.is_transparent();
                             let (mut has_normal, mut has_mirrored) = (false, false);
                             for inst in instances {
@@ -2651,6 +3187,7 @@ impl GpuRenderer {
                                     has_normal = true;
                                 }
                             }
+                            let sm = cache.shader_maps(&self.device, &self.queue, shader);
                             let offset = push_custom_params(
                                 &mut shader_bytes,
                                 shader,
@@ -2667,12 +3204,12 @@ impl GpuRenderer {
                                 }
                                 let key = custom_pipeline_key(
                                     shader,
+                                    material,
                                     samples,
-                                    material.blending,
-                                    material.double_sided,
                                     mirrored,
                                     transparent,
                                     true,
+                                    depth_format,
                                 );
                                 let idx = resolve_custom_pipeline(
                                     self,
@@ -2685,13 +3222,11 @@ impl GpuRenderer {
                                 )?;
                                 pair[slot] = Some((idx, offset));
                             }
-                            Some(pair)
+                            (Some(pair), sm)
                         } else {
-                            let clipped = material.clip_plane.is_some();
-                            pipelines
-                                .entry((pipeline, clipped))
-                                .or_insert_with(|| cache.pipeline(self, samples, pipeline, clipped));
-                            None
+                            let pkey = draw_pipeline_key(samples, pipeline, material, depth_format);
+                            pipelines.entry(pkey).or_insert_with(|| cache.pipeline(self, pkey));
+                            (None, None)
                         };
                         push_instanced_draws(
                             geometry,
@@ -2699,6 +3234,9 @@ impl GpuRenderer {
                             material,
                             instances,
                             maps,
+                            shader_maps,
+                            samples,
+                            depth_format,
                             pipeline,
                             custom_batch,
                             casts_shadow,
@@ -2712,8 +3250,29 @@ impl GpuRenderer {
                         )?;
                     }
                     Object::Line { .. } | Object::LineSegments { .. } => {}
-                    Object::Points { positions, colors, sizes, size, color, texture, matrix, .. } => {
-                        check_points(positions, colors, sizes, *size, *color, texture.as_deref(), matrix)?;
+                    Object::Points {
+                        positions,
+                        colors,
+                        sizes,
+                        size,
+                        color,
+                        texture,
+                        matrix,
+                        shader,
+                        attributes,
+                        ..
+                    } => {
+                        check_points(
+                            positions,
+                            colors,
+                            sizes,
+                            *size,
+                            *color,
+                            texture.as_deref(),
+                            matrix,
+                            shader.as_deref(),
+                            attributes,
+                        )?;
                     }
                     Object::Sprite { position, size, center, rotation, color, texture, matrix, .. } => {
                         check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix)?;
@@ -2723,7 +3282,10 @@ impl GpuRenderer {
             }
         }
         draws.sort_by(|a, b| {
-            a.pipeline.sort_key().cmp(&b.pipeline.sort_key()).then(a.camera_dist_sq.total_cmp(&b.camera_dist_sq))
+            a.render_order
+                .cmp(&b.render_order)
+                .then(a.pipeline.sort_key().cmp(&b.pipeline.sort_key()))
+                .then(a.camera_dist_sq.total_cmp(&b.camera_dist_sq))
         });
         for object in &scene.objects {
             match object {
@@ -2761,13 +3323,23 @@ impl GpuRenderer {
                     blending,
                     texture,
                     matrix,
+                    shader,
+                    attributes,
                 } => {
                     if positions.is_empty() {
                         continue;
                     }
-                    let material = points_material(*color, *blending, texture);
+                    let mut material = points_material(*color, *blending, texture);
+                    if let Some(s) = shader {
+                        let mut ps = (**s).clone();
+                        let names: Vec<String> = attributes.iter().map(|(n, _)| n.clone()).collect();
+                        ps.point_attrs = Some(Arc::from(names));
+                        material.shader = Some(Box::new(ps));
+                        material.point_disc = false;
+                    }
                     let index = world.material(&material, Mat4::IDENTITY);
-                    point_quads(
+                    let has_attrs = shader.is_some() && !attributes.is_empty();
+                    point_quads_indexed(
                         &camera,
                         layout_height,
                         positions,
@@ -2776,7 +3348,17 @@ impl GpuRenderer {
                         *size,
                         *size_attenuation,
                         matrix,
-                        |corners, sort_key| world.triangle(corners, index, sort_key, true),
+                        |point_idx, corners, sort_key| {
+                            if has_attrs {
+                                let mut a = [0.0f32; 4];
+                                for (slot, (_, vals)) in attributes.iter().take(4).enumerate() {
+                                    a[slot] = vals.get(point_idx).copied().unwrap_or(0.0);
+                                }
+                                world.triangle_with_attrs(corners, index, sort_key, true, a);
+                            } else {
+                                world.triangle(corners, index, sort_key, true);
+                            }
+                        },
                     );
                 }
                 Object::Sprite {
@@ -2790,6 +3372,7 @@ impl GpuRenderer {
                     depth_test,
                     texture,
                     matrix,
+                    axis_lock_y,
                 } => {
                     let material = sprite_material(*color, *blending, *depth_test, texture);
                     let index = world.material(&material, Mat4::IDENTITY);
@@ -2801,6 +3384,7 @@ impl GpuRenderer {
                         *center,
                         *rotation,
                         *size_attenuation,
+                        *axis_lock_y,
                         matrix,
                         |corners, sort_key| world.triangle(corners, index, sort_key, true),
                     );
@@ -2837,16 +3421,9 @@ impl GpuRenderer {
                         world_hit_all = false;
                         break;
                     };
-                    let custom = if let Some(shader) = &mat.shader {
-                        let key = custom_pipeline_key(
-                            shader,
-                            samples,
-                            mat.blending,
-                            mat.double_sided,
-                            false,
-                            transparent,
-                            false,
-                        );
+                    let pipeline_key = draw_pipeline_key(samples, pipeline, mat, depth_format);
+                    let (custom, shader_maps) = if let Some(shader) = &mat.shader {
+                        let key = custom_pipeline_key(shader, mat, samples, false, transparent, false, depth_format);
                         let Some(idx) = lookup_custom_cached(
                             &cache,
                             key,
@@ -2858,19 +3435,22 @@ impl GpuRenderer {
                             world_hit_all = false;
                             break;
                         };
+                        let Some(sm) = cache.get_shader_maps(shader) else {
+                            world_hit_all = false;
+                            break;
+                        };
                         let offset =
                             push_custom_params(&mut shader_bytes, shader, transparent, mat.blending, shader_alignment);
-                        Some((idx, offset))
+                        (Some((idx, offset)), sm)
                     } else {
-                        let clipped = mat.clip_plane.is_some();
-                        if let std::collections::hash_map::Entry::Vacant(slot) = pipelines.entry((pipeline, clipped)) {
-                            let Some(pipe) = cache.pipelines.get(&(samples, pipeline, clipped)).cloned() else {
+                        if let std::collections::hash_map::Entry::Vacant(slot) = pipelines.entry(pipeline_key) {
+                            let Some(pipe) = cache.pipelines.get(&pipeline_key).cloned() else {
                                 world_hit_all = false;
                                 break;
                             };
                             slot.insert(pipe);
                         }
-                        None
+                        (None, None)
                     };
                     let draw_offset = draw_bytes.len() as u32;
                     push_draw(&mut draw_bytes, mat, matrix, false, alignment);
@@ -2878,9 +3458,13 @@ impl GpuRenderer {
                         mesh: DrawMesh::World,
                         range: range.clone(),
                         maps,
+                        shader_maps,
                         pipeline,
+                        pipeline_key,
+                        stencil_ref: mat.stencil().map(|s| s.ref_value),
+                        render_order: mat.render_order(),
                         casts_shadow: false,
-                        clipped: mat.clip_plane.is_some(),
+                        clipped: pipeline_key.clipped,
                         draw_offset,
                         custom,
                         camera_dist_sq: f32::INFINITY,
@@ -2900,16 +3484,9 @@ impl GpuRenderer {
                     let (mat, matrix) = &world.materials[material_idx];
                     let pipeline = pipeline_kind(mat, false, false, true, transparent);
                     let maps = cache.draw_maps(&self.device, &self.queue, mat);
-                    let custom = if let Some(shader) = &mat.shader {
-                        let key = custom_pipeline_key(
-                            shader,
-                            samples,
-                            mat.blending,
-                            mat.double_sided,
-                            false,
-                            transparent,
-                            false,
-                        );
+                    let pipeline_key = draw_pipeline_key(samples, pipeline, mat, depth_format);
+                    let (custom, shader_maps) = if let Some(shader) = &mat.shader {
+                        let key = custom_pipeline_key(shader, mat, samples, false, transparent, false, depth_format);
                         let idx = resolve_custom_pipeline(
                             self,
                             &mut cache,
@@ -2919,15 +3496,13 @@ impl GpuRenderer {
                             &mut custom_pipelines,
                             &mut custom_shaders,
                         )?;
+                        let sm = cache.shader_maps(&self.device, &self.queue, shader);
                         let offset =
                             push_custom_params(&mut shader_bytes, shader, transparent, mat.blending, shader_alignment);
-                        Some((idx, offset))
+                        (Some((idx, offset)), sm)
                     } else {
-                        let clipped = mat.clip_plane.is_some();
-                        pipelines
-                            .entry((pipeline, clipped))
-                            .or_insert_with(|| cache.pipeline(self, samples, pipeline, clipped));
-                        None
+                        pipelines.entry(pipeline_key).or_insert_with(|| cache.pipeline(self, pipeline_key));
+                        (None, None)
                     };
                     let draw_offset = draw_bytes.len() as u32;
                     push_draw(&mut draw_bytes, mat, matrix, false, alignment);
@@ -2935,9 +3510,13 @@ impl GpuRenderer {
                         mesh: DrawMesh::World,
                         range,
                         maps,
+                        shader_maps,
                         pipeline,
+                        pipeline_key,
+                        stencil_ref: mat.stencil().map(|s| s.ref_value),
+                        render_order: mat.render_order(),
                         casts_shadow: false,
-                        clipped: mat.clip_plane.is_some(),
+                        clipped: pipeline_key.clipped,
                         draw_offset,
                         custom,
                         camera_dist_sq: f32::INFINITY,
@@ -3001,14 +3580,22 @@ impl GpuRenderer {
             }
         }
         let mut reflectors: Vec<PreparedReflector> = Vec::with_capacity(reflector_quads.len());
-        let mut reflect_pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline> = FxHashMap::default();
+        let mut reflect_pipelines: FxHashMap<PipelineKey, wgpu::RenderPipeline> = FxHashMap::default();
         let mut custom_reflect_pipelines: Vec<Option<wgpu::RenderPipeline>> = vec![None; custom_pipelines.len()];
+        let reflector_key = PipelineKey {
+            samples,
+            kind: PipelineKind::Reflector,
+            clipped: false,
+            depth_write: true,
+            color_write: true,
+            polygon_offset: None,
+            stencil: None,
+            depth_format,
+        };
         if !reflector_quads.is_empty() {
             let (forward, right, up) = camera_basis(&scene.camera);
             let mut cache = self.cache_write();
-            pipelines
-                .entry((PipelineKind::Reflector, false))
-                .or_insert_with(|| cache.pipeline(self, samples, PipelineKind::Reflector, false));
+            pipelines.entry(reflector_key).or_insert_with(|| cache.pipeline(self, reflector_key));
             for draw in &draws {
                 if matches!(
                     draw.pipeline,
@@ -3026,8 +3613,8 @@ impl GpuRenderer {
                     continue;
                 }
                 reflect_pipelines
-                    .entry(draw.pipeline)
-                    .or_insert_with(|| cache.reflected_pipeline(self, samples, draw.pipeline));
+                    .entry(draw.pipeline_key)
+                    .or_insert_with(|| cache.reflected_pipeline(self, draw.pipeline_key));
             }
             let empty_maps = cache.draw_maps(&self.device, &self.queue, &Material::default());
             drop(cache);
@@ -3055,12 +3642,16 @@ impl GpuRenderer {
                         range,
                         maps,
                         pipeline: PipelineKind::Reflector,
+                        pipeline_key: reflector_key,
+                        stencil_ref: None,
+                        render_order: 0,
                         casts_shadow: false,
                         clipped: false,
                         draw_offset,
                         custom: None,
                         camera_dist_sq: f32::INFINITY,
                         world_bounds: None,
+                        shader_maps: None,
                     },
                     view_projection: reflect_vp,
                     frame_bytes: r_frame_bytes,
@@ -3070,11 +3661,19 @@ impl GpuRenderer {
                 });
             }
         }
+        let contact_key = PipelineKey {
+            samples,
+            kind: PipelineKind::Contact,
+            clipped: false,
+            depth_write: false,
+            color_write: true,
+            polygon_offset: None,
+            stencil: None,
+            depth_format,
+        };
         if !contacts.is_empty() {
             let mut cache = self.cache_write();
-            pipelines
-                .entry((PipelineKind::Contact, false))
-                .or_insert_with(|| cache.pipeline(self, samples, PipelineKind::Contact, false));
+            pipelines.entry(contact_key).or_insert_with(|| cache.pipeline(self, contact_key));
         }
         let contacts: Vec<_> = contacts
             .into_iter()
@@ -3094,12 +3693,16 @@ impl GpuRenderer {
                         range: start..start + 6,
                         maps: self.cache_write().draw_maps(&self.device, &self.queue, &material),
                         pipeline: PipelineKind::Contact,
+                        pipeline_key: contact_key,
+                        stencil_ref: None,
+                        render_order: 0,
                         casts_shadow: false,
                         clipped: false,
                         draw_offset,
                         custom: None,
                         camera_dist_sq: f32::INFINITY,
                         world_bounds: None,
+                        shader_maps: None,
                     },
                     contact,
                 }
@@ -3110,20 +3713,20 @@ impl GpuRenderer {
             .any(|draw| draw.pipeline == PipelineKind::Refractive)
             .then(|| Refraction::mip_count((width, height)));
         let refracts = refraction_levels.is_some();
-        let mut focus_pipelines: FxHashMap<(PipelineKind, bool), wgpu::RenderPipeline> = FxHashMap::default();
+        let mut focus_pipelines: FxHashMap<PipelineKey, wgpu::RenderPipeline> = FxHashMap::default();
         let mut custom_focus_pipelines: Vec<Option<wgpu::RenderPipeline>> = vec![None; custom_pipelines.len()];
         let active_dof = scene.dof.filter(Dof::is_active);
         let layered = active_dof.is_some() && draws.iter().any(|draw| draw.pipeline.is_layer());
         if layered {
             let mut need_write = false;
             let need_draw = |draw: &PreparedDraw| !refracts || draw.pipeline.is_transparent();
-            let extra_kinds: &[PipelineKind] = if refracts {
+            let extra_keys: &[PipelineKey] = if refracts {
                 &[]
             } else {
                 match (!reflectors.is_empty(), !contacts.is_empty()) {
-                    (true, true) => &[PipelineKind::Reflector, PipelineKind::Contact],
-                    (true, false) => &[PipelineKind::Reflector],
-                    (false, true) => &[PipelineKind::Contact],
+                    (true, true) => &[reflector_key, contact_key],
+                    (true, false) => &[reflector_key],
+                    (false, true) => &[contact_key],
                     (false, false) => &[],
                 }
             };
@@ -3142,20 +3745,18 @@ impl GpuRenderer {
                         }
                         continue;
                     }
-                    let kind = draw.pipeline;
-                    let key = (kind, draw.clipped);
+                    let key = draw.pipeline_key;
                     if let std::collections::hash_map::Entry::Vacant(entry) = focus_pipelines.entry(key) {
-                        if let Some(pipe) = cache.focus_pipelines.get(&(samples, kind, draw.clipped)) {
+                        if let Some(pipe) = cache.focus_pipelines.get(&key) {
                             entry.insert(pipe.clone());
                         } else {
                             need_write = true;
                         }
                     }
                 }
-                for &kind in extra_kinds {
-                    let key = (kind, false);
+                for &key in extra_keys {
                     if let std::collections::hash_map::Entry::Vacant(entry) = focus_pipelines.entry(key) {
-                        if let Some(pipe) = cache.focus_pipelines.get(&(samples, kind, false)) {
+                        if let Some(pipe) = cache.focus_pipelines.get(&key) {
                             entry.insert(pipe.clone());
                         } else {
                             need_write = true;
@@ -3175,13 +3776,11 @@ impl GpuRenderer {
                         continue;
                     }
                     focus_pipelines
-                        .entry((draw.pipeline, draw.clipped))
-                        .or_insert_with(|| cache.focus_pipeline(self, samples, draw.pipeline, draw.clipped));
+                        .entry(draw.pipeline_key)
+                        .or_insert_with(|| cache.focus_pipeline(self, draw.pipeline_key));
                 }
-                for &kind in extra_kinds {
-                    focus_pipelines
-                        .entry((kind, false))
-                        .or_insert_with(|| cache.focus_pipeline(self, samples, kind, false));
+                for &key in extra_keys {
+                    focus_pipelines.entry(key).or_insert_with(|| cache.focus_pipeline(self, key));
                 }
             }
         }
@@ -3195,11 +3794,17 @@ impl GpuRenderer {
         let (volume_rays, marched) = crate::volume::prepare(scene, width as f32 / height as f32)?;
         let volumes = marched.iter().map(|marched| volume::uniform(&volume_rays, marched)).collect();
         let ssao_bytes = scene.ssao.filter(|ssao| ssao.intensity > 0.0).map(|ssao| {
-            ssao_uniform(ssao, projection, camera.ortho_height.is_some(), (width * factor, height * factor))
+            ssao_uniform(
+                ssao,
+                scene.post.as_ref().is_some_and(|post| post.gtao),
+                projection,
+                camera.ortho_height.is_some(),
+                (width * factor, height * factor),
+            )
         });
         let tone_factor = if bloom.as_ref().is_some_and(|b| b.down_bright_bytes.is_some()) { 1 } else { factor };
         let tone_bytes = tone_uniform(scene, tone_factor, scene.bloom.map(|bloom| bloom.intensity), (width, height));
-        let active_post = scene.post.as_ref().filter(|post| post.is_active());
+        let active_post = scene.post.as_ref().filter(|post| post_is_active(post));
         let post = active_post.map(|post| post_uniform(post, (width, height)));
         let post_lut = self.post_lut(active_post);
         let gobos = if scene.gobos.is_empty() {
@@ -3232,6 +3837,7 @@ impl GpuRenderer {
             tone_bytes,
             post,
             post_lut,
+            has_stencil,
             pipelines,
             reflect_pipelines,
             focus_pipelines,
@@ -3478,10 +4084,8 @@ impl GpuRenderer {
                 &prepared.draw_bytes,
             );
         }
-        let shader_group = (!prepared.shader_bytes.is_empty()).then(|| {
-            let (buffer, group) =
-                lane.shader_buffer(&self.device, &self.shader_params_layout, prepared.shader_bytes.len() as u64);
-            let (buffer, group) = (buffer.clone(), group.clone());
+        let shader_group_list = (!prepared.shader_bytes.is_empty()).then(|| {
+            let buffer = lane.shader_buffer(&self.device, prepared.shader_bytes.len() as u64).clone();
             lane.write_buffer(
                 &self.device,
                 &self.queue,
@@ -3490,8 +4094,19 @@ impl GpuRenderer {
                 &buffer,
                 &prepared.shader_bytes,
             );
-            group
+            let mut groups = std::mem::take(&mut lane.frame_shader_groups);
+            groups.clear();
+            groups.reserve(prepared.draws.len());
+            for draw in &prepared.draws {
+                if draw.custom.is_some() {
+                    groups.push(Some(lane.shader_group(self, &self.shader_params_layout, draw.shader_maps.as_deref())));
+                } else {
+                    groups.push(None);
+                }
+            }
+            groups
         });
+        let shader_groups_slice = shader_group_list.as_deref().unwrap_or(&[]);
         let world_buffer = (!prepared.world_floats.is_empty()).then(|| {
             let vertices = lane.upload_direct_or_staged(
                 &self.device,
@@ -3584,14 +4199,17 @@ impl GpuRenderer {
                 };
                 let array_idx = layer.array_layer as usize;
                 let shadow_frustum = frustum_planes(layer.view_projection);
-                let visible: Vec<&PreparedDraw> = prepared
+                let visible_idx: Vec<usize> = prepared
                     .draws
                     .iter()
-                    .filter(|draw| draw.casts_shadow)
-                    .filter(|draw| {
+                    .enumerate()
+                    .filter(|(_, draw)| draw.casts_shadow)
+                    .filter(|(_, draw)| {
                         draw.world_bounds.is_none_or(|[min, max]| aabb_in_frustum(&shadow_frustum, min, max))
                     })
+                    .map(|(i, _)| i)
                     .collect();
+                let visible: Vec<&PreparedDraw> = visible_idx.iter().map(|&i| &prepared.draws[i]).collect();
                 let is_empty = shadow_face_is_empty(layer, !visible.is_empty());
                 let key = shadow_layer_key(
                     layer,
@@ -3630,9 +4248,9 @@ impl GpuRenderer {
                     self.record_casters(
                         &mut pass,
                         prepared,
-                        visible.into_iter().map(|draw| (draw, draw.instances())),
+                        visible_idx.into_iter().map(|i| (i, prepared.draws[i].instances())),
                         default_group,
-                        shader_group.as_ref(),
+                        shader_groups_slice,
                         (world_buffer.as_ref(), instance_buffer.as_ref()),
                     );
                 }
@@ -3693,9 +4311,9 @@ impl GpuRenderer {
                     self.record_casters(
                         &mut pass,
                         prepared,
-                        casters.iter().map(|(index, instances)| (&prepared.draws[*index], instances.clone())),
+                        casters.iter().map(|&(index, ref instances)| (index, instances.clone())),
                         default_group,
-                        shader_group.as_ref(),
+                        shader_groups_slice,
                         (world_buffer.as_ref(), instance_buffer.as_ref()),
                     );
                 }
@@ -3716,7 +4334,7 @@ impl GpuRenderer {
         let depth_read = dof_active || prepared.ssao_bytes.is_some() || !prepared.volumes.is_empty();
         let target_key = (width * factor, height * factor, samples);
         let Targets { radiance: radiance_view, multisampled, depth, .. } =
-            lane.targets(&self.device, target_key, refracts, depth_read);
+            lane.targets(&self.device, target_key, refracts, depth_read, prepared.has_stencil);
         let mut reflect_groups: Vec<wgpu::BindGroup> = Vec::with_capacity(prepared.reflectors.len());
         for (index, reflector) in prepared.reflectors.iter().enumerate() {
             while lane.reflect_slots.len() <= index {
@@ -3863,10 +4481,10 @@ impl GpuRenderer {
                 if let Some(default_group) = &default_group {
                     let reflect_frustum = frustum_planes(reflector.view_projection);
                     for transparent in [false, true] {
-                        let mut active: Option<PipelineKind> = None;
+                        let mut active: Option<PipelineKey> = None;
                         let mut active_custom: Option<usize> = None;
                         let mut bound_mesh: Option<usize> = None;
-                        for (draw, group) in prepared.draws.iter().zip(&draw_groups) {
+                        for (draw_idx, (draw, group)) in prepared.draws.iter().zip(&draw_groups).enumerate() {
                             if draw.pipeline.is_transparent() != transparent
                                 || matches!(
                                     draw.pipeline,
@@ -3889,12 +4507,12 @@ impl GpuRenderer {
                                     active_custom = Some(idx);
                                     active = None;
                                 }
-                                if let Some(sg) = shader_group.as_ref() {
+                                if let Some(sg) = shader_groups_slice.get(draw_idx).and_then(Option::as_ref) {
                                     pass.set_bind_group(2, sg, &[shader_offset]);
                                 }
-                            } else if active != Some(draw.pipeline) {
-                                pass.set_pipeline(&prepared.reflect_pipelines[&draw.pipeline]);
-                                active = Some(draw.pipeline);
+                            } else if active != Some(draw.pipeline_key) {
+                                pass.set_pipeline(&prepared.reflect_pipelines[&draw.pipeline_key]);
+                                active = Some(draw.pipeline_key);
                                 active_custom = None;
                             }
                             let bind_group = group.as_ref().unwrap_or(default_group);
@@ -4012,6 +4630,10 @@ impl GpuRenderer {
             let mrt = layers.as_ref().map(|layers| [Some(color_attachment()), Some(focus_attachment(layers))]);
             let color_attachments: &[Option<wgpu::RenderPassColorAttachment<'_>>] =
                 if scene_mrt { mrt.as_ref().map_or(&single, |pair| pair.as_slice()) } else { &single };
+            let stencil_ops = prepared.has_stencil.then_some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(0),
+                store: if refracts { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+            });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("supermotion-3d scene"),
                 color_attachments,
@@ -4021,7 +4643,7 @@ impl GpuRenderer {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: if refracts || depth_read { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
                     }),
-                    stencil_ops: None,
+                    stencil_ops,
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
@@ -4031,10 +4653,11 @@ impl GpuRenderer {
             if let Some(default_group) = &default_group {
                 for transparent in [false, true] {
                     if transparent && !reflect_groups.is_empty() {
+                        let first_key = prepared.reflectors[0].draw.pipeline_key;
                         pass.set_pipeline(if scene_mrt {
-                            &prepared.focus_pipelines[&(PipelineKind::Reflector, false)]
+                            &prepared.focus_pipelines[&first_key]
                         } else {
-                            &prepared.pipelines[&(PipelineKind::Reflector, false)]
+                            &prepared.pipelines[&first_key]
                         });
                         let mut bound_mesh: Option<usize> = None;
                         for (reflector, snap_group) in prepared.reflectors.iter().zip(&reflect_groups) {
@@ -4051,10 +4674,11 @@ impl GpuRenderer {
                         }
                     }
                     if transparent && !contact_groups.is_empty() {
+                        let first_key = prepared.contacts[0].draw.pipeline_key;
                         pass.set_pipeline(if scene_mrt {
-                            &prepared.focus_pipelines[&(PipelineKind::Contact, false)]
+                            &prepared.focus_pipelines[&first_key]
                         } else {
-                            &prepared.pipelines[&(PipelineKind::Contact, false)]
+                            &prepared.pipelines[&first_key]
                         });
                         let mut bound_mesh: Option<usize> = None;
                         for (contact, map_group) in prepared.contacts.iter().zip(&contact_groups) {
@@ -4073,10 +4697,11 @@ impl GpuRenderer {
                     if transparent && refracts {
                         break;
                     }
-                    let mut active: Option<(PipelineKind, bool)> = None;
+                    let mut active: Option<PipelineKey> = None;
                     let mut active_custom: Option<usize> = None;
+                    let mut active_stencil_ref: Option<u32> = None;
                     let mut bound_mesh: Option<usize> = None;
-                    for (draw, group) in prepared.draws.iter().zip(&draw_groups) {
+                    for (draw_idx, (draw, group)) in prepared.draws.iter().zip(&draw_groups).enumerate() {
                         if draw.pipeline.is_transparent() != transparent {
                             continue;
                         }
@@ -4098,17 +4723,23 @@ impl GpuRenderer {
                                 active_custom = Some(idx);
                                 active = None;
                             }
-                            if let Some(sg) = shader_group.as_ref() {
+                            if let Some(sg) = shader_groups_slice.get(draw_idx).and_then(Option::as_ref) {
                                 pass.set_bind_group(2, sg, &[shader_offset]);
                             }
-                        } else if active != Some((draw.pipeline, draw.clipped)) {
+                        } else if active != Some(draw.pipeline_key) {
                             pass.set_pipeline(if scene_mrt {
-                                &prepared.focus_pipelines[&(draw.pipeline, draw.clipped)]
+                                &prepared.focus_pipelines[&draw.pipeline_key]
                             } else {
-                                &prepared.pipelines[&(draw.pipeline, draw.clipped)]
+                                &prepared.pipelines[&draw.pipeline_key]
                             });
-                            active = Some((draw.pipeline, draw.clipped));
+                            active = Some(draw.pipeline_key);
                             active_custom = None;
+                        }
+                        if let Some(sref) = draw.stencil_ref
+                            && active_stencil_ref != Some(sref)
+                        {
+                            pass.set_stencil_reference(sref);
+                            active_stencil_ref = Some(sref);
                         }
                         let bind_group = group.as_ref().unwrap_or(default_group);
                         record(
@@ -4160,6 +4791,9 @@ impl GpuRenderer {
             let trans_mrt = mrt.is_some();
             let color_attachments: &[Option<wgpu::RenderPassColorAttachment<'_>>] =
                 mrt.as_ref().map_or(&single, |pair| pair.as_slice());
+            let stencil_ops = prepared
+                .has_stencil
+                .then_some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("supermotion-3d transmission"),
                 color_attachments,
@@ -4169,7 +4803,7 @@ impl GpuRenderer {
                         load: wgpu::LoadOp::Load,
                         store: if depth_read { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
                     }),
-                    stencil_ops: None,
+                    stencil_ops,
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
@@ -4177,10 +4811,11 @@ impl GpuRenderer {
             });
             pass.set_bind_group(0, &frame_group, &[]);
             if let Some(default_group) = &default_group {
-                let mut active: Option<(PipelineKind, bool)> = None;
+                let mut active: Option<PipelineKey> = None;
                 let mut active_custom: Option<usize> = None;
+                let mut active_stencil_ref: Option<u32> = None;
                 let mut bound_mesh: Option<usize> = None;
-                for (draw, group) in prepared.draws.iter().zip(&draw_groups) {
+                for (draw_idx, (draw, group)) in prepared.draws.iter().zip(&draw_groups).enumerate() {
                     if !draw.pipeline.is_transparent() {
                         continue;
                     }
@@ -4200,17 +4835,23 @@ impl GpuRenderer {
                             active_custom = Some(idx);
                             active = None;
                         }
-                        if let Some(sg) = shader_group.as_ref() {
+                        if let Some(sg) = shader_groups_slice.get(draw_idx).and_then(Option::as_ref) {
                             pass.set_bind_group(2, sg, &[shader_offset]);
                         }
-                    } else if active != Some((draw.pipeline, draw.clipped)) {
+                    } else if active != Some(draw.pipeline_key) {
                         pass.set_pipeline(if trans_mrt {
-                            &prepared.focus_pipelines[&(draw.pipeline, draw.clipped)]
+                            &prepared.focus_pipelines[&draw.pipeline_key]
                         } else {
-                            &prepared.pipelines[&(draw.pipeline, draw.clipped)]
+                            &prepared.pipelines[&draw.pipeline_key]
                         });
-                        active = Some((draw.pipeline, draw.clipped));
+                        active = Some(draw.pipeline_key);
                         active_custom = None;
+                    }
+                    if let Some(sref) = draw.stencil_ref
+                        && active_stencil_ref != Some(sref)
+                    {
+                        pass.set_stencil_reference(sref);
+                        active_stencil_ref = Some(sref);
                     }
                     if draw.pipeline == PipelineKind::Refractive {
                         pass.set_bind_group(2, &transmission.group, &[]);
@@ -4229,6 +4870,9 @@ impl GpuRenderer {
             }
         }
         lane.frame_draw_groups = draw_groups;
+        if let Some(groups) = shader_group_list {
+            lane.frame_shader_groups = groups;
+        }
         let full_size = (width * factor, height * factor);
         let mut resolved_depth_1x: Option<wgpu::TextureView> = None;
         if let Some(ssao_bytes) = &prepared.ssao_bytes {
@@ -4412,18 +5056,19 @@ impl GpuRenderer {
         resolved
     }
 
-    fn record_casters<'a>(
+    fn record_casters(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         prepared: &PreparedFrame,
-        casters: impl Iterator<Item = (&'a PreparedDraw, std::ops::Range<u32>)>,
+        casters: impl Iterator<Item = (usize, std::ops::Range<u32>)>,
         default_group: &wgpu::BindGroup,
-        shader_group: Option<&wgpu::BindGroup>,
+        shader_groups: &[Option<wgpu::BindGroup>],
         (world_buffer, instance_buffer): (Option<&WorldBuffers>, Option<&BufferSpan>),
     ) {
         let mut bound_mesh: Option<usize> = None;
         let mut active: Option<(bool, bool, Option<usize>)> = None;
-        for (draw, instances) in casters {
+        for (draw_idx, instances) in casters {
+            let draw = &prepared.draws[draw_idx];
             let displaced = draw.custom.and_then(|(idx, shader_offset)| {
                 let pipeline = prepared.custom_shadow_pipelines.get(&(idx, draw.clipped))?;
                 Some((idx, shader_offset, pipeline))
@@ -4440,7 +5085,9 @@ impl GpuRenderer {
                 });
                 active = Some(key);
             }
-            if let (Some((_, shader_offset, _)), Some(group)) = (displaced, shader_group) {
+            if let (Some((_, shader_offset, _)), Some(group)) =
+                (displaced, shader_groups.get(draw_idx).and_then(Option::as_ref))
+            {
                 pass.set_bind_group(2, group, &[shader_offset]);
             }
             record_instances(
@@ -4456,16 +5103,12 @@ impl GpuRenderer {
         }
     }
 
-    fn scene_pipeline(
-        &self,
-        samples: u32,
-        kind: PipelineKind,
-        reflected: bool,
-        mrt: bool,
-        clipped: bool,
-    ) -> wgpu::RenderPipeline {
+    fn scene_pipeline(&self, key: PipelineKey, reflected: bool, mrt: bool) -> wgpu::RenderPipeline {
+        let samples = key.samples;
+        let kind = key.kind;
+        let clipped = key.clipped;
         let additive_blend = Some(additive_blend_state());
-        let (vs_entry, v_layout, instanced, fs_entry, cull_mode, depth_write, blend) = match kind {
+        let (vs_entry, v_layout, instanced, fs_entry, cull_mode, _, blend) = match kind {
             PipelineKind::OpaquePlainNoCoatBack => {
                 ("vs_plain", plain_vertex_layout(), false, "fs_plain_no_coat", Some(wgpu::Face::Back), true, None)
             }
@@ -4561,6 +5204,12 @@ impl GpuRenderer {
             PipelineKind::AdditiveInstanced => {
                 ("vs_instanced", vertex_layout(), true, "fs_main", None, false, additive_blend)
             }
+            PipelineKind::Multiply | PipelineKind::MultiplyNoDepth => {
+                ("vs_main", vertex_layout(), false, "fs_main", None, false, Some(multiply_blend_state()))
+            }
+            PipelineKind::MultiplyInstanced => {
+                ("vs_instanced", vertex_layout(), true, "fs_main", None, false, Some(multiply_blend_state()))
+            }
             PipelineKind::ShadowCatcher => (
                 "vs_shadow_catcher",
                 shadow_catcher_vertex_layout(),
@@ -4570,11 +5219,17 @@ impl GpuRenderer {
                 false,
                 Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             ),
-            PipelineKind::CustomOpaque | PipelineKind::CustomTransparent | PipelineKind::CustomAdditive => {
+            PipelineKind::CustomOpaque
+            | PipelineKind::CustomTransparent
+            | PipelineKind::CustomAdditive
+            | PipelineKind::CustomMultiply => {
                 unreachable!("custom shader materials compile their own pipeline")
             }
         };
-        let depth_test = !matches!(kind, PipelineKind::TransparentNoDepth | PipelineKind::AdditiveNoDepth);
+        let depth_test = !matches!(
+            kind,
+            PipelineKind::TransparentNoDepth | PipelineKind::AdditiveNoDepth | PipelineKind::MultiplyNoDepth
+        );
         let buffers_single = [Some(v_layout.clone())];
         let buffers_instanced = [Some(v_layout), Some(instance_vertex_layout())];
         let buffers: &[Option<wgpu::VertexBufferLayout<'_>>] =
@@ -4593,12 +5248,13 @@ impl GpuRenderer {
         };
         // why: Metal diverges along MSAA quad diagonals between fragment shaders with and without discard.
         let fs_entry = if !clipped && !reflected && samples == 1 { unclipped_fs_entry(fs_entry) } else { fs_entry };
-        let color_target = wgpu::ColorTargetState { format: RADIANCE, blend, write_mask: wgpu::ColorWrites::ALL };
+        let write_mask = if key.color_write { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::empty() };
+        let color_target = wgpu::ColorTargetState { format: RADIANCE, blend, write_mask };
         let focus_target = if kind.is_layer() {
             wgpu::ColorTargetState {
                 format: RADIANCE,
                 blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask,
             }
         } else {
             wgpu::ColorTargetState { format: RADIANCE, blend: None, write_mask: wgpu::ColorWrites::empty() }
@@ -4626,7 +5282,13 @@ impl GpuRenderer {
                 cull_mode,
                 ..Default::default()
             },
-            depth_stencil: Some(depth_state(depth_write, depth_test)),
+            depth_stencil: Some(depth_state_ext(
+                key.depth_format,
+                key.depth_write,
+                depth_test,
+                key.polygon_offset,
+                key.stencil,
+            )),
             multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
             fragment: Some(wgpu::FragmentState {
                 module: &self.scene_module,
@@ -4657,17 +5319,19 @@ impl GpuRenderer {
         };
         let blend = match key.blending {
             Blending::Additive => Some(additive_blend_state()),
+            Blending::Multiply => Some(multiply_blend_state()),
             Blending::Normal if key.transparent => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             Blending::Normal => None,
         };
-        let is_focus_layer = key.pass == CustomPass::Focus && key.transparent && key.blending != Blending::Additive;
-        let color_target = wgpu::ColorTargetState { format: RADIANCE, blend, write_mask: wgpu::ColorWrites::ALL };
+        let is_focus_layer = key.pass == CustomPass::Focus && key.transparent && key.blending == Blending::Normal;
+        let write_mask = if key.color_write { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::empty() };
+        let color_target = wgpu::ColorTargetState { format: RADIANCE, blend, write_mask };
         let single_targets = [Some(color_target.clone())];
         let focus_target = if is_focus_layer {
             wgpu::ColorTargetState {
                 format: RADIANCE,
                 blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask,
             }
         } else {
             wgpu::ColorTargetState { format: RADIANCE, blend: None, write_mask: wgpu::ColorWrites::empty() }
@@ -4681,11 +5345,13 @@ impl GpuRenderer {
             compilation_options: Default::default(),
             targets,
         };
-        let depth_write = !key.transparent && key.blending != Blending::Additive;
-        let (layout, vs_entries, fragment, depth_write) = match key.pass {
-            CustomPass::Scene | CustomPass::Reflection | CustomPass::Focus => {
-                (&self.custom_pipeline_layout, ["nsh_vs_main", "nsh_vs_instanced"], Some(shaded), depth_write)
-            }
+        let (layout, vs_entries, fragment, depth_stencil) = match key.pass {
+            CustomPass::Scene | CustomPass::Reflection | CustomPass::Focus => (
+                &self.custom_pipeline_layout,
+                ["nsh_vs_main", "nsh_vs_instanced"],
+                Some(shaded),
+                depth_state_ext(key.depth_format, key.depth_write, true, key.polygon_offset, key.stencil),
+            ),
             CustomPass::Shadow { clipped } => {
                 let clip = wgpu::FragmentState {
                     module: &self.shadow_module,
@@ -4694,7 +5360,7 @@ impl GpuRenderer {
                     targets: &[],
                 };
                 let entries = ["nsh_vs_shadow", "nsh_vs_shadow_instanced"];
-                (&self.custom_shadow_layout, entries, clipped.then_some(clip), true)
+                (&self.custom_shadow_layout, entries, clipped.then_some(clip), depth_state(true, true))
             }
         };
         let single_layout = [Some(vertex_layout())];
@@ -4713,7 +5379,7 @@ impl GpuRenderer {
                 buffers,
             },
             primitive: wgpu::PrimitiveState { front_face, cull_mode, ..Default::default() },
-            depth_stencil: Some(depth_state(depth_write, true)),
+            depth_stencil: Some(depth_stencil),
             multisample: wgpu::MultisampleState { count: key.samples, ..Default::default() },
             fragment,
             multiview_mask: None,
@@ -4741,15 +5407,32 @@ fn additive_blend_state() -> wgpu::BlendState {
     }
 }
 
+fn multiply_blend_state() -> wgpu::BlendState {
+    wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Dst,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        },
+    }
+}
+
 fn custom_pipeline_key(
     shader: &ShaderMaterial,
+    material: &Material,
     samples: u32,
-    blending: Blending,
-    double_sided: bool,
     mirrored: bool,
     transparent: bool,
     instanced: bool,
+    depth_format: wgpu::TextureFormat,
 ) -> CustomPipelineKey {
+    let blending = material.blending;
+    let double_sided = material.double_sided;
     let mut hasher = blake3::Hasher::new();
     hasher.update(&[u8::from(shader.surface)]);
     hasher.update(&(shader.wgsl.len() as u64).to_le_bytes());
@@ -4775,6 +5458,24 @@ fn custom_pipeline_key(
             ShaderUniformKind::Vec4 => 3,
         }]);
     }
+    hasher.update(&(shader.maps.len() as u64).to_le_bytes());
+    for (name, _) in &shader.maps {
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+    }
+    match &shader.point_attrs {
+        Some(attrs) => {
+            hasher.update(&[1]);
+            hasher.update(&(attrs.len() as u64).to_le_bytes());
+            for name in attrs.iter() {
+                hasher.update(&(name.len() as u64).to_le_bytes());
+                hasher.update(name.as_bytes());
+            }
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
     let cull_mode = if double_sided {
         0
     } else if mirrored {
@@ -4782,6 +5483,7 @@ fn custom_pipeline_key(
     } else {
         1
     };
+    let default_depth_write = !transparent && blending == Blending::Normal;
     CustomPipelineKey {
         wgsl_hash: *hasher.finalize().as_bytes(),
         samples,
@@ -4789,6 +5491,11 @@ fn custom_pipeline_key(
         cull_mode,
         transparent,
         instanced,
+        depth_write: material.depth_write().unwrap_or(default_depth_write),
+        color_write: material.color_write(),
+        polygon_offset: material_polygon_offset(material),
+        stencil: material.stencil(),
+        depth_format,
         pass: CustomPass::Scene,
     }
 }
@@ -4804,14 +5511,21 @@ fn push_custom_params(
     let stride = alignment as usize;
     bytes.resize(start + stride, 0);
     let mut out = SliceBytes::new(&mut bytes[start..start + stride]);
-    let mode = if blending == Blending::Additive {
-        2.0
-    } else if transparent {
-        1.0
-    } else {
-        0.0
+    let mode = match blending {
+        Blending::Additive => 2.0,
+        Blending::Multiply => 3.0,
+        Blending::Normal if transparent => 1.0,
+        Blending::Normal => 0.0,
     };
     out.f32s(&[shader.time, mode, 0.0, 0.0]);
+    for i in 0..MAX_SHADER_MAPS {
+        let tex = shader.maps.get(i).map(|(_, t)| t);
+        out.f32s(&uv_xform(tex));
+    }
+    for i in 0..MAX_SHADER_MAPS {
+        let repeat = shader.maps.get(i).map_or(Vec2::ONE, |(_, t)| t.repeat);
+        out.f32s(&[repeat.x, repeat.y, 0.0, 0.0]);
+    }
     for slot in &shader.uniforms {
         out.vec4(*slot);
     }
@@ -4863,6 +5577,8 @@ fn push_params_struct(out: &mut String, shader: &ShaderMaterial) {
         out.push_str(
             r#"struct nsh_Params {
     clock: vec4f,
+    nsh_map_xform: array<vec4f, 4>,
+    nsh_map_repeat: array<vec4f, 4>,
     u: array<vec4f, 16>,
 }
 "#,
@@ -4892,9 +5608,40 @@ fn push_params_struct(out: &mut String, shader: &ShaderMaterial) {
             r#"}
 struct nsh_Params {
     clock: vec4f,
+    nsh_map_xform: array<vec4f, 4>,
+    nsh_map_repeat: array<vec4f, 4>,
     u: nsh_CustomUniforms,
 }
 "#,
+        );
+    }
+}
+
+fn push_shader_map_bindings(out: &mut String, shader: &ShaderMaterial, transform_fn: &str) {
+    use std::fmt::Write as _;
+    for i in 0..MAX_SHADER_MAPS {
+        let tex_b = 1 + i * 2;
+        let smp_b = 2 + i * 2;
+        let _ = writeln!(
+            out,
+            "@group(2) @binding({tex_b}) var nsh_map_{i}: texture_2d<f32>;\n@group(2) @binding({smp_b}) var nsh_sampler_{i}: sampler;"
+        );
+    }
+    for (i, (name, _)) in shader.maps.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            r#"
+fn sample_{name}(uv: vec2f) -> vec4f {{
+    let safe_uv = select(vec2f(0.0), uv, uv == uv & abs(uv) < vec2f(3.0e38));
+    let mapped = {transform_fn}(safe_uv, params.nsh_map_repeat[{i}].xy, params.nsh_map_xform[{i}]);
+    return textureSampleLevel(nsh_map_{i}, nsh_sampler_{i}, mapped, 0.0);
+}}
+
+fn load_{name}(cell: vec2i) -> vec4f {{
+    let dims = vec2i(textureDimensions(nsh_map_{i}));
+    let clamped = clamp(cell, vec2i(0), max(dims - vec2i(1), vec2i(0)));
+    return textureLoad(nsh_map_{i}, clamped, 0);
+}}"#
         );
     }
 }
@@ -4911,8 +5658,10 @@ fn compose_surface_wgsl(shader: &ShaderMaterial) -> String {
         .replace("fn vs_main(", "fn nsh_vs_main(")
         .replace("fn vs_instanced(", "fn nsh_vs_instanced(");
     push_params_struct(&mut out, shader);
+    out.push_str("@group(2) @binding(0) var<uniform> params: nsh_Params;\n");
+    push_shader_map_bindings(&mut out, shader, "transform_uv");
     out.push_str(
-        r#"@group(2) @binding(0) var<uniform> params: nsh_Params;
+        r#"
 
 struct CustomInput {
     world: vec3f,
@@ -4923,6 +5672,19 @@ struct CustomInput {
     time: f32,
     eye: vec3f,
     front_facing: bool,
+    instance_attrs: vec4f,
+}
+
+fn nsh_screen_size() -> vec2f {
+    return vec2f(1.0);
+}
+
+fn nsh_sample_depth(_uv: vec2f) -> f32 {
+    return 1.0;
+}
+
+fn nsh_dither_noise(pos: vec2f) -> f32 {
+    return fract(52.9829189 * fract(dot(pos, vec2f(0.06711056, 0.00583715)))) - 0.5;
 }
 
 fn sample_map(uv: vec2f) -> vec4f {
@@ -4946,6 +5708,7 @@ fn surface_hook(input: VertexOut, normal: vec3f, front: bool, s: Surface) -> Sur
         params.clock.x,
         frame.eye.xyz,
         front,
+        vec4f(0.0),
     );
     var out = surface(ci, s);
     if params.clock.y == 0.0 && draw.flags.x == 0u && out.alpha > 0.0 {
@@ -4967,12 +5730,19 @@ struct nsh_FocusOut {
 
 @fragment
 fn nsh_fs_custom(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
-    return shade_main(input, front_facing).out;
+    var out = shade_main(input, front_facing).out;
+    if draw.extra_clip_info.y != 0u {
+        out = vec4f(max(out.xyz + vec3f(nsh_dither_noise(input.clip.xy) / 255.0), vec3f(0.0)), out.w);
+    }
+    return out;
 }
 
 @fragment
 fn nsh_fs_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> nsh_FocusOut {
-    let out = shade_main(input, front_facing).out;
+    var out = shade_main(input, front_facing).out;
+    if draw.extra_clip_info.y != 0u {
+        out = vec4f(max(out.xyz + vec3f(nsh_dither_noise(input.clip.xy) / 255.0), vec3f(0.0)), out.w);
+    }
     // why: DirectX hands the fragment position's w over as it is, where Metal and Vulkan give its reciprocal.
     let seen = frame.view_projection * vec4f(input.world, 1.0);
     return nsh_FocusOut(out, focus_layer(out.w, seen, frame.lens));
@@ -4982,10 +5752,8 @@ fn nsh_fs_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> 
     out
 }
 
-fn compose_custom_wgsl(shader: &ShaderMaterial) -> String {
-    if shader.surface {
-        return compose_surface_wgsl(shader);
-    }
+fn compose_point_wgsl(shader: &ShaderMaterial, attr_names: &[String]) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(shader.wgsl.len() + 3072);
     out.push_str(
         r#"struct nsh_Frame {
@@ -4998,6 +5766,11 @@ fn compose_custom_wgsl(shader: &ShaderMaterial) -> String {
     fog_params: vec4f,
     reflect_clip: vec4f,
     lens: vec4f,
+    shadows: array<vec4f, 144>,
+    lights: array<vec4f, 192>,
+    clip_planes: array<vec4f, 4>,
+    clip_info: vec4u,
+    clip_params: vec4f,
 }
 
 struct nsh_Draw {
@@ -5021,6 +5794,13 @@ struct nsh_Draw {
     transmission: vec4f,
     attenuation: vec4f,
     aniso: vec4f,
+    specular: vec4f,
+    dispersion: vec4f,
+    triplanar: vec4f,
+    subsurface: vec4f,
+    extra_clips: array<vec4f, 3>,
+    extra_clip_info: vec4u,
+    extra_params: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> nsh_frame: nsh_Frame;
@@ -5030,8 +5810,289 @@ struct nsh_Draw {
 "#,
     );
     push_params_struct(&mut out, shader);
+    out.push_str("@group(2) @binding(0) var<uniform> params: nsh_Params;\n");
+    push_shader_map_bindings(&mut out, shader, "nsh_transform_uv");
     out.push_str(
-        r#"@group(2) @binding(0) var<uniform> params: nsh_Params;
+        r#"
+
+struct PointInput {
+    uv: vec2f,
+    local: vec2f,
+    color: vec4f,
+    world: vec3f,
+    time: f32,
+    attrs: vec4f,
+"#,
+    );
+    for name in attr_names {
+        let _ = writeln!(out, "    {name}: f32,");
+    }
+    out.push_str(
+        r#"}
+
+struct nsh_VertexIn {
+    @location(0) position: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) uv: vec2f,
+    @location(3) color: vec4f,
+    @location(4) bary: vec3f,
+    @location(13) uv1: vec2f,
+}
+
+struct nsh_VertexOut {
+    @builtin(position) clip: vec4f,
+    @location(0) @interpolate(perspective, centroid) world: vec3f,
+    @location(1) @interpolate(perspective, centroid) normal: vec3f,
+    @location(2) @interpolate(perspective, centroid) uv: vec2f,
+    @location(3) @interpolate(perspective, centroid) color: vec4f,
+    @location(4) @interpolate(perspective, centroid) attrs: vec4f,
+}
+
+fn normalize_or(value: vec3f, fallback: vec3f) -> vec3f {
+    let length_squared = dot(value, value);
+    if length_squared > 1e-20 && length_squared < 3.0e38 {
+        return value * inverseSqrt(length_squared);
+    }
+    return fallback;
+}
+
+fn nsh_transform_uv(safe_uv: vec2f, repeat: vec2f, xform: vec4f) -> vec2f {
+    let scaled = safe_uv * repeat;
+    if xform.x == 0.0 && xform.y == 0.0 && xform.z == 1.0 && xform.w == 0.0 {
+        return scaled;
+    }
+    return vec2f(
+        scaled.x * xform.z - scaled.y * xform.w + xform.x,
+        scaled.x * xform.w + scaled.y * xform.z + xform.y,
+    );
+}
+
+fn sample_map(uv: vec2f) -> vec4f {
+    if (nsh_draw.flags.w & 1u) == 0u {
+        return vec4f(1.0);
+    }
+    let safe_uv = select(vec2f(0.0), uv, uv == uv & abs(uv) < vec2f(3.0e38));
+    let mapped = nsh_transform_uv(safe_uv, nsh_draw.uv_repeat_0.xy, nsh_draw.uv_xform_albedo);
+    return textureSampleLevel(nsh_albedo_map, nsh_albedo_sampler, mapped, 0.0);
+}
+
+fn nsh_screen_size() -> vec2f {
+    return vec2f(1.0);
+}
+
+fn nsh_sample_depth(_uv: vec2f) -> f32 {
+    return 1.0;
+}
+
+fn nsh_dither_noise(pos: vec2f) -> f32 {
+    return fract(52.9829189 * fract(dot(pos, vec2f(0.06711056, 0.00583715)))) - 0.5;
+}
+
+fn nsh_clipped_by_scene(world: vec3f) -> bool {
+    if (nsh_draw.flags.w & 1024u) != 0u && dot(nsh_draw.clip_plane.xyz, world) + nsh_draw.clip_plane.w < 0.0 {
+        return true;
+    }
+    let extra_count = min(nsh_draw.extra_clip_info.x, 3u);
+    for (var i = 0u; i < extra_count; i = i + 1u) {
+        let p = nsh_draw.extra_clips[i];
+        if dot(p.xyz, world) + p.w < 0.0 {
+            return true;
+        }
+    }
+    let global_count = min(nsh_frame.clip_info.x, 4u);
+    for (var i = 0u; i < global_count; i = i + 1u) {
+        let p = nsh_frame.clip_planes[i];
+        if dot(p.xyz, world) + p.w < 0.0 {
+            return true;
+        }
+    }
+    return dot(nsh_frame.reflect_clip.xyz, nsh_frame.reflect_clip.xyz) > 0.0
+        && dot(nsh_frame.reflect_clip.xyz, world) + nsh_frame.reflect_clip.w < 0.0;
+}
+
+fn nsh_fog_amount(world: vec3f) -> f32 {
+    let d = distance(world, nsh_frame.eye.xyz);
+    if nsh_frame.fog.w == 1.0 {
+        return clamp((d - nsh_frame.fog_params.x) / max(nsh_frame.fog_params.y - nsh_frame.fog_params.x, 1e-6), 0.0, 1.0);
+    }
+    if nsh_frame.fog.w == 2.0 {
+        let depth = nsh_frame.fog_params.z * d;
+        return 1.0 - exp(-depth * depth);
+    }
+    let density = nsh_frame.fog_params.x;
+    if density <= 0.0 || d <= 0.0 {
+        return 0.0;
+    }
+    let base_y = nsh_frame.fog_params.y;
+    let falloff = nsh_frame.fog_params.z;
+    let min_h = clamp(falloff * (min(nsh_frame.eye.y, world.y) - base_y), -60.0, 60.0);
+    let abs_k = falloff * abs(world.y - nsh_frame.eye.y);
+    var factor = 1.0 - 0.5 * abs_k;
+    if abs_k >= 1e-4 {
+        factor = (1.0 - exp(-min(abs_k, 60.0))) / abs_k;
+    }
+    let optical = max(density * d * exp(-min_h) * factor, 0.0);
+    return clamp(1.0 - exp(-optical), 0.0, 1.0);
+}
+
+fn nsh_vs_point(vertex: nsh_VertexIn) -> nsh_VertexOut {
+    var out: nsh_VertexOut;
+    let world = nsh_draw.model * vec4f(vertex.position, 1.0);
+    let normal_matrix = mat3x3f(nsh_draw.normal[0].xyz, nsh_draw.normal[1].xyz, nsh_draw.normal[2].xyz);
+    out.clip = nsh_frame.view_projection * world;
+    out.world = world.xyz;
+    out.normal = normalize_or(normal_matrix * vertex.normal, vec3f(0.0, 1.0, 0.0));
+    out.uv = vertex.uv;
+    out.color = vertex.color;
+    out.attrs = vec4f(vertex.bary.x, vertex.bary.y, vertex.bary.z, vertex.uv1.x);
+    return out;
+}
+
+@vertex
+fn nsh_vs_main(vertex: nsh_VertexIn) -> nsh_VertexOut {
+    return nsh_vs_point(vertex);
+}
+
+@vertex
+fn nsh_vs_instanced(vertex: nsh_VertexIn) -> nsh_VertexOut {
+    return nsh_vs_point(vertex);
+}
+
+"#,
+    );
+    out.push_str(&shader.wgsl);
+    out.push_str(
+        r#"
+
+fn nsh_shade(input: nsh_VertexOut, _front_facing: bool) -> vec4f {
+    if nsh_clipped_by_scene(input.world) {
+        discard;
+    }
+    let safe_uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
+    let local = vec2f(safe_uv.x * 2.0 - 1.0, 1.0 - safe_uv.y * 2.0);
+    let pi = PointInput(
+        safe_uv,
+        local,
+        nsh_draw.color * input.color,
+        input.world,
+        params.clock.x,
+        input.attrs,
+"#,
+    );
+    for (slot, _) in attr_names.iter().enumerate() {
+        let comp = ["x", "y", "z", "w"][slot];
+        let _ = writeln!(out, "        input.attrs.{comp},");
+    }
+    out.push_str(
+        r#"    );
+    let out = shade_point(pi);
+    var rgb = out.xyz;
+    if nsh_frame.fog.w > 0.0 {
+        rgb = mix(rgb, nsh_frame.fog.xyz, nsh_fog_amount(input.world));
+    }
+    let alpha = clamp(out.w, 0.0, 1.0);
+    if alpha <= 0.0 {
+        discard;
+    }
+    return vec4f(rgb * alpha, alpha);
+}
+
+@fragment
+fn nsh_fs_custom(input: nsh_VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    return nsh_shade(input, front_facing);
+}
+
+"#,
+    );
+    let scene = include_str!("scene.wgsl");
+    let slice = scene.find("fn focus_layer(").zip(scene.find("fn sample_behind("));
+    if let Some((start, end)) = slice {
+        out.push_str(&scene[start..end].replace("focus_layer(", "nsh_focus_layer("));
+    }
+    out.push_str(
+        r#"struct nsh_FocusOut {
+    @location(0) color: vec4f,
+    @location(1) focus: vec4f,
+}
+
+@fragment
+fn nsh_fs_focus(input: nsh_VertexOut, @builtin(front_facing) front_facing: bool) -> nsh_FocusOut {
+    let out = nsh_shade(input, front_facing);
+    let seen = nsh_frame.view_projection * vec4f(input.world, 1.0);
+    return nsh_FocusOut(out, nsh_focus_layer(out.w, seen, nsh_frame.lens));
+}
+"#,
+    );
+    out
+}
+
+fn compose_custom_wgsl(shader: &ShaderMaterial) -> String {
+    if shader.surface {
+        return compose_surface_wgsl(shader);
+    }
+    if let Some(point_attrs) = &shader.point_attrs {
+        return compose_point_wgsl(shader, point_attrs);
+    }
+    let mut out = String::with_capacity(shader.wgsl.len() + 3072);
+    out.push_str(
+        r#"struct nsh_Frame {
+    view_projection: mat4x4f,
+    eye: vec4f,
+    ambient: vec4f,
+    sh: array<vec4f, 9>,
+    info: vec4u,
+    fog: vec4f,
+    fog_params: vec4f,
+    reflect_clip: vec4f,
+    lens: vec4f,
+    shadows: array<vec4f, 144>,
+    lights: array<vec4f, 192>,
+    clip_planes: array<vec4f, 4>,
+    clip_info: vec4u,
+    clip_params: vec4f,
+}
+
+struct nsh_Draw {
+    model: mat4x4f,
+    normal: mat4x4f,
+    color: vec4f,
+    emissive: vec4f,
+    surface: vec4f,
+    coat: vec4f,
+    sheen: vec4f,
+    iridescence: vec4f,
+    uv_repeat_0: vec4f,
+    uv_repeat_1: vec4f,
+    uv_xform_albedo: vec4f,
+    uv_xform_emissive: vec4f,
+    uv_xform_normal: vec4f,
+    uv_xform_roughness: vec4f,
+    uv_xform_ao: vec4f,
+    flags: vec4u,
+    clip_plane: vec4f,
+    transmission: vec4f,
+    attenuation: vec4f,
+    aniso: vec4f,
+    specular: vec4f,
+    dispersion: vec4f,
+    triplanar: vec4f,
+    subsurface: vec4f,
+    extra_clips: array<vec4f, 3>,
+    extra_clip_info: vec4u,
+    extra_params: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> nsh_frame: nsh_Frame;
+@group(1) @binding(0) var<uniform> nsh_draw: nsh_Draw;
+@group(1) @binding(1) var nsh_albedo_map: texture_2d<f32>;
+@group(1) @binding(2) var nsh_albedo_sampler: sampler;
+"#,
+    );
+    push_params_struct(&mut out, shader);
+    out.push_str("@group(2) @binding(0) var<uniform> params: nsh_Params;\n");
+    push_shader_map_bindings(&mut out, shader, "nsh_transform_uv");
+    out.push_str(
+        r#"
 
 struct CustomInput {
     world: vec3f,
@@ -5042,6 +6103,7 @@ struct CustomInput {
     time: f32,
     eye: vec3f,
     front_facing: bool,
+    instance_attrs: vec4f,
 }
 
 struct nsh_VertexIn {
@@ -5100,9 +6162,35 @@ fn sample_map(uv: vec2f) -> vec4f {
     return textureSampleLevel(nsh_albedo_map, nsh_albedo_sampler, mapped, 0.0);
 }
 
+fn nsh_screen_size() -> vec2f {
+    return vec2f(1.0);
+}
+
+fn nsh_sample_depth(_uv: vec2f) -> f32 {
+    return 1.0;
+}
+
+fn nsh_dither_noise(pos: vec2f) -> f32 {
+    return fract(52.9829189 * fract(dot(pos, vec2f(0.06711056, 0.00583715)))) - 0.5;
+}
+
 fn nsh_clipped_by_scene(world: vec3f) -> bool {
     if (nsh_draw.flags.w & 1024u) != 0u && dot(nsh_draw.clip_plane.xyz, world) + nsh_draw.clip_plane.w < 0.0 {
         return true;
+    }
+    let extra_count = min(nsh_draw.extra_clip_info.x, 3u);
+    for (var i = 0u; i < extra_count; i = i + 1u) {
+        let p = nsh_draw.extra_clips[i];
+        if dot(p.xyz, world) + p.w < 0.0 {
+            return true;
+        }
+    }
+    let global_count = min(nsh_frame.clip_info.x, 4u);
+    for (var i = 0u; i < global_count; i = i + 1u) {
+        let p = nsh_frame.clip_planes[i];
+        if dot(p.xyz, world) + p.w < 0.0 {
+            return true;
+        }
     }
     return dot(nsh_frame.reflect_clip.xyz, nsh_frame.reflect_clip.xyz) > 0.0
         && dot(nsh_frame.reflect_clip.xyz, world) + nsh_frame.reflect_clip.w < 0.0;
@@ -5298,11 +6386,15 @@ fn nsh_shade(input: nsh_VertexOut, front_facing: bool) -> vec4f {
         params.clock.x,
         nsh_frame.eye.xyz,
         !back,
+        vec4f(0.0),
     );
     let out = shade_custom(ci);
     var rgb = out.xyz;
     if nsh_frame.fog.w > 0.0 {
         rgb = mix(rgb, nsh_frame.fog.xyz, nsh_fog_amount(input.world));
+    }
+    if nsh_draw.extra_clip_info.y != 0u {
+        rgb = max(rgb + vec3f(nsh_dither_noise(input.clip.xy) / 255.0), vec3f(0.0));
     }
     if params.clock.y == 0.0 {
         return vec4f(rgb, 1.0);
@@ -5373,7 +6465,7 @@ impl ContactSlot {
         };
         let layer_buffer = uniform("supermotion-3d contact layer", SHADOW_LAYER_BYTES);
         let blur_buffers = [(); 2].map(|()| uniform("supermotion-3d contact blur", CONTACT_BLUR_BYTES));
-        let depth = depth_target(device, "supermotion-3d contact depth", side, side, 1, true, false);
+        let depth = depth_target(device, "supermotion-3d contact depth", side, side, 1, true, false, DEPTH);
         let (across, along) = (map(), map());
         let layer_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("supermotion-3d contact layer"),
@@ -5898,7 +6990,14 @@ impl Lane {
         maps
     }
 
-    fn targets(&mut self, device: &wgpu::Device, key: (u32, u32, u32), refracts: bool, depth_read: bool) -> Targets {
+    fn targets(
+        &mut self,
+        device: &wgpu::Device,
+        key: (u32, u32, u32),
+        refracts: bool,
+        depth_read: bool,
+        has_stencil: bool,
+    ) -> Targets {
         let (width, height, samples) = key;
         if !self.targets.contains_key(&key) {
             if self.targets.len() >= MAX_TARGETS {
@@ -5932,6 +7031,7 @@ impl Lane {
                     multisampled_retained: None,
                     depth_transient: None,
                     depth_retained: None,
+                    depth_stencil: None,
                 },
             );
         }
@@ -5965,18 +7065,34 @@ impl Lane {
                     .clone()
             }
         });
-        let depth = if refracts || depth_read {
+        let depth = if has_stencil {
+            entry
+                .depth_stencil
+                .get_or_insert_with(|| {
+                    depth_target(
+                        device,
+                        "supermotion-3d depth stencil",
+                        width,
+                        height,
+                        samples,
+                        refracts || depth_read,
+                        false,
+                        DEPTH_STENCIL,
+                    )
+                })
+                .clone()
+        } else if refracts || depth_read {
             entry
                 .depth_retained
                 .get_or_insert_with(|| {
-                    depth_target(device, "supermotion-3d depth", width, height, samples, true, false)
+                    depth_target(device, "supermotion-3d depth", width, height, samples, true, false, DEPTH)
                 })
                 .clone()
         } else {
             entry
                 .depth_transient
                 .get_or_insert_with(|| {
-                    depth_target(device, "supermotion-3d depth", width, height, samples, false, true)
+                    depth_target(device, "supermotion-3d depth", width, height, samples, false, true, DEPTH)
                 })
                 .clone()
         };
@@ -5984,6 +7100,7 @@ impl Lane {
     }
 
     fn staging_belt(&mut self, device: &wgpu::Device, direct_mappable_ring: bool) -> &mut wgpu::util::StagingBelt {
+        let chunk_bytes = if self.staging_chunk_bytes > 0 { self.staging_chunk_bytes } else { STAGING_CHUNK_BYTES };
         self.staging_belt.get_or_insert_with(|| {
             // why: MAPPABLE_PRIMARY_BUFFERS direct-bind is only fast on unified-memory Metal; discrete Vulkan/DX12 stay on staging.
             let usages = if direct_mappable_ring {
@@ -5991,7 +7108,7 @@ impl Lane {
             } else {
                 wgpu::BufferUsages::COPY_SRC
             };
-            wgpu::util::StagingBelt::new_with_buffer_usages(device.clone(), STAGING_CHUNK_BYTES, usages)
+            wgpu::util::StagingBelt::new_with_buffer_usages(device.clone(), chunk_bytes, usages)
         })
     }
 
@@ -6182,12 +7299,7 @@ impl Lane {
         &self.draw_buffer.as_ref().expect("draw buffer created").0
     }
 
-    fn shader_buffer(
-        &mut self,
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        needed: u64,
-    ) -> (&wgpu::Buffer, &wgpu::BindGroup) {
+    fn shader_buffer(&mut self, device: &wgpu::Device, needed: u64) -> &wgpu::Buffer {
         let grows = self.shader_buffer.as_ref().is_none_or(|(_, cap)| *cap < needed);
         if grows {
             let cap = needed.max(SHADER_PARAMS_BYTES * 8).next_power_of_two();
@@ -6197,22 +7309,68 @@ impl Lane {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("supermotion-3d custom shader"),
-                layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &buffer,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(SHADER_PARAMS_BYTES),
-                    }),
-                }],
-            });
             self.shader_buffer = Some((buffer, cap));
-            self.shader_group = Some(group);
+            self.shader_groups.clear();
         }
-        (&self.shader_buffer.as_ref().expect("shader buffer").0, self.shader_group.as_ref().expect("shader group"))
+        &self.shader_buffer.as_ref().expect("shader buffer").0
+    }
+
+    fn shader_group(
+        &mut self,
+        renderer: &GpuRenderer,
+        layout: &wgpu::BindGroupLayout,
+        maps: Option<&ShaderMapBindings>,
+    ) -> wgpu::BindGroup {
+        let default_key = sampler_key(None);
+        let tex_keys: [usize; MAX_SHADER_MAPS] = std::array::from_fn(|i| {
+            maps.and_then(|m| m.textures[i].as_ref()).map_or(0, |(a, _)| Arc::as_ptr(a) as usize)
+        });
+        let smp_keys: [SamplerKey; MAX_SHADER_MAPS] =
+            std::array::from_fn(|i| maps.map_or(default_key, |m| m.sampler_keys[i]));
+        let key = (tex_keys, smp_keys);
+        if let Some((held, group)) = self.shader_groups.get(&key) {
+            let valid = held.iter().enumerate().all(|(i, h)| {
+                let t = maps.and_then(|m| m.textures[i].as_ref());
+                match (h, t) {
+                    (None, None) => true,
+                    (Some(weak), Some((arc, _))) => weak.upgrade().is_some_and(|strong| Arc::ptr_eq(&strong, arc)),
+                    _ => false,
+                }
+            });
+            if valid {
+                return group.clone();
+            }
+        }
+        let buffer = &self.shader_buffer.as_ref().expect("shader buffer initialized").0;
+        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::with_capacity(1 + MAX_SHADER_MAPS * 2);
+        entries.push(wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer,
+                offset: 0,
+                size: wgpu::BufferSize::new(SHADER_PARAMS_BYTES),
+            }),
+        });
+        for i in 0..MAX_SHADER_MAPS {
+            let view = maps.and_then(|m| m.textures[i].as_ref()).map_or(&renderer.white, |(_, v)| v);
+            let sampler = maps.map_or(&renderer.linear_sampler, |m| &m.samplers[i]);
+            entries.push(wgpu::BindGroupEntry {
+                binding: 1 + (i as u32) * 2,
+                resource: wgpu::BindingResource::TextureView(view),
+            });
+            entries.push(wgpu::BindGroupEntry {
+                binding: 2 + (i as u32) * 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            });
+        }
+        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("supermotion-3d custom shader"),
+            layout,
+            entries: &entries,
+        });
+        let held = std::array::from_fn(|i| maps.and_then(|m| m.textures[i].as_ref()).map(|(a, _)| Arc::downgrade(a)));
+        self.shader_groups.insert(key, (held, group.clone()));
+        group
     }
 
     fn default_group(
@@ -6286,10 +7444,10 @@ impl Lane {
                 wgpu::BindGroupEntry { binding: 12, resource: surface.placements.as_entire_binding() },
             ],
         });
-        if self.draw_groups.len() >= 128 && !self.draw_groups.contains_key(&key) {
+        if self.draw_groups.len() >= DRAW_GROUPS_CAP && !self.draw_groups.contains_key(&key) {
             self.draw_groups
                 .retain(|_, (held, _, _)| held.iter().all(|h| h.as_ref().is_none_or(|w| w.strong_count() > 0)));
-            if self.draw_groups.len() >= 128
+            if self.draw_groups.len() >= DRAW_GROUPS_CAP
                 && let Some(oldest_key) =
                     self.draw_groups.iter().min_by_key(|(_, (_, _, last_used))| *last_used).map(|(k, _)| *k)
             {
@@ -6411,7 +7569,7 @@ impl Lane {
         }
         self.ssao_depths
             .entry((width, height))
-            .or_insert_with(|| depth_target(device, "supermotion-3d ssao depth", width, height, 1, true, false))
+            .or_insert_with(|| depth_target(device, "supermotion-3d ssao depth", width, height, 1, true, false, DEPTH))
             .clone()
     }
 
@@ -6811,12 +7969,20 @@ impl Cache {
                     TextureFilter::Linear => wgpu::FilterMode::Linear,
                     TextureFilter::Nearest => wgpu::FilterMode::Nearest,
                 };
+                let anisotropy = key.3.clamp(1, 16);
+                let use_aniso = anisotropy > 1 && key.2 == TextureFilter::Linear;
                 device.create_sampler(&wgpu::SamplerDescriptor {
                     label: Some("supermotion-3d texture"),
                     address_mode_u: address(key.0),
                     address_mode_v: address(key.1),
                     mag_filter: filter,
                     min_filter: filter,
+                    mipmap_filter: if use_aniso {
+                        wgpu::MipmapFilterMode::Linear
+                    } else {
+                        wgpu::MipmapFilterMode::Nearest
+                    },
+                    anisotropy_clamp: if use_aniso { anisotropy } else { 1 },
                     ..Default::default()
                 })
             })
@@ -6871,6 +8037,55 @@ impl Cache {
         surface
     }
 
+    fn get_shader_maps(&self, shader: &ShaderMaterial) -> Option<Option<Box<ShaderMapBindings>>> {
+        if shader.maps.is_empty() {
+            return Some(None);
+        }
+        let mut textures: [Option<(Arc<Texture>, wgpu::TextureView)>; MAX_SHADER_MAPS] = std::array::from_fn(|_| None);
+        let default_key = sampler_key(None);
+        let mut sampler_keys = [default_key; MAX_SHADER_MAPS];
+        let mut samplers_vec = Vec::with_capacity(MAX_SHADER_MAPS);
+        for i in 0..MAX_SHADER_MAPS {
+            let slot = shader.maps.get(i).map(|(_, t)| t);
+            if let Some(tex) = slot {
+                let view = self.get_texture(tex)?;
+                textures[i] = Some((tex.clone(), view));
+            }
+            let key = sampler_key(slot.map(|t| t.as_ref()));
+            sampler_keys[i] = key;
+            samplers_vec.push(self.samplers.get(&key)?.clone());
+        }
+        let samplers: [wgpu::Sampler; MAX_SHADER_MAPS] = samplers_vec.try_into().ok()?;
+        Some(Some(Box::new(ShaderMapBindings { textures, sampler_keys, samplers })))
+    }
+
+    fn shader_maps(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shader: &ShaderMaterial,
+    ) -> Option<Box<ShaderMapBindings>> {
+        if shader.maps.is_empty() {
+            return None;
+        }
+        let mut textures: [Option<(Arc<Texture>, wgpu::TextureView)>; MAX_SHADER_MAPS] = std::array::from_fn(|_| None);
+        let default_key = sampler_key(None);
+        let mut sampler_keys = [default_key; MAX_SHADER_MAPS];
+        let mut samplers_vec = Vec::with_capacity(MAX_SHADER_MAPS);
+        for i in 0..MAX_SHADER_MAPS {
+            let slot = shader.maps.get(i).map(|(_, t)| t);
+            if let Some(tex) = slot {
+                let view = self.texture(device, queue, tex);
+                textures[i] = Some((tex.clone(), view));
+            }
+            let key = sampler_key(slot.map(|t| t.as_ref()));
+            sampler_keys[i] = key;
+            samplers_vec.push(self.sampler_by_key(device, key));
+        }
+        let samplers: [wgpu::Sampler; MAX_SHADER_MAPS] = samplers_vec.try_into().expect("MAX_SHADER_MAPS samplers");
+        Some(Box::new(ShaderMapBindings { textures, sampler_keys, samplers }))
+    }
+
     fn draw_maps(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, material: &Material) -> DrawMaps {
         let slots: [Option<&Arc<Texture>>; 5] = [
             material.texture.as_ref(),
@@ -6896,37 +8111,20 @@ impl Cache {
         DrawMaps { textures, sampler_keys, samplers, surface }
     }
 
-    fn pipeline(
-        &mut self,
-        renderer: &GpuRenderer,
-        samples: u32,
-        kind: PipelineKind,
-        clipped: bool,
-    ) -> wgpu::RenderPipeline {
-        self.pipelines
-            .entry((samples, kind, clipped))
-            .or_insert_with(|| renderer.scene_pipeline(samples, kind, false, false, clipped))
-            .clone()
+    fn pipeline(&mut self, renderer: &GpuRenderer, key: PipelineKey) -> wgpu::RenderPipeline {
+        self.pipelines.entry(key).or_insert_with(|| renderer.scene_pipeline(key, false, false)).clone()
     }
 
-    fn reflected_pipeline(&mut self, renderer: &GpuRenderer, samples: u32, kind: PipelineKind) -> wgpu::RenderPipeline {
+    fn reflected_pipeline(&mut self, renderer: &GpuRenderer, key: PipelineKey) -> wgpu::RenderPipeline {
+        let reflected_key = PipelineKey { clipped: true, ..key };
         self.reflected_pipelines
-            .entry((samples, kind))
-            .or_insert_with(|| renderer.scene_pipeline(samples, kind, true, false, true))
+            .entry(reflected_key)
+            .or_insert_with(|| renderer.scene_pipeline(reflected_key, true, false))
             .clone()
     }
 
-    fn focus_pipeline(
-        &mut self,
-        renderer: &GpuRenderer,
-        samples: u32,
-        kind: PipelineKind,
-        clipped: bool,
-    ) -> wgpu::RenderPipeline {
-        self.focus_pipelines
-            .entry((samples, kind, clipped))
-            .or_insert_with(|| renderer.scene_pipeline(samples, kind, false, true, clipped))
-            .clone()
+    fn focus_pipeline(&mut self, renderer: &GpuRenderer, key: PipelineKey) -> wgpu::RenderPipeline {
+        self.focus_pipelines.entry(key).or_insert_with(|| renderer.scene_pipeline(key, false, true)).clone()
     }
 
     fn get_custom_pipeline(&self, key: &CustomPipelineKey) -> Option<wgpu::RenderPipeline> {
@@ -7059,9 +8257,14 @@ fn upload_surface(device: &wgpu::Device, queue: &wgpu::Queue, textures: &Surface
             | wrap(texture.wrap_u) << 4
             | wrap(texture.wrap_v) << 6;
         let (sin, cos) = texture.rotation.sin_cos();
+        let (repeat_y, offset_y) = if texture.flip_y {
+            (-texture.repeat.y, 1.0 - texture.offset.y)
+        } else {
+            (texture.repeat.y, texture.offset.y)
+        };
         let mut out = SliceBytes::new(bytes);
         out.u32s(&[layer as u32, texture.width, texture.height, bits]);
-        out.f32s(&[texture.repeat.x, texture.repeat.y, texture.offset.x, texture.offset.y]);
+        out.f32s(&[texture.repeat.x, repeat_y, texture.offset.x, offset_y]);
         out.f32s(&[cos, sin, 0.0, 0.0]);
     }
     let side = |pick: fn(&Texture) -> u32| layers.iter().map(|(texture, _)| pick(texture)).max().unwrap_or(1);
@@ -7240,8 +8443,8 @@ fn to_f16(value: f32) -> u16 {
 }
 
 fn sampler_key(texture: Option<&Texture>) -> SamplerKey {
-    texture.map_or((TextureWrap::ClampToEdge, TextureWrap::ClampToEdge, TextureFilter::Nearest), |texture| {
-        (texture.wrap_u, texture.wrap_v, texture.filter)
+    texture.map_or((TextureWrap::ClampToEdge, TextureWrap::ClampToEdge, TextureFilter::Nearest, 1), |texture| {
+        (texture.wrap_u, texture.wrap_v, texture.filter, texture.anisotropy.clamp(1, 16))
     })
 }
 
@@ -7358,6 +8561,7 @@ fn depth_target(
     samples: u32,
     sampled: bool,
     transient: bool,
+    format: wgpu::TextureFormat,
 ) -> wgpu::TextureView {
     let usage = if transient {
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
@@ -7373,7 +8577,7 @@ fn depth_target(
             mip_level_count: 1,
             sample_count: samples,
             dimension: wgpu::TextureDimension::D2,
-            format: DEPTH,
+            format,
             usage,
             view_formats: &[],
         })
@@ -7399,13 +8603,123 @@ fn shadow_array(device: &wgpu::Device, label: &str, size: u32, layers: u32) -> (
 }
 
 fn depth_state(write: bool, test: bool) -> wgpu::DepthStencilState {
+    depth_state_ext(DEPTH, write, test, None, None)
+}
+
+fn depth_state_ext(
+    format: wgpu::TextureFormat,
+    write: bool,
+    test: bool,
+    polygon_offset: Option<(i32, i32)>,
+    stencil: Option<StencilState>,
+) -> wgpu::DepthStencilState {
     wgpu::DepthStencilState {
-        format: DEPTH,
+        format,
         depth_write_enabled: Some(write),
         depth_compare: Some(if test { wgpu::CompareFunction::Less } else { wgpu::CompareFunction::Always }),
-        stencil: wgpu::StencilState::default(),
-        bias: wgpu::DepthBiasState::default(),
+        stencil: wgpu_stencil_state(stencil),
+        bias: depth_bias_state(polygon_offset),
     }
+}
+
+fn material_polygon_offset(material: &Material) -> Option<(i32, i32)> {
+    material.polygon_offset().then(|| {
+        let constant = material.polygon_offset_units().round() as i32;
+        let slope_bits = material.polygon_offset_factor().to_bits() as i32;
+        (constant, slope_bits)
+    })
+}
+
+fn depth_bias_state(offset: Option<(i32, i32)>) -> wgpu::DepthBiasState {
+    match offset {
+        Some((constant, slope_bits)) => {
+            wgpu::DepthBiasState { constant, slope_scale: f32::from_bits(slope_bits as u32), clamp: 0.0 }
+        }
+        None => wgpu::DepthBiasState::default(),
+    }
+}
+
+fn wgpu_compare(func: StencilFunc) -> wgpu::CompareFunction {
+    match func {
+        StencilFunc::Never => wgpu::CompareFunction::Never,
+        StencilFunc::Less => wgpu::CompareFunction::Less,
+        StencilFunc::Equal => wgpu::CompareFunction::Equal,
+        StencilFunc::LessEqual => wgpu::CompareFunction::LessEqual,
+        StencilFunc::Greater => wgpu::CompareFunction::Greater,
+        StencilFunc::NotEqual => wgpu::CompareFunction::NotEqual,
+        StencilFunc::GreaterEqual => wgpu::CompareFunction::GreaterEqual,
+        StencilFunc::Always => wgpu::CompareFunction::Always,
+    }
+}
+
+fn wgpu_stencil_op(op: StencilOp) -> wgpu::StencilOperation {
+    match op {
+        StencilOp::Keep => wgpu::StencilOperation::Keep,
+        StencilOp::Zero => wgpu::StencilOperation::Zero,
+        StencilOp::Replace => wgpu::StencilOperation::Replace,
+        StencilOp::IncrementClamp => wgpu::StencilOperation::IncrementClamp,
+        StencilOp::DecrementClamp => wgpu::StencilOperation::DecrementClamp,
+        StencilOp::IncrementWrap => wgpu::StencilOperation::IncrementWrap,
+        StencilOp::DecrementWrap => wgpu::StencilOperation::DecrementWrap,
+        StencilOp::Invert => wgpu::StencilOperation::Invert,
+    }
+}
+
+fn wgpu_stencil_state(stencil: Option<StencilState>) -> wgpu::StencilState {
+    let Some(s) = stencil else {
+        return wgpu::StencilState::default();
+    };
+    let face = wgpu::StencilFaceState {
+        compare: wgpu_compare(s.func),
+        fail_op: wgpu_stencil_op(s.fail_op),
+        depth_fail_op: wgpu_stencil_op(s.z_fail_op),
+        pass_op: wgpu_stencil_op(s.pass_op),
+    };
+    wgpu::StencilState { front: face, back: face, read_mask: s.read_mask, write_mask: s.write_mask }
+}
+
+fn default_kind_depth_write(kind: PipelineKind) -> bool {
+    matches!(
+        kind,
+        PipelineKind::OpaquePlainNoCoatBack
+            | PipelineKind::OpaquePlainNoCoatFront
+            | PipelineKind::OpaquePlainNoCoatDouble
+            | PipelineKind::OpaquePlainBack
+            | PipelineKind::OpaquePlainFront
+            | PipelineKind::OpaquePlainDouble
+            | PipelineKind::OpaqueBack
+            | PipelineKind::OpaqueFront
+            | PipelineKind::OpaqueDouble
+            | PipelineKind::OpaqueInstanced
+            | PipelineKind::AlphaTest
+            | PipelineKind::Reflector
+    )
+}
+
+fn draw_pipeline_key(
+    samples: u32,
+    kind: PipelineKind,
+    material: &Material,
+    depth_format: wgpu::TextureFormat,
+) -> PipelineKey {
+    let default_depth_write = default_kind_depth_write(kind);
+    PipelineKey {
+        samples,
+        kind,
+        clipped: material.clip_plane.is_some() || !material.clip_planes().is_empty(),
+        depth_write: material.depth_write().unwrap_or(default_depth_write),
+        color_write: material.color_write(),
+        polygon_offset: material_polygon_offset(material),
+        stencil: material.stencil(),
+        depth_format,
+    }
+}
+
+fn scene_has_stencil(scene: &Scene) -> bool {
+    scene.objects.iter().any(|object| match object {
+        Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } => material.stencil().is_some(),
+        _ => false,
+    })
 }
 
 fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
@@ -7478,19 +8792,19 @@ fn scene_has_normal_transparent(scene: &Scene) -> bool {
         Object::Mesh { mesh, material, .. } => {
             !mesh.indices.is_empty()
                 && mesh_uses_world_triangles(mesh, material)
-                && material.blending != Blending::Additive
+                && material.blending == Blending::Normal
         }
         Object::InstancedMesh { mesh, material, instances, .. } => {
             !mesh.indices.is_empty()
                 && !instances.is_empty()
-                && material.blending != Blending::Additive
+                && material.blending == Blending::Normal
                 && (material.is_transparent()
                     || (material.alpha_mode == AlphaMode::Auto
                         && (mesh.colors.iter().any(|c| c.w < 1.0) || instances.iter().any(|i| i.color.w < 1.0))))
         }
         Object::Line { color, .. } | Object::LineSegments { color, .. } => color.w < 1.0,
-        Object::Points { positions, blending, .. } => !positions.is_empty() && *blending != Blending::Additive,
-        Object::Sprite { blending, .. } => *blending != Blending::Additive,
+        Object::Points { positions, blending, .. } => !positions.is_empty() && *blending == Blending::Normal,
+        Object::Sprite { blending, .. } => *blending == Blending::Normal,
         Object::Reflector { .. } | Object::ContactShadows { .. } | Object::Volume(_) => false,
     })
 }
@@ -7509,7 +8823,7 @@ fn split_instances<'a>(
     has_normal_transparent: bool,
 ) -> (Cow<'a, [Instance]>, Cow<'a, [Instance]>) {
     let (all, none) = (Cow::Borrowed(instances), Cow::Borrowed(&[][..]));
-    if material.blending == Blending::Additive {
+    if matches!(material.blending, Blending::Additive | Blending::Multiply) {
         return if has_normal_transparent { (none, all) } else { (all, none) };
     }
     if material.is_transparent() {
@@ -7529,12 +8843,16 @@ fn split_instances<'a>(
     (Cow::Owned(solid), Cow::Owned(translucent))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_instanced_draws(
     geometry: Arc<Geometry>,
     parent_matrix: &Mat4,
     material: &Material,
     instances: &[Instance],
     maps: DrawMaps,
+    shader_maps: Option<Box<ShaderMapBindings>>,
+    samples: u32,
+    depth_format: wgpu::TextureFormat,
     pipeline: PipelineKind,
     custom_batch: Option<[Option<(usize, u32)>; 2]>,
     casts_shadow: bool,
@@ -7592,13 +8910,18 @@ fn push_instanced_draws(
         let draw_offset = draw_bytes.len() as u32;
         push_draw(draw_bytes, material, &Mat4::IDENTITY, mirrored, alignment);
         let draw_maps = maps_opt.take().unwrap_or_else(|| draws.last().expect("previous batch").maps.clone());
+        let pipeline_key = draw_pipeline_key(samples, pipeline, material, depth_format);
         draws.push(PreparedDraw {
             mesh: DrawMesh::Instanced { geometry: geometry.clone(), instances: start..end },
             range: 0..count,
             maps: draw_maps,
+            shader_maps: shader_maps.clone(),
             pipeline,
+            pipeline_key,
+            stencil_ref: material.stencil().map(|s| s.ref_value),
+            render_order: material.render_order(),
             casts_shadow,
-            clipped: material.clip_plane.is_some(),
+            clipped: pipeline_key.clipped,
             draw_offset,
             custom: custom_batch.and_then(|pair| pair[batch_idx]),
             camera_dist_sq: 0.0,
@@ -7766,23 +9089,25 @@ fn pipeline_kind(
     transparent: bool,
 ) -> PipelineKind {
     if material.shader.is_some() {
-        return if material.blending == Blending::Additive {
-            PipelineKind::CustomAdditive
-        } else if transparent {
-            PipelineKind::CustomTransparent
-        } else {
-            PipelineKind::CustomOpaque
+        return match material.blending {
+            Blending::Additive => PipelineKind::CustomAdditive,
+            Blending::Multiply => PipelineKind::CustomMultiply,
+            Blending::Normal if transparent => PipelineKind::CustomTransparent,
+            Blending::Normal => PipelineKind::CustomOpaque,
         };
     }
     if !material.depth_test {
-        return if material.blending == Blending::Additive {
-            PipelineKind::AdditiveNoDepth
-        } else {
-            PipelineKind::TransparentNoDepth
+        return match material.blending {
+            Blending::Additive => PipelineKind::AdditiveNoDepth,
+            Blending::Multiply => PipelineKind::MultiplyNoDepth,
+            Blending::Normal => PipelineKind::TransparentNoDepth,
         };
     }
     if material.blending == Blending::Additive {
         return PipelineKind::Additive;
+    }
+    if material.blending == Blending::Multiply {
+        return PipelineKind::Multiply;
     }
     if transparent {
         if material.shadow_catcher.is_some()
@@ -7915,8 +9240,22 @@ fn same_material(a: &Material, b: &Material) -> bool {
         && a.cast_shadow == b.cast_shadow
         && a.receive_shadow == b.receive_shadow
         && a.clip_plane.map(|p| p.to_array().map(f32::to_bits)) == b.clip_plane.map(|p| p.to_array().map(f32::to_bits))
+        && a.clip_planes().len() == b.clip_planes().len()
+        && a.clip_planes()
+            .iter()
+            .zip(b.clip_planes())
+            .all(|(x, y)| x.to_array().map(f32::to_bits) == y.to_array().map(f32::to_bits))
         && a.point_disc == b.point_disc
         && a.depth_test == b.depth_test
+        && a.depth_write() == b.depth_write()
+        && a.color_write() == b.color_write()
+        && a.polygon_offset() == b.polygon_offset()
+        && a.polygon_offset_factor().to_bits() == b.polygon_offset_factor().to_bits()
+        && a.polygon_offset_units().to_bits() == b.polygon_offset_units().to_bits()
+        && a.stencil() == b.stencil()
+        && a.render_order() == b.render_order()
+        && a.dithering() == b.dithering()
+        && a.light_map_intensity().to_bits() == b.light_map_intensity().to_bits()
         && a.transmission.to_bits() == b.transmission.to_bits()
         && a.ior.to_bits() == b.ior.to_bits()
         && a.thickness.to_bits() == b.thickness.to_bits()
@@ -8012,6 +9351,24 @@ impl WorldScene {
         let corners = push_corners(&mut self.floats, corners);
         let out = if transparent { &mut self.transparent } else { &mut self.opaque };
         out.push(WorldTriangle { corners, key, material });
+    }
+
+    fn triangle_with_attrs(
+        &mut self,
+        corners: [WVertex; 3],
+        material: usize,
+        key: f32,
+        transparent: bool,
+        attrs: [f32; 4],
+    ) {
+        let next = (self.floats.len() / VERTEX_FLOATS) as u32;
+        let packed = Vec3::new(attrs[0], attrs[1], attrs[2]);
+        for corner in corners {
+            let WVertex { world, normal, uv, color, .. } = corner;
+            self.floats.extend(vertex(world, normal, [uv, Vec2::new(attrs[3], 0.0)], color, packed));
+        }
+        let out = if transparent { &mut self.transparent } else { &mut self.opaque };
+        out.push(WorldTriangle { corners: [next, next + 1, next + 2], key, material });
     }
 
     fn back_to_front(&self) -> Vec<usize> {
@@ -8152,7 +9509,7 @@ fn shadow_set(scene: &Scene, boxes: &[BoundBox], stride: u64) -> Result<Option<S
         .fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(low, high), point| (low.min(point), high.max(point)));
     let center = (low + high) / 2.0;
     let radius = world_corners().map(|point| point.distance_squared(center)).fold(0.0f32, f32::max).sqrt().max(1e-3);
-    let plans = shadow::plan(&scene.lights, center, radius)?;
+    let plans = shadow::plan(&scene.lights, center, radius, scene.shadow_map_type)?;
     let layer_count: usize = plans.iter().map(|plan| plan.view_projections.len()).sum();
     let casters: Vec<&BoundBox> = boxes.iter().filter(|b| b.caster).collect();
     let mut bytes = vec![0u8; layer_count * stride as usize];
@@ -8384,12 +9741,21 @@ impl<'a> SliceBytes<'a> {
 
 fn uv_xform(texture: Option<&Arc<Texture>>) -> [f32; 4] {
     match texture {
-        Some(t) if t.rotation != 0.0 || t.offset != Vec2::ZERO => {
+        Some(t) if t.rotation != 0.0 || t.offset != Vec2::ZERO || t.flip_y => {
             let (s, c) = t.rotation.sin_cos();
-            [t.offset.x, t.offset.y, c, s]
+            let offset_y = if t.flip_y { 1.0 - t.offset.y } else { t.offset.y };
+            [t.offset.x, offset_y, c, s]
         }
         _ => [0.0, 0.0, 1.0, 0.0],
     }
+}
+
+fn uv_repeat(texture: Option<&Arc<Texture>>) -> Vec2 {
+    texture.map_or(Vec2::ONE, |t| if t.flip_y { Vec2::new(t.repeat.x, -t.repeat.y) } else { t.repeat })
+}
+
+fn flip_y_flag(texture: Option<&Arc<Texture>>, bit: u32) -> u32 {
+    u32::from(texture.is_some_and(|t| t.flip_y)) << bit
 }
 
 fn uv_set(texture: Option<&Arc<Texture>>) -> u32 {
@@ -8411,7 +9777,7 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         AlphaMode::Mask { cutoff } => (2, cutoff),
     };
     draw.f32s(&[material.metalness, material.roughness, cutoff, material.shadow_catcher.unwrap_or(0.0)]);
-    let ao_repeat = material.ao_map.as_ref().map_or(Vec2::ONE, |t| t.repeat);
+    let ao_repeat = uv_repeat(material.ao_map.as_ref());
     draw.f32s(&[material.clearcoat, material.clearcoat_roughness, ao_repeat.x, ao_repeat.y]);
     draw.vec4(material.sheen_color.extend(material.sheen));
     draw.vec4(Vec4::new(
@@ -8421,10 +9787,10 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         material.normal_scale,
     ));
     let glow_slot = material.matcap.as_ref().or(material.emissive_map.as_ref());
-    let albedo_repeat = material.texture.as_ref().map_or(Vec2::ONE, |t| t.repeat);
-    let emissive_repeat = glow_slot.map_or(Vec2::ONE, |t| t.repeat);
-    let normal_repeat = material.normal_map.as_ref().map_or(Vec2::ONE, |t| t.repeat);
-    let rough_repeat = material.roughness_map.as_ref().map_or(Vec2::ONE, |t| t.repeat);
+    let albedo_repeat = uv_repeat(material.texture.as_ref());
+    let emissive_repeat = uv_repeat(glow_slot);
+    let normal_repeat = uv_repeat(material.normal_map.as_ref());
+    let rough_repeat = uv_repeat(material.roughness_map.as_ref());
     draw.f32s(&[albedo_repeat.x, albedo_repeat.y, emissive_repeat.x, emissive_repeat.y]);
     draw.f32s(&[normal_repeat.x, normal_repeat.y, rough_repeat.x, rough_repeat.y]);
     draw.f32s(&uv_xform(material.texture.as_ref()));
@@ -8432,6 +9798,7 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
     draw.f32s(&uv_xform(material.normal_map.as_ref()));
     draw.f32s(&uv_xform(material.roughness_map.as_ref()));
     draw.f32s(&uv_xform(material.ao_map.as_ref()));
+    let primary_clip = material.clip_plane.or_else(|| material.clip_planes().first().copied());
     let bits = u32::from(material.texture.is_some())
         | (u32::from(mirrored) << 1)
         | (u32::from(!material.receive_shadow) << 2)
@@ -8442,7 +9809,7 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         | (u32::from(material.roughness_map.is_some()) << 7)
         | (u32::from(material.metalness_from_roughness) << 8)
         | (u32::from(material.ao_map.is_some()) << 9)
-        | (u32::from(material.clip_plane.is_some()) << 10)
+        | (u32::from(primary_clip.is_some()) << 10)
         | (u32::from(material.point_disc) << 11)
         | ((material.toon_steps & 31) << 12)
         | (uv_set(glow_slot) << 17)
@@ -8455,7 +9822,7 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         | (u32::from(material.matcap.is_some()) << 24)
         | (u32::from(material.triplanar.is_some()) << 25);
     draw.u32s(&[mode, u32::from(material.wireframe), u32::from(material.double_sided), bits]);
-    draw.vec4(material.clip_plane.map_or(Vec4::ZERO, |plane| plane / plane.truncate().length()));
+    draw.vec4(primary_clip.map_or(Vec4::ZERO, normalize_plane));
     draw.f32s(&[
         material.transmission,
         material.ior,
@@ -8475,6 +9842,29 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
     ]);
     draw.f32s(&[material.triplanar.unwrap_or(0.0), 0.0, 0.0, 0.0]);
     draw.vec4(material.subsurface_color.extend(material.subsurface));
+    let extra_start = usize::from(material.clip_plane.is_some());
+    let mut extra_count = 0u32;
+    for slot in 0..3 {
+        let plane = material.clip_planes().get(slot + if extra_start == 0 { 1 } else { 0 }).copied();
+        if let Some(plane) = plane {
+            draw.vec4(normalize_plane(plane));
+            extra_count += 1;
+        } else {
+            draw.vec4(Vec4::ZERO);
+        }
+    }
+    let flip_y_flags = flip_y_flag(material.texture.as_ref(), 0)
+        | flip_y_flag(glow_slot, 1)
+        | flip_y_flag(material.normal_map.as_ref(), 2)
+        | flip_y_flag(material.roughness_map.as_ref(), 3)
+        | flip_y_flag(material.ao_map.as_ref(), 4);
+    draw.u32s(&[extra_count, u32::from(material.dithering()), flip_y_flags, 0]);
+    draw.f32s(&[material.light_map_intensity(), 0.0, 0.0, 0.0]);
+}
+
+fn normalize_plane(plane: Vec4) -> Vec4 {
+    let len = plane.truncate().length();
+    if len > 0.0 { plane / len } else { Vec4::ZERO }
 }
 
 fn frame_uniform_with(
@@ -8554,7 +9944,12 @@ fn frame_uniform_with(
     frame.mat4(&view_projection);
     frame.vec4(eye.extend(0.0));
     frame.vec4(ambient.extend(scene.env_intensity.max(0.0)));
-    let sh = scene.env_map.as_ref().map_or_else(|| project(scene.environment), |map| map.sh);
+    let mut sh = scene.env_map.as_ref().map_or_else(|| project(scene.environment), |map| map.sh);
+    if let Some(probe) = &scene.light_probe_sh {
+        for (slot, coeff) in sh.iter_mut().zip(probe) {
+            *slot += *coeff * scene.light_probe_intensity;
+        }
+    }
     let inv_pi = 1.0 / std::f32::consts::PI;
     let c1 = 0.429_043 * inv_pi;
     let c2 = 0.511_664 * inv_pi;
@@ -8623,11 +10018,34 @@ fn frame_uniform_with(
             layers.f32s(&layer.bounds);
         }
     }
-    let write_len = (LIGHTS_OFFSET + count as usize * LIGHT_BYTES).next_multiple_of(4);
+    let mut tail = SliceBytes::new(&mut out[FRAME_TAIL_OFFSET..FRAME_BYTES]);
+    let mut global_clip_count = 0u32;
+    for slot in 0..4 {
+        if let Some(plane) = scene.clip_planes.get(slot).copied() {
+            tail.vec4(normalize_plane(plane));
+            global_clip_count += 1;
+        } else {
+            tail.vec4(Vec4::ZERO);
+        }
+    }
+    let shadow_map_type = match scene.shadow_map_type {
+        ShadowMapType::Basic => 0u32,
+        ShadowMapType::Pcf => 1u32,
+        ShadowMapType::PcfSoft => 2u32,
+        ShadowMapType::Vsm => 3u32,
+        ShadowMapType::Pcss => 4u32,
+    };
+    let shadow_blur_samples = scene.lights.iter().map(|light| light.shadow_blur_samples).max().unwrap_or(0);
+    tail.u32s(&[global_clip_count, shadow_map_type, shadow_blur_samples, 0]);
+    let (ssr_strength, ssr_max_distance, gtao) =
+        scene.post.as_ref().map_or((0.0, 0.0, false), |post| (post.ssr_strength, post.ssr_max_distance, post.gtao));
+    let shadow_normal_bias = scene.lights.iter().map(|light| light.shadow_normal_bias).fold(0.0f32, f32::max);
+    tail.f32s(&[shadow_normal_bias, ssr_strength, ssr_max_distance, f32::from(u8::from(gtao))]);
+    let write_len = FRAME_BYTES;
     Ok((out, write_len))
 }
 
-fn ssao_uniform(ssao: Ssao, projection: Mat4, ortho: bool, size: (u32, u32)) -> [u8; SSAO_BYTES] {
+fn ssao_uniform(ssao: Ssao, gtao: bool, projection: Mat4, ortho: bool, size: (u32, u32)) -> [u8; SSAO_BYTES] {
     let mut out = [0u8; SSAO_BYTES];
     let mut bytes = SliceBytes::new(&mut out);
     let p00 = projection.col(0).x;
@@ -8637,7 +10055,7 @@ fn ssao_uniform(ssao: Ssao, projection: Mat4, ortho: bool, size: (u32, u32)) -> 
     bytes.f32s(&[p00, p11, p22, p32]);
     bytes.f32s(&[1.0 / p00, 1.0 / p11, 0.0, 0.0]);
     bytes.f32s(&[ssao.radius, ssao.intensity, ssao.bias, if ortho { 1.0 } else { 0.0 }]);
-    bytes.u32s(&[size.0, size.1, 0, 0]);
+    bytes.u32s(&[size.0, size.1, u32::from(gtao), 0]);
     out
 }
 
@@ -8652,6 +10070,19 @@ fn dof_uniform(dof: Dof, camera: &crate::scene::Camera, viewport_height: f32, la
         w.f32s(&[*x, *y, *r, 0.0]);
     }
     out
+}
+
+fn post_is_active(post: &PostFx) -> bool {
+    post.is_active()
+        || post.sharpen > 0.0
+        || post.fxaa
+        || post.smaa
+        || post.halftone_scale > 0.0
+        || post.glitch > 0.0
+        || post.tilt_shift_blur > 0.0
+        || post.outline_thickness > 0.0
+        || post.anamorphic_intensity > 0.0
+        || post.ssr_strength > 0.0
 }
 
 fn post_uniform(post: &PostFx, size: (u32, u32)) -> [u8; POST_BYTES] {
@@ -8669,6 +10100,12 @@ fn post_uniform(post: &PostFx, size: (u32, u32)) -> [u8; POST_BYTES] {
     }
     let (straight, diagonal) = halation_steps(size);
     w.f32s(&[post.halation, post.halation_threshold, straight as f32, diagonal as f32]);
+    w.f32s(&[post.sharpen, f32::from(u8::from(post.fxaa)), f32::from(u8::from(post.smaa)), 0.0]);
+    w.f32s(&[post.halftone_scale, post.halftone_angle, post.halftone_dot_size, post.glitch]);
+    w.f32s(&[post.glitch_seed, post.tilt_shift_focus, post.tilt_shift_range, post.tilt_shift_blur]);
+    w.vec4(post.outline_color.extend(post.outline_thickness));
+    w.f32s(&[post.outline_threshold, post.anamorphic_threshold, post.anamorphic_intensity, post.anamorphic_length]);
+    w.vec4(post.anamorphic_color.extend(0.0));
     out
 }
 
@@ -8704,11 +10141,13 @@ fn tone_uniform_with_opts(
             ToneMapping::Neutral => 1,
             ToneMapping::Linear => 2,
             ToneMapping::AgX => 3,
+            ToneMapping::Reinhard => 4,
+            ToneMapping::Cineon => 5,
         },
-        Output::Depth { .. } => 4,
-        Output::Normal => 5,
-        Output::ObjectId => 6,
-        Output::Matte { .. } => 7,
+        Output::Depth { .. } => 8,
+        Output::Normal => 9,
+        Output::ObjectId => 10,
+        Output::Matte { .. } => 11,
     };
     let sky = allow_sky && scene.background_environment && scene.env_map.is_some();
     let backdrop = if sky { 2 } else { u32::from(scene.background.is_some()) };
@@ -8720,6 +10159,12 @@ fn tone_uniform_with_opts(
     tone.vec4(up.extend(if scene.camera.ortho_height.is_some() { 1.0 } else { 0.0 }));
     let (env_sin, env_cos) = scene.sky_rotation().sin_cos();
     tone.vec4(Vec4::new(env_cos, env_sin, scene.env_intensity.max(0.0), scene.sky_level()));
+    let space = match scene.output_color_space {
+        OutputColorSpace::Srgb => 0.0,
+        OutputColorSpace::DisplayP3 => 1.0,
+        OutputColorSpace::Rec2020 => 2.0,
+    };
+    tone.vec4(Vec4::new(space, 0.0, 0.0, 0.0));
     out
 }
 
@@ -8776,7 +10221,7 @@ struct DeformPipelines {
 }
 
 impl DeformPipelines {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let compute = wgpu::ShaderStages::COMPUTE;
         let buffer_entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
@@ -8825,7 +10270,7 @@ impl DeformPipelines {
             module: &module,
             entry_point: Some("cs_skin_morph"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
 
         let flat_normals_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -8839,7 +10284,7 @@ impl DeformPipelines {
             module: &module,
             entry_point: Some("cs_flat_normals"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
 
         let water_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -8853,7 +10298,7 @@ impl DeformPipelines {
             module: &module,
             entry_point: Some("cs_water"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
 
         Self {
@@ -9387,6 +10832,236 @@ impl GpuRenderer {
     }
 }
 
+impl Drop for GpuRenderer {
+    fn drop(&mut self) {
+        self.save_pipeline_cache();
+    }
+}
+
+fn pipeline_cache_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".cache")))
+            .map(|p| p.join("supermotion").join("wgpu-3d"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join("Library").join("Caches").join("supermotion").join("wgpu-3d"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|p| !p.is_empty())
+            .map(|p| PathBuf::from(p).join("supermotion").join("wgpu-3d"))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+fn pipeline_cache_filename(info: &wgpu::AdapterInfo) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(format!("{:?}", info.backend).as_bytes());
+    hasher.update(&[0]);
+    hasher.update(&info.vendor.to_le_bytes());
+    hasher.update(&info.device.to_le_bytes());
+    hasher.update(info.driver.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(info.driver_info.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(info.name.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(&(std::mem::size_of::<usize>() as u64).to_le_bytes());
+    let hex = hasher.finalize().to_hex();
+    format!("vulkan-{:08x}-{:08x}-{}.bin", info.vendor, info.device, &hex[..16])
+}
+
+fn encode_pipeline_cache(payload: &[u8]) -> Vec<u8> {
+    let digest = blake3::hash(payload);
+    let mut encoded = Vec::with_capacity(PIPELINE_CACHE_HEADER_BYTES + payload.len());
+    encoded.extend_from_slice(PIPELINE_CACHE_MAGIC);
+    encoded.extend_from_slice(&PIPELINE_CACHE_VERSION.to_le_bytes());
+    encoded.extend_from_slice(digest.as_bytes());
+    encoded.extend_from_slice(payload);
+    encoded
+}
+
+fn decode_pipeline_cache(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < PIPELINE_CACHE_HEADER_BYTES || &bytes[0..4] != PIPELINE_CACHE_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if version != PIPELINE_CACHE_VERSION {
+        return None;
+    }
+    let payload = &bytes[PIPELINE_CACHE_HEADER_BYTES..];
+    if payload.is_empty() || payload.len() > MAX_PIPELINE_CACHE_BYTES {
+        return None;
+    }
+    if blake3::hash(payload).as_bytes() != &bytes[8..PIPELINE_CACHE_HEADER_BYTES] {
+        return None;
+    }
+    Some(payload)
+}
+
+fn load_pipeline_cache_bytes(path: &Path) -> Option<Vec<u8>> {
+    let meta = fs::metadata(path).ok()?;
+    let max_file = (PIPELINE_CACHE_HEADER_BYTES + MAX_PIPELINE_CACHE_BYTES) as u64;
+    if !meta.is_file() || meta.len() > max_file {
+        let _ = fs::remove_file(path);
+        return None;
+    }
+    let raw = fs::read(path).ok()?;
+    match decode_pipeline_cache(&raw) {
+        Some(payload) => Some(payload.to_vec()),
+        None => {
+            let _ = fs::remove_file(path);
+            None
+        }
+    }
+}
+
+fn write_pipeline_cache_bytes(path: &Path, payload: &[u8]) -> bool {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if payload.is_empty() || payload.len() > MAX_PIPELINE_CACHE_BYTES {
+        return false;
+    }
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let encoded = encode_pipeline_cache(payload);
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("cache");
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{stem}.{}.{seq}.tmp", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp)?;
+        file.write_all(&encoded)?;
+        file.flush()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+fn explain_scene_gpu_path(scene: &Scene, settings: PathTrace) -> Option<PathFallbackReason> {
+    if let Some(reason) = path::explain_unsupported(scene, &[], settings) {
+        return Some(reason);
+    }
+    for object in &scene.objects {
+        match object {
+            Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } => {
+                if let Some(reason) = path::explain_unsupported(scene, std::slice::from_ref(material), settings) {
+                    return Some(reason);
+                }
+            }
+            _ => return Some(PathFallbackReason::UnsupportedObject),
+        }
+    }
+    None
+}
+
+fn build_path_scene(
+    scene: &Scene,
+    (width, height): (u32, u32),
+    settings: PathTrace,
+) -> Result<Option<(World, Vec<Material>, crate::path::Lens)>> {
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+        return Err(Error::new(format!(
+            "Scene3D: the image is {width}x{height}: each side must be from 1 to {MAX_SIDE}"
+        )));
+    }
+    crate::path::check(scene, settings)?;
+    if !matches!(scene.antialias, 1 | 2 | 4) {
+        return Err(Error::new(format!("Scene3D: antialias must be 1, 2 or 4, not {}", scene.antialias)));
+    }
+    let camera = scene.camera;
+    let view = glam::camera::rh::view::look_at_mat4(camera.position, camera.target, camera_up(&camera));
+    let aspect = width as f32 / height as f32;
+    let projection = camera.projection(aspect);
+    if !(projection * view).is_finite() {
+        return Err(Error::new("Scene3D: the camera has a non-finite projection"));
+    }
+    let mut materials = Vec::new();
+    let mut world = World::default();
+    for object in &scene.objects {
+        check_material(object)?;
+        match object {
+            Object::Mesh { mesh, matrix, material } => {
+                let mut mat = material.clone();
+                if let Some(plane) = mat.clip_plane {
+                    mat.clip_plane = Some(check_clip_plane(plane)?);
+                }
+                let material_index = materials.len() as u32;
+                materials.push(mat);
+                let mat_ref = &materials[material_index as usize];
+                let casts = casts_shadow(mat_ref, mesh);
+                world.add_mesh(mesh, matrix, mat_ref.flat_shading, Vec4::ONE, material_index, casts)?;
+            }
+            Object::InstancedMesh { mesh, matrix, material, instances } => {
+                check_transform(matrix)?;
+                if instances.is_empty() {
+                    continue;
+                }
+                let mut mat = material.clone();
+                if let Some(plane) = mat.clip_plane {
+                    mat.clip_plane = Some(check_clip_plane(plane)?);
+                }
+                let material_index = materials.len() as u32;
+                materials.push(mat);
+                let mat_ref = &materials[material_index as usize];
+                let casts = casts_shadow(mat_ref, mesh);
+                let auto = mat_ref.alpha_mode == AlphaMode::Auto;
+                for inst in instances {
+                    let combined = *matrix * inst.matrix;
+                    let casts = casts && !(auto && inst.color.w < 1.0);
+                    world.add_mesh(mesh, &combined, mat_ref.flat_shading, inst.color, material_index, casts)?;
+                }
+            }
+            _ => return Ok(None),
+        }
+    }
+    if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
+        return Err(Error::new(format!("Scene3D: exposure must be above 0, not {}", scene.exposure)));
+    }
+    scene.check_sky()?;
+    if let Some(ssao) = scene.ssao {
+        ssao.check()?;
+    }
+    if let Some(dof) = scene.dof {
+        dof.check()?;
+    }
+    if let Some(post) = &scene.post {
+        post.check()?;
+    }
+    if let Some(fog) = scene.fog {
+        fog.check()?;
+    }
+    if let Some(blur) = scene.motion_blur {
+        blur.check()?;
+    }
+    check_lights(&scene.lights)?;
+    if !path::can_trace(scene, &materials, settings) {
+        return Ok(None);
+    }
+    let active_dof = scene.dof.filter(Dof::is_active);
+    let lens = crate::path::Lens::new(&camera, (width, height), active_dof);
+    Ok(Some((world, materials, lens)))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, PoisonError};
@@ -9604,7 +11279,7 @@ mod tests {
             let [low, high] = crate::world::bounds_of(points);
             let center = (low + high) / 2.0;
             let radius = points.iter().map(|point| point.distance(center)).fold(1e-3f32, f32::max);
-            crate::shadow::plan(&scene.lights, center, radius).expect("a plan").remove(0)
+            crate::shadow::plan(&scene.lights, center, radius, crate::ShadowMapType::Pcf).expect("a plan").remove(0)
         };
         let (left, right) = (planned(&by_index), planned(&by_corner));
         let [min, max] = super::local_bounds(&mesh).expect("box bounds");
@@ -9874,6 +11549,12 @@ mod tests {
             width: 0.05,
             color: Vec4::ONE,
             matrix: Mat4::IDENTITY,
+            closed: false,
+            dash_size: 0.0,
+            gap_size: 0.0,
+            dash_scale: 1.0,
+            dash_offset: 0.0,
+            colors: Vec::new(),
         });
         assert!(renderer.encode_and_submit(&scene, 32, 32).is_err(), "cold cache miss must reject NaN line");
     }
@@ -9958,6 +11639,12 @@ mod tests {
             width: 0.1,
             color: Vec4::new(1.0, 0.5, 0.2, 1.0),
             matrix: Mat4::IDENTITY,
+            closed: false,
+            dash_size: 0.0,
+            gap_size: 0.0,
+            dash_scale: 1.0,
+            dash_offset: 0.0,
+            colors: Vec::new(),
         }];
         let renderer = GpuRenderer::new(&device, &queue).expect("renderer");
         let prepared = renderer.prepare(&scene, (64, 64), 1, 1).expect("prepare");
@@ -10103,8 +11790,13 @@ mod tests {
         };
         let renderer = GpuRenderer::new(&device, &queue).expect("a renderer");
         let plane = Arc::new(primitive("plane", &[0.2, 0.2]).expect("plane"));
-        let textures: Vec<Arc<crate::Texture>> = (0..140u8)
-            .map(|i| Arc::new(crate::Texture::from_srgb_rgba8(1, 1, &[i, 255 - i, 128, 255]).expect("tex")))
+        let count = super::DRAW_GROUPS_CAP + 16;
+        let textures: Vec<Arc<crate::Texture>> = (0..count)
+            .map(|i| {
+                let lo = (i & 0xff) as u8;
+                let hi = ((i >> 8) * 60) as u8;
+                Arc::new(crate::Texture::from_srgb_rgba8(1, 1, &[lo, 255 - lo, hi, 255]).expect("tex"))
+            })
             .collect();
         let mut scene = Scene { environment: crate::Environment::None, antialias: 1, ..Scene::default() };
         scene.camera.position = Vec3::new(0.0, 0.0, 5.0);
@@ -10116,8 +11808,8 @@ mod tests {
                 Object::Mesh {
                     mesh: plane.clone(),
                     matrix: Mat4::from_translation(Vec3::new(
-                        (i % 14) as f32 * 0.2 - 1.3,
-                        (i / 14) as f32 * 0.2 - 1.0,
+                        (i % 32) as f32 * 0.1 - 1.5,
+                        (i / 32) as f32 * 0.1 - 1.5,
                         0.0,
                     )),
                     material: mat,
@@ -10127,7 +11819,11 @@ mod tests {
         renderer.encode_and_submit(&scene, 64, 64).expect("renders");
         let lanes = renderer.lanes.lock().unwrap_or_else(PoisonError::into_inner);
         let lane = lanes.front().expect("lane");
-        assert!(lane.draw_groups.len() <= 128, "draw_groups exceeded hard cap: {}", lane.draw_groups.len());
+        assert!(
+            lane.draw_groups.len() <= super::DRAW_GROUPS_CAP,
+            "draw_groups exceeded hard cap: {}",
+            lane.draw_groups.len()
+        );
     }
 
     #[test]
@@ -10460,5 +12156,154 @@ mod tests {
             let tol = if time > 100.0 { 2e-3 } else { 1e-4 };
             assert!(diff < tol, "water time={time} diff={diff} tol={tol} used_gpu={used_gpu}");
         }
+    }
+
+    #[test]
+    fn pipeline_cache_disk_round_trip_rejects_corrupt_files_and_keys_adapters() {
+        let dir = std::env::temp_dir().join(format!("supermotion-wgpu-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("cache.bin");
+        let payload = b"compiled-vulkan-pipeline-blob-1234";
+        assert!(super::write_pipeline_cache_bytes(&path, payload));
+        assert_eq!(super::load_pipeline_cache_bytes(&path).as_deref(), Some(payload.as_slice()));
+
+        let mut corrupt = std::fs::read(&path).expect("read");
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xff;
+        std::fs::write(&path, &corrupt).expect("write corrupt");
+        assert!(super::load_pipeline_cache_bytes(&path).is_none());
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let base = wgpu::AdapterInfo {
+            name: "RTX PRO 6000".into(),
+            vendor: 0x10de,
+            device: 0x2bb1,
+            device_type: wgpu::DeviceType::DiscreteGpu,
+            driver: "NVIDIA".into(),
+            driver_info: "570.0".into(),
+            backend: wgpu::Backend::Vulkan,
+            device_pci_bus_id: String::new(),
+            subgroup_min_size: 32,
+            subgroup_max_size: 32,
+            transient_saves_memory: Some(false),
+            limit_bucket: None,
+        };
+        let mut diff_driver = base.clone();
+        diff_driver.driver_info = "575.0".into();
+        let mut diff_device = base.clone();
+        diff_device.device = 0x2bb2;
+        assert_ne!(super::pipeline_cache_filename(&base), super::pipeline_cache_filename(&diff_driver));
+        assert_ne!(super::pipeline_cache_filename(&base), super::pipeline_cache_filename(&diff_device));
+    }
+
+    #[test]
+    fn gpu_resident_path_trace_bloom_post_and_motion_blur_match_cpu_deterministically() {
+        let Some(adapter) = adapter() else {
+            return;
+        };
+        let (device, queue) = pollster::block_on(
+            adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() }),
+        )
+        .expect("device");
+        if !super::path::device_supports(&device) {
+            return;
+        }
+        let renderer = GpuRenderer::new(&device, &queue).expect("renderer");
+        let mut scene = Scene {
+            environment: crate::Environment::Studio,
+            background: Some(Vec4::new(0.02, 0.03, 0.05, 1.0)),
+            path: Some(crate::PathTrace { samples: 8, bounces: 3, seed: 5, denoise: false, caustics: false }),
+            bloom: Some(crate::Bloom { threshold: 0.7, intensity: 0.35, radius: 0.03 }),
+            post: Some(crate::PostFx { vignette: 0.25, contrast: 0.1, ..crate::PostFx::default() }),
+            lights: vec![Light {
+                kind: LightKind::Directional,
+                position: Vec3::new(2.0, 4.0, 2.5),
+                intensity: 2.5,
+                ..Light::default()
+            }],
+            objects: vec![
+                Object::Mesh {
+                    mesh: Arc::new(primitive("box", &[6.0, 0.1, 6.0]).expect("floor")),
+                    matrix: Mat4::from_translation(Vec3::new(0.0, -0.5, 0.0)),
+                    material: Material { color: Vec4::new(0.8, 0.8, 0.8, 1.0), roughness: 0.8, ..Material::default() },
+                },
+                Object::Mesh {
+                    mesh: Arc::new(primitive("sphere", &[0.65]).expect("sphere")),
+                    matrix: Mat4::from_translation(Vec3::new(-0.3, 0.2, 0.0)),
+                    material: Material {
+                        color: Vec4::new(0.95, 0.4, 0.2, 1.0),
+                        emissive: Vec3::new(1.5, 0.6, 0.2),
+                        roughness: 0.25,
+                        ..Material::default()
+                    },
+                },
+            ],
+            ..Scene::default()
+        };
+        scene.camera.position = Vec3::new(0.0, 1.5, 4.5);
+        scene.camera.target = Vec3::new(0.0, 0.2, 0.0);
+
+        let cpu = crate::render(&scene, 128, 96, 4).expect("cpu");
+        let gpu_a = renderer.encode_and_submit(&scene, 128, 96).expect("gpu a").read(&device, &queue).expect("read a");
+        let gpu_b = renderer.encode_and_submit(&scene, 128, 96).expect("gpu b").read(&device, &queue).expect("read b");
+        assert_eq!(gpu_a.rgba, gpu_b.rgba, "GPU-resident path trace must be bit-identical across runs");
+        let mse = cpu
+            .rgba
+            .iter()
+            .zip(&gpu_a.rgba)
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            / cpu.rgba.len() as f64;
+        let psnr = if mse == 0.0 { 99.0 } else { 10.0 * (255.0f64 * 255.0 / mse).log10() };
+        assert!(psnr >= 37.0, "GPU-resident path+bloom+post parity too low: {psnr:.2} dB");
+
+        let mut moved = scene.clone();
+        moved.camera.position.x += 0.4;
+        let cpu_blur = crate::render_scenes(&[&scene, &moved], 128, 96, 4).expect("cpu blur");
+        let gpu_blur_a = renderer
+            .encode_and_submit_scenes(&[&scene, &moved], 128, 96)
+            .expect("gpu blur a")
+            .read(&device, &queue)
+            .expect("read blur a");
+        let gpu_blur_b = renderer
+            .encode_and_submit_scenes(&[&scene, &moved], 128, 96)
+            .expect("gpu blur b")
+            .read(&device, &queue)
+            .expect("read blur b");
+        assert_eq!(gpu_blur_a.rgba, gpu_blur_b.rgba, "GPU-resident path motion blur must be deterministic");
+        let blur_mse = cpu_blur
+            .rgba
+            .iter()
+            .zip(&gpu_blur_a.rgba)
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            / cpu_blur.rgba.len() as f64;
+        let blur_psnr = if blur_mse == 0.0 { 99.0 } else { 10.0 * (255.0f64 * 255.0 / blur_mse).log10() };
+        assert!(blur_psnr >= 37.0, "GPU-resident path motion blur parity too low: {blur_psnr:.2} dB");
+    }
+
+    #[test]
+    fn path_fallback_reason_explains_unsupported_features() {
+        let mut scene = Scene::default();
+        let mut settings = crate::PathTrace { samples: 4, bounces: 2, seed: 1, denoise: true, caustics: false };
+        assert_eq!(super::explain_scene_gpu_path(&scene, settings), Some(super::PathFallbackReason::Denoise));
+        settings.denoise = false;
+        settings.caustics = true;
+        assert_eq!(super::explain_scene_gpu_path(&scene, settings), Some(super::PathFallbackReason::Caustics));
+        settings.caustics = false;
+        scene.background_environment = true;
+        assert_eq!(
+            super::explain_scene_gpu_path(&scene, settings),
+            Some(super::PathFallbackReason::BackgroundEnvironment)
+        );
+        scene.background_environment = false;
+        assert_eq!(super::explain_scene_gpu_path(&scene, settings), None);
     }
 }

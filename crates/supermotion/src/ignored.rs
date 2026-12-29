@@ -4,7 +4,7 @@ use crate::{
     app_log::IgnoredImage,
     review::{Finding, Severity},
     suggest::nearest,
-    tsx_scan::{SourceFile, style_sites},
+    tsx_scan::{self, SourceFile, style_sites},
 };
 
 const E_IMAGE: &str = "MOTION_E007";
@@ -174,13 +174,24 @@ const STYLE_KEYS: &[&str] = &[
 
 pub(crate) fn findings(warnings: &[String], files: &[SourceFile], entry: &Path) -> Vec<Finding> {
     let unique: BTreeSet<&str> = warnings.iter().map(String::as_str).collect();
-    unique
+    let mut findings: Vec<Finding> = unique
         .into_iter()
         .flat_map(|warning| match IgnoredImage::parse(warning) {
             Some(image) => vec![image_finding(&image, entry)],
             None => IgnoredStyle::parse(warning).map(|style| style.findings(files)).unwrap_or_default(),
         })
-        .collect()
+        .collect();
+    for file in files {
+        for warning in tsx_scan::canvas_compat_warnings(&file.text, Path::new(&file.name)) {
+            if let Some((location, message)) = warning.split_once(": ") {
+                findings.push(
+                    Finding::new(W_STYLE, Severity::Warning, None, message.to_owned())
+                        .with_location(location.to_owned()),
+                );
+            }
+        }
+    }
+    findings
 }
 
 fn image_finding(image: &IgnoredImage<'_>, entry: &Path) -> Finding {

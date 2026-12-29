@@ -186,6 +186,21 @@ export {
 export { kitCall, readGzipText, useGzipText, useKit, useKitLive, useTextFile, useCsv } from "./kit";
 export { usePathBoolean, usePathOffset, useRoundedPath, type PathBooleanOperation, type PathOffsetOptions } from "./path-tools";
 export { useTextOutline, type TextOutlineData, type TextOutlineOptions } from "./text-outline";
+export {
+  usePixelImage,
+  usePixels,
+  type OffscreenCanvasLike,
+  type PixelBuffer,
+  type PixelImageOptions,
+  type UsePixelsOptions,
+} from "./pixels";
+export {
+  canvasCompat,
+  DOMMatrix2D,
+  measureTextBounds,
+  type DOMMatrixLike,
+  type TextBounds,
+} from "./canvas-compat";
 export type { CompressOptions, EqBand, LoopVolumeCurveBehavior, ReverbOptions, SoundProps, VoiceDuck } from "./gain";
 
 export type CompositionProps<P extends object = Record<string, unknown>> = {

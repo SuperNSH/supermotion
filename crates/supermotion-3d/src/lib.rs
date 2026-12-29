@@ -16,6 +16,8 @@ mod gltf_model;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(all(test, feature = "gpu"))]
+extern crate self as supermotion_3d;
+#[cfg(all(test, feature = "gpu"))]
 #[path = "../tests/support/graphics_card.rs"]
 mod graphics_card;
 mod grid;
@@ -69,9 +71,10 @@ pub use render::{Image, Window, map_tone, render, render_scenes, render_window};
 pub use scatter::{Clumps, ScatterOptions, scatter, triangles};
 pub use scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, LensBend, Light, LightKind,
-    MAX_PATH_BOUNCES, MAX_PATH_SAMPLES, MAX_SHADER_BYTES, MAX_SHADER_UNIFORMS, Material, Mesh, MotionBlur, Object,
-    Output, PathTrace, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap,
-    ToneMapping, linear_to_srgb, srgb_color, srgb_to_linear,
+    MAX_CLIP_PLANES, MAX_PATH_BOUNCES, MAX_PATH_SAMPLES, MAX_POINT_ATTRIBUTES, MAX_SHADER_BYTES, MAX_SHADER_MAPS,
+    MAX_SHADER_UNIFORMS, Material, Mesh, MotionBlur, Object, Output, OutputColorSpace, PathTrace, PostFx, Scene,
+    ShaderMaterial, ShaderUniformKind, ShadowMapType, Ssao, StencilFunc, StencilOp, StencilState, Texture,
+    TextureFilter, TextureWrap, ToneMapping, linear_to_srgb, srgb_color, srgb_to_linear,
 };
 pub use sdf::{
     DEFAULT_SDF_RESOLUTION, MAX_SDF_RESOLUTION, MIN_SDF_RESOLUTION, SdfColor, SdfColorZone, SdfNode, SdfOptions,

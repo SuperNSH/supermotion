@@ -17,9 +17,9 @@ use crate::raster::{
 use crate::rays::Beam;
 use crate::refraction::{Mip, Refraction};
 use crate::scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Fog, LensBend, Light, Material, Mesh, Object, Output, PathTrace, PostFx,
-    Scene, Ssao, Texture, ToneMapping, check_clip_plane, check_contact_shadows, check_lights, check_points,
-    check_reflector, check_sprite, check_transform, linear_to_srgb,
+    AlphaMode, Blending, Bloom, Camera, Dof, Fog, LensBend, Light, Material, Mesh, Object, Output, OutputColorSpace,
+    PathTrace, PostFx, Scene, ShadowMapType, Ssao, Texture, ToneMapping, check_clip_plane, check_contact_shadows,
+    check_lights, check_points, check_reflector, check_sprite, check_transform, linear_to_srgb,
 };
 use crate::shade::Lighting;
 use crate::shadow::{self, CasterPart, Casters, LightShadow};
@@ -183,8 +183,13 @@ pub fn render_window(
     if center.output != Output::Color {
         return Ok(data::encode(&accum, (width, height), &center.output));
     }
-    let final_look =
-        Look { tone: center.tone_mapping, exposure: center.exposure, background: center.background, sky: None };
+    let final_look = Look {
+        tone: center.tone_mapping,
+        exposure: center.exposure,
+        color_space: center.output_color_space,
+        background: center.background,
+        sky: None,
+    };
     let active_post = center.post.as_ref().filter(|post| post.is_active());
     let image = finish(&accum, (width, height), final_look, center.bloom, threads);
     Ok(match active_post {
@@ -263,6 +268,7 @@ fn render_radiance(
     let look = Look {
         tone: scene.tone_mapping,
         exposure: scene.exposure,
+        color_space: scene.output_color_space,
         background: scene.background,
         sky: scene
             .background_environment
@@ -288,7 +294,7 @@ fn render_radiance(
         {
             return Ok((radiance, look, active_post.cloned()));
         }
-        let lighting = Lighting::new(
+        let mut lighting = Lighting::new(
             &scene.lights,
             scene.environment,
             scene.env_map.clone(),
@@ -297,6 +303,7 @@ fn render_radiance(
             Vec::new(),
             scene.gobos.clone(),
         )?;
+        lighting.set_light_probe(scene.light_probe_sh, scene.light_probe_intensity);
         let backdrop = |direction: Vec3| match (&look.sky, look.background) {
             (Some(sky), _) => Some((sky.toward(direction), 1.0)),
             (None, Some(color)) => Some((color.truncate() * color.w, color.w)),
@@ -311,8 +318,12 @@ fn render_radiance(
         );
         return Ok((radiance, look, active_post.cloned()));
     }
-    let shadows = if scene.shadows { shadows(&scene.lights, &world, &materials, threads)? } else { Vec::new() };
-    let lighting = Lighting::new(
+    let shadows = if scene.shadows {
+        shadows(&scene.lights, &world, &materials, scene.shadow_map_type, threads)?
+    } else {
+        Vec::new()
+    };
+    let mut lighting = Lighting::new(
         &scene.lights,
         scene.environment,
         scene.env_map.clone(),
@@ -321,6 +332,7 @@ fn render_radiance(
         shadows,
         scene.gobos.clone(),
     )?;
+    lighting.set_light_probe(scene.light_probe_sh, scene.light_probe_intensity);
 
     let mut reflectors: Vec<ReflectorTarget> = Vec::new();
     if !reflector_specs.is_empty() {
@@ -349,6 +361,7 @@ fn render_radiance(
                 fog: active_fog,
                 refraction: None,
                 reflect_clip: Some(clip_plane),
+                clip_planes: &scene.clip_planes,
                 reflectors: &[],
                 contacts: &[],
                 focus: None,
@@ -357,6 +370,7 @@ fn render_radiance(
             let reflect_look = Look {
                 tone: look.tone,
                 exposure: look.exposure,
+                color_space: look.color_space,
                 background: look.background,
                 sky: look.sky.as_ref().map(|sky| sky.reflected(reflect)),
             };
@@ -405,6 +419,7 @@ fn render_radiance(
         fog: scene.fog.filter(Fog::is_active),
         refraction: None,
         reflect_clip: None,
+        clip_planes: &scene.clip_planes,
         reflectors: &reflectors,
         contacts: &contacts,
         focus: None,
@@ -585,8 +600,8 @@ pub(crate) fn check_material(object: &Object) -> Result<()> {
         Object::Reflector { width, depth, matrix, color, reflectivity, fresnel, roughness } => {
             check_reflector(*width, *depth, *color, *reflectivity, *fresnel, *roughness, matrix)
         }
-        Object::Line { points, width, color, matrix } => check_line("Line3D", points, *width, *color, matrix),
-        Object::LineSegments { segments, width, color, matrix } => {
+        Object::Line { points, width, color, matrix, .. } => check_line("Line3D", points, *width, *color, matrix),
+        Object::LineSegments { segments, width, color, matrix, .. } => {
             check_line("LineSegments3D", segments.as_flattened(), *width, *color, matrix)
         }
         Object::ContactShadows { width, depth, matrix, height, blur, opacity, color } => {
@@ -644,8 +659,33 @@ fn ingest(
                 world.add_triangle(vertices, material, None, None);
             });
         }
-        Object::Points { positions, colors, sizes, size, color, size_attenuation, blending, texture, matrix } => {
-            check_points(positions, colors, sizes, *size, *color, texture.as_deref(), matrix)?;
+        Object::Points {
+            positions,
+            colors,
+            sizes,
+            size,
+            color,
+            size_attenuation,
+            blending,
+            texture,
+            matrix,
+            shader,
+            attributes,
+        } => {
+            check_points(
+                positions,
+                colors,
+                sizes,
+                *size,
+                *color,
+                texture.as_deref(),
+                matrix,
+                shader.as_deref(),
+                attributes,
+            )?;
+            if let Some(shader) = shader {
+                return Err(shader.cpu_error());
+            }
             if positions.is_empty() {
                 return Ok(());
             }
@@ -674,6 +714,7 @@ fn ingest(
             size_attenuation,
             blending,
             depth_test,
+            axis_lock_y,
             texture,
             matrix,
         } => {
@@ -688,6 +729,7 @@ fn ingest(
                 *center,
                 *rotation,
                 *size_attenuation,
+                *axis_lock_y,
                 matrix,
                 |vertices, sort_key| {
                     world.add_triangle(vertices, material_index, Some(sort_key), None);
@@ -725,6 +767,31 @@ pub(crate) fn point_quads(
     matrix: &Mat4,
     mut push_tri: impl FnMut([WVertex; 3], f32),
 ) {
+    point_quads_indexed(
+        camera,
+        layout_height,
+        positions,
+        colors,
+        sizes,
+        size,
+        size_attenuation,
+        matrix,
+        |_, tri, sort_key| push_tri(tri, sort_key),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn point_quads_indexed(
+    camera: &Camera,
+    layout_height: f32,
+    positions: &[Vec3],
+    colors: &[Vec4],
+    sizes: &[f32],
+    size: f32,
+    size_attenuation: bool,
+    matrix: &Mat4,
+    mut push_tri: impl FnMut(usize, [WVertex; 3], f32),
+) {
     let (forward, right, up) = camera_basis(camera);
     let half_tan = (camera.fov_y_degrees.to_radians() * 0.5).tan();
     let ortho_scale = camera.ortho_height.map(|h| h / layout_height);
@@ -761,8 +828,8 @@ pub(crate) fn point_quads(
         let tr = make(rx + uy, Vec2::new(1.0, 0.0));
         let tl = make(-rx + uy, Vec2::new(0.0, 0.0));
         let sort_key = cam_depth.abs() * cam_depth;
-        push_tri([bl, br, tr], sort_key);
-        push_tri([bl, tr, tl], sort_key);
+        push_tri(index, [bl, br, tr], sort_key);
+        push_tri(index, [bl, tr, tl], sort_key);
     }
 }
 
@@ -794,10 +861,13 @@ pub(crate) fn sprite_quad(
     center: Vec2,
     rotation: f32,
     size_attenuation: bool,
+    axis_lock_y: bool,
     matrix: &Mat4,
     mut push_tri: impl FnMut([WVertex; 3], f32),
 ) {
-    let (forward, right, up) = camera_basis(camera);
+    let (forward, cam_right, cam_up) = camera_basis(camera);
+    let (right, up) =
+        if axis_lock_y { (forward.cross(Vec3::Y).normalize_or(Vec3::X), Vec3::Y) } else { (cam_right, cam_up) };
     let half_tan = (camera.fov_y_degrees.to_radians() * 0.5).tan();
     let world_center = matrix.transform_point3(position);
     let cam_depth = (world_center - camera.position).dot(forward);
@@ -839,8 +909,8 @@ pub(crate) fn sprite_quad(
 
 const MITRE_MIN_COS: f32 = 0.2;
 
-fn line_vertex(position: Vec3, eye: Vec3, uv: Vec2) -> WVertex {
-    WVertex { world: position, normal: (eye - position).normalize_or(Vec3::Z), uv, uv1: Vec2::ZERO, color: Vec4::ONE }
+fn line_vertex(position: Vec3, eye: Vec3, uv: Vec2, color: Vec4) -> WVertex {
+    WVertex { world: position, normal: (eye - position).normalize_or(Vec3::Z), uv, uv1: Vec2::ZERO, color }
 }
 
 pub(crate) fn line_material(color: Vec4) -> Material {
@@ -867,24 +937,93 @@ fn check_line(name: &str, points: &[Vec3], width: f32, color: Vec4, matrix: &Mat
 }
 
 pub(crate) fn line_quads(object: &Object, eye: Vec3, mut push: impl FnMut([WVertex; 3])) {
-    let mut strip = |points: &[Vec3], width: f32, matrix: &Mat4| {
-        let world: Vec<Vec3> = points.iter().map(|point| matrix.transform_point3(*point)).collect();
+    let mut strip = |points: &[Vec3],
+                     colors: &[Vec4],
+                     closed: bool,
+                     dash: Option<(f32, f32, f32, f32)>,
+                     width: f32,
+                     matrix: &Mat4| {
+        if points.len() < 2 {
+            return;
+        }
+        let mut world: Vec<Vec3> = points.iter().map(|point| matrix.transform_point3(*point)).collect();
+        let mut vert_colors: Vec<Vec4> =
+            (0..points.len()).map(|i| colors.get(i).copied().unwrap_or(Vec4::ONE)).collect();
+        if closed && points.len() >= 3 {
+            world.push(world[0]);
+            vert_colors.push(vert_colors[0]);
+        }
         let sides = polyline_sides(&world, eye, width * 0.5);
-        for (ends, sides) in world.windows(2).zip(sides.windows(2)) {
+        if let Some((dash_size, gap_size, dash_scale, dash_offset)) = dash {
+            let period = dash_size + gap_size;
+            let scale = if dash_scale > 0.0 { dash_scale } else { 1.0 };
+            let mut dist = 0.0f32;
+            for ((ends, sides), cols) in world.windows(2).zip(sides.windows(2)).zip(vert_colors.windows(2)) {
+                let seg_len = ends[0].distance(ends[1]);
+                if seg_len <= 1e-6 {
+                    continue;
+                }
+                let s_start = dist * scale + dash_offset;
+                let s_end = (dist + seg_len) * scale + dash_offset;
+                let span = s_end - s_start;
+                let first_k = (s_start / period).floor() as i64;
+                let last_k = (s_end / period).floor() as i64;
+                for k in first_k..=last_k {
+                    let dash_a = k as f32 * period;
+                    let dash_b = dash_a + dash_size;
+                    let a = dash_a.max(s_start);
+                    let b = dash_b.min(s_end);
+                    if b > a {
+                        let t0 = ((a - s_start) / span).clamp(0.0, 1.0);
+                        let t1 = ((b - s_start) / span).clamp(0.0, 1.0);
+                        let p0 = ends[0].lerp(ends[1], t0);
+                        let p1 = ends[0].lerp(ends[1], t1);
+                        let side0 = sides[0].lerp(sides[1], t0);
+                        let side1 = sides[0].lerp(sides[1], t1);
+                        let c0 = cols[0].lerp(cols[1], t0);
+                        let c1 = cols[0].lerp(cols[1], t1);
+                        let quad = [
+                            line_vertex(p0 - side0, eye, Vec2::new(t0, 0.0), c0),
+                            line_vertex(p0 + side0, eye, Vec2::new(t0, 1.0), c0),
+                            line_vertex(p1 + side1, eye, Vec2::new(t1, 1.0), c1),
+                            line_vertex(p1 - side1, eye, Vec2::new(t1, 0.0), c1),
+                        ];
+                        push([quad[0], quad[1], quad[2]]);
+                        push([quad[0], quad[2], quad[3]]);
+                    }
+                }
+                dist += seg_len;
+            }
+            return;
+        }
+        for ((ends, sides), cols) in world.windows(2).zip(sides.windows(2)).zip(vert_colors.windows(2)) {
             let quad = [
-                line_vertex(ends[0] - sides[0], eye, Vec2::new(0.0, 0.0)),
-                line_vertex(ends[0] + sides[0], eye, Vec2::new(0.0, 1.0)),
-                line_vertex(ends[1] + sides[1], eye, Vec2::new(1.0, 1.0)),
-                line_vertex(ends[1] - sides[1], eye, Vec2::new(1.0, 0.0)),
+                line_vertex(ends[0] - sides[0], eye, Vec2::new(0.0, 0.0), cols[0]),
+                line_vertex(ends[0] + sides[0], eye, Vec2::new(0.0, 1.0), cols[0]),
+                line_vertex(ends[1] + sides[1], eye, Vec2::new(1.0, 1.0), cols[1]),
+                line_vertex(ends[1] - sides[1], eye, Vec2::new(1.0, 0.0), cols[1]),
             ];
             push([quad[0], quad[1], quad[2]]);
             push([quad[0], quad[2], quad[3]]);
         }
     };
     match object {
-        Object::Line { points, width, matrix, .. } => strip(points, *width, matrix),
-        Object::LineSegments { segments, width, matrix, .. } => {
-            segments.iter().for_each(|segment| strip(segment, *width, matrix));
+        Object::Line {
+            points, width, matrix, closed, dash_size, gap_size, dash_scale, dash_offset, colors, ..
+        } => {
+            let dash =
+                (*dash_size > 0.0 && *gap_size > 0.0).then_some((*dash_size, *gap_size, *dash_scale, *dash_offset));
+            strip(points, colors, *closed, dash, *width, matrix);
+        }
+        Object::LineSegments {
+            segments, width, matrix, dash_size, gap_size, dash_scale, dash_offset, colors, ..
+        } => {
+            let dash =
+                (*dash_size > 0.0 && *gap_size > 0.0).then_some((*dash_size, *gap_size, *dash_scale, *dash_offset));
+            for (index, segment) in segments.iter().enumerate() {
+                let seg_colors = colors.get(index * 2..).unwrap_or(&[]);
+                strip(segment, seg_colors, false, dash, *width, matrix);
+            }
         }
         _ => {}
     }
@@ -951,7 +1090,13 @@ pub(crate) fn face_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     (b - a).cross(c - a).normalize_or(Vec3::Y)
 }
 
-fn shadows(lights: &[Light], world: &World, materials: &[Material], threads: usize) -> Result<Vec<LightShadow>> {
+fn shadows(
+    lights: &[Light],
+    world: &World,
+    materials: &[Material],
+    shadow_map_type: ShadowMapType,
+    threads: usize,
+) -> Result<Vec<LightShadow>> {
     let casting = world.parts.iter().any(|part| part.casts_shadow && !part.corners.is_empty());
     if !casting || !lights.iter().any(shadow::casts) {
         return Ok(Vec::new());
@@ -969,7 +1114,7 @@ fn shadows(lights: &[Light], world: &World, materials: &[Material], threads: usi
         })
         .collect();
     let casters = Casters { positions: &world.positions, corners: &world.corners, parts };
-    Ok(shadow::plan(lights, center, radius)?
+    Ok(shadow::plan(lights, center, radius, shadow_map_type)?
         .into_iter()
         .map(|plan| LightShadow::rasterize(plan, &casters, threads))
         .collect())
@@ -986,7 +1131,7 @@ struct TileScratch {
     depth: Vec<f32>,
     color: Vec<[f32; 4]>,
     focus: Vec<[f32; 4]>,
-    list: Vec<(u64, u32, u32)>,
+    list: Vec<(i32, u64, u32, u32)>,
 }
 
 fn paint(
@@ -1229,6 +1374,7 @@ fn apply_dof(radiance: &[[f32; 4]], focus: &[(f32, f32)], dof: Dof, size: (u32, 
 struct Look {
     tone: ToneMapping,
     exposure: f32,
+    color_space: OutputColorSpace,
     background: Option<Vec4>,
     sky: Option<SkyBackdrop>,
 }
@@ -1462,6 +1608,112 @@ fn apply_post(image: &Image, post: &PostFx, threads: usize) -> Image {
                             let noise = grain_hash(px as u32, py as u32, post.grain_seed) * post.grain;
                             rgb = (rgb + Vec3::splat(noise)).clamp(Vec3::ZERO, Vec3::ONE);
                         }
+                        if post.sharpen > 0.0 {
+                            let load_rgb = |x: i32, y: i32| {
+                                let cx = x.clamp(0, max_x) as usize;
+                                let cy = y.clamp(0, max_y) as usize;
+                                let si = (cy * width + cx) * 4;
+                                Vec3::new(
+                                    f32::from(src[si]) / 255.0,
+                                    f32::from(src[si + 1]) / 255.0,
+                                    f32::from(src[si + 2]) / 255.0,
+                                )
+                            };
+                            let c = load_rgb(px as i32, py as i32);
+                            let neighbors = load_rgb(px as i32 - 1, py as i32)
+                                + load_rgb(px as i32 + 1, py as i32)
+                                + load_rgb(px as i32, py as i32 - 1)
+                                + load_rgb(px as i32, py as i32 + 1);
+                            let detail = c * 4.0 - neighbors;
+                            rgb = (rgb + detail * post.sharpen).clamp(Vec3::ZERO, Vec3::ONE);
+                        }
+                        if post.anamorphic_intensity > 0.0 {
+                            let mut streak = Vec3::ZERO;
+                            let span = ((width as f32 * post.anamorphic_length).round() as i32).clamp(2, 32);
+                            for step in -span..=span {
+                                let sx = (px as i32 + step).clamp(0, max_x) as usize;
+                                let si = (py * width + sx) * 4;
+                                let c = Vec3::new(
+                                    srgb_lut[usize::from(src[si])],
+                                    srgb_lut[usize::from(src[si + 1])],
+                                    srgb_lut[usize::from(src[si + 2])],
+                                );
+                                let lum = c.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+                                let excess = (lum - post.anamorphic_threshold).max(0.0);
+                                let w = 1.0 - (step.abs() as f32 / (span as f32 + 1.0));
+                                streak += c * (excess * w);
+                            }
+                            rgb = (rgb + streak * post.anamorphic_color * (post.anamorphic_intensity / span as f32))
+                                .clamp(Vec3::ZERO, Vec3::ONE);
+                        }
+                        if post.tilt_shift_blur > 0.0 {
+                            let dist = (uv.y - post.tilt_shift_focus).abs();
+                            let half_range = post.tilt_shift_range.max(0.01) * 0.5;
+                            let blend = smoothstep(half_range, half_range + 0.25, dist);
+                            if blend > 0.0 {
+                                let radius = (post.tilt_shift_blur * blend * 4.0).round() as i32;
+                                if radius > 0 {
+                                    let mut sum = Vec3::ZERO;
+                                    let mut count = 0.0f32;
+                                    for oy in -1..=1 {
+                                        for ox in -1..=1 {
+                                            let sx = (px as i32 + ox * radius).clamp(0, max_x) as usize;
+                                            let sy = (py as i32 + oy * radius).clamp(0, max_y) as usize;
+                                            let si = (sy * width + sx) * 4;
+                                            sum += Vec3::new(
+                                                f32::from(src[si]) / 255.0,
+                                                f32::from(src[si + 1]) / 255.0,
+                                                f32::from(src[si + 2]) / 255.0,
+                                            );
+                                            count += 1.0;
+                                        }
+                                    }
+                                    rgb = rgb.lerp(sum / count, blend);
+                                }
+                            }
+                        }
+                        if post.outline_thickness > 0.0 {
+                            let r = post.outline_thickness.round().max(1.0) as i32;
+                            let lum_at = |x: i32, y: i32| {
+                                let cx = x.clamp(0, max_x) as usize;
+                                let cy = y.clamp(0, max_y) as usize;
+                                let si = (cy * width + cx) * 4;
+                                (f32::from(src[si]) * 0.2126
+                                    + f32::from(src[si + 1]) * 0.7152
+                                    + f32::from(src[si + 2]) * 0.0722)
+                                    / 255.0
+                            };
+                            let gx = lum_at(px as i32 + r, py as i32) - lum_at(px as i32 - r, py as i32);
+                            let gy = lum_at(px as i32, py as i32 + r) - lum_at(px as i32, py as i32 - r);
+                            let edge = (gx * gx + gy * gy).sqrt().clamp(0.0, 1.0);
+                            let ink = smoothstep(post.outline_threshold, post.outline_threshold + 0.15, edge);
+                            rgb = rgb.lerp(post.outline_color, ink);
+                        }
+                        if post.halftone_scale > 0.0 {
+                            let cell = post.halftone_scale.max(2.0);
+                            let (sin_a, cos_a) = post.halftone_angle.sin_cos();
+                            let rx = (px as f32 * cos_a - py as f32 * sin_a) / cell;
+                            let ry = (px as f32 * sin_a + py as f32 * cos_a) / cell;
+                            let gx = rx.fract() - 0.5;
+                            let gy = ry.fract() - 0.5;
+                            let dist = (gx * gx + gy * gy).sqrt() * 2.0;
+                            let lum = rgb.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+                            let radius = (1.0 - lum).max(0.0).sqrt() * post.halftone_dot_size.max(0.1);
+                            let dot = smoothstep(radius - 0.1, radius + 0.1, dist);
+                            rgb = rgb.lerp(rgb * dot, 0.5);
+                        }
+                        if post.glitch > 0.0 {
+                            let band_y = (py / 8) as u32;
+                            let seed = post.grain_seed.wrapping_add(post.glitch_seed.to_bits());
+                            let n = grain_hash(band_y, 0, seed);
+                            if n.abs() > 1.0 - post.glitch * 0.5 {
+                                let shift = n * post.glitch * 0.04;
+                                let uv_r = Vec2::new((uv.x + shift).clamp(0.0, 1.0), uv.y);
+                                let uv_b = Vec2::new((uv.x - shift).clamp(0.0, 1.0), uv.y);
+                                rgb.x = sample_post_channel(src, width, height, uv_r, 0);
+                                rgb.z = sample_post_channel(src, width, height, uv_b, 2);
+                            }
+                        }
                         dst[0] = (rgb.x * 255.0).round() as u8;
                         dst[1] = (rgb.y * 255.0).round() as u8;
                         dst[2] = (rgb.z * 255.0).round() as u8;
@@ -1496,9 +1748,32 @@ fn encode_pixel(premultiplied: Vec3, alpha: f32, look: &Look, sky: Option<Vec3>)
         },
     };
     let straight = if alpha > 0.0 { rgb / alpha } else { Vec3::ZERO };
+    let mapped = linear_srgb_to_output(straight, look.color_space);
     let curve = srgb_curve();
     let encode = |channel: f32| curve[(channel.clamp(0.0, 1.0) * SRGB_STEPS as f32 + 0.5) as usize];
-    [encode(straight.x), encode(straight.y), encode(straight.z), (alpha.clamp(0.0, 1.0) * 255.0).round() as u8]
+    [encode(mapped.x), encode(mapped.y), encode(mapped.z), (alpha.clamp(0.0, 1.0) * 255.0).round() as u8]
+}
+
+fn linear_srgb_to_output(color: Vec3, space: OutputColorSpace) -> Vec3 {
+    match space {
+        OutputColorSpace::Srgb => color,
+        OutputColorSpace::DisplayP3 => {
+            let m = Mat3::from_cols(
+                Vec3::new(0.822_462_1, 0.033_194_1, 0.017_082_7),
+                Vec3::new(0.177_538, 0.966_805_8, 0.072_397_4),
+                Vec3::new(0.0, 0.0, 0.910_519_9),
+            );
+            (m * color).clamp(Vec3::ZERO, Vec3::ONE)
+        }
+        OutputColorSpace::Rec2020 => {
+            let m = Mat3::from_cols(
+                Vec3::new(0.627_404, 0.069_097, 0.016_391_6),
+                Vec3::new(0.329_282, 0.919_540, 0.088_013_2),
+                Vec3::new(0.043_313_6, 0.011_361_2, 0.895_595),
+            );
+            (m * color).clamp(Vec3::ZERO, Vec3::ONE)
+        }
+    }
 }
 
 fn compose_tiles<T: Copy + Default>(tiles: &[Vec<T>], size: (u32, u32)) -> Vec<T> {
@@ -1732,7 +2007,19 @@ fn tone_map(tone: ToneMapping, color: Vec3) -> Vec3 {
         ToneMapping::Linear => color.clamp(Vec3::ZERO, Vec3::ONE),
         ToneMapping::Neutral => neutral(color.max(Vec3::ZERO)),
         ToneMapping::AgX => agx(color.max(Vec3::ZERO)),
+        ToneMapping::Reinhard => {
+            let c = color.max(Vec3::ZERO);
+            c / (Vec3::ONE + c)
+        }
+        ToneMapping::Cineon => cineon(color.max(Vec3::ZERO)),
     }
+}
+
+fn cineon(color: Vec3) -> Vec3 {
+    let x = (color - Vec3::splat(0.004)).max(Vec3::ZERO);
+    let num = x * (6.2 * x + Vec3::splat(0.5));
+    let den = x * (6.2 * x + Vec3::splat(1.7)) + Vec3::splat(0.06);
+    (num / den).clamp(Vec3::ZERO, Vec3::ONE)
 }
 
 // AgX tone mapping adapted from three.js r188, Copyright © 2010-2026 three.js authors, MIT License (see NOTICE.md).

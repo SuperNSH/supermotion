@@ -1759,3 +1759,343 @@ fn a_bloomed_beam_is_the_same_for_any_worker_count() {
     assert_eq!(one.len(), 8);
     assert_eq!(one, hashes_comp("beam.tsx", Some("bloom"), 4));
 }
+
+const CUSTOM_MAPS_TSX: &str = r##"import { Image, mount, View } from "nsh";
+import { AbsoluteFill, Composition, Effects, Fx, useCurrentFrame } from "supermotion";
+
+function stripeUri(width: number, period: number, rgb: readonly [number, number, number]): string {
+  const size = width * 3;
+  const file = new Uint8Array(54 + size);
+  const view = new DataView(file.buffer);
+  file.set([66, 77]);
+  view.setUint32(2, 54 + size, true);
+  view.setUint32(10, 54, true);
+  view.setUint32(14, 40, true);
+  view.setUint32(18, width, true);
+  view.setUint32(22, 1, true);
+  view.setUint16(26, 1, true);
+  view.setUint16(28, 24, true);
+  view.setUint32(34, size, true);
+  let to = 54;
+  for (let x = 0; x < width; x++) {
+    const on = x % period === 0 ? 1 : 0;
+    file[to++] = rgb[2] * on;
+    file[to++] = rgb[1] * on;
+    file[to++] = rgb[0] * on;
+  }
+  return `data:image/bmp;base64,${(file as Uint8Array & { toBase64(): string }).toBase64()}`;
+}
+
+const STRIPES_WGSL = `fn shade(uv: vec2f) -> vec4f {
+  let c = sample_content(uv).r;
+  let a = sample_alpha(uv).g;
+  let b = sample_beta(uv).b;
+  let g = sample_gamma(uv).r;
+  return vec4f(c * (170.0 / 255.0) + a * (85.0 / 255.0), b, g, 1.0);
+}`;
+
+const SPLIT_WGSL = `fn shade(uv: vec2f) -> vec4f {
+  return vec4f(sample_a(uv).r, sample_b(uv).g, 0.0, 1.0);
+}`;
+
+const ANIM_WGSL = `struct Uniforms { t: f32 }
+fn shade(uv: vec2f) -> vec4f {
+  let base = sample_content(uv);
+  let mixed = mix(sample_a(uv), sample_b(uv), uniforms.t);
+  return vec4f(mix(base.rgb, mixed.rgb, 0.5), 1.0);
+}`;
+
+const INNER_CHAIN_WGSL = `fn shade(uv: vec2f) -> vec4f {
+  return vec4f(sample_content(uv).r, sample_a(uv).g, sample_b(uv).b, 1.0);
+}`;
+
+const OUTER_CHAIN_WGSL = `fn shade(uv: vec2f) -> vec4f {
+  let base = sample_content(uv);
+  return vec4f(base.r, max(base.g, sample_c(uv).g), max(base.b, sample_d(uv).b), 1.0);
+}`;
+
+const SINGLE_MAP_WGSL = `fn shade(uv: vec2f) -> vec4f {
+  let c = sample_content(uv);
+  return vec4f(mix(c.rgb, 1.0 - c.rgb, sample_mask(uv).r), c.a);
+}`;
+
+const BAD_SAMPLE_MAP_WGSL = `fn shade(uv: vec2f) -> vec4f {
+  return sample_content(uv) + 0.0 * sample_map(uv);
+}`;
+
+function Stripes() {
+  const cUri = stripeUri(1920, 2, [255, 0, 0]);
+  const aUri = stripeUri(1920, 3, [0, 255, 0]);
+  const bUri = stripeUri(1920, 5, [0, 0, 255]);
+  const gUri = stripeUri(1920, 7, [255, 0, 0]);
+  return (
+    <Effects
+      chain={[
+        Fx.custom({
+          source: STRIPES_WGSL,
+          maps: {
+            gamma: () => <Image src={gUri} style={{ width: "100%", height: "100%", objectFit: "fill", imageRendering: "pixelated" }} />,
+            alpha: () => <Image src={aUri} style={{ width: "100%", height: "100%", objectFit: "fill", imageRendering: "pixelated" }} />,
+            beta: () => <Image src={bUri} style={{ width: "100%", height: "100%", objectFit: "fill", imageRendering: "pixelated" }} />,
+          },
+        }),
+      ]}
+    >
+      <Image src={cUri} style={{ width: "100%", height: "100%", objectFit: "fill", imageRendering: "pixelated" }} />
+    </Effects>
+  );
+}
+
+function SplitMaps() {
+  return (
+    <Effects
+      split={0.5}
+      chain={[
+        Fx.custom({
+          source: SPLIT_WGSL,
+          maps: {
+            a: () => <AbsoluteFill style={{ backgroundColor: "#ff0000" }} />,
+            b: () => <AbsoluteFill style={{ backgroundColor: "#00ff00" }} />,
+          },
+        }),
+      ]}
+    >
+      <AbsoluteFill style={{ backgroundColor: "#0000ff" }} />
+    </Effects>
+  );
+}
+
+function AnimatedMaps() {
+  const frame = useCurrentFrame();
+  return (
+    <Effects
+      chain={[
+        Fx.custom({
+          source: ANIM_WGSL,
+          uniforms: { t: Math.min(1, frame() / 5) },
+          maps: {
+            a: () => <AbsoluteFill style={{ backgroundColor: "#ff0000" }} />,
+            b: () => <AbsoluteFill style={{ backgroundColor: "#00ff00" }} />,
+          },
+        }),
+      ]}
+    >
+      <AbsoluteFill style={{ backgroundColor: "#000000" }} />
+    </Effects>
+  );
+}
+
+function ChainedMaps() {
+  return (
+    <Effects
+      chain={[
+        Fx.custom({
+          source: INNER_CHAIN_WGSL,
+          maps: {
+            a: () => <AbsoluteFill style={{ backgroundColor: "#00ff00" }} />,
+            b: () => <AbsoluteFill style={{ backgroundColor: "#000000" }} />,
+          },
+        }),
+        Fx.custom({
+          source: OUTER_CHAIN_WGSL,
+          maps: {
+            c: () => <AbsoluteFill style={{ backgroundColor: "#000000" }} />,
+            d: () => <AbsoluteFill style={{ backgroundColor: "#0000ff" }} />,
+          },
+        }),
+      ]}
+    >
+      <AbsoluteFill style={{ backgroundColor: "#ff0000" }} />
+    </Effects>
+  );
+}
+
+function SingleNamedMap() {
+  return (
+    <Effects
+      chain={[
+        Fx.custom({
+          source: SINGLE_MAP_WGSL,
+          maps: {
+            mask: () => (
+              <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+                <View style={{ position: "absolute", left: 160, top: 0, width: 160, height: 180, backgroundColor: "#ffffff" }} />
+              </AbsoluteFill>
+            ),
+          },
+        }),
+      ]}
+    >
+      <AbsoluteFill style={{ backgroundColor: "#ff0000" }} />
+    </Effects>
+  );
+}
+
+const REFUSED: Record<string, () => unknown> = {
+  "non-fn": () => Fx.custom({ source: SINGLE_MAP_WGSL, maps: { mask: "nope" as unknown as () => never } }),
+  "bad-name": () => Fx.custom({ source: SPLIT_WGSL, maps: { "bad-name": () => <View /> } }),
+  "reserved-content": () => Fx.custom({ source: SPLIT_WGSL, maps: { content: () => <View /> } }),
+  "reserved-map": () => Fx.custom({ source: SPLIT_WGSL, maps: { map: () => <View /> } }),
+  empty: () => Fx.custom({ source: SPLIT_WGSL, maps: {} }),
+  four: () =>
+    Fx.custom({
+      source: SPLIT_WGSL,
+      maps: { a: () => <View />, b: () => <View />, c: () => <View />, d: () => <View /> },
+    }),
+  both: () =>
+    Fx.custom({
+      source: SPLIT_WGSL,
+      map: () => <View />,
+      maps: { a: () => <View /> },
+    }),
+  "sample-map": () =>
+    Fx.custom({
+      source: BAD_SAMPLE_MAP_WGSL,
+      maps: { a: () => <View /> },
+    }),
+};
+
+mount(() => [
+  <Composition id="stripes-1080" width={1920} height={1080} fps={30} durationInFrames={1} component={Stripes} />,
+  <Composition id="split" width={320} height={180} fps={30} durationInFrames={1} component={SplitMaps} />,
+  <Composition id="animated" width={320} height={180} fps={30} durationInFrames={6} component={AnimatedMaps} />,
+  <Composition id="chain" width={320} height={180} fps={30} durationInFrames={1} component={ChainedMaps} />,
+  <Composition id="single" width={320} height={180} fps={30} durationInFrames={1} component={SingleNamedMap} />,
+  <Composition
+    id="too-big"
+    width={2049}
+    height={1080}
+    fps={30}
+    durationInFrames={1}
+    component={() => (
+      <Effects
+        chain={[
+          Fx.custom({
+            source: SPLIT_WGSL,
+            maps: {
+              a: () => <AbsoluteFill style={{ backgroundColor: "#ff0000" }} />,
+              b: () => <AbsoluteFill style={{ backgroundColor: "#00ff00" }} />,
+            },
+          }),
+        ]}
+      >
+        <AbsoluteFill style={{ backgroundColor: "#0000ff" }} />
+      </Effects>
+    )}
+  />,
+  ...Object.entries(REFUSED).map(([id, build]) => (
+    <Composition
+      key={id}
+      id={`err-${id}`}
+      width={320}
+      height={180}
+      fps={30}
+      durationInFrames={1}
+      component={() => {
+        build();
+        return <View />;
+      }}
+    />
+  )),
+]);
+"##;
+
+fn custom_maps_entry(dir: &tempfile::TempDir) -> PathBuf {
+    let entry = dir.path().join("custom_maps.tsx");
+    std::fs::write(&entry, CUSTOM_MAPS_TSX).expect("writes custom_maps.tsx");
+    entry
+}
+
+fn custom_maps_still(composition: &str, frame: u32) -> Result<Still, supermotion::Error> {
+    let dir = scratch("custom-maps");
+    let entry = custom_maps_entry(&dir);
+    let output = dir.path().join("frame.png");
+    let mut job = StillJob::new(entry, &output);
+    job.composition = Some(composition.to_owned());
+    job.frame = frame;
+    render_still(&job)?;
+    Ok(decoded(&output))
+}
+
+#[test]
+fn custom_maps_keeps_four_one_pixel_stripe_inputs_exact_at_1080p() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = custom_maps_still("stripes-1080", 0).expect("renders");
+    for x in 0..1920u32 {
+        let c = u8::from(x % 2 == 0);
+        let a = u8::from(x % 3 == 0);
+        let b = u8::from(x % 5 == 0);
+        let g = u8::from(x % 7 == 0);
+        let expected = [c * 170 + a * 85, b * 255, g * 255, 255];
+        let got = frame.at(x, 540);
+        assert!(near(got, expected, 2), "x={x}: got {got:?}, expected {expected:?}");
+    }
+}
+
+#[test]
+fn custom_maps_supports_split_animated_uniforms_chaining_and_single_map() {
+    if !have_gpu() {
+        return;
+    }
+    let split = custom_maps_still("split", 0).expect("split renders");
+    assert!(near(split.at(40, 90), [0, 0, 255, 255], 2), "left side stays blue: {:?}", split.at(40, 90));
+    assert!(near(split.at(280, 90), [255, 255, 0, 255], 2), "right side combines maps: {:?}", split.at(280, 90));
+
+    let early = custom_maps_still("animated", 0).expect("frame 0 renders");
+    let late = custom_maps_still("animated", 5).expect("frame 5 renders");
+    assert!(near(early.at(160, 90), [128, 0, 0, 255], 2), "t=0 samples map a: {:?}", early.at(160, 90));
+    assert!(near(late.at(160, 90), [0, 128, 0, 255], 2), "t=1 samples map b: {:?}", late.at(160, 90));
+
+    let chain = custom_maps_still("chain", 0).expect("chain renders");
+    assert!(near(chain.at(160, 90), [255, 255, 255, 255], 2), "both multi-map passes combine: {:?}", chain.at(160, 90));
+
+    let single = custom_maps_still("single", 0).expect("single named map renders");
+    assert!(near(single.at(40, 90), [255, 0, 0, 255], 2), "unmasked left stays red: {:?}", single.at(40, 90));
+    assert!(near(single.at(280, 90), [0, 255, 255, 255], 2), "masked right inverts to cyan: {:?}", single.at(280, 90));
+}
+
+#[test]
+fn custom_maps_rejects_invalid_configs_and_oversized_grids() {
+    let cases = [
+        ("err-non-fn", &["maps", "mask"][..]),
+        ("err-bad-name", &["maps", "bad-name"][..]),
+        ("err-reserved-content", &["maps", "content"][..]),
+        ("err-reserved-map", &["maps", "map"][..]),
+        ("err-empty", &["maps", "0"][..]),
+        ("err-four", &["maps", "4"][..]),
+        ("err-both", &["map", "maps"][..]),
+        ("err-sample-map", &["maps", "sample_map"][..]),
+        ("too-big", &["2049x1080", "4098x2160", "4096"][..]),
+    ];
+    for (id, needles) in cases {
+        let error = custom_maps_still(id, 0).expect_err(&format!("{id} must fail")).to_string();
+        for needle in needles {
+            assert!(error.contains(needle), "{id}: expected {needle:?} in {error:?}");
+        }
+    }
+}
+
+#[test]
+fn custom_maps_hashes_match_across_worker_counts() {
+    if !have_gpu() || !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("custom-maps-hashes");
+    let entry = custom_maps_entry(&dir);
+    let run = |workers: usize| {
+        let output = dir.path().join(format!("out-{workers}.mp4"));
+        let hashes = dir.path().join(format!("hashes-{workers}.txt"));
+        let mut job = RenderJob::new(entry.clone(), &output);
+        job.composition = Some("animated".to_owned());
+        job.concurrency = Some(workers);
+        job.frame_hashes = Some(hashes.clone());
+        job.hardware = Hardware::Software;
+        render(&job, |_| {}).expect("renders");
+        std::fs::read_to_string(&hashes).expect("the hash file").lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let one = run(1);
+    assert_eq!(one.len(), 6);
+    assert_eq!(one, run(4));
+}

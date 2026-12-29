@@ -249,8 +249,13 @@ fn shade_custom(input: CustomInput) -> vec4f {
             Instance {
                 matrix: Mat4::from_translation(Vec3::new(-0.9, 0.0, 0.0)),
                 color: Vec4::new(1.0, 0.0, 0.0, 1.0),
+                attrs: Vec4::ZERO,
             },
-            Instance { matrix: Mat4::from_translation(Vec3::new(0.9, 0.0, 0.0)), color: Vec4::new(0.0, 0.0, 1.0, 1.0) },
+            Instance {
+                matrix: Mat4::from_translation(Vec3::new(0.9, 0.0, 0.0)),
+                color: Vec4::new(0.0, 0.0, 1.0, 1.0),
+                attrs: Vec4::ZERO,
+            },
         ],
     });
     let inst_img = renderer.encode_and_submit(&inst_scene, 64, 64)?.read(&device, &queue)?;
@@ -590,7 +595,11 @@ fn a_surface_hook_follows_instances_and_reflections() -> Result<()> {
                 matrix: Mat4::IDENTITY,
                 material,
                 instances: [-0.8, 0.8]
-                    .map(|x| Instance { matrix: Mat4::from_translation(Vec3::new(x, 0.3, 0.0)), color: Vec4::ONE })
+                    .map(|x| Instance {
+                        matrix: Mat4::from_translation(Vec3::new(x, 0.3, 0.0)),
+                        color: Vec4::ONE,
+                        attrs: Vec4::ZERO,
+                    })
                     .into(),
             },
             Object::Reflector {
@@ -620,5 +629,220 @@ fn a_surface_hook_follows_instances_and_reflections() -> Result<()> {
         .filter(|(a, b)| a != b)
         .count();
     assert!(reddened > 100, "the reflections are hooked too: {reddened} pixels");
+    Ok(())
+}
+
+struct StubAssets {
+    last_canvas: Option<(String, u32, u32, bool)>,
+}
+
+impl supermotion_3d::Assets for StubAssets {
+    fn model(&mut self, _src: &str) -> Result<Arc<Vec<supermotion_3d::ModelPart>>> {
+        Err(supermotion_3d::Error::new("unused"))
+    }
+    fn texture(&mut self, _src: &str) -> Result<Arc<Texture>> {
+        Texture::from_linear_rgba8(1, 1, &[255, 255, 255, 255]).map(Arc::new)
+    }
+    fn canvas_texture(&mut self, name: &str, width: u32, height: u32, linear: bool) -> Result<Arc<Texture>> {
+        self.last_canvas = Some((name.to_owned(), width, height, linear));
+        if linear {
+            Texture::from_linear_rgba8(width, height, &vec![128; (width * height * 4) as usize]).map(Arc::new)
+        } else {
+            Texture::from_srgb_rgba8(width, height, &vec![128; (width * height * 4) as usize]).map(Arc::new)
+        }
+    }
+}
+
+#[test]
+fn canvas_texture_parses_with_linear_default_and_color_override() -> Result<()> {
+    let mut assets = StubAssets { last_canvas: None };
+    let json = r#"{
+        "camera": { "position": [0, 0, 4], "target": [0, 0, 0], "up": [0, 1, 0], "fov": 45, "near": 0.1, "far": 100 },
+        "objects": [{
+            "kind": "mesh",
+            "geometry": "plane",
+            "args": [2, 2],
+            "material": {
+                "shader": {
+                    "wgsl": "fn shade_custom(input: CustomInput) -> vec4f { return sample_data(input.uv); }",
+                    "maps": {
+                        "data": { "canvas": "sim", "width": 4, "height": 4 }
+                    }
+                }
+            }
+        }]
+    }"#;
+    let scene = supermotion_3d::parse_scene(json, &mut assets)?;
+    assert_eq!(assets.last_canvas, Some(("sim".to_owned(), 4, 4, true)));
+    let Object::Mesh { material, .. } = &scene.objects[0] else { panic!("expected mesh") };
+    assert!(material.shader.as_ref().unwrap().maps[0].1.linear);
+
+    let json_color = r#"{
+        "camera": { "position": [0, 0, 4], "target": [0, 0, 0], "up": [0, 1, 0], "fov": 45, "near": 0.1, "far": 100 },
+        "objects": [{
+            "kind": "mesh",
+            "geometry": "plane",
+            "args": [2, 2],
+            "material": {
+                "shader": {
+                    "wgsl": "fn shade_custom(input: CustomInput) -> vec4f { return sample_albedo2(input.uv); }",
+                    "maps": {
+                        "albedo2": { "canvas": "paint", "width": 4, "height": 4, "color": true }
+                    }
+                }
+            }
+        }]
+    }"#;
+    let scene_color = supermotion_3d::parse_scene(json_color, &mut assets)?;
+    assert_eq!(assets.last_canvas, Some(("paint".to_owned(), 4, 4, false)));
+    let Object::Mesh { material, .. } = &scene_color.objects[0] else { panic!("expected mesh") };
+    assert!(!material.shader.as_ref().unwrap().maps[0].1.linear);
+    Ok(())
+}
+
+#[test]
+fn multi_map_sampling_load_and_pipeline_reuse() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    let tex_r = Arc::new(Texture::from_linear_rgba8(1, 1, &[255, 0, 0, 255])?);
+    let tex_g = Arc::new(Texture::from_linear_rgba8(1, 1, &[0, 255, 0, 255])?);
+    let tex_b = Arc::new(Texture::from_linear_rgba8(1, 1, &[0, 0, 255, 255])?);
+    let tex_w = Arc::new(Texture::from_linear_rgba8(2, 1, &[255, 255, 0, 255, 0, 255, 255, 255])?);
+    let wgsl = r#"
+fn shade_custom(input: CustomInput) -> vec4f {
+    if input.uv.x < 0.5 && input.uv.y < 0.5 { return vec4f(sample_a(input.uv).xyz, 1.0); }
+    if input.uv.x >= 0.5 && input.uv.y < 0.5 { return vec4f(sample_b(input.uv).xyz, 1.0); }
+    if input.uv.x < 0.5 && input.uv.y >= 0.5 { return vec4f(sample_c(input.uv).xyz, 1.0); }
+    let cell = select(vec2i(0, 0), vec2i(1, 0), input.uv.x >= 0.75);
+    return vec4f(load_d(cell).xyz, 1.0);
+}
+"#;
+    let render_with = |a: Arc<Texture>| -> Result<Image> {
+        let mut scene = base_scene();
+        let mut shader = ShaderMaterial::new(wgsl);
+        shader.maps = vec![
+            ("a".to_owned(), a),
+            ("b".to_owned(), tex_g.clone()),
+            ("c".to_owned(), tex_b.clone()),
+            ("d".to_owned(), tex_w.clone()),
+        ];
+        scene.objects.push(Object::Mesh {
+            mesh: Arc::new(primitive("plane", &[3.0, 3.0])?),
+            matrix: Mat4::IDENTITY,
+            material: mat_with(shader),
+        });
+        renderer.encode_and_submit(&scene, 64, 64)?.read(&device, &queue)
+    };
+    let img1 = render_with(tex_r)?;
+    let (compiles1, _) = renderer.custom_pipeline_stats();
+    let img2 = render_with(tex_g.clone())?;
+    let (compiles2, _) = renderer.custom_pipeline_stats();
+    assert_eq!(compiles1, compiles2, "swapping map textures reuses compiled pipeline");
+    assert!(pixel(&img1, 16, 48)[0] > 200 && pixel(&img1, 16, 48)[1] < 20);
+    assert!(pixel(&img2, 16, 48)[1] > 200 && pixel(&img2, 16, 48)[0] < 20);
+    assert!(pixel(&img1, 48, 48)[1] > 200);
+    assert!(pixel(&img1, 16, 16)[2] > 200);
+    assert!(pixel(&img1, 40, 16)[0] > 200 && pixel(&img1, 40, 16)[1] > 200 && pixel(&img1, 40, 16)[2] < 20);
+    assert!(pixel(&img1, 56, 16)[1] > 200 && pixel(&img1, 56, 16)[2] > 200 && pixel(&img1, 56, 16)[0] < 20);
+
+    let mut bad_vs = ShaderMaterial::new("fn shade_custom(input: CustomInput) -> vec4f { return vec4f(1.0); }");
+    bad_vs.maps.push(("data".to_owned(), tex_g));
+    bad_vs.vertex_wgsl = Some(Arc::from(
+        "fn displace_vertex(input: VertexInput) -> VertexOutput { let _x = sample_data(input.uv); return VertexOutput(input.position, input.normal); }",
+    ));
+    let err = bad_vs.check().expect_err("vertex shader cannot sample maps");
+    assert!(err.message().contains("sample_data"), "unexpected error: {}", err.message());
+    Ok(())
+}
+
+#[test]
+fn multiply_blending_renders_darker_on_cpu_and_gpu_and_refused_by_path() -> Result<()> {
+    let mut scene = base_scene();
+    let mut bg = unlit_mat(Vec4::new(0.8, 0.8, 0.8, 1.0));
+    bg.double_sided = true;
+    let mut mul = unlit_mat(Vec4::new(0.5, 0.25, 1.0, 1.0));
+    mul.blending = Blending::Multiply;
+    mul.double_sided = true;
+    scene.objects = vec![
+        Object::Mesh {
+            mesh: Arc::new(primitive("plane", &[3.0, 3.0])?),
+            matrix: Mat4::from_translation(Vec3::new(0.0, 0.0, -0.5)),
+            material: bg,
+        },
+        Object::Mesh {
+            mesh: Arc::new(primitive("plane", &[1.5, 1.5])?),
+            matrix: Mat4::from_translation(Vec3::new(0.0, 0.0, 0.2)),
+            material: mul,
+        },
+    ];
+    let cpu = render(&scene, 64, 64, 1)?;
+    let cpu_mid = pixel(&cpu, 32, 32);
+    let cpu_bg = pixel(&cpu, 8, 8);
+    assert!(cpu_mid[0] < cpu_bg[0] && cpu_mid[1] < cpu_mid[0], "CPU multiply darkens: {cpu_mid:?} vs {cpu_bg:?}");
+
+    if let Some((device, queue)) = device() {
+        let renderer = GpuRenderer::new(&device, &queue)?;
+        let gpu = renderer.encode_and_submit(&scene, 64, 64)?.read(&device, &queue)?;
+        let gpu_mid = pixel(&gpu, 32, 32);
+        let gpu_bg = pixel(&gpu, 8, 8);
+        assert!(gpu_mid[0] < gpu_bg[0] && gpu_mid[1] < gpu_mid[0], "GPU multiply darkens: {gpu_mid:?} vs {gpu_bg:?}");
+    }
+
+    let mut path_scene = scene;
+    path_scene.path = Some(supermotion_3d::PathTrace::default());
+    let err = render(&path_scene, 16, 16, 1).expect_err("path mode rejects multiply blending");
+    assert!(err.message().contains("multiply blending"), "unexpected error: {}", err.message());
+    Ok(())
+}
+
+#[test]
+fn points_custom_shader_and_attributes_work_on_gpu_and_error_on_cpu() -> Result<()> {
+    let wgsl = r#"
+fn shade_point(input: PointInput) -> vec4f {
+    let d = length(input.local);
+    if d > 1.0 { return vec4f(0.0); }
+    return vec4f(input.heat, 1.0 - input.heat, 0.2, 1.0);
+}
+"#;
+    let shader = ShaderMaterial::new(wgsl);
+    let mut scene = base_scene();
+    scene.objects.push(Object::Points {
+        positions: vec![Vec3::new(-0.8, 0.0, 0.0), Vec3::new(0.8, 0.0, 0.0)],
+        colors: Vec::new(),
+        sizes: Vec::new(),
+        size: 0.9,
+        color: Vec4::ONE,
+        size_attenuation: true,
+        blending: Blending::Normal,
+        texture: None,
+        matrix: Mat4::IDENTITY,
+        shader: Some(Box::new(shader)),
+        attributes: vec![("heat".to_owned(), vec![1.0, 0.0])],
+    });
+    let cpu_err = render(&scene, 64, 64, 1).expect_err("points shader requires GPU");
+    assert!(cpu_err.message().contains("GPU"), "unexpected CPU error: {}", cpu_err.message());
+
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    let img = renderer.encode_and_submit(&scene, 96, 64)?.read(&device, &queue)?;
+    let left = pixel(&img, 32, 32);
+    let right = pixel(&img, 64, 32);
+    assert!(left[0] > left[1] && right[1] > right[0], "point attribute heat drives color: {left:?} vs {right:?}");
+
+    let mut bad_assets = StubAssets { last_canvas: None };
+    let bad_json = r#"{
+        "camera": { "position": [0, 0, 4], "target": [0, 0, 0], "up": [0, 1, 0], "fov": 45, "near": 0.1, "far": 100 },
+        "objects": [{
+            "kind": "points",
+            "positions": [[0, 0, 0], [1, 0, 0]],
+            "attributes": { "heat": [1.0] }
+        }]
+    }"#;
+    let err = supermotion_3d::parse_scene(bad_json, &mut bad_assets).expect_err("mismatched attribute length fails");
+    assert!(err.message().contains("Points3D"), "unexpected error: {}", err.message());
     Ok(())
 }

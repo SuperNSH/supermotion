@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc, Mutex, MutexGuard, OnceLock, PoisonError,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use nsh_engine::HostChannel;
@@ -20,6 +23,7 @@ pub(crate) mod icons;
 mod lottie;
 mod media;
 mod path;
+mod pixels;
 mod tex;
 pub(crate) mod text;
 pub(crate) mod three;
@@ -47,22 +51,33 @@ fn is_shared_call(name: &str) -> bool {
             | "bake-track"
             | "icon"
             | "path-tool"
+            | "decode-pixels"
     )
 }
 
 fn is_font_shared_call(name: &str) -> bool {
-    matches!(name, "measure-text" | "text-units" | "fit-text" | "text-fit" | "text-outline")
+    matches!(name, "measure-text" | "text-bounds" | "text-units" | "fit-text" | "text-fit" | "text-outline")
 }
 
 type Answer = Result<Value, String>;
+pub(crate) type CachedFontFile = Result<(PathBuf, String, Arc<[u8]>), String>;
 
 #[derive(Clone, Default)]
-pub(crate) struct KitAnswers(Arc<Mutex<FxHashMap<String, Arc<OnceLock<Answer>>>>>, Reads);
+pub(crate) struct KitAnswers(
+    Arc<Mutex<FxHashMap<String, Arc<OnceLock<Answer>>>>>,
+    Reads,
+    Arc<Mutex<FxHashMap<String, Arc<OnceLock<CachedFontFile>>>>>,
+);
 
 impl KitAnswers {
     fn get_or_run(&self, key: String, run: impl FnOnce() -> Answer) -> Answer {
         let slot = lock(&self.0).entry(key).or_default().clone();
         slot.get_or_init(run).clone()
+    }
+
+    pub(crate) fn cached_font_file(&self, key: &str, load: impl FnOnce() -> CachedFontFile) -> CachedFontFile {
+        let slot = lock(&self.2).entry(key.to_owned()).or_default().clone();
+        slot.get_or_init(load).clone()
     }
 
     pub(crate) fn reads(&self) -> Reads {
@@ -97,6 +112,10 @@ impl SharedFonts {
 
     pub(crate) fn get(&self) -> &Arc<FontRegistry> {
         self.registry.get_or_init(|| Arc::new(FontRegistry::new(self.system_fonts)))
+    }
+
+    pub(crate) fn get_if_initialized(&self) -> Option<&Arc<FontRegistry>> {
+        self.registry.get()
     }
 }
 
@@ -157,6 +176,18 @@ impl Kit {
         self.fonts.get().map(SharedFonts::get)
     }
 
+    pub(crate) fn has_fonts(&self) -> bool {
+        self.fonts.get().is_some()
+    }
+
+    pub(crate) fn fonts_if_initialized(&self) -> Option<&Arc<FontRegistry>> {
+        self.fonts.get().and_then(SharedFonts::get_if_initialized)
+    }
+
+    pub(crate) fn shared_answers(&self) -> KitAnswers {
+        lock(&self.answers).clone()
+    }
+
     pub(crate) fn share_answers(&self, answers: KitAnswers) {
         *lock(&self.answers) = answers;
     }
@@ -198,6 +229,7 @@ impl Kit {
             bake::run,
             text::run,
             path::run,
+            pixels::run,
             audio::run,
             code::run,
             media::run,
@@ -484,5 +516,40 @@ mod tests {
         }
         assert!(read("huge.txt").expect_err("too big").contains("limit"));
         assert!(read("binary.txt").expect_err("not text").contains("UTF-8"));
+    }
+
+    #[test]
+    fn font_file_caches_bytes_and_skips_registry_init_during_audio_pass() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        std::fs::write(dir.path().join("nsh.json"), "{}").expect("an app file");
+        let ttf_dst = dir.path().join("custom.ttf");
+        let ttf_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../nsh-render/fonts/Inter-Regular.ttf");
+        std::fs::copy(&ttf_src, &ttf_dst).expect("copy test font");
+
+        let answers = KitAnswers::default();
+        let shared_fonts = SharedFonts::lazy(false);
+        let audio_kit = kit(dir.path());
+        audio_kit.set_audio_pass(true);
+        let _ = audio_kit.fonts.set(shared_fonts.clone());
+        audio_kit.share_answers(answers.clone());
+
+        let args = json!({ "src": "custom.ttf" });
+        let audio_answer = audio_kit.answer("font-file", &args).expect("audio pass resolves family");
+        assert_eq!(audio_answer["family"], "Inter");
+        assert_eq!(audio_answer["source"], "file");
+        assert!(
+            shared_fonts.get_if_initialized().is_none(),
+            "audio pass must not force FontRegistry::new() when lazy fonts are uninitialized"
+        );
+
+        std::fs::remove_file(&ttf_dst).expect("delete font file after caching");
+
+        let render_kit = kit(dir.path());
+        let _ = render_kit.fonts.set(shared_fonts.clone());
+        render_kit.share_answers(answers);
+        let render_answer = render_kit.answer("font-file", &args).expect("render pass reuses cached font bytes");
+        assert_eq!(render_answer, audio_answer);
+        let reg = shared_fonts.get_if_initialized().expect("render pass initializes FontRegistry");
+        assert_eq!(reg.version(), 1, "render pass registers the cached font into FontRegistry");
     }
 }

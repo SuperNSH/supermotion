@@ -101,6 +101,12 @@ fn pbr_scene(antialias: u32) -> Result<Scene> {
             width: 0.05,
             color: Vec4::new(1.0, 0.4, 0.9, 1.0),
             matrix: Mat4::IDENTITY,
+            closed: false,
+            dash_size: 0.0,
+            gap_size: 0.0,
+            dash_scale: 1.0,
+            dash_offset: 0.0,
+            colors: Vec::new(),
         },
     ];
     Ok(scene)
@@ -266,6 +272,12 @@ fn the_gpu_renderer_matches_the_cpu_on_every_side_output() -> Result<()> {
             width: 0.2,
             color: Vec4::ONE,
             matrix: Mat4::IDENTITY,
+            closed: false,
+            dash_size: 0.0,
+            gap_size: 0.0,
+            dash_scale: 1.0,
+            dash_offset: 0.0,
+            colors: Vec::new(),
         },
         Object::Sprite {
             position: Vec3::new(1.2, -0.8, 0.5),
@@ -278,6 +290,7 @@ fn the_gpu_renderer_matches_the_cpu_on_every_side_output() -> Result<()> {
             depth_test: true,
             texture: None,
             matrix: Mat4::IDENTITY,
+            axis_lock_y: false,
         },
     ];
     scene.object_ids = vec![1, 2, 3, 4];
@@ -578,14 +591,17 @@ fn instanced_additive_and_shadow_tuning_match_cpu_and_stay_deterministic() -> Re
         Instance {
             matrix: Mat4::from_translation(Vec3::new(-0.9, 0.45, 0.0)),
             color: srgb_color(0.95, 0.25, 0.2).extend(1.0),
+            attrs: Vec4::ZERO,
         },
         Instance {
             matrix: Mat4::from_translation(Vec3::new(0.0, 0.45, 0.0)) * Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)),
             color: srgb_color(0.2, 0.9, 0.35).extend(1.0),
+            attrs: Vec4::ZERO,
         },
         Instance {
             matrix: Mat4::from_translation(Vec3::new(0.9, 0.45, 0.0)),
             color: srgb_color(0.25, 0.45, 0.98).extend(1.0),
+            attrs: Vec4::ZERO,
         },
     ];
 
@@ -597,8 +613,8 @@ fn instanced_additive_and_shadow_tuning_match_cpu_and_stay_deterministic() -> Re
     glow_mat.receive_shadow = false;
 
     let glow_instances = vec![
-        Instance { matrix: Mat4::from_translation(Vec3::new(-0.2, 0.5, 0.55)), color: Vec4::ONE },
-        Instance { matrix: Mat4::from_translation(Vec3::new(0.2, 0.5, 0.55)), color: Vec4::ONE },
+        Instance { matrix: Mat4::from_translation(Vec3::new(-0.2, 0.5, 0.55)), color: Vec4::ONE, attrs: Vec4::ZERO },
+        Instance { matrix: Mat4::from_translation(Vec3::new(0.2, 0.5, 0.55)), color: Vec4::ONE, attrs: Vec4::ZERO },
     ];
 
     scene.objects = vec![
@@ -717,6 +733,7 @@ fn instanced_auto_per_instance_alpha_and_additive_over_translucent_match_cpu() -
             instances: vec![Instance {
                 matrix: Mat4::from_translation(Vec3::new(-0.8, 0.0, 0.3)),
                 color: srgb_color(1.0, 0.1, 0.1).extend(0.4),
+                attrs: Vec4::ZERO,
             }],
         },
         Object::InstancedMesh {
@@ -724,8 +741,16 @@ fn instanced_auto_per_instance_alpha_and_additive_over_translucent_match_cpu() -
             matrix: Mat4::IDENTITY,
             material: add_mat,
             instances: vec![
-                Instance { matrix: Mat4::from_translation(Vec3::new(0.5, 0.0, -0.4)), color: Vec4::ONE },
-                Instance { matrix: Mat4::from_translation(Vec3::new(0.9, 0.0, 0.4)), color: Vec4::ONE },
+                Instance {
+                    matrix: Mat4::from_translation(Vec3::new(0.5, 0.0, -0.4)),
+                    color: Vec4::ONE,
+                    attrs: Vec4::ZERO,
+                },
+                Instance {
+                    matrix: Mat4::from_translation(Vec3::new(0.9, 0.0, 0.4)),
+                    color: Vec4::ONE,
+                    attrs: Vec4::ZERO,
+                },
             ],
         },
     ];
@@ -789,11 +814,12 @@ fn multi_shadow_scene(point_casts: bool) -> Result<Scene> {
             matrix: Mat4::IDENTITY,
             material: material(Vec4::ONE, 0.1, 0.5),
             instances: vec![
-                Instance { matrix: Mat4::from_translation(Vec3::new(1.6, 0.3, 0.0)), color: RED },
+                Instance { matrix: Mat4::from_translation(Vec3::new(1.6, 0.3, 0.0)), color: RED, attrs: Vec4::ZERO },
                 Instance {
                     matrix: Mat4::from_translation(Vec3::new(-1.6, 0.3, 0.0))
                         * Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)),
                     color: BLUE,
+                    attrs: Vec4::ZERO,
                 },
             ],
         },
@@ -912,7 +938,11 @@ fn instanced_shadow_catcher_expands_shadow_bounds_on_gpu() -> Result<()> {
             mesh: Arc::new(primitive("plane", &[10.0, 10.0])?),
             matrix: Mat4::IDENTITY,
             material: catcher,
-            instances: vec![Instance { matrix: Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2), color: Vec4::ONE }],
+            instances: vec![Instance {
+                matrix: Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                color: Vec4::ONE,
+                attrs: Vec4::ZERO,
+            }],
         },
     ];
     let cpu = render(&scene, 96, 96, 2)?;
@@ -1301,6 +1331,8 @@ fn points_cloud_matches_cpu_and_is_deterministic_across_modes() -> Result<()> {
             blending: Blending::Normal,
             texture: None,
             matrix: Mat4::from_rotation_y(0.15),
+            shader: None,
+            attributes: Vec::new(),
         },
         Object::Points {
             positions: vec![Vec3::new(0.0, -0.5, 1.3), Vec3::new(0.1, -0.45, 1.35)],
@@ -1312,6 +1344,8 @@ fn points_cloud_matches_cpu_and_is_deterministic_across_modes() -> Result<()> {
             blending: Blending::Additive,
             texture: None,
             matrix: Mat4::IDENTITY,
+            shader: None,
+            attributes: Vec::new(),
         },
         Object::Points {
             positions: vec![Vec3::new(-0.9, -0.55, 0.6)],
@@ -1323,6 +1357,8 @@ fn points_cloud_matches_cpu_and_is_deterministic_across_modes() -> Result<()> {
             blending: Blending::Normal,
             texture: Some(tex),
             matrix: Mat4::IDENTITY,
+            shader: None,
+            attributes: Vec::new(),
         },
         Object::Points {
             positions: vec![Vec3::new(1.0, 0.55, -1.0)],
@@ -1334,6 +1370,8 @@ fn points_cloud_matches_cpu_and_is_deterministic_across_modes() -> Result<()> {
             blending: Blending::Normal,
             texture: None,
             matrix: Mat4::IDENTITY,
+            shader: None,
+            attributes: Vec::new(),
         },
     ];
 
@@ -1366,6 +1404,8 @@ fn points_cloud_matches_cpu_and_is_deterministic_across_modes() -> Result<()> {
         blending: Blending::Normal,
         texture: None,
         matrix: Mat4::IDENTITY,
+        shader: None,
+        attributes: Vec::new(),
     }];
     let err = render_gpu(&device, &queue, &bad, 32, 32).expect_err("GPU rejects invalid points");
     assert!(err.message().contains("Points3D"), "GPU error names Points3D: {}", err.message());
@@ -1803,6 +1843,7 @@ fn layers_of_glass_sprites_dots_and_caught_shadows_blur_alike_on_both_renderers(
                     depth_test,
                     texture: None,
                     matrix: Mat4::IDENTITY,
+                    axis_lock_y: false,
                 });
             }
             scene.objects.push(Object::Points {
@@ -1815,6 +1856,8 @@ fn layers_of_glass_sprites_dots_and_caught_shadows_blur_alike_on_both_renderers(
                 blending: Blending::Normal,
                 texture: None,
                 matrix: Mat4::IDENTITY,
+                shader: None,
+                attributes: Vec::new(),
             });
             let cpu = render(&scene, 240, 180, 4)?;
             let gpu = renderer.encode_and_submit(&scene, 240, 180)?.read(&device, &queue)?;
@@ -1963,6 +2006,7 @@ fn sprites_match_cpu_and_are_deterministic_across_modes() -> Result<()> {
             depth_test: true,
             texture: None,
             matrix: Mat4::IDENTITY,
+            axis_lock_y: false,
         },
         Object::Sprite {
             position: Vec3::new(0.35, 0.0, -1.2),
@@ -1975,6 +2019,7 @@ fn sprites_match_cpu_and_are_deterministic_across_modes() -> Result<()> {
             depth_test: false,
             texture: Some(tex.clone()),
             matrix: Mat4::IDENTITY,
+            axis_lock_y: false,
         },
         Object::Sprite {
             position: Vec3::new(-1.0, -0.4, 0.5),
@@ -1987,6 +2032,7 @@ fn sprites_match_cpu_and_are_deterministic_across_modes() -> Result<()> {
             depth_test: true,
             texture: Some(tex),
             matrix: Mat4::from_rotation_y(0.25),
+            axis_lock_y: false,
         },
         Object::Sprite {
             position: Vec3::new(0.0, -0.5, 1.2),
@@ -1999,6 +2045,7 @@ fn sprites_match_cpu_and_are_deterministic_across_modes() -> Result<()> {
             depth_test: true,
             texture: None,
             matrix: Mat4::IDENTITY,
+            axis_lock_y: false,
         },
         Object::Sprite {
             position: Vec3::new(1.1, 0.5, -0.8),
@@ -2011,6 +2058,7 @@ fn sprites_match_cpu_and_are_deterministic_across_modes() -> Result<()> {
             depth_test: true,
             texture: None,
             matrix: Mat4::IDENTITY,
+            axis_lock_y: false,
         },
     ];
 
@@ -2044,6 +2092,7 @@ fn sprites_match_cpu_and_are_deterministic_across_modes() -> Result<()> {
         depth_test: true,
         texture: None,
         matrix: Mat4::IDENTITY,
+        axis_lock_y: false,
     }];
     let err = render_gpu(&device, &queue, &bad, 32, 32).expect_err("GPU rejects invalid sprite");
     assert!(err.message().contains("Sprite3D"), "GPU error names Sprite3D: {}", err.message());

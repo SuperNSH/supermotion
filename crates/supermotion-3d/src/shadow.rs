@@ -6,7 +6,7 @@ use glam::{Mat4, Vec3, Vec4};
 
 use crate::error::{Error, Result};
 use crate::parallel;
-use crate::scene::{Light, LightKind, rect_area_basis};
+use crate::scene::{Light, LightKind, ShadowMapType, rect_area_basis};
 use crate::world::{Unit, clip_code, clip_positions, outside, units};
 
 pub(crate) const DEFAULT_SIZE: usize = 2048;
@@ -99,6 +99,9 @@ pub(crate) struct Plan {
     pub softness: f32,
     pub strength: f32,
     pub shadow_radius: f32,
+    pub normal_bias: f32,
+    pub blur_samples: u32,
+    pub map_type: ShadowMapType,
     pub bias_override: Option<f32>,
     pub depth_bias: DepthBias,
     pub cube_center: Option<Vec3>,
@@ -133,7 +136,7 @@ pub(crate) fn casts(light: &Light) -> bool {
     shape(light).is_some()
 }
 
-pub(crate) fn plan(lights: &[Light], center: Vec3, radius: f32) -> Result<Vec<Plan>> {
+pub(crate) fn plan(lights: &[Light], center: Vec3, radius: f32, shadow_map_type: ShadowMapType) -> Result<Vec<Plan>> {
     let mut plans = Vec::new();
     let mut layers = 0;
     for (index, light) in lights.iter().enumerate() {
@@ -222,6 +225,9 @@ pub(crate) fn plan(lights: &[Light], center: Vec3, radius: f32) -> Result<Vec<Pl
             softness: light.shadow_softness.max(0.0),
             strength: light.shadow_strength.clamp(0.0, 1.0),
             shadow_radius: if light.shadow_radius.is_finite() { light.shadow_radius.max(0.0) } else { 0.0 },
+            normal_bias: if light.shadow_normal_bias.is_finite() { light.shadow_normal_bias } else { 0.0 },
+            blur_samples: light.shadow_blur_samples,
+            map_type: shadow_map_type,
             bias_override: light.shadow_bias,
             depth_bias,
             cube_center,
@@ -458,7 +464,7 @@ impl LightShadow {
             self.plan.cube_center
         };
         let texel = origin.map_or(self.plan.texel, |origin| self.plan.texel * position.distance(origin));
-        let offset = position + normal * texel * 1.5 * self.plan.softness.max(1.0);
+        let offset = position + normal * (texel * 1.5 * self.plan.softness.max(1.0) + self.plan.normal_bias);
         if self.plan.averaged {
             let lit: f32 = self.layers.iter().map(|layer| self.layer_factor(layer, offset, texel)).sum();
             return lit / self.layers.len() as f32;
@@ -485,14 +491,21 @@ impl LightShadow {
             return 1.0;
         }
         let bias = layer.bias_override.unwrap_or_else(|| self.plan.depth_bias.value(z));
-        if pcss_radius > 0.0 {
+        let effective_pcss = if pcss_radius > 0.0 {
+            pcss_radius
+        } else if matches!(self.plan.map_type, ShadowMapType::Vsm | ShadowMapType::Pcss) {
+            0.04
+        } else {
+            0.0
+        };
+        if effective_pcss > 0.0 {
             let z_compare = z - bias;
             let max_radius = pcss_max_radius(size);
             let min_radius = (0.5 * self.plan.softness.max(1.0)).min(max_radius);
             let min_search = min_radius.max(1.5).min(max_radius);
             let search_radius = match self.plan.depth_bias {
-                DepthBias::Orthographic => (pcss_radius * 2.0 / texel).clamp(min_search, max_radius),
-                DepthBias::Perspective { .. } => (pcss_radius / texel).clamp(min_search, max_radius),
+                DepthBias::Orthographic => (effective_pcss * 2.0 / texel).clamp(min_search, max_radius),
+                DepthBias::Perspective { .. } => (effective_pcss / texel).clamp(min_search, max_radius),
             };
             let max_texel = layer.size as i32 - 1;
             let mut blocker_sum = 0.0;
@@ -511,22 +524,48 @@ impl LightShadow {
             } else {
                 let avg_blocker = blocker_sum / blocker_count as f32;
                 let penumbra_texels = match self.plan.depth_bias {
-                    DepthBias::Orthographic => pcss_radius * (z_compare - avg_blocker).max(0.0) * 2.0 * size,
+                    DepthBias::Orthographic => effective_pcss * (z_compare - avg_blocker).max(0.0) * 2.0 * size,
                     DepthBias::Perspective { offset: bias_offset, .. } => {
                         let gap_ratio = ((z_compare - avg_blocker) / (bias_offset - z_compare)).max(0.0);
-                        (pcss_radius * gap_ratio) / texel
+                        (effective_pcss * gap_ratio) / texel
                     }
                 };
                 let filter_radius = penumbra_texels.clamp(min_radius, max_radius);
                 let hi = size - 0.5;
+                let tap_count = if self.plan.blur_samples > 0 {
+                    (self.plan.blur_samples as usize).clamp(1, PCSS_PCF_TAPS.len())
+                } else {
+                    PCSS_PCF_TAPS.len()
+                };
                 let mut lit = 0.0;
-                for &(ox, oy) in &PCSS_PCF_TAPS {
+                for &(ox, oy) in &PCSS_PCF_TAPS[..tap_count] {
                     let su = (u + ox * filter_radius).clamp(0.5, hi);
                     let sv = (v + oy * filter_radius).clamp(0.5, hi);
                     lit += compare_bilinear(layer, su, sv, z, bias);
                 }
-                lit / PCSS_PCF_TAPS.len() as f32
+                lit / tap_count as f32
             };
+            return 1.0 - self.plan.strength * (1.0 - raw);
+        }
+        if self.plan.map_type == ShadowMapType::Basic {
+            let max_texel = layer.size as i32 - 1;
+            let sx = (u.floor() as i32).clamp(0, max_texel) as usize;
+            let sy = (v.floor() as i32).clamp(0, max_texel) as usize;
+            let raw = if layer.depth[sy * layer.size + sx] + bias >= z { 1.0 } else { 0.0 };
+            return 1.0 - self.plan.strength * (1.0 - raw);
+        }
+        if self.plan.blur_samples > 0 {
+            let tap_count = (self.plan.blur_samples as usize).clamp(1, PCSS_PCF_TAPS.len());
+            let base_radius = if self.plan.map_type == ShadowMapType::PcfSoft { 2.0 } else { 1.25 };
+            let filter_radius = self.plan.softness.max(1.0) * base_radius;
+            let hi = size - 0.5;
+            let mut lit = 0.0;
+            for &(ox, oy) in &PCSS_PCF_TAPS[..tap_count] {
+                let su = (u + ox * filter_radius).clamp(0.5, hi);
+                let sv = (v + oy * filter_radius).clamp(0.5, hi);
+                lit += compare_bilinear(layer, su, sv, z, bias);
+            }
+            let raw = lit / tap_count as f32;
             return 1.0 - self.plan.strength * (1.0 - raw);
         }
         let px = u - 0.5;
@@ -535,7 +574,12 @@ impl LightShadow {
         let y0 = py.floor();
         let fx = px - x0;
         let fy = py - y0;
-        let raw = if (self.plan.softness - 1.0).abs() < 1e-6 {
+        let effective_softness = if self.plan.map_type == ShadowMapType::PcfSoft {
+            self.plan.softness.max(1.0) * 1.5
+        } else {
+            self.plan.softness
+        };
+        let raw = if (effective_softness - 1.0).abs() < 1e-6 {
             let x0 = x0 as i32;
             let y0 = y0 as i32;
             let wx = [1.0 - fx, 1.0, 1.0, fx];
@@ -562,10 +606,10 @@ impl LightShadow {
             let w0y = 2.0 - fy;
             let w1y = 1.0 + fy;
             let hi = size - 0.5;
-            let u0 = (u + (-1.0 - fx + 1.0 / w0x) * self.plan.softness).clamp(0.5, hi);
-            let u1 = (u + (1.0 - fx + fx / w1x) * self.plan.softness).clamp(0.5, hi);
-            let v0 = (v + (-1.0 - fy + 1.0 / w0y) * self.plan.softness).clamp(0.5, hi);
-            let v1 = (v + (1.0 - fy + fy / w1y) * self.plan.softness).clamp(0.5, hi);
+            let u0 = (u + (-1.0 - fx + 1.0 / w0x) * effective_softness).clamp(0.5, hi);
+            let u1 = (u + (1.0 - fx + fx / w1x) * effective_softness).clamp(0.5, hi);
+            let v0 = (v + (-1.0 - fy + 1.0 / w0y) * effective_softness).clamp(0.5, hi);
+            let v1 = (v + (1.0 - fy + fy / w1y) * effective_softness).clamp(0.5, hi);
             let s00 = compare_bilinear(layer, u0, v0, z, bias);
             let s10 = compare_bilinear(layer, u1, v0, z, bias);
             let s01 = compare_bilinear(layer, u0, v1, z, bias);
@@ -689,7 +733,7 @@ mod tests {
 
     #[test]
     fn shadow_edge_interpolates_within_a_single_texel() {
-        let plan = plan(&[sun()], Vec3::ZERO, 4.0).expect("a plan").remove(0);
+        let plan = plan(&[sun()], Vec3::ZERO, 4.0, ShadowMapType::Pcf).expect("plan").remove(0);
         let map = rasterized(plan, occluder());
         let size = DEFAULT_SIZE as f32;
         let texel_world = 8.0 / size;
@@ -720,7 +764,7 @@ mod tests {
     #[test]
     fn a_plan_maps_every_shadow_light_to_orthographic_or_perspective_layers() {
         let lights = [sun(), Light::default(), spot(), point(), Light { kind: LightKind::Ambient, ..Light::default() }];
-        let plans = plan(&lights, Vec3::ZERO, 3.0).expect("a plan");
+        let plans = plan(&lights, Vec3::ZERO, 3.0, ShadowMapType::Pcf).expect("a plan");
         let shapes: Vec<(usize, usize)> = plans
             .iter()
             .map(|p| (p.view_projections.len(), usize::from(p.depth_bias != DepthBias::Orthographic)))
@@ -735,7 +779,7 @@ mod tests {
     #[test]
     fn a_light_that_casts_no_shadow_is_skipped_and_ambient_lights_never_cast() {
         let lights = [Light { cast_shadow: false, ..sun() }, point()];
-        let plans = plan(&lights, Vec3::ZERO, 3.0).expect("a plan");
+        let plans = plan(&lights, Vec3::ZERO, 3.0, ShadowMapType::Pcf).expect("a plan");
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].view_projections.len(), 6);
     }
@@ -743,7 +787,10 @@ mod tests {
     #[test]
     fn too_many_layers_fail_naming_the_light() {
         let lights: Vec<Light> = (0..5).map(|_| point()).collect();
-        let error = plan(&lights, Vec3::ZERO, 3.0).err().map(|error| error.message().to_owned()).unwrap_or_default();
+        let error = plan(&lights, Vec3::ZERO, 3.0, ShadowMapType::Pcf)
+            .err()
+            .map(|error| error.message().to_owned())
+            .unwrap_or_default();
         assert!(error.contains("24") && error.contains("light 4 (point)"), "{error}");
     }
 
@@ -762,12 +809,14 @@ mod tests {
             ("point", Light { kind: LightKind::Point, position: Vec3::splat(f32::NAN), ..Light::default() }),
         ];
         for (kind, light) in cases {
-            let error =
-                plan(&[light], Vec3::ZERO, 3.0).err().map(|error| error.message().to_owned()).unwrap_or_default();
+            let error = plan(&[light], Vec3::ZERO, 3.0, ShadowMapType::Pcf)
+                .err()
+                .map(|error| error.message().to_owned())
+                .unwrap_or_default();
             assert!(error.starts_with(&format!("Scene3D: light 0 ({kind}) casts a shadow but")), "{kind}: {error}");
         }
         let opt_out = Light { cast_shadow: false, target: Vec3::new(3.0, 5.0, 4.0), ..Light::default() };
-        assert!(plan(&[opt_out], Vec3::ZERO, 3.0).expect("no plan").is_empty());
+        assert!(plan(&[opt_out], Vec3::ZERO, 3.0, ShadowMapType::Pcf).expect("no plan").is_empty());
     }
 
     #[test]
@@ -798,12 +847,12 @@ mod tests {
 
     #[test]
     fn pcss_cast_sharper_contact_shadow_than_elevated_shadow_and_zero_matches_baseline() {
-        let base_plan = plan(&[sun()], Vec3::ZERO, 4.0).expect("plan").remove(0);
+        let base_plan = plan(&[sun()], Vec3::ZERO, 4.0, ShadowMapType::Pcf).expect("plan").remove(0);
         let zero_light = Light { shadow_radius: 0.0, ..sun() };
-        let zero_plan = plan(&[zero_light], Vec3::ZERO, 4.0).expect("plan").remove(0);
+        let zero_plan = plan(&[zero_light], Vec3::ZERO, 4.0, ShadowMapType::Pcf).expect("plan").remove(0);
         let pcss_light = Light { shadow_radius: 0.12, ..sun() };
-        let pcss_plan_near = plan(&[pcss_light], Vec3::ZERO, 4.0).expect("plan").remove(0);
-        let pcss_plan_far = plan(&[pcss_light], Vec3::ZERO, 4.0).expect("plan").remove(0);
+        let pcss_plan_near = plan(&[pcss_light], Vec3::ZERO, 4.0, ShadowMapType::Pcf).expect("plan").remove(0);
+        let pcss_plan_far = plan(&[pcss_light], Vec3::ZERO, 4.0, ShadowMapType::Pcf).expect("plan").remove(0);
 
         let base_map = rasterized(base_plan, occluder_at(1.5));
         let zero_map = rasterized(zero_plan, occluder_at(1.5));
@@ -830,8 +879,14 @@ mod tests {
     #[test]
     fn pcss_works_for_perspective_spot_and_point_lights() {
         let spot_light = Light { shadow_radius: 0.25, ..spot() };
-        let spot_near = rasterized(plan(&[spot_light], Vec3::ZERO, 4.0).expect("plan").remove(0), occluder_at(0.15));
-        let spot_far = rasterized(plan(&[spot_light], Vec3::ZERO, 4.0).expect("plan").remove(0), occluder_at(2.0));
+        let spot_near = rasterized(
+            plan(&[spot_light], Vec3::ZERO, 4.0, ShadowMapType::Pcf).expect("plan").remove(0),
+            occluder_at(0.15),
+        );
+        let spot_far = rasterized(
+            plan(&[spot_light], Vec3::ZERO, 4.0, ShadowMapType::Pcf).expect("plan").remove(0),
+            occluder_at(2.0),
+        );
         let spot_near_w = penumbra_width(&spot_near, 0.8);
         let spot_far_w = penumbra_width(&spot_far, 0.8);
         assert!(
@@ -840,8 +895,14 @@ mod tests {
         );
 
         let point_light = Light { shadow_radius: 0.2, position: Vec3::new(0.0, 3.0, 0.0), ..point() };
-        let point_near = rasterized(plan(&[point_light], Vec3::ZERO, 4.0).expect("plan").remove(0), occluder_at(0.15));
-        let point_far = rasterized(plan(&[point_light], Vec3::ZERO, 4.0).expect("plan").remove(0), occluder_at(1.6));
+        let point_near = rasterized(
+            plan(&[point_light], Vec3::ZERO, 4.0, ShadowMapType::Pcf).expect("plan").remove(0),
+            occluder_at(0.15),
+        );
+        let point_far = rasterized(
+            plan(&[point_light], Vec3::ZERO, 4.0, ShadowMapType::Pcf).expect("plan").remove(0),
+            occluder_at(1.6),
+        );
         let point_near_w = penumbra_width(&point_near, 0.8);
         let point_far_w = penumbra_width(&point_far, 0.8);
         assert!(

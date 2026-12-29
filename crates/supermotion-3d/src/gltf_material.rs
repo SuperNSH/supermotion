@@ -221,12 +221,13 @@ fn map_ref<'a>(
     Ok(MapRef { texture, transform, set: moved.map_or(set, |set| set as u32) })
 }
 
-fn surface_map_ref<'a>(
+fn ext_map_ref<'a>(
     document: &'a gltf::Document,
     extensions: &Extensions<'_>,
-    (_, extension, slot): (SurfaceMap, &'static str, &str),
+    ext_name: &'static str,
+    slot: &str,
 ) -> Result<Option<MapRef<'a>>> {
-    let extension = extensions.get(extension)?;
+    let extension = extensions.get(ext_name)?;
     let Some(info) = extension.value(slot) else {
         return Ok(None);
     };
@@ -237,6 +238,14 @@ fn surface_map_ref<'a>(
     let set = info.get("texCoord").and_then(Value::as_u64).unwrap_or(0) as u32;
     let nested = info.get("extensions").and_then(Value::as_object);
     map_ref(texture, set, nested, extensions.material, slot).map(Some)
+}
+
+fn surface_map_ref<'a>(
+    document: &'a gltf::Document,
+    extensions: &Extensions<'_>,
+    (_, extension, slot): (SurfaceMap, &'static str, &str),
+) -> Result<Option<MapRef<'a>>> {
+    ext_map_ref(document, extensions, extension, slot)
 }
 
 pub(crate) fn read_material(
@@ -267,11 +276,29 @@ pub(crate) fn read_material(
         .transpose()?;
     let extensions = Extensions { fields: source.extensions(), material: name };
     let document = cache.document;
+    let spec_gloss = extensions.get("KHR_materials_pbrSpecularGlossiness")?;
+    let color = match color {
+        Some(map) => Some(map),
+        None if spec_gloss.is_present() => {
+            ext_map_ref(document, &extensions, "KHR_materials_pbrSpecularGlossiness", "diffuseTexture")?
+        }
+        None => None,
+    };
     let mut surface = Vec::new();
     for entry in SURFACE_TEXTURES {
         if let Some(map) = surface_map_ref(document, &extensions, entry)? {
             surface.push((entry, map));
         }
+    }
+    if spec_gloss.is_present()
+        && !surface.iter().any(|((kind, _, _), _)| *kind == SurfaceMap::SpecularColor)
+        && let Some(sg_map) =
+            ext_map_ref(document, &extensions, "KHR_materials_pbrSpecularGlossiness", "specularGlossinessTexture")?
+    {
+        surface.push((
+            (SurfaceMap::SpecularColor, "KHR_materials_pbrSpecularGlossiness", "specularGlossinessTexture"),
+            sg_map,
+        ));
     }
     let first = color.as_ref().map_or(0, |map| map.set);
     let second = [&roughness, &normal, &emissive, &occlusion]
@@ -388,6 +415,25 @@ fn apply_extensions(material: &mut Material, extensions: &Extensions<'_>) -> Res
         material.iridescence_ior = iridescence.number("iridescenceIor")?.unwrap_or(1.3);
         material.iridescence_thickness = iridescence.number("iridescenceThicknessMaximum")?.unwrap_or(400.0);
         material.iridescence_thickness_min = iridescence.number("iridescenceThicknessMinimum")?.unwrap_or(100.0);
+    }
+
+    let spec_gloss = extensions.get("KHR_materials_pbrSpecularGlossiness")?;
+    if spec_gloss.is_present() {
+        if let Some(diffuse) = spec_gloss.numbers::<4>("diffuseFactor")? {
+            material.color = Vec4::from_array(diffuse);
+        }
+        let sg_specular = spec_gloss.color("specularFactor")?.unwrap_or(Vec3::ONE);
+        let glossiness = spec_gloss.number("glossinessFactor")?.unwrap_or(1.0).clamp(0.0, 1.0);
+        material.specular_color = sg_specular;
+        material.roughness = (1.0 - glossiness).max(0.04);
+        let dielectric_f0 = 0.04;
+        let max_spec = sg_specular.max_element().clamp(0.0, 1.0);
+        let max_diff = material.color.truncate().max_element().clamp(0.0, 1.0);
+        material.metalness = if max_spec <= dielectric_f0 {
+            0.0
+        } else {
+            ((max_spec - dielectric_f0) / (max_spec + max_diff).max(1e-6)).clamp(0.0, 1.0)
+        };
     }
     Ok(())
 }

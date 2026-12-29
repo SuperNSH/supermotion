@@ -147,7 +147,11 @@ fn a_sunk_caster_is_dark_and_the_ground_itself_casts_nothing() -> Result<()> {
                 matrix: Mat4::IDENTITY,
                 material: unlit(Vec4::ONE),
                 instances: [(-1.0, -0.11), (0.0, second), (1.0, 0.5)]
-                    .map(|(x, y)| Instance { matrix: Mat4::from_translation(Vec3::new(x, y, 0.0)), color: Vec4::ONE })
+                    .map(|(x, y)| Instance {
+                        attrs: Vec4::ZERO,
+                        matrix: Mat4::from_translation(Vec3::new(x, y, 0.0)),
+                        color: Vec4::ONE,
+                    })
                     .to_vec(),
             },
             contact(0.1),

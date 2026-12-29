@@ -14,6 +14,7 @@ const REFERENCE: &[(&str, &str)] = &[
     ("media-fx", include_str!("../../../skills/supermotion/reference/media-fx.md")),
     ("audio-captions", include_str!("../../../skills/supermotion/reference/audio-captions.md")),
     ("review", include_str!("../../../skills/supermotion/reference/review.md")),
+    ("porting", include_str!("../../../skills/supermotion/reference/porting.md")),
 ];
 
 const ALIASES: &[(&str, &str)] = &[

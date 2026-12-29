@@ -27,6 +27,12 @@ pub(crate) fn render(summary: &RenderSummary) -> Value {
         "held": summary.deduped,
         "seconds": summary.elapsed.as_secs_f64(),
         "fps": summary.fps,
+        "renderer_used": summary.renderer_used,
+        "gpu_adapter": summary.gpu_adapter,
+        "encoder_used": summary.encoder_used,
+        "vram_bytes": summary.vram_bytes,
+        "size_bytes": summary.size_bytes,
+        "warnings": summary.warnings,
         "leftOut": left_out(&summary.left_out),
         "audioLeftOut": summary.audio_left_out,
     })

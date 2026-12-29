@@ -34,6 +34,9 @@ skrifa = { workspace = true }
 pollster = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 draco-core = { version = "2.6", default-features = false, features = ["encoder", "edgebreaker_valence_encode"] }
 supermotion-3d = { path = ".", features = ["gpu"] }

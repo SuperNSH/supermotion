@@ -1,4 +1,4 @@
-import { cleanup, computed, context, effect, Image, signal, Text, untracked, View, type JSX, type ViewStyle } from "nsh";
+import { Canvas, cleanup, computed, context, effect, Image, signal, Text, untracked, View, type CanvasRenderingContext2D, type JSX, type ViewStyle } from "nsh";
 
 import { parseColor, type Rgba } from "./color-parse";
 import type { LiveBaker } from "./bake";
@@ -12,7 +12,7 @@ type Value<T> = T | (() => T);
 export type Vec3Input = Value<Vec3>;
 export type Scale3D = Value<number | Vec3>;
 export type ColorInput3D = string | [number, number, number] | [number, number, number, number];
-export type Blending3D = "normal" | "additive";
+export type Blending3D = "normal" | "additive" | "multiply";
 
 export type Geometry =
   | "box"
@@ -30,7 +30,8 @@ export type Geometry =
   | "dodecahedron"
   | "torusKnot"
   | "roundedBox"
-  | "ring";
+  | "ring"
+  | "convex";
 
 export type SvgEmbed3D = string | { scene: Scene3DDesc | string; width: number; height: number };
 
@@ -47,11 +48,24 @@ export type ProceduralOptions3D = {
   rotation?: number;
   wrap?: TextureWrap3D;
   filter?: TextureFilter3D;
+  color?: boolean;
+  flipY?: boolean;
+  anisotropy?: number;
 };
 
 export type TextureSource3D =
   | string
-  | { src: string; repeat?: Vec2; offset?: Vec2; rotation?: number; wrap?: TextureWrap3D; filter?: TextureFilter3D }
+  | {
+      src: string;
+      repeat?: Vec2;
+      offset?: Vec2;
+      rotation?: number;
+      wrap?: TextureWrap3D;
+      filter?: TextureFilter3D;
+      color?: boolean;
+      flipY?: boolean;
+      anisotropy?: number;
+    }
   | {
       svg: string;
       width: number;
@@ -62,6 +76,9 @@ export type TextureSource3D =
       rotation?: number;
       wrap?: TextureWrap3D;
       filter?: TextureFilter3D;
+      color?: boolean;
+      flipY?: boolean;
+      anisotropy?: number;
     }
   | {
       scene: Scene3DDesc | string;
@@ -72,24 +89,76 @@ export type TextureSource3D =
       rotation?: number;
       wrap?: TextureWrap3D;
       filter?: TextureFilter3D;
+      color?: boolean;
+      flipY?: boolean;
+      anisotropy?: number;
+    }
+  | {
+      canvas: string;
+      width: number;
+      height: number;
+      repeat?: Vec2;
+      offset?: Vec2;
+      rotation?: number;
+      wrap?: TextureWrap3D;
+      filter?: TextureFilter3D;
+      color?: boolean;
+      flipY?: boolean;
+      anisotropy?: number;
     }
   | ({ procedural: ProceduralKind3D } & ProceduralOptions3D);
 
 export type ShaderUniformValue3D = number | Vec2 | Vec3 | [number, number, number, number] | string;
+
+export type StencilFunc3D =
+  | "never"
+  | "less"
+  | "equal"
+  | "lessEqual"
+  | "greater"
+  | "notEqual"
+  | "greaterEqual"
+  | "always";
+
+export type StencilOp3D =
+  | "keep"
+  | "zero"
+  | "replace"
+  | "incrementClamp"
+  | "decrementClamp"
+  | "invert"
+  | "incrementWrap"
+  | "decrementWrap";
+
+export type StencilState3D = {
+  func?: StencilFunc3D;
+  ref?: number;
+  readMask?: number;
+  writeMask?: number;
+  failOp?: StencilOp3D;
+  zFailOp?: StencilOp3D;
+  passOp?: StencilOp3D;
+};
 
 export type ShaderMaterial3D = {
   wgsl: string;
   vertexWgsl?: string;
   time?: number;
   uniforms?: Record<string, ShaderUniformValue3D> | ShaderUniformValue3D[];
+  maps?: Record<string, TextureSource3D>;
   transparent?: boolean;
   surface?: boolean;
+  defines?: Record<string, string | number | boolean>;
+  includes?: Record<string, string>;
 };
 
 export type SurfaceMaterialOptions3D = {
   time?: number;
   uniforms?: Record<string, ShaderUniformValue3D> | ShaderUniformValue3D[];
   map?: TextureSource3D;
+  maps?: Record<string, TextureSource3D>;
+  defines?: Record<string, string | number | boolean>;
+  includes?: Record<string, string>;
 };
 
 export type ShaderMaterialOptions3D = {
@@ -100,11 +169,14 @@ export type ShaderMaterialOptions3D = {
   blending?: Blending3D;
   doubleSided?: boolean;
   map?: TextureSource3D;
+  maps?: Record<string, TextureSource3D>;
   clipPlane?: [number, number, number, number] | null;
   wireframe?: boolean;
   flatShading?: boolean;
   color?: string;
   opacity?: number;
+  defines?: Record<string, string | number | boolean>;
+  includes?: Record<string, string>;
 };
 
 export type Material3D = {
@@ -135,12 +207,25 @@ export type Material3D = {
   opacity?: number;
   alphaMode?: AlphaMode3D;
   alphaCutoff?: number;
+  alphaTest?: number;
   wireframe?: boolean;
   flatShading?: boolean;
   doubleSided?: boolean;
   unlit?: boolean;
   blending?: Blending3D;
+  depthWrite?: boolean;
+  colorWrite?: boolean;
+  polygonOffset?: boolean;
+  polygonOffsetFactor?: number;
+  polygonOffsetUnits?: number;
+  dithering?: boolean;
+  renderOrder?: number;
+  stencil?: StencilState3D;
   map?: TextureSource3D;
+  alphaMap?: TextureSource3D;
+  lightMap?: TextureSource3D;
+  lightMapIntensity?: number;
+  gradientMap?: TextureSource3D;
   projection?: "triplanar";
   projectionScale?: number;
   matcap?: TextureSource3D;
@@ -169,12 +254,14 @@ export type Material3D = {
   emissiveFromColor?: number;
   shadowCatcher?: number;
   clipPlane?: [number, number, number, number] | null;
+  clipPlanes?: [number, number, number, number][];
   shader?: ShaderMaterial3D | null;
 };
 
 export type Instances3D = {
   matrices: number[][];
   colors?: ColorInput3D[];
+  attributes?: Record<string, number[]>;
 };
 
 export type BakedInstances3D = {
@@ -194,6 +281,7 @@ export type AnimationLayer3D = {
   loop?: boolean;
   weight?: number;
   additive?: boolean;
+  timeScale?: number;
 };
 
 type ModelPose3D = {
@@ -231,6 +319,9 @@ export type LightDesc3D = {
   shadowRadius?: number;
   shadowSamples?: number;
   shadowBias?: number;
+  shadowNormalBias?: number;
+  shadowBlurSamples?: number;
+  shadowCascades?: number;
   shadowBounds?: number;
   penumbra?: number;
   distance?: number;
@@ -318,7 +409,8 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
     | "sprite"
     | "reflector"
     | "edges"
-    | "text";
+    | "text"
+    | "lightProbe";
   node?: SdfNode3D;
   resolution?: number;
   bounds?: [Vec3, Vec3];
@@ -356,6 +448,13 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   tubularSegments?: number;
   radialSegments?: number;
   closed?: boolean;
+  dashSize?: number;
+  gapSize?: number;
+  dashScale?: number;
+  dashOffset?: number;
+  axisLock?: "none" | "y";
+  sh?: readonly [number, number, number][];
+  intensity?: number;
   depth?: number;
   bevelSize?: number;
   bevelSegments?: number;
@@ -392,6 +491,8 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   matrix?: number[];
   instances?: Instances3D | BakedInstances3D;
   material?: Material3D;
+  shader?: ShaderMaterial3D | null;
+  attributes?: Record<string, number[]>;
 };
 
 export type Quality3D = { mode: "path"; samples?: number; bounces?: number; seed?: number; denoise?: boolean; caustics?: boolean };
@@ -407,6 +508,9 @@ export type Scene3DDesc = {
   shadows?: boolean;
   antialias?: 1 | 2 | 4;
   toneMapping?: ToneMapping3D;
+  outputColorSpace?: OutputColorSpace3D;
+  shadowMapType?: ShadowMapType3D;
+  clipPlanes?: [number, number, number, number][];
   output?: Output3D;
   quality?: Quality3D | null;
   exposure?: number;
@@ -434,6 +538,8 @@ export type Camera3D = {
   near?: number;
   far?: number;
   projection?: "equirect";
+  lensShift?: Vec2;
+  projectionMatrix?: number[];
 };
 
 export type Sky3D = { sunElevation: number; sunAzimuth: number; turbidity?: number };
@@ -444,7 +550,9 @@ type BaseEnvironment3D = "studio" | "sunset" | "night" | "none" | { src: string 
 
 export type Environment3D = BaseEnvironment3D | { base?: BaseEnvironment3D; panels: Panel3D[] };
 
-export type ToneMapping3D = "aces" | "neutral" | "agx" | "linear";
+export type ToneMapping3D = "aces" | "neutral" | "agx" | "linear" | "reinhard" | "cineon";
+export type OutputColorSpace3D = "srgb" | "display-p3" | "rec2020";
+export type ShadowMapType3D = "basic" | "pcf" | "pcfSoft" | "vsm" | "pcss";
 
 export type Output3D =
   | "color"
@@ -483,7 +591,18 @@ export type PostFx3D = {
   lutIntensity?: number;
   halation?: number;
   halationThreshold?: number;
+  aa?: "none" | "fxaa" | "smaa";
+  sharpen?: number;
+  outline?: { thickness?: number; color?: ColorInput3D; threshold?: number };
+  halftone?: { scale?: number; angle?: number; dotSize?: number };
+  glitch?: { amount?: number; seed?: number };
+  tiltShift?: { focus?: number; range?: number; blur?: number };
+  anamorphicFlare?: { threshold?: number; intensity?: number; length?: number; color?: ColorInput3D };
+  ssr?: { strength?: number; maxDistance?: number };
+  gtao?: boolean;
 };
+
+export type Post3D = PostFx3D;
 
 export type ShadowFlags3D = { castShadow?: boolean; receiveShadow?: boolean };
 
@@ -505,6 +624,9 @@ type SceneValues = {
   shadows?: boolean;
   antialias?: 1 | 2 | 4;
   toneMapping?: ToneMapping3D;
+  outputColorSpace?: OutputColorSpace3D;
+  shadowMapType?: ShadowMapType3D;
+  clipPlanes?: [number, number, number, number][];
   output?: Output3D;
   quality?: Quality3D | null;
   exposure?: number;
@@ -607,6 +729,9 @@ export type LightProps = Reactive3D<{
   shadowRadius?: number;
   shadowSamples?: number;
   shadowBias?: number;
+  shadowNormalBias?: number;
+  shadowBlurSamples?: number;
+  shadowCascades?: number;
   shadowBounds?: number;
   penumbra?: number;
   distance?: number;
@@ -653,12 +778,38 @@ type VolumeValues = {
 export type Volume3DProps = Reactive3D<VolumeValues & { kind: VolumeKind3D; position?: Vec3; rotation?: Vec3; scale?: number | Vec3 }>;
 
 export type Line3DProps = Reactive3D<
-  Transform3D & { points: Vec3[]; width?: number; color?: ColorInput3D; draw?: Draw3D }
+  Transform3D & {
+    points: Vec3[];
+    width?: number;
+    color?: ColorInput3D;
+    draw?: Draw3D;
+    closed?: boolean;
+    dashSize?: number;
+    gapSize?: number;
+    dashScale?: number;
+    dashOffset?: number;
+    colors?: ColorInput3D[];
+  }
 >;
 
 export type LineSegments3DProps = Reactive3D<
-  Transform3D & { segments: [Vec3, Vec3][]; width?: number; color?: ColorInput3D }
+  Transform3D & {
+    segments: [Vec3, Vec3][];
+    width?: number;
+    color?: ColorInput3D;
+    dashSize?: number;
+    gapSize?: number;
+    dashScale?: number;
+    dashOffset?: number;
+    colors?: ColorInput3D[];
+  }
 >;
+
+export type LightProbe3DProps = Reactive3D<{
+  sh: readonly [number, number, number][];
+  intensity?: number;
+  objectId?: number;
+}>;
 
 export type ContactShadows3DProps = Reactive3D<{
   position?: Vec3;
@@ -686,6 +837,11 @@ export type Points3DProps = Reactive3D<
     sizeAttenuation?: boolean;
     blending?: Blending3D;
     map?: TextureSource3D;
+    shader?: string | ShaderMaterial3D;
+    attributes?: Record<string, number[]>;
+    uniforms?: Record<string, ShaderUniformValue3D> | ShaderUniformValue3D[];
+    time?: number;
+    maps?: Record<string, TextureSource3D>;
   }
 >;
 
@@ -699,6 +855,7 @@ export type Sprite3DProps = Reactive3D<{
   sizeAttenuation?: boolean;
   blending?: Blending3D;
   depthTest?: boolean;
+  axisLock?: "none" | "y";
   map?: TextureSource3D;
   scale?: number | Vec3;
   objectId?: number;
@@ -786,6 +943,7 @@ const GEOMETRIES: readonly Geometry[] = [
   "torusKnot",
   "roundedBox",
   "ring",
+  "convex",
 ];
 const ENVIRONMENTS: readonly Environment3D[] = ["studio", "sunset", "night", "none"];
 const ALIGNS: readonly TextAlign3D[] = ["left", "center", "right"];
@@ -801,20 +959,39 @@ function unwrapChild(child: unknown): unknown {
 
 let sampledFrame: number | null = null;
 
+function recordCanvasEntry(map: Map<string, CanvasTextureEntry>, entry: CanvasTextureEntry): void {
+  const existing = map.get(entry.name);
+  if (
+    existing !== undefined &&
+    (existing.draw !== entry.draw || existing.width !== entry.width || existing.height !== entry.height)
+  ) {
+    throw new Error(`canvasTexture: duplicate canvasTexture name "${entry.name}" with different draw or size`);
+  }
+  map.set(entry.name, entry);
+}
+
 function reactive<T>(build: () => T): () => T {
   let builtAt = Number.NaN;
   const result = computed(() => {
     builtAt = untracked(rootFrame.frame);
+    const prev = activeCanvasCollector;
+    const local = new Map<string, CanvasTextureEntry>();
+    activeCanvasCollector = local;
     try {
-      return { value: build() };
+      return { value: build(), canvases: local };
     } catch (error) {
-      return { error };
+      return { error, canvases: local };
+    } finally {
+      activeCanvasCollector = prev;
     }
   });
   return () => {
     // why: an nsh memo that follows the clock holds the whole frame's value, and a shutter sub-frame needs its own.
     if (builtAt === sampledFrame) return build();
     const held = result();
+    if (activeCanvasCollector !== null) {
+      for (const entry of held.canvases.values()) recordCanvasEntry(activeCanvasCollector, entry);
+    }
     if ("error" in held) throw held.error;
     return held.value;
   };
@@ -1025,13 +1202,15 @@ function animationLayers(component: string, layers: AnimationLayer3D[]): Record<
   return layers.map((layer) => {
     const weight = finite(component, "animations weight", layer.weight ?? 1);
     if (weight < 0) throw new Error(`${component}: animations weight must be 0 or above, got ${weight}`);
-    return {
+    const out: Record<string, unknown> = {
       clip: modelName(component, "animations clip", "clip", layer.clip),
       time: finite(component, "animations time", layer.time),
       loop: boolean(component, "animations loop", layer.loop ?? true),
       weight,
       additive: boolean(component, "animations additive", layer.additive ?? false),
     };
+    if (layer.timeScale !== undefined) out.timeScale = finite(component, "animations timeScale", layer.timeScale);
+    return out;
   });
 }
 
@@ -1154,12 +1333,48 @@ function cameraJson(component: string, camera: Camera3D | ModelCamera3D, size: P
   out.near = finite(component, "camera near", camera.near ?? 0.1);
   out.far = finite(component, "camera far", camera.far ?? 100);
   if (camera.projection !== undefined) out.projection = camera.projection;
+  if (camera.lensShift !== undefined) out.lensShift = vec2(component, "camera lensShift", camera.lensShift);
+  if (camera.projectionMatrix !== undefined) {
+    if (!Array.isArray(camera.projectionMatrix) || camera.projectionMatrix.length !== 16) {
+      throw new Error(`${component}: camera projectionMatrix must have 16 finite numbers`);
+    }
+    out.projectionMatrix = camera.projectionMatrix.map((v) => finite(component, "camera projectionMatrix", v));
+  }
   return out;
 }
 
 const TEXTURE_WRAPS: readonly TextureWrap3D[] = ["repeat", "clamp", "mirror"];
 const TEXTURE_FILTERS: readonly TextureFilter3D[] = ["linear", "nearest"];
 const ALPHA_MODES: readonly AlphaMode3D[] = ["auto", "opaque", "mask", "blend"];
+const SHADER_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+type CanvasTextureEntry = {
+  name: string;
+  width: number;
+  height: number;
+  draw: (cx: CanvasRenderingContext2D) => void;
+};
+
+const canvasTextures = new WeakMap<object, CanvasTextureEntry>();
+let activeCanvasCollector: Map<string, CanvasTextureEntry> | null = null;
+
+function canvasDimension(component: string, prop: string, value: number): number {
+  const whole = wholeNumber(value);
+  if (!Number.isInteger(whole) || whole < 1 || whole > 8192) {
+    throw new Error(`${component}: ${prop} must be a whole number from 1 to 8192, got ${value}`);
+  }
+  return whole;
+}
+
+function sameCanvasList(a: CanvasTextureEntry[], b: CanvasTextureEntry[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].name !== b[i].name || a[i].width !== b[i].width || a[i].height !== b[i].height || a[i].draw !== b[i].draw) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function bakedInstancesJson(component: string, instances: BakedInstances3D): Record<string, unknown> {
   const { key, track, at } = instances.baked;
@@ -1189,7 +1404,14 @@ function instancesJsonString(component: string, instances: Instances3D | BakedIn
     mats[i] = formatMatrix(m);
   }
   const colors = colorListJson(component, "instances.colors", instances.colors);
-  return colors === null ? `{"matrices":[${mats.join(",")}]}` : `{"matrices":[${mats.join(",")}],"colors":${JSON.stringify(colors)}}`;
+  const attrs =
+    instances.attributes === undefined || instances.attributes === null
+      ? null
+      : pointAttributesJson(component, instances.attributes, instances.matrices.length, "matrices");
+  const extra =
+    (colors === null ? "" : `,"colors":${JSON.stringify(colors)}`) +
+    (attrs === null ? "" : `,"attributes":${JSON.stringify(attrs)}`);
+  return `{"matrices":[${mats.join(",")}]${extra}}`;
 }
 
 function instancesJson(
@@ -1208,13 +1430,18 @@ function instancesJson(
     return m.map((v) => finite(component, "instances.matrices", v));
   });
   const colors = colorListJson(component, "instances.colors", instances.colors);
-  return colors === null ? { matrices } : { matrices, colors };
+  const out: Record<string, unknown> = { matrices };
+  if (colors !== null) out.colors = colors;
+  if (instances.attributes !== undefined && instances.attributes !== null) {
+    out.attributes = pointAttributesJson(component, instances.attributes, instances.matrices.length, "matrices");
+  }
+  return out;
 }
 
 function textureSamplerProps(
   component: string,
   prop: string,
-  source: { wrap?: TextureWrap3D; filter?: TextureFilter3D },
+  source: { wrap?: TextureWrap3D; filter?: TextureFilter3D; color?: boolean; flipY?: boolean; anisotropy?: number },
   out: Record<string, unknown>,
 ): void {
   if (source.wrap !== undefined && source.wrap !== null) {
@@ -1228,6 +1455,19 @@ function textureSamplerProps(
       throw new Error(`${component}: ${prop} filter must be one of ${TEXTURE_FILTERS.join(", ")}, got ${String(source.filter)}`);
     }
     out.filter = source.filter;
+  }
+  if (source.color !== undefined && source.color !== null) {
+    out.color = boolean(component, `${prop} color`, source.color);
+  }
+  if (source.flipY !== undefined && source.flipY !== null) {
+    out.flipY = boolean(component, `${prop} flipY`, source.flipY);
+  }
+  if (source.anisotropy !== undefined && source.anisotropy !== null) {
+    const value = wholeNumber(finite(component, `${prop} anisotropy`, source.anisotropy));
+    if (!Number.isInteger(value) || value < 1 || value > 16) {
+      throw new Error(`${component}: ${prop} anisotropy must be a whole number from 1 to 16, got ${value}`);
+    }
+    out.anisotropy = value;
   }
 }
 
@@ -1287,6 +1527,23 @@ function textureSourceJson(component: string, prop: string, source: TextureSourc
     textureSamplerProps(component, prop, source, out);
     return out;
   }
+  if ("canvas" in source) {
+    if (typeof source.canvas !== "string" || source.canvas.length === 0) {
+      throw new Error(`${component}: ${prop} canvas name must be a non-empty string`);
+    }
+    const width = canvasDimension(component, `${prop} width`, source.width);
+    const height = canvasDimension(component, `${prop} height`, source.height);
+    const entry = canvasTextures.get(source);
+    if (activeCanvasCollector !== null && entry !== undefined) {
+      recordCanvasEntry(activeCanvasCollector, { name: source.canvas, width, height, draw: entry.draw });
+    }
+    const out: Record<string, unknown> = { canvas: source.canvas, width, height };
+    if (repeat !== undefined) out.repeat = repeat;
+    if (offset !== undefined) out.offset = offset;
+    if (rotation !== undefined) out.rotation = rotation;
+    textureSamplerProps(component, prop, source, out);
+    return out;
+  }
   if ("procedural" in source) {
     const out: Record<string, unknown> = { procedural: source.procedural };
     if (source.seed !== undefined) out.seed = finite(component, `${prop} seed`, source.seed);
@@ -1298,7 +1555,7 @@ function textureSourceJson(component: string, prop: string, source: TextureSourc
     textureSamplerProps(component, prop, source, out);
     return out;
   }
-  throw new Error(`${component}: ${prop} must be a string or { src | svg | scene | procedural } object`);
+  throw new Error(`${component}: ${prop} must be a string or { src | svg | scene | canvas | procedural } object`);
 }
 
 export function sunDirection(elevation: number, azimuth: number): Vec3 {
@@ -1349,6 +1606,9 @@ function backgroundValue(component: string, background: ColorInput3D | "environm
 
 const normalized = new WeakSet<object>();
 
+const OUTPUT_COLOR_SPACES: readonly OutputColorSpace3D[] = ["srgb", "display-p3", "rec2020"];
+const SHADOW_MAP_TYPES: readonly ShadowMapType3D[] = ["basic", "pcf", "pcfSoft", "vsm", "pcss"];
+
 const KIND_COMPONENTS: Record<ObjectDesc3D["kind"], string> = {
   mesh: "Mesh",
   model: "Mesh",
@@ -1369,7 +1629,58 @@ const KIND_COMPONENTS: Record<ObjectDesc3D["kind"], string> = {
   reflector: "Reflector3D",
   edges: "Edges3D",
   text: "Text3D",
+  lightProbe: "LightProbe3D",
 };
+
+function outputColorSpaceValue(component: string, value: OutputColorSpace3D | undefined): OutputColorSpace3D | undefined {
+  if (value === undefined) return undefined;
+  if (!OUTPUT_COLOR_SPACES.includes(value)) {
+    throw new Error(`${component}: outputColorSpace must be one of ${OUTPUT_COLOR_SPACES.join(", ")}, got ${String(value)}`);
+  }
+  return value;
+}
+
+function shadowMapTypeValue(component: string, value: ShadowMapType3D | undefined): ShadowMapType3D | undefined {
+  if (value === undefined) return undefined;
+  if (!SHADOW_MAP_TYPES.includes(value)) {
+    throw new Error(`${component}: shadowMapType must be one of ${SHADOW_MAP_TYPES.join(", ")}, got ${String(value)}`);
+  }
+  return value;
+}
+
+function lightProbeShJson(component: string, sh: unknown): [number, number, number][] {
+  if (!Array.isArray(sh) || sh.length !== 9) {
+    throw new Error(`${component}: sh must contain exactly 9 RGB triples`);
+  }
+  return sh.map((coeff, i) => vec3(component, `sh[${i}]`, coeff));
+}
+
+function shadowExtraJson(
+  component: string,
+  l: { shadowNormalBias?: number; shadowBlurSamples?: number; shadowCascades?: number },
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (l.shadowNormalBias !== undefined) {
+    const bias = finite(component, "shadowNormalBias", l.shadowNormalBias);
+    if (bias < 0) throw new Error(`${component}: shadowNormalBias must be 0 or above, got ${bias}`);
+    out.shadowNormalBias = bias;
+  }
+  if (l.shadowBlurSamples !== undefined) {
+    const samples = wholeNumber(finite(component, "shadowBlurSamples", l.shadowBlurSamples));
+    if (!Number.isInteger(samples) || samples < 1) {
+      throw new Error(`${component}: shadowBlurSamples must be a whole number of at least 1, got ${samples}`);
+    }
+    out.shadowBlurSamples = samples;
+  }
+  if (l.shadowCascades !== undefined) {
+    const cascades = wholeNumber(finite(component, "shadowCascades", l.shadowCascades));
+    if (!Number.isInteger(cascades) || cascades < 1 || cascades > 4) {
+      throw new Error(`${component}: shadowCascades must be a whole number from 1 to 4, got ${cascades}`);
+    }
+    out.shadowCascades = cascades;
+  }
+  return out;
+}
 
 function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<string, unknown> {
   if (normalized.has(desc)) return desc as unknown as Record<string, unknown>;
@@ -1415,6 +1726,7 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
       out.shadowBias = bias;
     }
     if (l.shadowBounds !== undefined) out.shadowBounds = finite("Light", "shadowBounds", l.shadowBounds);
+    Object.assign(out, shadowExtraJson("Light", l));
     if (l.penumbra !== undefined) out.penumbra = unit("Light", "penumbra", l.penumbra);
     if (l.map !== undefined) out.map = textureSourceJson("Light", "map", l.map);
     if (l.mapTime !== undefined) out.mapTime = finite("Light", "mapTime", l.mapTime);
@@ -1504,6 +1816,20 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     if (obj.tubularSegments !== undefined) out.tubularSegments = integer(label, "tubularSegments", obj.tubularSegments);
     if (obj.radialSegments !== undefined) out.radialSegments = integer(label, "radialSegments", obj.radialSegments);
     if (obj.closed !== undefined) out.closed = Boolean(obj.closed);
+    if (obj.dashSize !== undefined) out.dashSize = finite(label, "dashSize", obj.dashSize);
+    if (obj.gapSize !== undefined) out.gapSize = finite(label, "gapSize", obj.gapSize);
+    if (obj.dashScale !== undefined) out.dashScale = finite(label, "dashScale", obj.dashScale);
+    if (obj.dashOffset !== undefined) out.dashOffset = finite(label, "dashOffset", obj.dashOffset);
+    if (obj.axisLock !== undefined) {
+      if (obj.axisLock !== "none" && obj.axisLock !== "y") {
+        throw new Error(`${label}: axisLock must be "none" or "y", got ${String(obj.axisLock)}`);
+      }
+      out.axisLock = obj.axisLock;
+    }
+    if (obj.kind === "lightProbe") {
+      out.sh = lightProbeShJson(label, obj.sh);
+      out.intensity = finite(label, "intensity", obj.intensity ?? 1);
+    }
     if (obj.depth !== undefined) out.depth = positive(label, "depth", obj.depth);
     if (obj.bevelSize !== undefined) out.bevelSize = finite(label, "bevelSize", obj.bevelSize);
     if (obj.bevelSegments !== undefined) out.bevelSegments = integer(label, "bevelSegments", obj.bevelSegments);
@@ -1534,6 +1860,11 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     if (obj.fontData !== undefined) out.fontData = obj.fontData;
     if (obj.instances !== undefined) out.instances = instancesJson(label, obj.instances);
     if (obj.material !== undefined) out.material = materialJson(label, obj.material);
+    if (obj.shader !== undefined) out.shader = shaderJson(label, obj.shader);
+    if (obj.attributes !== undefined) {
+      const count = Array.isArray(obj.positions) ? obj.positions.length : null;
+      out.attributes = pointAttributesJson(label, obj.attributes, count);
+    }
     return out;
   });
   const out: Record<string, unknown> = {
@@ -1571,6 +1902,11 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
   if (desc.backgroundBlurriness !== undefined) {
     out.backgroundBlurriness = unit(component, "backgroundBlurriness", desc.backgroundBlurriness);
   }
+  const colorSpace = outputColorSpaceValue(component, desc.outputColorSpace);
+  if (colorSpace !== undefined) out.outputColorSpace = colorSpace;
+  const shadowType = shadowMapTypeValue(component, desc.shadowMapType);
+  if (shadowType !== undefined) out.shadowMapType = shadowType;
+  if (desc.clipPlanes !== undefined) out.clipPlanes = clipPlanesJson(component, "clipPlanes", desc.clipPlanes);
   normalized.add(out);
   return out;
 }
@@ -1594,6 +1930,66 @@ function clipPlaneJson(component: string, value: unknown): [number, number, numb
   return [nx, ny, nz, d];
 }
 
+function clipPlanesJson(
+  component: string,
+  prop: string,
+  value: unknown,
+): [number, number, number, number][] | null {
+  if (value === undefined || value === null) return null;
+  if (!Array.isArray(value)) throw new Error(`${component}: ${prop} must be an array of up to 4 planes`);
+  if (value.length > 4) throw new Error(`${component}: ${prop} accepts at most 4 planes, got ${value.length}`);
+  return value.map((plane) => clipPlaneJson(component, plane) as [number, number, number, number]);
+}
+
+const STENCIL_FUNCS: readonly StencilFunc3D[] = [
+  "never",
+  "less",
+  "equal",
+  "lessEqual",
+  "greater",
+  "notEqual",
+  "greaterEqual",
+  "always",
+];
+
+const STENCIL_OPS: readonly StencilOp3D[] = [
+  "keep",
+  "zero",
+  "replace",
+  "incrementClamp",
+  "decrementClamp",
+  "invert",
+  "incrementWrap",
+  "decrementWrap",
+];
+
+function stencilJson(component: string, stencil: StencilState3D | null | undefined): Record<string, unknown> | null {
+  if (stencil === undefined || stencil === null) return null;
+  if (typeof stencil !== "object" || Array.isArray(stencil)) {
+    throw new Error(`${component}: material stencil must be an object`);
+  }
+  const out: Record<string, unknown> = {};
+  if (stencil.func !== undefined) {
+    if (!STENCIL_FUNCS.includes(stencil.func)) {
+      throw new Error(`${component}: material stencil.func must be one of ${STENCIL_FUNCS.join(", ")}, got ${String(stencil.func)}`);
+    }
+    out.func = stencil.func;
+  }
+  if (stencil.ref !== undefined) out.ref = integer(component, "material stencil.ref", stencil.ref);
+  if (stencil.readMask !== undefined) out.readMask = integer(component, "material stencil.readMask", stencil.readMask);
+  if (stencil.writeMask !== undefined) out.writeMask = integer(component, "material stencil.writeMask", stencil.writeMask);
+  for (const opKey of ["failOp", "zFailOp", "passOp"] as const) {
+    const op = stencil[opKey];
+    if (op !== undefined) {
+      if (!STENCIL_OPS.includes(op)) {
+        throw new Error(`${component}: material stencil.${opKey} must be one of ${STENCIL_OPS.join(", ")}, got ${String(op)}`);
+      }
+      out[opKey] = op;
+    }
+  }
+  return out;
+}
+
 function shaderUniformJson(component: string, name: string, value: ShaderUniformValue3D): unknown {
   if (typeof value === "number") return finite(component, `material shader uniform "${name}"`, value);
   if (typeof value === "string") return { color: colorJson(component, value) };
@@ -1603,6 +1999,34 @@ function shaderUniformJson(component: string, name: string, value: ShaderUniform
   throw new Error(
     `${component}: material shader uniform "${name}" must be a finite number, color string, or 2-4 element array`,
   );
+}
+
+function validateShaderMaps(component: string, maps: unknown): string[] {
+  if (typeof maps !== "object" || maps === null || Array.isArray(maps)) {
+    throw new Error(`${component}: maps must be a plain object with 1 to 4 entries`);
+  }
+  const keys = Object.keys(maps).sort();
+  if (keys.length < 1 || keys.length > 4) {
+    throw new Error(`${component}: maps must have 1 to 4 entries, got ${keys.length}`);
+  }
+  for (const key of keys) {
+    if (!SHADER_IDENT.test(key)) {
+      throw new Error(`${component}: maps key "${key}" must be a valid identifier`);
+    }
+    if (key === "map" || key === "content") {
+      throw new Error(`${component}: maps key "${key}" is reserved`);
+    }
+  }
+  return keys;
+}
+
+function shaderMapsJson(component: string, maps: Record<string, TextureSource3D>): Record<string, unknown> {
+  const keys = validateShaderMaps(component, maps);
+  const out: Record<string, unknown> = {};
+  for (const key of keys) {
+    out[key] = textureSourceJson(component, `maps.${key}`, maps[key]);
+  }
+  return out;
 }
 
 function shaderJson(component: string, shader: ShaderMaterial3D | null | undefined): Record<string, unknown> | null {
@@ -1636,13 +2060,21 @@ function shaderJson(component: string, shader: ShaderMaterial3D | null | undefin
       throw new Error(`${component}: material shader uniforms must be an object or array`);
     }
   }
-  const out: Record<string, unknown> = { wgsl: shader.wgsl, time, transparent, uniforms };
+  const wgsl =
+    shader.defines !== undefined || shader.includes !== undefined
+      ? compileShaderDefines(shader.wgsl, shader.defines, shader.includes)
+      : shader.wgsl;
+  const out: Record<string, unknown> = { wgsl, time, transparent, uniforms };
+  if (shader.maps !== undefined && shader.maps !== null) out.maps = shaderMapsJson(component, shader.maps);
   if (shader.surface !== undefined) out.surface = boolean(component, "material shader surface", shader.surface);
   if (shader.vertexWgsl !== undefined) {
     if (typeof shader.vertexWgsl !== "string" || shader.vertexWgsl.trim().length === 0) {
       throw new Error(`${component}: material shader vertexWgsl must be a non-empty string`);
     }
-    out.vertexWgsl = shader.vertexWgsl;
+    out.vertexWgsl =
+      shader.defines !== undefined || shader.includes !== undefined
+        ? compileShaderDefines(shader.vertexWgsl, shader.defines, shader.includes)
+        : shader.vertexWgsl;
   }
   return out;
 }
@@ -1745,9 +2177,15 @@ function materialJson(component: string, material: Material3D | null | undefined
     material.attenuationColor === undefined || material.attenuationColor === null
       ? null
       : colorInputJson(component, material.attenuationColor as ColorInput3D).slice(0, 3);
-  const alphaMode =
-    material.alphaMode === undefined || material.alphaMode === null
+  const alphaTest =
+    material.alphaTest === undefined || material.alphaTest === null
       ? null
+      : unit(component, "material alphaTest", material.alphaTest);
+  const alphaMode: unknown =
+    material.alphaMode === undefined || material.alphaMode === null
+      ? alphaTest === null
+        ? null
+        : { mask: alphaTest }
       : (() => {
           if (!ALPHA_MODES.includes(material.alphaMode)) {
             throw new Error(`${component}: material alphaMode must be one of ${ALPHA_MODES.join(", ")}, got ${String(material.alphaMode)}`);
@@ -1758,6 +2196,17 @@ function materialJson(component: string, material: Material3D | null | undefined
     material.alphaCutoff === undefined || material.alphaCutoff === null
       ? null
       : unit(component, "material alphaCutoff", material.alphaCutoff);
+  const blending =
+    material.blending === undefined || material.blending === null
+      ? null
+      : (() => {
+          if (material.blending !== "normal" && material.blending !== "additive" && material.blending !== "multiply") {
+            throw new Error(
+              `${component}: material blending must be normal, additive, or multiply, got ${String(material.blending)}`,
+            );
+          }
+          return material.blending;
+        })();
   const raw: Record<string, unknown> = {
     color,
     metalness: optionalFinite(component, "material metalness", material.metalness),
@@ -1791,8 +2240,22 @@ function materialJson(component: string, material: Material3D | null | undefined
     flatShading: material.flatShading ?? null,
     doubleSided: material.doubleSided ?? null,
     unlit: material.unlit ?? null,
-    blending: material.blending ?? null,
+    blending,
+    depthWrite: material.depthWrite === undefined ? null : boolean(component, "material depthWrite", material.depthWrite),
+    colorWrite: material.colorWrite === undefined ? null : boolean(component, "material colorWrite", material.colorWrite),
+    polygonOffset:
+      material.polygonOffset === undefined ? null : boolean(component, "material polygonOffset", material.polygonOffset),
+    polygonOffsetFactor: optionalFinite(component, "material polygonOffsetFactor", material.polygonOffsetFactor),
+    polygonOffsetUnits: optionalFinite(component, "material polygonOffsetUnits", material.polygonOffsetUnits),
+    dithering: material.dithering === undefined ? null : boolean(component, "material dithering", material.dithering),
+    renderOrder:
+      material.renderOrder === undefined ? null : integer(component, "material renderOrder", material.renderOrder),
+    stencil: stencilJson(component, material.stencil),
     map: textureSourceJson(component, "material map", material.map),
+    alphaMap: textureSourceJson(component, "material alphaMap", material.alphaMap),
+    lightMap: textureSourceJson(component, "material lightMap", material.lightMap),
+    lightMapIntensity: optionalFinite(component, "material lightMapIntensity", material.lightMapIntensity),
+    gradientMap: textureSourceJson(component, "material gradientMap", material.gradientMap),
     projection: material.projection ?? null,
     projectionScale: optionalFinite(component, "material projectionScale", material.projectionScale),
     matcap: textureSourceJson(component, "material matcap", material.matcap),
@@ -1810,6 +2273,7 @@ function materialJson(component: string, material: Material3D | null | undefined
     emissiveFromColor: optionalFinite(component, "material emissiveFromColor", material.emissiveFromColor),
     shadowCatcher: optionalFinite(component, "material shadowCatcher", material.shadowCatcher),
     clipPlane: clipPlaneJson(component, material.clipPlane),
+    clipPlanes: clipPlanesJson(component, "material clipPlanes", material.clipPlanes),
     shader: shaderJson(component, material.shader),
   };
   const compact: Record<string, unknown> = {};
@@ -1986,6 +2450,63 @@ function postJson(component: string, post: PostFx3D | null | undefined): Record<
   };
   if (halation !== undefined) out.halation = halation;
   if (halationThreshold !== undefined) out.halationThreshold = halationThreshold;
+  if (post.aa !== undefined) {
+    if (post.aa !== "none" && post.aa !== "fxaa" && post.aa !== "smaa") {
+      throw new Error(`${component}: post aa must be "none", "fxaa", or "smaa", got ${String(post.aa)}`);
+    }
+    out.aa = post.aa;
+  }
+  if (post.sharpen !== undefined) out.sharpen = finite(component, "post sharpen", post.sharpen);
+  if (post.outline !== undefined) {
+    const o: Record<string, unknown> = {};
+    if (post.outline.thickness !== undefined) o.thickness = finite(component, "post outline.thickness", post.outline.thickness);
+    if (post.outline.color !== undefined) o.color = colorInputJson(component, post.outline.color).slice(0, 3);
+    if (post.outline.threshold !== undefined) o.threshold = finite(component, "post outline.threshold", post.outline.threshold);
+    out.outline = o;
+  }
+  if (post.halftone !== undefined) {
+    const h: Record<string, unknown> = {};
+    if (post.halftone.scale !== undefined) h.scale = finite(component, "post halftone.scale", post.halftone.scale);
+    if (post.halftone.angle !== undefined) h.angle = finite(component, "post halftone.angle", post.halftone.angle);
+    if (post.halftone.dotSize !== undefined) h.dotSize = finite(component, "post halftone.dotSize", post.halftone.dotSize);
+    out.halftone = h;
+  }
+  if (post.glitch !== undefined) {
+    const g: Record<string, unknown> = {};
+    if (post.glitch.amount !== undefined) g.amount = finite(component, "post glitch.amount", post.glitch.amount);
+    if (post.glitch.seed !== undefined) g.seed = finite(component, "post glitch.seed", post.glitch.seed);
+    out.glitch = g;
+  }
+  if (post.tiltShift !== undefined) {
+    const t: Record<string, unknown> = {};
+    if (post.tiltShift.focus !== undefined) t.focus = finite(component, "post tiltShift.focus", post.tiltShift.focus);
+    if (post.tiltShift.range !== undefined) t.range = finite(component, "post tiltShift.range", post.tiltShift.range);
+    if (post.tiltShift.blur !== undefined) t.blur = finite(component, "post tiltShift.blur", post.tiltShift.blur);
+    out.tiltShift = t;
+  }
+  if (post.anamorphicFlare !== undefined) {
+    const f: Record<string, unknown> = {};
+    if (post.anamorphicFlare.threshold !== undefined) {
+      f.threshold = finite(component, "post anamorphicFlare.threshold", post.anamorphicFlare.threshold);
+    }
+    if (post.anamorphicFlare.intensity !== undefined) {
+      f.intensity = finite(component, "post anamorphicFlare.intensity", post.anamorphicFlare.intensity);
+    }
+    if (post.anamorphicFlare.length !== undefined) {
+      f.length = finite(component, "post anamorphicFlare.length", post.anamorphicFlare.length);
+    }
+    if (post.anamorphicFlare.color !== undefined) {
+      f.color = colorInputJson(component, post.anamorphicFlare.color).slice(0, 3);
+    }
+    out.anamorphicFlare = f;
+  }
+  if (post.ssr !== undefined) {
+    const s: Record<string, unknown> = {};
+    if (post.ssr.strength !== undefined) s.strength = finite(component, "post ssr.strength", post.ssr.strength);
+    if (post.ssr.maxDistance !== undefined) s.maxDistance = finite(component, "post ssr.maxDistance", post.ssr.maxDistance);
+    out.ssr = s;
+  }
+  if (post.gtao !== undefined) out.gtao = boolean(component, "post gtao", post.gtao);
   return out;
 }
 
@@ -2492,10 +3013,15 @@ export function previewBaker(client: () => Preview3dClient = getPreviewClient): 
   };
 }
 
-function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: () => number): () => string | string[] {
+function createSceneDescriptor(
+  values: SceneValues,
+  emitters: Emit[],
+  revision: () => number,
+  collectedCanvases?: { current: CanvasTextureEntry[] },
+): () => string | string[] {
   const component = "Scene3D";
   const last = ConfigContext().durationInFrames - 1;
-  const buildScene = (motionBlur: string): string => {
+  const buildScene = (motionBlur: string): { json: string; canvases: CanvasTextureEntry[] } => {
     const antialias = values.antialias ?? 2;
     if (antialias !== 1 && antialias !== 2 && antialias !== 4) {
       throw new Error(`${component}: antialias must be 1, 2 or 4, got ${antialias}`);
@@ -2520,6 +3046,13 @@ function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: 
       values.backgroundBlurriness === undefined
         ? ""
         : `"backgroundBlurriness":${unit(component, "backgroundBlurriness", values.backgroundBlurriness)},`;
+    const colorSpace = outputColorSpaceValue(component, values.outputColorSpace);
+    const outputColorSpace = colorSpace === undefined ? "" : `"outputColorSpace":${JSON.stringify(colorSpace)},`;
+    const shadowType = shadowMapTypeValue(component, values.shadowMapType);
+    const shadowMapType = shadowType === undefined ? "" : `"shadowMapType":${JSON.stringify(shadowType)},`;
+    const clipPlanesList =
+      values.clipPlanes === undefined ? null : clipPlanesJson(component, "clipPlanes", values.clipPlanes);
+    const clipPlanes = clipPlanesList === null ? "" : `"clipPlanes":${JSON.stringify(clipPlanesList)},`;
     const ssao = `"ssao":${JSON.stringify(ssaoJson(component, values.ssao))},`;
     const lensDof = dofJson(component, values.dof, values.camera, values);
     const dof = values.dof === undefined ? "" : `"dof":${JSON.stringify(lensDof)},`;
@@ -2533,23 +3066,38 @@ function createSceneDescriptor(values: SceneValues, emitters: Emit[], revision: 
     const quality = traced === null ? "" : `"quality":${JSON.stringify(traced)},`;
     const lights: string[] = [];
     const objects: string[] = [];
-    for (let i = 0; i < emitters.length; i++) emitters[i](IDENTITY, lights, objects, 0);
-    return `{"camera":${camera},${envRotation}${backgroundRotation}${backgroundBlurriness}${ssao}${dof}${godRays}${lens}${post}${output}${quality}${motionBlur}${fields}${settings},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
+    const previousCollector = activeCanvasCollector;
+    const canvasMap = new Map<string, CanvasTextureEntry>();
+    activeCanvasCollector = canvasMap;
+    try {
+      for (let i = 0; i < emitters.length; i++) emitters[i](IDENTITY, lights, objects, 0);
+    } finally {
+      activeCanvasCollector = previousCollector;
+    }
+    const canvases = [...canvasMap.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    return {
+      json: `{"camera":${camera},${envRotation}${backgroundRotation}${backgroundBlurriness}${outputColorSpace}${shadowMapType}${clipPlanes}${ssao}${dof}${godRays}${lens}${post}${output}${quality}${motionBlur}${fields}${settings},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}` ,
+      canvases,
+    };
   };
   return (): string | string[] => {
     void revision();
     const mb = motionBlurConfig(component, values.motionBlur);
     if (mb === null || mb.samples === 1 || mb.shutterAngle === 0) {
-      return buildScene("");
+      const built = buildScene("");
+      if (collectedCanvases !== undefined) collectedCanvases.current = built.canvases;
+      return built.json;
     }
     const mbField = `"motionBlur":${JSON.stringify(mb)},`;
-    const blurred = (): string => buildScene(mbField);
+    const blurred = (): { json: string; canvases: CanvasTextureEntry[] } => buildScene(mbField);
     const frame = rootFrame.frame();
     // why: an nsh memo first read inside a sub-frame would keep no dependency on the frame and never run again.
-    const whole = blurred();
+    const wholeBuilt = blurred();
+    const whole = wholeBuilt.json;
+    if (collectedCanvases !== undefined) collectedCanvases.current = wholeBuilt.canvases;
     const wholeOnError = (): string => {
       try {
-        return blurred();
+        return blurred().json;
       } catch {
         return whole;
       }
@@ -2718,14 +3266,22 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
     revision.set(generation);
   };
   const { collector: root, emitters } = collector(bump);
-  const description = computed(createSceneDescriptor(values, emitters, revision));
+  const collectedCanvases: { current: CanvasTextureEntry[] } = { current: [] };
+  const canvases = signal<CanvasTextureEntry[]>([]);
+  const description = computed(createSceneDescriptor(values, emitters, revision, collectedCanvases));
   const source = signal("");
   const slotId = `s${++nextSceneSlot}`;
   let rev = 0;
   let lastPayload: string | string[] | null = null;
+  let lastCanvases: CanvasTextureEntry[] = [];
   cleanup(() => send("supermotion:three-scene-drop", { id: slotId }));
   effect(() => {
     const payload = description();
+    const nextCanvases = collectedCanvases.current;
+    if (!sameCanvasList(lastCanvases, nextCanvases)) {
+      lastCanvases = nextCanvases;
+      canvases.set(nextCanvases);
+    }
     let changed = false;
     if (typeof payload === "string") {
       changed = payload !== lastPayload;
@@ -2754,6 +3310,16 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
   return (
     <Scene3DContext.Provider value={root}>
       {props.children}
+      {() =>
+        canvases().map((entry) => (
+          <View
+            nativeID={`supermotion-3d-canvas:${entry.name}`}
+            style={{ position: "absolute", left: 0, top: 0, width: 0, height: 0, overflow: "hidden" }}
+          >
+            <Canvas style={{ width: entry.width, height: entry.height }} draw={entry.draw} />
+          </View>
+        ))
+      }
       <Image src={source()} style={size()} />
     </Scene3DContext.Provider>
   );
@@ -3390,6 +3956,8 @@ export function Light(props: LightProps): null {
       body += `,"shadowBias":${bias}`;
     }
     if (values.shadowSamples !== undefined) body += `,"shadowSamples":${shadowSampleCount(component, values.shadowSamples)}`;
+    const shadowExtra = shadowExtraJson(component, values);
+    for (const [key, val] of Object.entries(shadowExtra)) body += `,"${key}":${JSON.stringify(val)}`;
     if (penumbra !== undefined) body += `,"penumbra":${unit(component, "penumbra", penumbra)}`;
     if (distance !== undefined) body += `,"distance":${positive(component, "distance", distance)}`;
     if (values.map !== undefined) body += `,"map":${JSON.stringify(textureSourceJson(component, "map", values.map))}`;
@@ -3630,13 +4198,37 @@ function strokeJson(component: string, values: { width?: number; color?: ColorIn
   return `"width":${width},"color":${JSON.stringify(colorInputJson(component, values.color ?? "#ffffff"))}`;
 }
 
-function lineObject(component: string, props: Line3DProps): null {
+function lineExtraJson(
+  component: string,
+  values: {
+    closed?: boolean;
+    dashSize?: number;
+    gapSize?: number;
+    dashScale?: number;
+    dashOffset?: number;
+    colors?: ColorInput3D[];
+  },
+  forceClosed?: boolean,
+): string {
+  let out = "";
+  const closed = forceClosed ?? values.closed;
+  if (closed !== undefined) out += `,"closed":${boolean(component, "closed", closed)}`;
+  if (values.dashSize !== undefined) out += `,"dashSize":${finite(component, "dashSize", values.dashSize)}`;
+  if (values.gapSize !== undefined) out += `,"gapSize":${finite(component, "gapSize", values.gapSize)}`;
+  if (values.dashScale !== undefined) out += `,"dashScale":${finite(component, "dashScale", values.dashScale)}`;
+  if (values.dashOffset !== undefined) out += `,"dashOffset":${finite(component, "dashOffset", values.dashOffset)}`;
+  const colors = colorListJson(component, "colors", values.colors);
+  if (colors !== null) out += `,"colors":${JSON.stringify(colors)}`;
+  return out;
+}
+
+function lineObject(component: string, props: Line3DProps, forceClosed?: boolean): null {
   const values = current(props);
   return addObject(component, values, () => localMatrix(component, values), [
     () => {
       const points = values.points;
       if (!Array.isArray(points) || points.length < 2) throw new Error(`${component}: points needs at least two points`);
-      return `"kind":"line","component":"${component}","points":${JSON.stringify(points.flatMap((point) => vec3(component, "point", point)))}${drawPart(component, values.draw)}`;
+      return `"kind":"line","component":"${component}","points":${JSON.stringify(points.flatMap((point) => vec3(component, "point", point)))}${drawPart(component, values.draw)}${lineExtraJson(component, values, forceClosed)}`;
     },
     () => strokeJson(component, values),
   ]);
@@ -3646,16 +4238,33 @@ export function Line3D(props: Line3DProps): null {
   return lineObject("Line3D", props);
 }
 
+export function LineLoop3D(props: Omit<Line3DProps, "closed">): null {
+  return lineObject("LineLoop3D", props, true);
+}
+
 function lineSegmentsObject(component: string, props: LineSegments3DProps): null {
   const values = current(props);
   return addObject(component, values, () => localMatrix(component, values), [
-    () => `"kind":"lineSegments","component":"${component}","segments":${JSON.stringify(flattenSegments(component, values.segments))}`,
+    () =>
+      `"kind":"lineSegments","component":"${component}","segments":${JSON.stringify(flattenSegments(component, values.segments))}${lineExtraJson(component, values)}`,
     () => strokeJson(component, values),
   ]);
 }
 
 export function LineSegments3D(props: LineSegments3DProps): null {
   return lineSegmentsObject("LineSegments3D", props);
+}
+
+export function LightProbe3D(props: LightProbe3DProps): null {
+  const component = "LightProbe3D";
+  const values = current(props);
+  return addObject(component, values, () => IDENTITY, [
+    () => {
+      const sh = lightProbeShJson(component, values.sh);
+      const intensity = finite(component, "intensity", values.intensity ?? 1);
+      return `"kind":"lightProbe","component":"${component}","sh":${JSON.stringify(sh)},"intensity":${intensity}`;
+    },
+  ]);
 }
 
 export function ContactShadows3D(props: ContactShadows3DProps): null {
@@ -3727,6 +4336,37 @@ export function AxesHelper3D(props: AxesHelper3DProps): JSX.Element {
   );
 }
 
+function pointAttributesJson(
+  component: string,
+  attributes: unknown,
+  count: number | null,
+  countLabel = "positions",
+): Record<string, number[]> {
+  if (typeof attributes !== "object" || attributes === null || Array.isArray(attributes)) {
+    throw new Error(`${component}: attributes must be a plain object with 1 to 4 entries`);
+  }
+  const record = attributes as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  if (keys.length < 1 || keys.length > 4) {
+    throw new Error(`${component}: attributes must have 1 to 4 entries, got ${keys.length}`);
+  }
+  const out: Record<string, number[]> = {};
+  for (const key of keys) {
+    if (!SHADER_IDENT.test(key)) {
+      throw new Error(`${component}: attributes key "${key}" must be a valid identifier`);
+    }
+    const values = record[key];
+    if (!Array.isArray(values)) {
+      throw new Error(`${component}: attributes.${key} must be an array of numbers`);
+    }
+    if (count !== null && values.length !== count) {
+      throw new Error(`${component}: attributes.${key} length ${values.length} must match ${countLabel} length ${count}`);
+    }
+    out[key] = values.map((v) => finite(component, `attributes.${key}`, v));
+  }
+  return out;
+}
+
 export function Points3D(props: Points3DProps): null {
   const component = "Points3D";
   const values = current(props);
@@ -3747,7 +4387,23 @@ export function Points3D(props: Points3DProps): null {
     if (count !== null && sizes !== null && sizes.length > 0 && sizes.length !== count) {
       throw new Error(`${component}: sizes length ${sizes.length} must match positions length ${count}`);
     }
-    return `"kind":"points","component":"Points3D","positions":${positions},"colors":${JSON.stringify(colors)},"sizes":${JSON.stringify(sizes)}`;
+    let extra = "";
+    if (values.shader !== undefined && values.shader !== null) {
+      const spec: ShaderMaterial3D =
+        typeof values.shader === "string"
+          ? {
+              wgsl: values.shader,
+              ...(values.uniforms !== undefined ? { uniforms: values.uniforms } : {}),
+              ...(values.time !== undefined ? { time: values.time } : {}),
+              ...(values.maps !== undefined ? { maps: values.maps } : {}),
+            }
+          : values.shader;
+      extra += `,"shader":${JSON.stringify(shaderJson(component, spec))}`;
+    }
+    if (values.attributes !== undefined && values.attributes !== null) {
+      extra += `,"attributes":${JSON.stringify(pointAttributesJson(component, values.attributes, count))}`;
+    }
+    return `"kind":"points","component":"Points3D","positions":${positions},"colors":${JSON.stringify(colors)},"sizes":${JSON.stringify(sizes)}${extra}`;
   };
   return addObject(component, values, () => localMatrix(component, values), [
     cloud,
@@ -3781,8 +4437,8 @@ function billboardJson(
   const opacity = unit(component, "opacity", values.opacity ?? 1);
   const sizeAttenuation = boolean(component, "sizeAttenuation", values.sizeAttenuation ?? true);
   const blending = values.blending ?? "normal";
-  if (blending !== "normal" && blending !== "additive") {
-    throw new Error(`${component}: blending must be normal or additive, not ${String(blending)}`);
+  if (blending !== "normal" && blending !== "additive" && blending !== "multiply") {
+    throw new Error(`${component}: blending must be normal, additive, or multiply, not ${String(blending)}`);
   }
   const map = textureSourceJson(component, "map", values.map);
   return `"color":${JSON.stringify(color)},"opacity":${opacity},"sizeAttenuation":${sizeAttenuation},"blending":${JSON.stringify(blending)},"map":${JSON.stringify(map)}`;
@@ -3897,7 +4553,14 @@ function spriteObject(component: string, props: Sprite3DProps): null {
     const center = vec2(component, "center", values.center ?? [0.5, 0.5]);
     const rotation = (finite(component, "rotation", values.rotation ?? 0) * Math.PI) / 180;
     const depthTest = boolean(component, "depthTest", values.depthTest ?? true);
-    return `"kind":"sprite","component":"${component}","size":${JSON.stringify(size)},"center":${JSON.stringify(center)},"rotation":${rotation},"depthTest":${depthTest},${billboardJson(component, values)}`;
+    let axisLockPart = "";
+    if (values.axisLock !== undefined) {
+      if (values.axisLock !== "none" && values.axisLock !== "y") {
+        throw new Error(`${component}: axisLock must be "none" or "y", got ${String(values.axisLock)}`);
+      }
+      axisLockPart = `,"axisLock":${JSON.stringify(values.axisLock)}`;
+    }
+    return `"kind":"sprite","component":"${component}","size":${JSON.stringify(size)},"center":${JSON.stringify(center)},"rotation":${rotation},"depthTest":${depthTest}${axisLockPart},${billboardJson(component, values)}`;
   };
   return addObject(component, values, () => localMatrix(component, { position: values.position, scale: values.scale }), [card]);
 }
@@ -4141,6 +4804,8 @@ export function svgTexture(
     rotation?: number;
     wrap?: TextureWrap3D;
     filter?: TextureFilter3D;
+    flipY?: boolean;
+    anisotropy?: number;
   } = {},
 ): TextureSource3D {
   const out: {
@@ -4153,6 +4818,8 @@ export function svgTexture(
     rotation?: number;
     wrap?: TextureWrap3D;
     filter?: TextureFilter3D;
+    flipY?: boolean;
+    anisotropy?: number;
   } = {
     svg,
     width,
@@ -4164,11 +4831,67 @@ export function svgTexture(
   if (options.rotation !== undefined) out.rotation = options.rotation;
   if (options.wrap !== undefined) out.wrap = options.wrap;
   if (options.filter !== undefined) out.filter = options.filter;
+  if (options.flipY !== undefined) out.flipY = options.flipY;
+  if (options.anisotropy !== undefined) out.anisotropy = options.anisotropy;
   return out;
 }
 
 export function proceduralTexture(kind: ProceduralKind3D, options: ProceduralOptions3D = {}): TextureSource3D {
   return { ...options, procedural: kind };
+}
+
+export function canvasTexture(
+  name: string,
+  width: number,
+  height: number,
+  draw: (cx: CanvasRenderingContext2D) => void,
+  options: {
+    repeat?: Vec2;
+    offset?: Vec2;
+    rotation?: number;
+    wrap?: TextureWrap3D;
+    filter?: TextureFilter3D;
+    color?: boolean;
+    flipY?: boolean;
+    anisotropy?: number;
+  } = {},
+): TextureSource3D {
+  const component = "canvasTexture";
+  if (typeof name !== "string" || name.length === 0) {
+    throw new Error(`${component}: name must be a non-empty string`);
+  }
+  const w = canvasDimension(component, "width", width);
+  const h = canvasDimension(component, "height", height);
+  if (typeof draw !== "function") {
+    throw new Error(`${component}: draw must be a function`);
+  }
+  const out: {
+    canvas: string;
+    width: number;
+    height: number;
+    repeat?: Vec2;
+    offset?: Vec2;
+    rotation?: number;
+    wrap?: TextureWrap3D;
+    filter?: TextureFilter3D;
+    color?: boolean;
+    flipY?: boolean;
+    anisotropy?: number;
+  } = {
+    canvas: name,
+    width: w,
+    height: h,
+  };
+  if (options.repeat !== undefined) out.repeat = options.repeat;
+  if (options.offset !== undefined) out.offset = options.offset;
+  if (options.rotation !== undefined) out.rotation = options.rotation;
+  if (options.wrap !== undefined) out.wrap = options.wrap;
+  if (options.filter !== undefined) out.filter = options.filter;
+  if (options.color !== undefined) out.color = boolean(component, "color", options.color);
+  if (options.flipY !== undefined) out.flipY = options.flipY;
+  if (options.anisotropy !== undefined) out.anisotropy = options.anisotropy;
+  canvasTextures.set(out, { name, width: w, height: h, draw });
+  return out;
 }
 
 export function spriteFrame(
@@ -4195,7 +4918,15 @@ export function sceneTexture(
   scene: Scene3DDesc | string,
   width: number,
   height: number,
-  options: { repeat?: Vec2; offset?: Vec2; rotation?: number; wrap?: TextureWrap3D; filter?: TextureFilter3D } = {},
+  options: {
+    repeat?: Vec2;
+    offset?: Vec2;
+    rotation?: number;
+    wrap?: TextureWrap3D;
+    filter?: TextureFilter3D;
+    flipY?: boolean;
+    anisotropy?: number;
+  } = {},
 ): TextureSource3D {
   const out: {
     scene: Scene3DDesc | string;
@@ -4206,6 +4937,8 @@ export function sceneTexture(
     rotation?: number;
     wrap?: TextureWrap3D;
     filter?: TextureFilter3D;
+    flipY?: boolean;
+    anisotropy?: number;
   } = {
     scene: typeof scene === "string" ? scene : (normalizeSceneDesc(scene, { width, height }) as unknown as Scene3DDesc),
     width,
@@ -4216,6 +4949,8 @@ export function sceneTexture(
   if (options.rotation !== undefined) out.rotation = options.rotation;
   if (options.wrap !== undefined) out.wrap = options.wrap;
   if (options.filter !== undefined) out.filter = options.filter;
+  if (options.flipY !== undefined) out.flipY = options.flipY;
+  if (options.anisotropy !== undefined) out.anisotropy = options.anisotropy;
   return out;
 }
 
@@ -4656,12 +5391,22 @@ export function gridInstances(
 }
 
 export function shaderMaterial(wgsl: string, options: ShaderMaterialOptions3D = {}): Material3D {
+  if (options.maps !== undefined) validateShaderMaps("shaderMaterial", options.maps);
+  const compiledWgsl =
+    options.defines !== undefined || options.includes !== undefined
+      ? compileShaderDefines(wgsl, options.defines, options.includes)
+      : wgsl;
+  const compiledVertex =
+    options.vertexWgsl !== undefined && (options.defines !== undefined || options.includes !== undefined)
+      ? compileShaderDefines(options.vertexWgsl, options.defines, options.includes)
+      : options.vertexWgsl;
   const mat: Material3D = {
     shader: {
-      wgsl,
-      ...(options.vertexWgsl !== undefined ? { vertexWgsl: options.vertexWgsl } : {}),
+      wgsl: compiledWgsl,
+      ...(compiledVertex !== undefined ? { vertexWgsl: compiledVertex } : {}),
       ...(options.time !== undefined ? { time: options.time } : {}),
       ...(options.uniforms !== undefined ? { uniforms: options.uniforms } : {}),
+      ...(options.maps !== undefined ? { maps: options.maps } : {}),
       ...(options.transparent !== undefined ? { transparent: options.transparent } : {}),
     },
   };
@@ -4677,16 +5422,631 @@ export function shaderMaterial(wgsl: string, options: ShaderMaterialOptions3D = 
 }
 
 export function surfaceMaterial(wgsl: string, options: SurfaceMaterialOptions3D = {}): Material3D {
+  if (options.maps !== undefined) validateShaderMaps("surfaceMaterial", options.maps);
+  const compiledWgsl =
+    options.defines !== undefined || options.includes !== undefined
+      ? compileShaderDefines(wgsl, options.defines, options.includes)
+      : wgsl;
   const mat: Material3D = {
     shader: {
-      wgsl,
+      wgsl: compiledWgsl,
       surface: true,
       ...(options.time !== undefined ? { time: options.time } : {}),
       ...(options.uniforms !== undefined ? { uniforms: options.uniforms } : {}),
+      ...(options.maps !== undefined ? { maps: options.maps } : {}),
     },
   };
   if (options.map !== undefined) mat.map = options.map;
   return mat;
+}
+
+export function lambertMaterial(options: Omit<Material3D, "metalness" | "roughness"> = {}): Material3D {
+  return { ...options, metalness: 0, roughness: 1 };
+}
+
+export function phongMaterial(options: Material3D & { shininess?: number } = {}): Material3D {
+  const { shininess = 30, ...rest } = options;
+  const s = Math.max(0, finite("phongMaterial", "shininess", shininess));
+  const roughness = Math.min(1, Math.max(0.04, Math.sqrt(2 / (s + 2))));
+  return { roughness, ...rest };
+}
+
+export function depthMaterial(): Material3D {
+  return shaderMaterial(
+    "fn shade_custom(input: CustomInput) -> vec4f { let d = clamp(length(input.world - input.eye) / 20.0, 0.0, 1.0); let v = 1.0 - d; return vec4f(v, v, v, 1.0); }",
+  );
+}
+
+export function normalMaterial(): Material3D {
+  return shaderMaterial(
+    "fn shade_custom(input: CustomInput) -> vec4f { let n = normalize(input.normal) * 0.5 + vec3f(0.5, 0.5, 0.5); return vec4f(n, 1.0); }",
+  );
+}
+
+export function quadraticBezier3(p0: Vec3, p1: Vec3, p2: Vec3, t: number): Vec3 {
+  const component = "quadraticBezier3";
+  const a = vec3(component, "p0", p0);
+  const b = vec3(component, "p1", p1);
+  const c = vec3(component, "p2", p2);
+  const u = finite(component, "t", t);
+  const inv = 1 - u;
+  const w0 = inv * inv;
+  const w1 = 2 * inv * u;
+  const w2 = u * u;
+  return [
+    w0 * a[0] + w1 * b[0] + w2 * c[0],
+    w0 * a[1] + w1 * b[1] + w2 * c[1],
+    w0 * a[2] + w1 * b[2] + w2 * c[2],
+  ];
+}
+
+export function sampleQuadraticBezier3(p0: Vec3, p1: Vec3, p2: Vec3, segments = 24): Vec3[] {
+  const component = "sampleQuadraticBezier3";
+  if (!Number.isInteger(segments) || segments < 1 || segments > 1024) {
+    throw new Error(`${component}: segments must be a whole number from 1 to 1024, got ${segments}`);
+  }
+  const out: Vec3[] = [];
+  for (let i = 0; i <= segments; i++) {
+    out.push(quadraticBezier3(p0, p1, p2, i / segments));
+  }
+  return out;
+}
+
+export function lineCurve3(p0: Vec3, p1: Vec3, t: number): Vec3 {
+  const component = "lineCurve3";
+  const a = vec3(component, "p0", p0);
+  const b = vec3(component, "p1", p1);
+  return lerpVec3(a, b, finite(component, "t", t));
+}
+
+export function ellipseCurve(
+  cx: number,
+  cy: number,
+  rx: number,
+  ry: number,
+  startAngle: number,
+  endAngle: number,
+  t: number,
+  clockwise = false,
+  rotation = 0,
+): Vec2 {
+  const twoPi = Math.PI * 2;
+  let deltaAngle = endAngle - startAngle;
+  const samePoints = Math.abs(deltaAngle) < Number.EPSILON;
+  while (deltaAngle < 0) deltaAngle += twoPi;
+  while (deltaAngle > twoPi) deltaAngle -= twoPi;
+  if (deltaAngle < Number.EPSILON) {
+    deltaAngle = samePoints ? 0 : twoPi;
+  }
+  if (clockwise && !samePoints) {
+    deltaAngle = deltaAngle === twoPi ? -twoPi : deltaAngle - twoPi;
+  }
+  const angle = startAngle + t * deltaAngle;
+  let x = cx + rx * Math.cos(angle);
+  let y = cy + ry * Math.sin(angle);
+  if (rotation !== 0) {
+    const cos = Math.cos(rotation);
+    const sin = Math.sin(rotation);
+    const dx = x - cx;
+    const dy = y - cy;
+    x = dx * cos - dy * sin + cx;
+    y = dx * sin + dy * cos + cy;
+  }
+  return [x, y];
+}
+
+export function arcCurve(
+  cx: number,
+  cy: number,
+  radius: number,
+  startAngle: number,
+  endAngle: number,
+  t: number,
+  clockwise = false,
+): Vec2 {
+  return ellipseCurve(cx, cy, radius, radius, startAngle, endAngle, t, clockwise, 0);
+}
+
+export function createCurvePath(curves: ReadonlyArray<(t: number) => Vec3>): (t: number) => Vec3 {
+  if (!Array.isArray(curves) || curves.length === 0) {
+    throw new Error("createCurvePath: curves must contain at least one curve");
+  }
+  const count = curves.length;
+  return (t: number): Vec3 => {
+    const u = Math.max(0, Math.min(1, finite("createCurvePath", "t", t)));
+    if (u >= 1) return curves[count - 1](1);
+    const scaled = u * count;
+    const index = Math.min(count - 1, Math.floor(scaled));
+    return curves[index](scaled - index);
+  };
+}
+
+export function sampleCurvePath(curves: ReadonlyArray<(t: number) => Vec3>, segments = 32): Vec3[] {
+  const component = "sampleCurvePath";
+  if (!Number.isInteger(segments) || segments < 1 || segments >= MAX_SPLINE_POINTS) {
+    throw new Error(`${component}: segments must be a whole number from 1 to ${MAX_SPLINE_POINTS - 1}, got ${segments}`);
+  }
+  const path = createCurvePath(curves);
+  const out: Vec3[] = [];
+  for (let i = 0; i <= segments; i++) out.push(path(i / segments));
+  return out;
+}
+
+export type Box3 = { min: Vec3; max: Vec3 };
+
+export function box3FromPoints(points: readonly Vec3[]): Box3 {
+  if (!Array.isArray(points) || points.length === 0) {
+    return {
+      min: [Infinity, Infinity, Infinity],
+      max: [-Infinity, -Infinity, -Infinity],
+    };
+  }
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (let i = 0; i < points.length; i++) {
+    const [x, y, z] = vec3("box3FromPoints", "points", points[i]);
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (z < minZ) minZ = z;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+    if (z > maxZ) maxZ = z;
+  }
+  return { min: [minX, minY, minZ], max: [maxX, maxY, maxZ] };
+}
+
+export function box3Expand(box: Box3, amount: number | Vec3): Box3 {
+  const [ex, ey, ez]: Vec3 =
+    typeof amount === "number"
+      ? (() => {
+          const v = finite("box3Expand", "amount", amount);
+          return [v, v, v];
+        })()
+      : vec3("box3Expand", "amount", amount);
+  return {
+    min: [box.min[0] - ex, box.min[1] - ey, box.min[2] - ez],
+    max: [box.max[0] + ex, box.max[1] + ey, box.max[2] + ez],
+  };
+}
+
+export function box3Center(box: Box3): Vec3 {
+  return [(box.min[0] + box.max[0]) * 0.5, (box.min[1] + box.max[1]) * 0.5, (box.min[2] + box.max[2]) * 0.5];
+}
+
+export function box3Size(box: Box3): Vec3 {
+  return [box.max[0] - box.min[0], box.max[1] - box.min[1], box.max[2] - box.min[2]];
+}
+
+export function box3ContainsPoint(box: Box3, point: Vec3): boolean {
+  return (
+    point[0] >= box.min[0] &&
+    point[0] <= box.max[0] &&
+    point[1] >= box.min[1] &&
+    point[1] <= box.max[1] &&
+    point[2] >= box.min[2] &&
+    point[2] <= box.max[2]
+  );
+}
+
+export function box3IntersectsBox(a: Box3, b: Box3): boolean {
+  return (
+    a.max[0] >= b.min[0] &&
+    a.min[0] <= b.max[0] &&
+    a.max[1] >= b.min[1] &&
+    a.min[1] <= b.max[1] &&
+    a.max[2] >= b.min[2] &&
+    a.min[2] <= b.max[2]
+  );
+}
+
+export type Sphere3D = { center: Vec3; radius: number };
+
+export function sphereFromPoints(points: readonly Vec3[]): Sphere3D {
+  if (!Array.isArray(points) || points.length === 0) {
+    return { center: [0, 0, 0], radius: 0 };
+  }
+  const center = box3Center(box3FromPoints(points));
+  let maxDistSq = 0;
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    const dx = p[0] - center[0];
+    const dy = p[1] - center[1];
+    const dz = p[2] - center[2];
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 > maxDistSq) maxDistSq = d2;
+  }
+  return { center, radius: Math.sqrt(maxDistSq) };
+}
+
+export function sphereIntersectsSphere(a: Sphere3D, b: Sphere3D): boolean {
+  const dx = a.center[0] - b.center[0];
+  const dy = a.center[1] - b.center[1];
+  const dz = a.center[2] - b.center[2];
+  const rSum = a.radius + b.radius;
+  return dx * dx + dy * dy + dz * dz <= rSum * rSum;
+}
+
+export function sphereContainsPoint(sphere: Sphere3D, point: Vec3): boolean {
+  const dx = point[0] - sphere.center[0];
+  const dy = point[1] - sphere.center[1];
+  const dz = point[2] - sphere.center[2];
+  return dx * dx + dy * dy + dz * dz <= sphere.radius * sphere.radius;
+}
+
+export function unprojectFromScreen(point: ScreenPoint, camera: Camera3D, width: number, height: number): Vec3 {
+  const component = "unprojectFromScreen";
+  if (camera.projection !== undefined) {
+    throw new Error(`${component}: does not take camera projection equirect`);
+  }
+  const w = positive(component, "width", width);
+  const h = positive(component, "height", height);
+  const eye = vec3(component, "camera position", camera.position);
+  const target = vec3(component, "camera target", camera.target);
+  const forward = normalize(sub(target, eye), `${component}: the camera position and target must differ`);
+  const requested = camera.up === undefined ? ([0, 1, 0] as Vec3) : vec3(component, "camera up", camera.up);
+  const up = cameraUp(forward, normalize(requested, `${component}: the camera up must not be zero`));
+  const right = normalize(cross(forward, up), `${component}: the camera up must not be zero`);
+  const upward = cross(right, forward);
+  const aspect = w / h;
+  const near = camera.near ?? 0.1;
+  const far = camera.far ?? 100;
+  const ndcX = (finite(component, "point.x", point.x) / w) * 2 - 1;
+  const ndcY = 1 - (finite(component, "point.y", point.y) / h) * 2;
+  const depth = finite(component, "point.depth", point.depth);
+  let x: number;
+  let y: number;
+  let z: number;
+  if (camera.orthoHeight !== undefined) {
+    const orthoHeight = positive(component, "camera orthoHeight", camera.orthoHeight);
+    const halfH = orthoHeight * 0.5;
+    const halfW = halfH * aspect;
+    x = ndcX * halfW;
+    y = ndcY * halfH;
+    z = near + depth * (far - near);
+  } else {
+    const fovY = (cameraFov(component, camera, { width: w, height: h }) * Math.PI) / 180;
+    const focal = 1 / Math.tan(fovY / 2);
+    const denom = far - depth * (far - near);
+    if (Math.abs(denom) < 1e-12) return [Number.NaN, Number.NaN, Number.NaN];
+    z = (far * near) / denom;
+    x = (ndcX * aspect * z) / focal;
+    y = (ndcY * z) / focal;
+  }
+  return [
+    eye[0] + right[0] * x + upward[0] * y + forward[0] * z,
+    eye[1] + right[1] * x + upward[1] * y + forward[1] * z,
+    eye[2] + right[2] * x + upward[2] * y + forward[2] * z,
+  ];
+}
+
+export function rayFromScreen(
+  x: number,
+  y: number,
+  camera: Camera3D,
+  width: number,
+  height: number,
+): { origin: Vec3; direction: Vec3 } {
+  const component = "rayFromScreen";
+  const eye = vec3(component, "camera position", camera.position);
+  const target = vec3(component, "camera target", camera.target);
+  const forward = normalize(sub(target, eye), `${component}: the camera position and target must differ`);
+  if (camera.orthoHeight !== undefined) {
+    return { origin: unprojectFromScreen({ x, y, depth: 0 }, camera, width, height), direction: forward };
+  }
+  const farPoint = unprojectFromScreen({ x, y, depth: 1 }, camera, width, height);
+  return { origin: eye, direction: normalize(sub(farPoint, eye), `${component}: invalid ray direction`) };
+}
+
+export function intersectRayPlane(
+  ray: { origin: Vec3; direction: Vec3 },
+  plane: { normal: Vec3; constant: number },
+): Vec3 | null {
+  const denom = dot(plane.normal, ray.direction);
+  if (Math.abs(denom) < 1e-12) return null;
+  const t = -(dot(plane.normal, ray.origin) + plane.constant) / denom;
+  if (t < 0) return null;
+  return [ray.origin[0] + ray.direction[0] * t, ray.origin[1] + ray.direction[1] * t, ray.origin[2] + ray.direction[2] * t];
+}
+
+export function intersectRaySphere(ray: { origin: Vec3; direction: Vec3 }, sphere: Sphere3D): Vec3 | null {
+  const oc = sub(ray.origin, sphere.center);
+  const a = dot(ray.direction, ray.direction);
+  const b = dot(oc, ray.direction);
+  const c = dot(oc, oc) - sphere.radius * sphere.radius;
+  const disc = b * b - a * c;
+  if (disc < 0 || a === 0) return null;
+  const sqrtDisc = Math.sqrt(disc);
+  let t = (-b - sqrtDisc) / a;
+  if (t < 0) t = (-b + sqrtDisc) / a;
+  if (t < 0) return null;
+  return [ray.origin[0] + ray.direction[0] * t, ray.origin[1] + ray.direction[1] * t, ray.origin[2] + ray.direction[2] * t];
+}
+
+export function intersectRayBox(ray: { origin: Vec3; direction: Vec3 }, box: Box3): Vec3 | null {
+  let tmin = -Infinity;
+  let tmax = Infinity;
+  for (let i = 0; i < 3; i++) {
+    const o = ray.origin[i];
+    const d = ray.direction[i];
+    if (Math.abs(d) < 1e-12) {
+      if (o < box.min[i] || o > box.max[i]) return null;
+    } else {
+      const inv = 1 / d;
+      let t1 = (box.min[i] - o) * inv;
+      let t2 = (box.max[i] - o) * inv;
+      if (t1 > t2) {
+        const tmp = t1;
+        t1 = t2;
+        t2 = tmp;
+      }
+      if (t1 > tmin) tmin = t1;
+      if (t2 < tmax) tmax = t2;
+      if (tmin > tmax) return null;
+    }
+  }
+  if (tmax < 0) return null;
+  const t = tmin >= 0 ? tmin : tmax;
+  return [ray.origin[0] + ray.direction[0] * t, ray.origin[1] + ray.direction[1] * t, ray.origin[2] + ray.direction[2] * t];
+}
+
+export function intersectRayTriangle(
+  ray: { origin: Vec3; direction: Vec3 },
+  a: Vec3,
+  b: Vec3,
+  c: Vec3,
+  backfaceCulling = false,
+): Vec3 | null {
+  const e1 = sub(b, a);
+  const e2 = sub(c, a);
+  const h = cross(ray.direction, e2);
+  const det = dot(e1, h);
+  if (backfaceCulling ? det < 1e-12 : Math.abs(det) < 1e-12) return null;
+  const invDet = 1 / det;
+  const s = sub(ray.origin, a);
+  const u = invDet * dot(s, h);
+  if (u < 0 || u > 1) return null;
+  const q = cross(s, e1);
+  const v = invDet * dot(ray.direction, q);
+  if (v < 0 || u + v > 1) return null;
+  const t = invDet * dot(e2, q);
+  if (t < 1e-12) return null;
+  return [ray.origin[0] + ray.direction[0] * t, ray.origin[1] + ray.direction[1] * t, ray.origin[2] + ray.direction[2] * t];
+}
+
+export function shapeArea(points: readonly Vec2[]): number {
+  const n = points.length;
+  let a = 0;
+  for (let p = n - 1, q = 0; q < n; p = q++) {
+    a += points[p][0] * points[q][1] - points[q][0] * points[p][1];
+  }
+  return a * 0.5;
+}
+
+export function isClockWise(points: readonly Vec2[]): boolean {
+  return shapeArea(points) < 0;
+}
+
+function pointInTri2D(p: Vec2, a: Vec2, b: Vec2, c: Vec2): boolean {
+  const cross2 = (o: Vec2, u: Vec2, v: Vec2): number => (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0]);
+  const d1 = cross2(p, a, b);
+  const d2 = cross2(p, b, c);
+  const d3 = cross2(p, c, a);
+  const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+  const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+  return !(hasNeg && hasPos);
+}
+
+function bridgeHole(outer: number[], hole: number[], coords: readonly Vec2[]): number[] {
+  let hx = -Infinity;
+  let holePos = 0;
+  for (let i = 0; i < hole.length; i++) {
+    const x = coords[hole[i]][0];
+    if (x > hx) {
+      hx = x;
+      holePos = i;
+    }
+  }
+  const m = coords[hole[holePos]];
+  let bestDist = Infinity;
+  let bridgePos = -1;
+  let intersectX = Infinity;
+  for (let i = 0; i < outer.length; i++) {
+    const a = coords[outer[i]];
+    const b = coords[outer[(i + 1) % outer.length]];
+    if ((a[1] <= m[1] && b[1] > m[1]) || (b[1] <= m[1] && a[1] > m[1])) {
+      const ix = a[0] + ((m[1] - a[1]) / (b[1] - a[1])) * (b[0] - a[0]);
+      if (ix >= m[0] && ix < intersectX) {
+        intersectX = ix;
+        bridgePos = a[0] >= b[0] ? i : (i + 1) % outer.length;
+      }
+    }
+  }
+  if (bridgePos === -1) {
+    for (let i = 0; i < outer.length; i++) {
+      const p = coords[outer[i]];
+      const dx = p[0] - m[0];
+      const dy = p[1] - m[1];
+      const d = dx * dx + dy * dy;
+      if (d < bestDist) {
+        bestDist = d;
+        bridgePos = i;
+      }
+    }
+  } else {
+    const p = coords[outer[bridgePos]];
+    const tanVertex: Vec2 = [intersectX, m[1]];
+    let minAngle = Infinity;
+    for (let i = 0; i < outer.length; i++) {
+      const v = coords[outer[i]];
+      if (v[0] >= m[0] && v[0] <= Math.max(p[0], intersectX) && pointInTri2D(v, m, tanVertex, p)) {
+        const angle = Math.abs(v[1] - m[1]) / Math.max(v[0] - m[0], 1e-12);
+        if (angle < minAngle) {
+          minAngle = angle;
+          bridgePos = i;
+        }
+      }
+    }
+  }
+  const merged: number[] = [];
+  for (let i = 0; i <= bridgePos; i++) merged.push(outer[i]);
+  for (let i = 0; i <= hole.length; i++) merged.push(hole[(holePos + i) % hole.length]);
+  merged.push(outer[bridgePos]);
+  for (let i = bridgePos + 1; i < outer.length; i++) merged.push(outer[i]);
+  return merged;
+}
+
+function dedupeRingIndices(ring: readonly Vec2[], offset: number): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < ring.length; i++) {
+    const p = ring[i];
+    if (out.length > 0) {
+      const prev = ring[out[out.length - 1] - offset];
+      if (Math.abs(p[0] - prev[0]) < 1e-12 && Math.abs(p[1] - prev[1]) < 1e-12) continue;
+    }
+    out.push(offset + i);
+  }
+  if (out.length > 1) {
+    const first = ring[out[0] - offset];
+    const last = ring[out[out.length - 1] - offset];
+    if (Math.abs(first[0] - last[0]) < 1e-12 && Math.abs(first[1] - last[1]) < 1e-12) out.pop();
+  }
+  return out;
+}
+
+export function triangulateShape(contour: readonly Vec2[], holes: readonly (readonly Vec2[])[] = []): number[][] {
+  const coords: Vec2[] = [];
+  for (let i = 0; i < contour.length; i++) coords.push([contour[i][0], contour[i][1]]);
+  let poly = dedupeRingIndices(contour, 0);
+  if (poly.length < 3) return [];
+  if (shapeArea(poly.map((idx) => coords[idx])) < 0) poly.reverse();
+  const holeRings: { maxX: number; indices: number[] }[] = [];
+  for (let h = 0; h < holes.length; h++) {
+    const offset = coords.length;
+    const hole = holes[h];
+    for (let i = 0; i < hole.length; i++) coords.push([hole[i][0], hole[i][1]]);
+    const indices = dedupeRingIndices(hole, offset);
+    if (indices.length < 3) continue;
+    if (shapeArea(indices.map((idx) => coords[idx])) > 0) indices.reverse();
+    let maxX = -Infinity;
+    for (let i = 0; i < indices.length; i++) maxX = Math.max(maxX, coords[indices[i]][0]);
+    holeRings.push({ maxX, indices });
+  }
+  holeRings.sort((a, b) => b.maxX - a.maxX);
+  for (let h = 0; h < holeRings.length; h++) {
+    poly = bridgeHole(poly, holeRings[h].indices, coords);
+  }
+  const triangles: number[][] = [];
+  const cross2 = (a: Vec2, b: Vec2, c: Vec2): number => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+  let guard = poly.length * poly.length + 16;
+  let i = 0;
+  while (poly.length > 3 && guard-- > 0) {
+    const n = poly.length;
+    const prevIdx = poly[(i + n - 1) % n];
+    const currIdx = poly[i % n];
+    const nextIdx = poly[(i + 1) % n];
+    const a = coords[prevIdx];
+    const b = coords[currIdx];
+    const c = coords[nextIdx];
+    if (cross2(a, b, c) > 1e-12) {
+      let contains = false;
+      for (let j = 0; j < n; j++) {
+        const testIdx = poly[j];
+        if (testIdx === prevIdx || testIdx === currIdx || testIdx === nextIdx) continue;
+        if (pointInTri2D(coords[testIdx], a, b, c)) {
+          contains = true;
+          break;
+        }
+      }
+      if (!contains) {
+        triangles.push([prevIdx, currIdx, nextIdx]);
+        poly.splice(i % n, 1);
+        i = 0;
+        continue;
+      }
+    }
+    i = (i + 1) % n;
+  }
+  if (poly.length === 3) {
+    triangles.push([poly[0], poly[1], poly[2]]);
+  }
+  return triangles;
+}
+
+function expandShaderIncludes(
+  wgsl: string,
+  includes: Record<string, string> | undefined,
+  depth: number,
+): string {
+  if (!includes) return wgsl;
+  if (depth > 16) throw new Error("compileShaderDefines: #include nesting exceeded 16 levels");
+  return wgsl.replace(/^[ \t]*#include[ \t]*<([^>]+)>[ \t]*$/gm, (_match, rawName: string) => {
+    const name = rawName.trim();
+    const snippet = includes[name];
+    if (snippet === undefined) {
+      throw new Error(`compileShaderDefines: unknown #include <${name}>`);
+    }
+    return expandShaderIncludes(snippet, includes, depth + 1);
+  });
+}
+
+export function compileShaderDefines(
+  wgsl: string,
+  defines?: Record<string, string | number | boolean>,
+  includes?: Record<string, string>,
+): string {
+  const expanded = expandShaderIncludes(wgsl, includes, 0);
+  const defs = defines ?? {};
+  const isDefined = (name: string): boolean => {
+    if (!Object.prototype.hasOwnProperty.call(defs, name)) return false;
+    return defs[name] !== false;
+  };
+  const activeEntries: [RegExp, string][] = [];
+  for (const key of Object.keys(defs).sort((a, b) => b.length - a.length)) {
+    const val = defs[key];
+    if (val === false || !SHADER_IDENT.test(key)) continue;
+    activeEntries.push([new RegExp(`\\b${key}\\b`, "g"), val === true ? "1" : String(val)]);
+  }
+  const lines = expanded.split(/\r?\n/);
+  const stack: { parentActive: boolean; active: boolean; matched: boolean }[] = [];
+  const currentlyActive = (): boolean => (stack.length === 0 ? true : stack[stack.length - 1].active);
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const ifdefMatch = /^[ \t]*#ifdef[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*$/.exec(line);
+    if (ifdefMatch) {
+      const parentActive = currentlyActive();
+      const matched = isDefined(ifdefMatch[1]);
+      stack.push({ parentActive, active: parentActive && matched, matched });
+      continue;
+    }
+    const ifndefMatch = /^[ \t]*#ifndef[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*$/.exec(line);
+    if (ifndefMatch) {
+      const parentActive = currentlyActive();
+      const matched = !isDefined(ifndefMatch[1]);
+      stack.push({ parentActive, active: parentActive && matched, matched });
+      continue;
+    }
+    if (/^[ \t]*#else[ \t]*$/.test(line)) {
+      if (stack.length === 0) throw new Error("compileShaderDefines: unmatched #else");
+      const top = stack[stack.length - 1];
+      top.active = top.parentActive && !top.matched;
+      top.matched = true;
+      continue;
+    }
+    if (/^[ \t]*#endif[ \t]*$/.test(line)) {
+      if (stack.length === 0) throw new Error("compileShaderDefines: unmatched #endif");
+      stack.pop();
+      continue;
+    }
+    if (!currentlyActive()) continue;
+    let processed = line;
+    for (let j = 0; j < activeEntries.length; j++) {
+      processed = processed.replace(activeEntries[j][0], activeEntries[j][1]);
+    }
+    out.push(processed);
+  }
+  if (stack.length !== 0) throw new Error("compileShaderDefines: unclosed #ifdef or #ifndef");
+  return out.join("\n");
 }
 
 export const materials: Record<"chrome" | "gold" | "plastic" | "matte" | "glass", Material3D> = {

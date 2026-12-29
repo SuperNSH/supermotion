@@ -9,7 +9,7 @@ pub(super) struct LensPass {
 }
 
 impl LensPass {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let module = device.create_shader_module(wgpu::include_wgsl!("lens.wgsl"));
         let entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -49,7 +49,7 @@ impl LensPass {
                 targets: &[Some(OUTPUT.into())],
             }),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
         Self { layout, pipeline }
     }

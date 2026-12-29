@@ -30,6 +30,9 @@ struct Frame {
     lens: vec4f,
     shadows: array<ShadowLayer, MAX_SHADOW_LAYERS>,
     lights: array<Light, MAX_LIGHTS>,
+    clip_planes: array<vec4f, 4>,
+    clip_info: vec4u,
+    clip_params: vec4f,
 }
 
 struct Draw {
@@ -57,6 +60,9 @@ struct Draw {
     extra: vec4f,
     triplanar: vec4f,
     subsurface: vec4f,
+    extra_clips: array<vec4f, 3>,
+    extra_clip_info: vec4u,
+    extra_params: vec4f,
 }
 
 struct SurfaceMap {
@@ -212,12 +218,29 @@ fn vs_instanced(vertex: VertexIn, inst: InstanceIn) -> VertexOut {
 }
 
 fn clipped_by_plane(world: vec3f) -> bool {
-    return (draw.flags.w & 1024u) != 0u && dot(draw.clip_plane.xyz, world) + draw.clip_plane.w < 0.0;
+    if (draw.flags.w & 1024u) != 0u && dot(draw.clip_plane.xyz, world) + draw.clip_plane.w < 0.0 {
+        return true;
+    }
+    let extra_count = min(draw.extra_clip_info.x, 3u);
+    for (var i = 0u; i < extra_count; i++) {
+        let p = draw.extra_clips[i];
+        if dot(p.xyz, world) + p.w < 0.0 {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn clipped_by_scene(world: vec3f) -> bool {
     if clipped_by_plane(world) {
         return true;
+    }
+    let global_count = min(frame.clip_info.x, 4u);
+    for (var i = 0u; i < global_count; i++) {
+        let p = frame.clip_planes[i];
+        if dot(p.xyz, world) + p.w < 0.0 {
+            return true;
+        }
     }
     return dot(frame.reflect_clip.xyz, frame.reflect_clip.xyz) > 0.0
         && dot(frame.reflect_clip.xyz, world) + frame.reflect_clip.w < 0.0;
@@ -593,7 +616,7 @@ fn shadow_factor(position: vec3f, normal: vec3f, light: Light) -> f32 {
         let to_light = light.vector.xyz - position;
         texel *= length(to_light);
     }
-    let offset = position + normal * texel * 1.5 * max(light.shadow.z, 1.0);
+    let offset = position + normal * (texel * 1.5 * max(light.shadow.z, 1.0) + frame.clip_params.x);
     if light.kind.x > 2.5 {
         let samples = i32(light.kind.y);
         var lit = 0.0;
@@ -695,6 +718,31 @@ fn shadow_layer_factor(offset: vec3f, texel: f32, light: Light, index: i32, arra
         }
         return 1.0 - light.shadow.w * (1.0 - raw);
     }
+    let shadow_type = frame.clip_info.y;
+    if shadow_type == 0u {
+        let raw = sample_shadow_compare(
+            vec2f(clamp(u, 0.5, hi) * inv_size, clamp(v, 0.5, hi) * inv_size),
+            layer_index,
+            depth,
+            is_point,
+        );
+        return 1.0 - light.shadow.w * (1.0 - raw);
+    }
+    let blur_samples = min(frame.clip_info.z, 24u);
+    if shadow_type >= 2u && blur_samples > 0u {
+        let kernel_scale = select(1.75, 2.5, shadow_type >= 3u);
+        let filter_radius = max(softness, 1.0) * kernel_scale;
+        var lit = 0.0;
+        for (var i = 0u; i < blur_samples; i++) {
+            let tap = PCSS_PCF_TAPS[i];
+            let su = clamp(u + tap.x * filter_radius, 0.5, hi) * inv_size;
+            let sv = clamp(v + tap.y * filter_radius, 0.5, hi) * inv_size;
+            lit += sample_shadow_compare(vec2f(su, sv), layer_index, depth, is_point);
+        }
+        let raw = lit / f32(blur_samples);
+        return 1.0 - light.shadow.w * (1.0 - raw);
+    }
+    let softness_eff = select(softness, softness * select(1.75, 2.5, shadow_type >= 3u), shadow_type >= 2u);
     let px = u - 0.5;
     let py = v - 0.5;
     let x0 = floor(px);
@@ -705,10 +753,10 @@ fn shadow_layer_factor(offset: vec3f, texel: f32, light: Light, index: i32, arra
     let w1x = 1.0 + fx;
     let w0y = 2.0 - fy;
     let w1y = 1.0 + fy;
-    let u0 = clamp(u + (-1.0 - fx + 1.0 / w0x) * softness, 0.5, hi) * inv_size;
-    let u1 = clamp(u + (1.0 - fx + fx / w1x) * softness, 0.5, hi) * inv_size;
-    let v0 = clamp(v + (-1.0 - fy + 1.0 / w0y) * softness, 0.5, hi) * inv_size;
-    let v1 = clamp(v + (1.0 - fy + fy / w1y) * softness, 0.5, hi) * inv_size;
+    let u0 = clamp(u + (-1.0 - fx + 1.0 / w0x) * softness_eff, 0.5, hi) * inv_size;
+    let u1 = clamp(u + (1.0 - fx + fx / w1x) * softness_eff, 0.5, hi) * inv_size;
+    let v0 = clamp(v + (-1.0 - fy + 1.0 / w0y) * softness_eff, 0.5, hi) * inv_size;
+    let v1 = clamp(v + (1.0 - fy + fy / w1y) * softness_eff, 0.5, hi) * inv_size;
     let s00 = sample_shadow_compare(vec2f(u0, v0), layer_index, depth, is_point);
     let s10 = sample_shadow_compare(vec2f(u1, v0), layer_index, depth, is_point);
     let s01 = sample_shadow_compare(vec2f(u0, v1), layer_index, depth, is_point);
@@ -2496,14 +2544,22 @@ fn refractive_fragment(m: ShadedMain) -> vec4f {
     return vec4f(straight * m.alpha, m.alpha * (coverage + glow));
 }
 
+fn apply_dither(color: vec4f, frag_pos: vec4f) -> vec4f {
+    if draw.extra_clip_info.y == 0u {
+        return color;
+    }
+    let n = (fract(52.9829189 * fract(dot(frag_pos.xy, vec2f(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+    return vec4f(max(color.rgb + vec3f(n), vec3f(0.0)), color.a);
+}
+
 @fragment
 fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
-    return shade_main(input, front_facing).out;
+    return apply_dither(shade_main(input, front_facing).out, input.clip);
 }
 
 @fragment
 fn fs_main_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> SceneFocusOut {
-    let out = shade_main(input, front_facing).out;
+    let out = apply_dither(shade_main(input, front_facing).out, input.clip);
     // why: DirectX hands the fragment position's w over as it is, where Metal and Vulkan give its reciprocal.
     let seen = frame.view_projection * vec4f(input.world, 1.0);
     return SceneFocusOut(out, focus_layer(out.w, seen, frame.lens));

@@ -267,7 +267,18 @@ fn a_textured_sphere_shows_its_texture_rows_top_to_bottom() -> Result<()> {
 #[test]
 fn a_sharp_joint_of_a_ribbon_has_no_notch() -> Result<()> {
     let points = vec![Vec3::new(-1.0, -0.5, 0.0), Vec3::ZERO, Vec3::new(1.0, -0.5, 0.0)];
-    let line = Object::Line { points, width: 0.6, color: Vec4::ONE, matrix: Mat4::IDENTITY };
+    let line = Object::Line {
+        points,
+        width: 0.6,
+        color: Vec4::ONE,
+        matrix: Mat4::IDENTITY,
+        closed: false,
+        dash_size: 0.0,
+        gap_size: 0.0,
+        dash_scale: 1.0,
+        dash_offset: 0.0,
+        colors: Vec::new(),
+    };
     let image = render(&lit_scene(vec![line]), 128, 128, 1)?;
     for y in 56..=59 {
         assert_eq!(pixel(&image, 64, y)[3], 255, "the mitred apex covers the joint at row {y}");
@@ -432,6 +443,8 @@ fn points_render_soft_circular_billboards_with_perspective_attenuation_and_unifo
         blending: Blending::Normal,
         texture: None,
         matrix: Mat4::IDENTITY,
+        shader: None,
+        attributes: Vec::new(),
     }]);
     scene.antialias = 2;
     let img = render(&scene, 160, 120, 1)?;
@@ -454,6 +467,8 @@ fn points_render_soft_circular_billboards_with_perspective_attenuation_and_unifo
         blending: Blending::Normal,
         texture: None,
         matrix: Mat4::IDENTITY,
+        shader: None,
+        attributes: Vec::new(),
     }]);
     no_atten.antialias = 1;
     let fixed_img = render(&no_atten, 160, 120, 1)?;
@@ -478,6 +493,8 @@ fn points_support_per_point_colors_sizes_additive_blending_occlusion_and_texture
         blending: Blending::Normal,
         texture: None,
         matrix: Mat4::IDENTITY,
+        shader: None,
+        attributes: Vec::new(),
     }]);
     let normal_img = render(&normal_scene, 64, 64, 1)?;
     let center = pixel(&normal_img, 32, 32);
@@ -493,6 +510,8 @@ fn points_support_per_point_colors_sizes_additive_blending_occlusion_and_texture
         blending: Blending::Additive,
         texture: None,
         matrix: Mat4::IDENTITY,
+        shader: None,
+        attributes: Vec::new(),
     }]);
     let add_img = render(&additive_scene, 64, 64, 1)?;
     let single_scene = lit_scene(vec![Object::Points {
@@ -505,6 +524,8 @@ fn points_support_per_point_colors_sizes_additive_blending_occlusion_and_texture
         blending: Blending::Additive,
         texture: None,
         matrix: Mat4::IDENTITY,
+        shader: None,
+        attributes: Vec::new(),
     }]);
     let single_img = render(&single_scene, 64, 64, 1)?;
     assert!(
@@ -526,6 +547,8 @@ fn points_support_per_point_colors_sizes_additive_blending_occlusion_and_texture
             blending: Blending::Normal,
             texture: None,
             matrix: Mat4::IDENTITY,
+            shader: None,
+            attributes: Vec::new(),
         },
     ]);
     let occ_img = render(&occluded_scene, 80, 80, 1)?;
@@ -549,6 +572,8 @@ fn points_support_per_point_colors_sizes_additive_blending_occlusion_and_texture
         blending: Blending::Normal,
         texture: Some(tex),
         matrix: Mat4::IDENTITY,
+        shader: None,
+        attributes: Vec::new(),
     }]);
     let tex_img = render(&tex_scene, 64, 64, 1)?;
     assert!(pixel(&tex_img, 24, 32)[0] > 200 && pixel(&tex_img, 24, 32)[1] < 20);
@@ -569,6 +594,8 @@ fn points_validation_errors_name_points3d_and_cpu_determinism_holds() -> Result<
             blending: Blending::Normal,
             texture: None,
             matrix: Mat4::IDENTITY,
+            shader: None,
+            attributes: Vec::new(),
         },
         Object::Points {
             positions: vec![Vec3::ZERO, Vec3::X],
@@ -580,6 +607,8 @@ fn points_validation_errors_name_points3d_and_cpu_determinism_holds() -> Result<
             blending: Blending::Normal,
             texture: None,
             matrix: Mat4::IDENTITY,
+            shader: None,
+            attributes: Vec::new(),
         },
         Object::Points {
             positions: vec![Vec3::ZERO],
@@ -591,6 +620,8 @@ fn points_validation_errors_name_points3d_and_cpu_determinism_holds() -> Result<
             blending: Blending::Normal,
             texture: None,
             matrix: Mat4::IDENTITY,
+            shader: None,
+            attributes: Vec::new(),
         },
         Object::Points {
             positions: vec![Vec3::new(f32::NAN, 0.0, 0.0)],
@@ -602,6 +633,8 @@ fn points_validation_errors_name_points3d_and_cpu_determinism_holds() -> Result<
             blending: Blending::Normal,
             texture: None,
             matrix: Mat4::IDENTITY,
+            shader: None,
+            attributes: Vec::new(),
         },
     ];
     for obj in invalid {
@@ -621,6 +654,8 @@ fn points_validation_errors_name_points3d_and_cpu_determinism_holds() -> Result<
         blending: Blending::Normal,
         texture: None,
         matrix: Mat4::from_rotation_y(0.35),
+        shader: None,
+        attributes: Vec::new(),
     }]);
     det_scene.antialias = 2;
     assert_eq!(render(&det_scene, 96, 72, 1)?.rgba, render(&det_scene, 96, 72, 4)?.rgba);
@@ -643,6 +678,7 @@ fn sprite_faces_camera_anchors_center_and_rolls_in_plane() -> Result<()> {
         blending: Blending::Normal,
         depth_test: true,
         texture: Some(quad_tex.clone()),
+        axis_lock_y: false,
         matrix: Mat4::IDENTITY,
     }]);
     angled.camera.position = Vec3::new(3.0, 2.0, 4.0);
@@ -667,6 +703,7 @@ fn sprite_faces_camera_anchors_center_and_rolls_in_plane() -> Result<()> {
         blending: Blending::Normal,
         depth_test: true,
         texture: None,
+        axis_lock_y: false,
         matrix: Mat4::IDENTITY,
     }]);
     let corner_img = render(&corner_scene, 64, 64, 1)?;
@@ -685,6 +722,7 @@ fn sprite_faces_camera_anchors_center_and_rolls_in_plane() -> Result<()> {
             blending: Blending::Normal,
             depth_test: true,
             texture: None,
+            axis_lock_y: false,
             matrix: Mat4::IDENTITY,
         }])
     };
@@ -741,6 +779,7 @@ fn sprite_supports_map_depth_test_blending_and_size_attenuation() -> Result<()> 
             blending: Blending::Normal,
             depth_test: true,
             texture: None,
+            axis_lock_y: false,
             matrix: Mat4::IDENTITY,
         },
         Object::Sprite {
@@ -753,6 +792,7 @@ fn sprite_supports_map_depth_test_blending_and_size_attenuation() -> Result<()> 
             blending: Blending::Normal,
             depth_test: false,
             texture: Some(tex),
+            axis_lock_y: false,
             matrix: Mat4::IDENTITY,
         },
     ]);
@@ -781,6 +821,7 @@ fn sprite_supports_map_depth_test_blending_and_size_attenuation() -> Result<()> 
             blending: Blending::Normal,
             depth_test: true,
             texture: None,
+            axis_lock_y: false,
             matrix: Mat4::IDENTITY,
         },
         Object::Sprite {
@@ -793,6 +834,7 @@ fn sprite_supports_map_depth_test_blending_and_size_attenuation() -> Result<()> 
             blending: Blending::Normal,
             depth_test: true,
             texture: None,
+            axis_lock_y: false,
             matrix: Mat4::IDENTITY,
         },
     ]);
@@ -823,6 +865,7 @@ fn sprite_supports_map_depth_test_blending_and_size_attenuation() -> Result<()> 
             blending: Blending::Additive,
             depth_test: true,
             texture: None,
+            axis_lock_y: false,
             matrix: Mat4::IDENTITY,
         },
         Object::Sprite {
@@ -835,6 +878,7 @@ fn sprite_supports_map_depth_test_blending_and_size_attenuation() -> Result<()> 
             blending: Blending::Additive,
             depth_test: true,
             texture: None,
+            axis_lock_y: false,
             matrix: Mat4::IDENTITY,
         },
     ]);
@@ -857,6 +901,7 @@ fn sprite_validation_errors_name_sprite3d_and_cpu_determinism_holds() -> Result<
         blending: Blending::Normal,
         depth_test: true,
         texture: None,
+        axis_lock_y: false,
         matrix: Mat4::IDENTITY,
     };
     let mut bad_size = base();
@@ -904,6 +949,7 @@ fn sprite_validation_errors_name_sprite3d_and_cpu_determinism_holds() -> Result<
             blending: Blending::Normal,
             depth_test: false,
             texture: None,
+            axis_lock_y: false,
             matrix: Mat4::from_rotation_y(0.2),
         },
     ]);

@@ -9,9 +9,10 @@ use std::{
 };
 
 use nsh_core::{
-    Color, Edges, EventKind, EventPayload, JsonValue, MountBatch, MountItem, NodeId, Point, Points, Size, TextEngine,
-    ViewKind,
+    Color, Command, Edges, EventKind, EventPayload, JsonValue, MountBatch, MountItem, NodeId, Point, Points, ROOT_ID,
+    Size, TextEngine, ViewKind,
     animation::{Animator, Finished},
+    canvas::render::{ImageFormat, RenderFailure},
     platform::{ColorScheme, Locale, TimeZone},
     shader::{Shader, ShaderLayer, UniformValue},
     time::Clock,
@@ -556,6 +557,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         config.environment.color_scheme = ColorScheme::Light;
         config.environment.reduce_motion = false;
         config.environment.shaders = true;
+        config.environment.canvas_render = true;
         let mut pinned = EnvironmentPins::default();
         pinned.locale = Some(Locale::EN_US);
         pinned.time_zone = Some(TimeZone::UTC);
@@ -604,7 +606,9 @@ impl<M: TextEngine + 'static> Driver<M> {
             settling: Arc::default(),
         };
         driver.settle()?;
-        driver.drain()?;
+        if driver.drain()? {
+            driver.settle()?;
+        }
         if crate::webgpu_views::uses_webgpu(bundle.code()) {
             let device = crate::webgpu_views::shared_device();
             driver.host.send(crate::webgpu_views::DEVICE_EVENT, json!(device)).map_err(Error::engine)?;
@@ -756,7 +760,9 @@ impl<M: TextEngine + 'static> Driver<M> {
         loop {
             self.check_cancel()?;
             self.settle()?;
-            self.drain()?;
+            if self.drain()? {
+                continue;
+            }
             if !self.is_pending(id) {
                 return Ok(());
             }
@@ -1091,7 +1097,9 @@ impl<M: TextEngine + 'static> Driver<M> {
         loop {
             self.check_cancel()?;
             let due = self.settle()?;
-            self.drain()?;
+            if self.drain()? {
+                continue;
+            }
             let busy = self.has_delays.load(Ordering::Acquire);
             let hook_ready = self.ready_hook.as_ref().is_none_or(|hook| hook());
             if !busy && hook_ready {
@@ -1134,7 +1142,8 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
     }
 
-    fn drain(&mut self) -> Result<(), Error> {
+    fn drain(&mut self) -> Result<bool, Error> {
+        let mut canvas_renders = Vec::new();
         if self.sink.has_batches.swap(false, Ordering::AcqRel) {
             let mut batches = std::mem::take(&mut *lock(&self.sink.batches));
             for batch in &batches {
@@ -1150,13 +1159,59 @@ impl<M: TextEngine + 'static> Driver<M> {
                         MountItem::Delete { id } => {
                             self.live_texts.remove(id);
                         }
+                        MountItem::Command {
+                            id: ROOT_ID,
+                            command: Command::RenderCanvas { id, drawing, width, height, scale, format },
+                        } => {
+                            canvas_renders.push((*id, Arc::clone(drawing), *width, *height, *scale, *format));
+                        }
                         _ => {}
                     }
                 }
             }
             self.pending.append(&mut batches);
         }
-        self.report_errors()
+        let replied = !canvas_renders.is_empty();
+        for (id, drawing, width, height, scale, format) in canvas_renders {
+            let result = self.render_offscreen_canvas(&drawing, width, height, scale, format);
+            self.control.dispatch_event(ROOT_ID, EventKind::CanvasImage, EventPayload::CanvasImage { id, result });
+        }
+        self.report_errors()?;
+        Ok(replied)
+    }
+
+    fn render_offscreen_canvas(
+        &self,
+        drawing: &nsh_core::canvas::Drawing,
+        width: u32,
+        height: u32,
+        scale: f32,
+        format: ImageFormat,
+    ) -> Result<Vec<u8>, RenderFailure> {
+        const MAX_SIDE: u32 = 16_384;
+        const MAX_PIXELS: u64 = 64 * 1024 * 1024;
+        if width > MAX_SIDE || height > MAX_SIDE || (width as u64) * (height as u64) > MAX_PIXELS {
+            return Err(RenderFailure::TooLarge(format!(
+                "a {width}x{height} pixel image is over the limit ({MAX_SIDE} pixels a side, {MAX_PIXELS} pixels)"
+            )));
+        }
+        let fonts = self.kit.fonts().cloned().unwrap_or_else(|| Arc::new(nsh_render::FontRegistry::new(false)));
+        let assets = self.kit.assets.clone();
+        let resolve_image = move |uri: &str| {
+            if uri.starts_with("data:") {
+                return nsh_render::decode_data_uri(uri).ok();
+            }
+            let path = assets.source_path(uri)?;
+            assets.note(&path);
+            std::fs::read(&path).ok()
+        };
+        match format {
+            ImageFormat::Png => {
+                nsh_render::render_canvas_png(drawing, &[], width, height, scale, false, fonts, resolve_image)
+                    .map_err(RenderFailure::Failed)
+            }
+            _ => Err(RenderFailure::Failed(format!("unsupported offscreen canvas format: {}", format.mime()))),
+        }
     }
 
     fn symbolicate(&self, message: &str) -> String {

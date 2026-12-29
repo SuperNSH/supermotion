@@ -18,7 +18,7 @@ use crate::model::{
 };
 use crate::scene::{Camera, Light, LightKind, Mesh};
 
-pub(crate) const SUPPORTED_EXTENSIONS: [&str; 20] = [
+pub(crate) const SUPPORTED_EXTENSIONS: [&str; 21] = [
     "EXT_meshopt_compression",
     "EXT_texture_webp",
     "KHR_draco_mesh_compression",
@@ -29,6 +29,7 @@ pub(crate) const SUPPORTED_EXTENSIONS: [&str; 20] = [
     "KHR_materials_emissive_strength",
     "KHR_materials_ior",
     "KHR_materials_iridescence",
+    "KHR_materials_pbrSpecularGlossiness",
     "KHR_materials_sheen",
     "KHR_materials_specular",
     "KHR_materials_transmission",
@@ -1046,19 +1047,69 @@ fn skin_weights(
     let mut joints: Vec<[u16; 4]> =
         joints.as_chunks::<4>().0.iter().map(|set| set.map(|joint| u16::try_from(joint).unwrap_or(u16::MAX))).collect();
     let normalized = weights.data_type() != DataType::F32;
-    let mut weights: Vec<Vec4> = scaled_vectors(&weights, buffers, normalized)
+    let raw_weights: Vec<Vec4> = scaled_vectors(&weights, buffers, normalized)
         .ok_or_else(|| broken("weight sets"))?
         .into_iter()
         .map(Vec4::from_array)
-        .map(normalized_weights)
         .collect();
-    if joints.len() != weights.len() {
+    if joints.len() != raw_weights.len() {
         return Err(Error::new(format!(
             "a model primitive has {} joint sets and {} weight sets",
             joints.len(),
-            weights.len()
+            raw_weights.len()
         )));
     }
+    let mut weights: Vec<Vec4> = match (primitive.get(&Semantic::Joints(1)), primitive.get(&Semantic::Weights(1))) {
+        (Some(j1_acc), Some(w1_acc)) => {
+            if j1_acc.dimensions() != Dimensions::Vec4 {
+                return Err(broken("secondary joint sets"));
+            }
+            let j1_raw = integers(&j1_acc, buffers).ok_or_else(|| broken("secondary joint sets"))?;
+            let j1: Vec<[u16; 4]> = j1_raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|set| set.map(|joint| u16::try_from(joint).unwrap_or(u16::MAX)))
+                .collect();
+            let w1_norm = w1_acc.data_type() != DataType::F32;
+            let w1: Vec<Vec4> = scaled_vectors(&w1_acc, buffers, w1_norm)
+                .ok_or_else(|| broken("secondary weight sets"))?
+                .into_iter()
+                .map(Vec4::from_array)
+                .collect();
+            if j1.len() != joints.len() || w1.len() != joints.len() {
+                return Err(Error::new(format!(
+                    "a model primitive has mismatched JOINTS_1 ({}) / WEIGHTS_1 ({}) for {} vertices",
+                    j1.len(),
+                    w1.len(),
+                    joints.len()
+                )));
+            }
+            let mut out_weights = Vec::with_capacity(joints.len());
+            for ((j0, w0), (j1, w1)) in joints.iter_mut().zip(raw_weights.iter()).zip(j1.iter().zip(w1.iter())) {
+                let mut influences = [
+                    (j0[0], w0.x),
+                    (j0[1], w0.y),
+                    (j0[2], w0.z),
+                    (j0[3], w0.w),
+                    (j1[0], w1.x),
+                    (j1[1], w1.y),
+                    (j1[2], w1.z),
+                    (j1[3], w1.w),
+                ];
+                influences.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                *j0 = [influences[0].0, influences[1].0, influences[2].0, influences[3].0];
+                out_weights.push(normalized_weights(Vec4::new(
+                    influences[0].1,
+                    influences[1].1,
+                    influences[2].1,
+                    influences[3].1,
+                )));
+            }
+            out_weights
+        }
+        _ => raw_weights.into_iter().map(normalized_weights).collect(),
+    };
     if joints.len() != vertices
         && let corners = triangle_indices(primitive, buffers, joints.len())?
         && corners.len() == vertices

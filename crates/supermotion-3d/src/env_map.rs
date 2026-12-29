@@ -137,6 +137,11 @@ impl EnvMap {
     }
 
     pub fn load(bytes: &[u8]) -> Result<Self> {
+        if bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01]) {
+            return Err(Error::new(
+                "EXR environment maps are not supported in this build; convert to .hdr (RGBE) or .ktx2",
+            ));
+        }
         if bytes.starts_with(b"#?") { Self::from_radiance(bytes) } else { Self::from_encoded(bytes) }
     }
 
@@ -598,6 +603,8 @@ mod tests {
             not_an_image.contains("an environment map is not a readable PNG, JPEG, WebP or KTX2"),
             "{not_an_image}"
         );
+        let exr = EnvMap::load(&[0x76, 0x2f, 0x31, 0x01, 0x02, 0x00, 0x00, 0x00]).unwrap_err().message().to_owned();
+        assert!(exr.contains("EXR environment maps are not supported"), "{exr}");
         Ok(())
     }
 

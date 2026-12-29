@@ -30,7 +30,12 @@ pub(super) struct RayPasses {
 }
 
 impl RayPasses {
-    pub(super) fn new(device: &wgpu::Device, env_layout: &wgpu::BindGroupLayout, max_immediate_size: u32) -> Self {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        env_layout: &wgpu::BindGroupLayout,
+        max_immediate_size: u32,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let use_immediates = max_immediate_size >= RAYS_BYTES as u32;
         let source = if use_immediates {
             let rays_src = include_str!("rays.wgsl").replacen(
@@ -103,7 +108,7 @@ impl RayPasses {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
         let over = wgpu::BlendState {

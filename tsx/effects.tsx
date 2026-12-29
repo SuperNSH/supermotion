@@ -5,7 +5,7 @@ import { hashSeed, interpolate } from "./math";
 import { drift, type XY } from "./motion";
 import { curlNoise2D, type Seed } from "./noise";
 import { walkPath } from "./path-grammar";
-import { Banded, bandedProgram, stackedProgram, Stacked, type Band } from "./stack";
+import { Banded, bandedProgram, stackedProgram, Stacked, Tiled, tiledProgram, type Band } from "./stack";
 import { ambientStyle } from "./styles";
 import { blankWgslComments, checkShaderValue, checkWgsl, leakWgsl, smearWgsl, type ShaderParam } from "./wgsl";
 
@@ -23,11 +23,14 @@ type ShaderStep = {
   readonly light?: string;
 };
 
+type NamedMap = readonly [string, () => JSX.Element];
+
 type ProgramStep = {
   readonly kind: "program";
   readonly source: string;
   readonly uniforms: Readonly<Record<string, ShaderParam | AnimatedNode>>;
   readonly map?: () => JSX.Element;
+  readonly maps?: readonly NamedMap[];
   readonly band?: Band;
 };
 
@@ -1347,12 +1350,51 @@ function mapOf(who: string, map: unknown): () => JSX.Element {
   return map as () => JSX.Element;
 }
 
+const WGSL_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function namedMapsOf(who: string, maps: unknown): readonly NamedMap[] {
+  if (typeof maps !== "object" || maps === null || Array.isArray(maps)) {
+    throw new Error(`${who}: maps must be an object mapping names to component functions, got ${String(maps)}`);
+  }
+  const names = Object.keys(maps).sort();
+  if (names.length < 1 || names.length > 3) {
+    throw new Error(`${who}: maps takes 1 to 3 named pictures, got ${names.length}`);
+  }
+  const record = maps as Record<string, unknown>;
+  return names.map((name) => {
+    if (!WGSL_IDENT.test(name)) {
+      throw new Error(`${who}: maps name "${name}" is not a valid WGSL identifier`);
+    }
+    if (name === "content" || name === "map") {
+      throw new Error(`${who}: maps name "${name}" is reserved`);
+    }
+    const value = record[name];
+    if (typeof value !== "function") {
+      throw new Error(`${who}: maps["${name}"] must be a component function, got ${String(value)}`);
+    }
+    return [name, value as () => JSX.Element] as const;
+  });
+}
+
 function stacked(step: ProgramStep): boolean {
   return step.map !== undefined && step.band === undefined;
 }
 
+function programSource(step: ProgramStep, source = step.source): string {
+  if (step.maps !== undefined) {
+    return step.maps.length === 1
+      ? stackedProgram(source, step.maps[0][0])
+      : tiledProgram(source, step.maps.map(([name]) => name));
+  }
+  if (stacked(step)) return stackedProgram(source);
+  if (step.band !== undefined) return bandedProgram(source);
+  return source;
+}
+
 function keyOf(step: ShaderStep | ProgramStep): string {
-  return step.kind === "program" ? (step.band?.key ?? step.source) : step.functions;
+  if (step.kind !== "program") return step.functions;
+  if (step.band !== undefined) return step.band.key;
+  return step.maps !== undefined ? `${step.maps.map(([name]) => name).join(",")}\0${step.source}` : step.source;
 }
 
 function programPass(step: ProgramStep, index: number, hasSplit: boolean): ShaderPass {
@@ -1368,8 +1410,9 @@ fn shade(uv: vec2f) -> vec4f {
   }
   return {
     kind: "shader",
-    source: stacked(step) ? stackedProgram(source) : step.band !== undefined ? bandedProgram(source) : source,
+    source: programSource(step, source),
     map: step.map,
+    maps: step.maps,
     band: step.band,
     slots: [{ index, functions: keyOf(step) }],
     usesTime: false,
@@ -1378,19 +1421,45 @@ fn shade(uv: vec2f) -> vec4f {
 }
 
 export const Fx = {
-  custom({ source, uniforms = {}, map }: { source: string; uniforms?: ProgramStep["uniforms"]; map?: () => JSX.Element }): Effect {
+  custom({
+    source,
+    uniforms = {},
+    map,
+    maps,
+  }: {
+    source: string;
+    uniforms?: ProgramStep["uniforms"];
+    map?: () => JSX.Element;
+    maps?: Readonly<Record<string, () => JSX.Element>>;
+  }): Effect {
     if (typeof source !== "string" || source.trim() === "") {
       throw new Error("Fx.custom: source must be a WGSL program with fn shade(uv: vec2f) -> vec4f");
+    }
+    if (map !== undefined && maps !== undefined) {
+      throw new Error("Fx.custom: pass either map or maps, not both");
     }
     for (const [name, value] of Object.entries(uniforms)) {
       const animated = typeof value === "object" && value !== null && !Array.isArray(value);
       if (!animated) checkShaderValue(`Fx.custom: uniform "${name}"`, value);
     }
     const code = blankWgslComments(source);
-    if (map === undefined && /\bsample_map\b/.test(code) && !/\bfn\s+sample_map\b/.test(code)) {
+    if (map === undefined && maps === undefined && /\bsample_map\b/.test(code) && !/\bfn\s+sample_map\b/.test(code)) {
       throw new Error("Fx.custom: sample_map needs a map");
     }
-    return { steps: [{ kind: "program", source, uniforms, map: map === undefined ? undefined : mapOf("Fx.custom", map) }] };
+    if (maps !== undefined && /\bsample_map\b/.test(code) && !/\bfn\s+sample_map\b/.test(code)) {
+      throw new Error("Fx.custom: maps uses sample_<name>, not sample_map");
+    }
+    return {
+      steps: [
+        {
+          kind: "program",
+          source,
+          uniforms,
+          map: map === undefined ? undefined : mapOf("Fx.custom", map),
+          maps: maps === undefined ? undefined : namedMapsOf("Fx.custom", maps),
+        },
+      ],
+    };
   },
   displace({ map, x = 20, y = 20 }: { map: () => JSX.Element; x?: number; y?: number }): Effect {
     const amount = [number("Fx.displace", "x", x, -4096, 4096), number("Fx.displace", "y", y, -4096, 4096)];
@@ -2255,6 +2324,7 @@ type ShaderPass = {
   readonly usesTime: boolean;
   readonly usesRate: boolean;
   readonly map?: () => JSX.Element;
+  readonly maps?: readonly NamedMap[];
   readonly band?: Band;
 };
 
@@ -2478,7 +2548,7 @@ export function Effects(props: EffectsProps) {
   const mounted = stepsOf(props.chain, hasSplit, linear);
   for (const step of mounted) {
     if (step.kind === "program") {
-      checkWgsl("Fx.custom", stacked(step) ? stackedProgram(step.source) : step.source, step.uniforms);
+      checkWgsl("Fx.custom", programSource(step), step.uniforms);
     }
   }
   const count = mounted.length;
@@ -2513,6 +2583,29 @@ function shaderLayer(
   content: JSX.Element,
 ): JSX.Element {
   const splitSpec = (): SplitSpec | undefined => (hasSplit ? splitSpecOf(props.split, props.splitSide) : undefined);
+  if (pass.maps !== undefined) {
+    if (pass.maps.length === 1) {
+      const Single = pass.maps[0][1];
+      return (
+        <Stacked
+          source={pass.source}
+          uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec(), linear)}
+          style={FILL}
+          content={content}
+          picture={<Single />}
+        />
+      );
+    }
+    return (
+      <Tiled
+        source={pass.source}
+        uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec(), linear)}
+        style={FILL}
+        content={content}
+        pictures={pass.maps.map(([, MapPicture]) => <MapPicture />)}
+      />
+    );
+  }
   const Picture = pass.map;
   if (Picture !== undefined && pass.band !== undefined) {
     return (

@@ -92,8 +92,20 @@ pub struct Scene {
     webgpu_ids: HashSet<u32>,
     content_changed: Vec<u32>,
     gpu_changes: Vec<GpuChange>,
+    pending_canvas_renders: Vec<CanvasRenderRequest>,
     last_items: usize,
 }
+
+pub struct CanvasRenderRequest {
+    pub id: u32,
+    pub drawing: Arc<Drawing>,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f32,
+    pub format: nsh_core::canvas::render::ImageFormat,
+}
+
+pub const THREE_CANVAS_PREFIX: &str = "supermotion-3d-canvas:";
 
 pub const GPU_VIEW_PREFIX: &str = "asset:/.supermotion-gpu/";
 
@@ -317,8 +329,13 @@ impl Scene {
             webgpu_ids: HashSet::default(),
             content_changed: Vec::new(),
             gpu_changes: Vec::new(),
+            pending_canvas_renders: Vec::new(),
             last_items: 0,
         }
+    }
+
+    pub fn take_canvas_renders(&mut self) -> Vec<CanvasRenderRequest> {
+        std::mem::take(&mut self.pending_canvas_renders)
     }
 
     pub fn viewport(&self) -> Size<Points> {
@@ -973,6 +990,19 @@ impl Scene {
                     self.drop_item(item);
                 }
             }
+            MountItem::Command {
+                id: nsh_core::ROOT_ID,
+                command: Command::RenderCanvas { id, drawing, width, height, scale, format },
+            } => {
+                self.pending_canvas_renders.push(CanvasRenderRequest {
+                    id: *id,
+                    drawing: Arc::clone(drawing),
+                    width: *width,
+                    height: *height,
+                    scale: *scale,
+                    format: *format,
+                });
+            }
             MountItem::ScreenConfig { id, config } => {
                 if let Some(node) = self.nodes.get_mut(id) {
                     node.header_visible = config.header_visible;
@@ -1250,10 +1280,38 @@ impl Scene {
         self.animated.get(&id)
     }
 
+    fn collect_named_canvases(&self, id: u32, name: &str, list: &mut DisplayList) {
+        let Some(node) = self.nodes.get(&id) else {
+            return;
+        };
+        if let Some(drawing) = &node.canvas {
+            let pr = self.pixel_ratio;
+            let width = (node.frame.size.width.0 * pr).max(0.0);
+            let height = (node.frame.size.height.0 * pr).max(0.0);
+            list.push_named_canvas(
+                Arc::from(name),
+                CanvasItem {
+                    size: DSize::new(width, height),
+                    pixel_ratio: pr,
+                    drawing: Arc::clone(drawing),
+                    slots: self.canvas_slots(id, drawing.slots.len()),
+                    rtl: self.rtl,
+                },
+            );
+        }
+        for &child in &node.children {
+            self.collect_named_canvases(child, name, list);
+        }
+    }
+
     fn paint_node(&self, id: u32, list: &mut DisplayList, at: Option<Bounds<Points>>) {
         let Some(node) = self.nodes.get(&id) else {
             return;
         };
+        if let Some(name) = node.name.as_deref().and_then(|n| n.strip_prefix(THREE_CANVAS_PREFIX)) {
+            self.collect_named_canvases(id, name, list);
+            return;
+        }
         if node.style.hidden || matches!(node.kind, ViewKind::HeaderItem | ViewKind::InputAccessory) {
             return;
         }

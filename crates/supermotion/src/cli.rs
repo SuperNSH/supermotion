@@ -332,6 +332,9 @@ struct RenderArgs {
     /// forces one, and gpu fails without a GPU.
     #[arg(long, value_enum, default_value = "auto")]
     renderer: RendererArg,
+    /// Allow --renderer gpu to use a CPU software GPU adapter (such as SwiftShader or llvmpipe).
+    #[arg(long)]
+    allow_software_gpu: bool,
     /// Device pixels per point: 0.5 renders half resolution.
     #[arg(long, default_value_t = 1.0)]
     scale: f32,
@@ -701,6 +704,9 @@ struct StillArgs {
     /// forces one, and gpu fails without a GPU.
     #[arg(long, value_enum, default_value = "auto")]
     renderer: RendererArg,
+    /// Allow --renderer gpu to use a CPU software GPU adapter (such as SwiftShader or llvmpipe).
+    #[arg(long)]
+    allow_software_gpu: bool,
     /// A Studio sidecar (<entry>.studio.json) whose layers for the still's composition paint over it.
     #[arg(long, value_name = "FILE")]
     studio: Option<PathBuf>,
@@ -764,6 +770,9 @@ struct FramesArgs {
     /// forces one, and gpu fails without a GPU.
     #[arg(long, value_enum, default_value = "auto")]
     renderer: RendererArg,
+    /// Allow --renderer gpu to use a CPU software GPU adapter (such as SwiftShader or llvmpipe).
+    #[arg(long)]
+    allow_software_gpu: bool,
     /// Device pixels per point.
     #[arg(long, default_value_t = 1.0)]
     scale: f32,
@@ -2053,6 +2062,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.delay_timeout = args.timeout.unwrap_or(job.delay_timeout);
     job.concurrency = args.concurrency;
     job.renderer = args.renderer.into();
+    job.allow_software_gpu = args.allow_software_gpu;
     job.scale = scale;
     job.fps = args.fps;
     job.props = source.props;
@@ -2088,6 +2098,11 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     if args.json {
         report::emit(&report::render(&summary));
         return Ok(());
+    }
+    if !args.quiet {
+        let adapter = summary.gpu_adapter.as_deref().map_or_else(String::new, |name| format!(", gpu={name}"));
+        let encoder = summary.encoder_used.as_deref().unwrap_or("none");
+        say!("render: renderer={}, encoder={encoder}{adapter}", summary.renderer_used);
     }
     out!(
         "{} - {} frames ({} painted, {} held) in {:.2}s ({:.1} fps)",
@@ -2154,6 +2169,7 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
         job.crop = crop;
         job.scope = args.scope;
         job.renderer = args.renderer.into();
+        job.allow_software_gpu = args.allow_software_gpu;
         job.studio = source.studio.clone();
         let summary = render_still(&job)?;
         let ids = if args.ids { review::overlay_ids(&source, frame, &output, view, scale)? } else { Vec::new() };
@@ -2328,6 +2344,7 @@ fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.composition = source.composition;
     job.concurrency = args.concurrency;
     job.renderer = args.renderer.into();
+    job.allow_software_gpu = args.allow_software_gpu;
     job.scale = scale;
     job.fps = args.fps;
     job.props = source.props;

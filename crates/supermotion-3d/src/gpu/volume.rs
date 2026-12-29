@@ -43,7 +43,7 @@ pub(super) struct VolumePass {
 }
 
 impl VolumePass {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("supermotion-3d volume"),
             source: wgpu::ShaderSource::Wgsl(include_str!("volume.wgsl").into()),
@@ -101,7 +101,7 @@ impl VolumePass {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
         Self { layout, pipeline, noise: OnceLock::new() }
     }

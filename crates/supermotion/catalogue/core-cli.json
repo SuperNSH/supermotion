@@ -1276,5 +1276,50 @@
     "technical": ["pdf export", "keyframe stills"],
     "related": ["cli:still", "cli:strip"],
     "example": "supermotion handout main.tsx --at 2s,5s,9s -o deck.pdf"
+  },
+  {
+    "name": "DOMMatrix2D",
+    "kind": "function",
+    "one_line": "A 2D affine matrix class matching the browser DOMMatrix API for canvas transforms.",
+    "plain": ["2d transform matrix class", "invert canvas transform matrix", "multiply 2d matrices", "transform point with matrix"],
+    "technical": ["2d affine matrix", "dommatrix"],
+    "related": ["canvasCompat", "Img"],
+    "example": "const m = new DOMMatrix2D().translate(10, 20).rotate(0.5);"
+  },
+  {
+    "name": "canvasCompat",
+    "kind": "function",
+    "one_line": "Wraps a Canvas 2D context with letterSpacing, getTransform, and explicit errors.",
+    "plain": ["browser canvas 2d shim", "canvas letter spacing helper", "gettransform on canvas context", "wrap canvas 2d context"],
+    "technical": ["canvas 2d compatibility", "context wrapper"],
+    "related": ["DOMMatrix2D", "measureTextBounds", "Img"],
+    "example": "const cx = canvasCompat(ctx);"
+  },
+  {
+    "name": "measureTextBounds",
+    "kind": "function",
+    "one_line": "Measures tight glyph ascent, descent, and horizontal bounds for Canvas 2D text.",
+    "plain": ["tight text bounding box", "canvas text ascent descent", "exact glyph box size", "measure canvas text bounds"],
+    "technical": ["glyph metrics", "actual bounding box"],
+    "related": ["canvasCompat", "Img"],
+    "example": "const bounds = measureTextBounds(ctx, \"Hello\");"
+  },
+  {
+    "name": "usePixelImage",
+    "kind": "function",
+    "one_line": "Fills an offscreen RGBA pixel buffer once at setup and returns a bundled image URI.",
+    "plain": ["generate procedural pixel image", "write rgba pixels to image", "pixel buffer image hook", "setup procedural png image"],
+    "technical": ["rgba pixel buffer", "procedural png uri"],
+    "related": ["usePixels", "canvasTexture", "Img"],
+    "example": "const uri = usePixelImage({ width: 64, height: 64, key: \"noise\", fill: (rgba) => rgba.fill(255) });"
+  },
+  {
+    "name": "usePixels",
+    "kind": "function",
+    "one_line": "Decodes an image or OffscreenCanvas into an RGBA Uint8ClampedArray once at setup.",
+    "plain": ["read pixels from image", "decode image into rgba bytes", "sample image pixel buffer", "canvas pixels in setup"],
+    "technical": ["rgba pixel readback", "image pixel decoding"],
+    "related": ["usePixelImage", "Img"],
+    "example": "const buf = usePixels({ src: \"assets/photo.png\" });"
   }
 ]

@@ -129,9 +129,12 @@ export function bakedByName(): Record<string, BakedData> {
   return baked;
 }
 
+const audioPassGlobal = globalThis as { __superMotionAudioPass?: boolean };
+audioPassGlobal.__superMotionAudioPass = false;
 let audioPass = false;
 host.on("supermotion:audio-pass", (value: unknown) => {
   audioPass = value === true;
+  audioPassGlobal.__superMotionAudioPass = audioPass;
 });
 host.on("supermotion:audio-sweep", (value: unknown) => {
   if (Array.isArray(value) && value.length === 2) {

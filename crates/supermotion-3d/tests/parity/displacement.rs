@@ -187,6 +187,7 @@ fn instances_displace_in_their_own_space_and_cast_displaced_shadows() -> Result<
     for transparent in [false, true] {
         let build = |shift: Option<Vec3>, local: Mat4| -> Result<Scene> {
             let place = |x: f32, turn: f32| Instance {
+                attrs: Vec4::ZERO,
                 matrix: Mat4::from_translation(Vec3::new(x, 0.0, 0.0)) * Mat4::from_rotation_z(turn) * local,
                 color: Vec4::ONE,
             };

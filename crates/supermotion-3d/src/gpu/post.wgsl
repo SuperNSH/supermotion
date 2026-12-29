@@ -7,6 +7,12 @@ struct PostParams {
     lut_min: vec4f,
     lut_inv_span: vec4f,
     halation: vec4f,
+    fx_extra: vec4f,
+    fx_halftone: vec4f,
+    fx_glitch: vec4f,
+    fx_outline: vec4f,
+    fx_outline_cfg: vec4f,
+    fx_anamorphic: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> post: PostParams;
@@ -72,16 +78,100 @@ fn sample_lut(rgb: vec3f) -> vec3f {
     }
 }
 
+fn luma709(c: vec3f) -> f32 {
+    return dot(c, vec3f(0.2126, 0.7152, 0.0722));
+}
+
+fn load_clamped(c: vec2i, last: vec2i) -> vec3f {
+    return textureLoad(src, clamp(c, vec2i(0), last), 0).rgb;
+}
+
+fn glitch_hash(n: f32) -> f32 {
+    return fract(sin(n * 127.1 + 311.7) * 43758.5453123);
+}
+
 @fragment
 fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let size = vec2f(f32(post.width), f32(post.height));
     let px = min(u32(floor(position.x)), post.width - 1u);
     let py = min(u32(floor(position.y)), post.height - 1u);
     let coord = vec2i(i32(px), i32(py));
+    let last = vec2i(i32(post.width) - 1, i32(post.height) - 1);
     let center = textureLoad(src, coord, 0);
     let uv = (vec2f(f32(px), f32(py)) + 0.5) / size;
 
     var rgb = center.rgb;
+    let glitch_amount = post.fx_halftone.w;
+    if glitch_amount > 0.0 {
+        let slice = floor(uv.y * 24.0);
+        let h = glitch_hash(slice + post.fx_glitch.x * 17.0);
+        let shift = select(0.0, (h - 0.5) * 0.08 * glitch_amount, abs(h - 0.5) > (0.5 - 0.35 * min(glitch_amount, 1.0)));
+        let split = glitch_amount * 0.015;
+        let uv_r = clamp(vec2f(uv.x + shift + split, uv.y), vec2f(0.0), vec2f(1.0));
+        let uv_g = clamp(vec2f(uv.x + shift, uv.y), vec2f(0.0), vec2f(1.0));
+        let uv_b = clamp(vec2f(uv.x + shift - split, uv.y), vec2f(0.0), vec2f(1.0));
+        rgb = vec3f(
+            textureSampleLevel(src, linear_sampler, uv_r, 0.0).r,
+            textureSampleLevel(src, linear_sampler, uv_g, 0.0).g,
+            textureSampleLevel(src, linear_sampler, uv_b, 0.0).b,
+        );
+    }
+
+    if post.fx_extra.y > 0.5 {
+        let n = load_clamped(coord + vec2i(0, -1), last);
+        let s = load_clamped(coord + vec2i(0, 1), last);
+        let e = load_clamped(coord + vec2i(1, 0), last);
+        let w = load_clamped(coord + vec2i(-1, 0), last);
+        let lc = luma709(rgb);
+        let ln = luma709(n);
+        let ls = luma709(s);
+        let le = luma709(e);
+        let lw = luma709(w);
+        let l_min = min(lc, min(min(ln, ls), min(le, lw)));
+        let l_max = max(lc, max(max(ln, ls), max(le, lw)));
+        let l_range = l_max - l_min;
+        if l_range > max(0.0312, l_max * 0.125) {
+            let dir = vec2f(-(ln - ls), le - lw);
+            let dir_len = max(abs(dir.x) + abs(dir.y), 1e-4);
+            let offset = clamp(dir / dir_len, vec2f(-1.0), vec2f(1.0)) / size;
+            let a = textureSampleLevel(src, linear_sampler, clamp(uv - offset * 0.5, vec2f(0.0), vec2f(1.0)), 0.0).rgb;
+            let b = textureSampleLevel(src, linear_sampler, clamp(uv + offset * 0.5, vec2f(0.0), vec2f(1.0)), 0.0).rgb;
+            rgb = mix(rgb, (a + b) * 0.5, 0.75);
+        }
+    }
+
+    if post.fx_extra.z > 0.5 {
+        let n1 = load_clamped(coord + vec2i(0, -1), last);
+        let s1 = load_clamped(coord + vec2i(0, 1), last);
+        let e1 = load_clamped(coord + vec2i(1, 0), last);
+        let w1 = load_clamped(coord + vec2i(-1, 0), last);
+        let n2 = load_clamped(coord + vec2i(0, -2), last);
+        let s2 = load_clamped(coord + vec2i(0, 2), last);
+        let e2 = load_clamped(coord + vec2i(2, 0), last);
+        let w2 = load_clamped(coord + vec2i(-2, 0), last);
+        let lc = luma709(rgb);
+        let gx = abs(luma709(e1) - luma709(w1));
+        let gy = abs(luma709(s1) - luma709(n1));
+        let edge = max(gx, gy);
+        if edge > max(0.025, lc * 0.1) {
+            let horiz = gx < gy;
+            let t1 = select((n1 + s1) * 0.5, (e1 + w1) * 0.5, horiz);
+            let t2 = select((n2 + s2) * 0.5, (e2 + w2) * 0.5, horiz);
+            let blend = clamp(edge * 3.0, 0.0, 0.85);
+            rgb = mix(rgb, t1 * 0.65 + t2 * 0.35, blend);
+        }
+    }
+
+    let sharpen = post.fx_extra.x;
+    if sharpen > 0.0 {
+        let n = load_clamped(coord + vec2i(0, -1), last);
+        let s = load_clamped(coord + vec2i(0, 1), last);
+        let e = load_clamped(coord + vec2i(1, 0), last);
+        let w = load_clamped(coord + vec2i(-1, 0), last);
+        let blur = (n + s + e + w) * 0.25;
+        rgb = clamp(rgb + (center.rgb - blur) * sharpen, vec3f(0.0), vec3f(1.0));
+    }
+
     let ca = post.grades.y;
     if ca > 0.0 {
         let dir = uv - 0.5;
@@ -107,16 +197,51 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
             vec2i(0, -straight),
             vec2i(d, -d),
         );
-        let last = vec2i(i32(post.width) - 1, i32(post.height) - 1);
         var halo = 0.0;
         for (var i = 0u; i < 8u; i++) {
-            let s = textureLoad(src, clamp(coord + taps[i], vec2i(0), last), 0).rgb;
+            let s = load_clamped(coord + taps[i], last);
             let lin = select(pow((s + 0.055) / 1.055, vec3f(2.4)), s / 12.92, s <= vec3f(0.04045));
-            let lum = dot(lin, vec3f(0.2126, 0.7152, 0.0722));
+            let lum = luma709(lin);
             halo += max(lum - threshold, 0.0);
         }
         halo *= 0.125;
         rgb = clamp(rgb + vec3f(1.0, 0.35, 0.12) * (halo * halation), vec3f(0.0), vec3f(1.0));
+    }
+
+    let anamorphic_intensity = post.fx_outline_cfg.z;
+    let anamorphic_length = post.fx_outline_cfg.w;
+    if anamorphic_intensity > 0.0 && anamorphic_length > 0.0 {
+        let threshold = post.fx_outline_cfg.y;
+        var streak = 0.0;
+        var weight_sum = 0.0;
+        for (var i = -4; i <= 4; i++) {
+            let t = f32(i) * 0.25;
+            let w = 1.0 - abs(t) * 0.75;
+            let sx = uv.x + t * anamorphic_length;
+            let s = textureSampleLevel(src, linear_sampler, clamp(vec2f(sx, uv.y), vec2f(0.0), vec2f(1.0)), 0.0).rgb;
+            let lum = luma709(s);
+            streak += max(lum - threshold, 0.0) * w;
+            weight_sum += w;
+        }
+        streak /= max(weight_sum, 1e-4);
+        rgb = clamp(rgb + post.fx_anamorphic.xyz * (streak * anamorphic_intensity), vec3f(0.0), vec3f(1.0));
+    }
+
+    let tilt_blur = post.fx_glitch.w;
+    if tilt_blur > 0.0 {
+        let focus = post.fx_glitch.y;
+        let range = post.fx_glitch.z;
+        let blur_w = smoothstep(range * 0.5, range + 0.001, abs(uv.y - focus));
+        if blur_w > 0.0 {
+            let radius = tilt_blur * blur_w;
+            let off = vec2f(radius) / size;
+            let b0 = textureSampleLevel(src, linear_sampler, clamp(uv + vec2f(off.x, 0.0), vec2f(0.0), vec2f(1.0)), 0.0).rgb;
+            let b1 = textureSampleLevel(src, linear_sampler, clamp(uv - vec2f(off.x, 0.0), vec2f(0.0), vec2f(1.0)), 0.0).rgb;
+            let b2 = textureSampleLevel(src, linear_sampler, clamp(uv + vec2f(0.0, off.y), vec2f(0.0), vec2f(1.0)), 0.0).rgb;
+            let b3 = textureSampleLevel(src, linear_sampler, clamp(uv - vec2f(0.0, off.y), vec2f(0.0), vec2f(1.0)), 0.0).rgb;
+            let blurred = (rgb + b0 + b1 + b2 + b3) * 0.2;
+            rgb = mix(rgb, blurred, blur_w);
+        }
     }
 
     let contrast = post.grades.w;
@@ -126,13 +251,47 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
 
     let saturation = post.grades.z;
     if saturation != 1.0 {
-        let luma = dot(rgb, vec3f(0.2126, 0.7152, 0.0722));
+        let luma = luma709(rgb);
         rgb = clamp(vec3f(luma) + (rgb - vec3f(luma)) * saturation, vec3f(0.0), vec3f(1.0));
     }
 
     if post.lut_inv_span.w > 0.0 && post.lut_min.w > 0.0 {
         let graded = clamp(sample_lut(rgb), vec3f(0.0), vec3f(1.0));
         rgb = mix(rgb, graded, post.lut_min.w);
+    }
+
+    let outline_thickness = post.fx_outline.w;
+    if outline_thickness > 0.0 {
+        let step_px = max(i32(round(outline_thickness)), 1);
+        let tl = luma709(load_clamped(coord + vec2i(-step_px, -step_px), last));
+        let tc = luma709(load_clamped(coord + vec2i(0, -step_px), last));
+        let tr = luma709(load_clamped(coord + vec2i(step_px, -step_px), last));
+        let ml = luma709(load_clamped(coord + vec2i(-step_px, 0), last));
+        let mr = luma709(load_clamped(coord + vec2i(step_px, 0), last));
+        let bl = luma709(load_clamped(coord + vec2i(-step_px, step_px), last));
+        let bc = luma709(load_clamped(coord + vec2i(0, step_px), last));
+        let br = luma709(load_clamped(coord + vec2i(step_px, step_px), last));
+        let gx = -tl - 2.0 * ml - bl + tr + 2.0 * mr + br;
+        let gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
+        let edge = sqrt(gx * gx + gy * gy);
+        let threshold = post.fx_outline_cfg.x;
+        if edge > threshold {
+            rgb = mix(rgb, post.fx_outline.xyz, clamp((edge - threshold) * 4.0, 0.0, 1.0));
+        }
+    }
+
+    let halftone_scale = post.fx_halftone.x;
+    if halftone_scale > 0.0 {
+        let angle = post.fx_halftone.y;
+        let c = cos(angle);
+        let s = sin(angle);
+        let centered = vec2f(f32(px), f32(py)) - size * 0.5;
+        let rotated = vec2f(centered.x * c - centered.y * s, centered.x * s + centered.y * c);
+        let cell = fract(rotated / halftone_scale) - vec2f(0.5);
+        let dist = length(cell) * 2.0;
+        let dot_r = sqrt(clamp(1.0 - luma709(rgb), 0.0, 1.0)) * post.fx_halftone.z;
+        let ink = 1.0 - smoothstep(dot_r - 0.1, dot_r + 0.1, dist);
+        rgb = rgb * (1.0 - ink * 0.85);
     }
 
     let vignette = post.grades.x;
@@ -145,6 +304,11 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     if post.grain > 0.0 {
         let noise = grain_hash(px, py, post.seed) * post.grain;
         rgb = clamp(rgb + vec3f(noise), vec3f(0.0), vec3f(1.0));
+    }
+
+    if post.fx_extra.w > 0.5 {
+        let dither = (fract(52.9829189 * fract(dot(position.xy, vec2f(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+        rgb = clamp(rgb + vec3f(dither), vec3f(0.0), vec3f(1.0));
     }
 
     return vec4f(round(rgb * 255.0) / 255.0, center.a);

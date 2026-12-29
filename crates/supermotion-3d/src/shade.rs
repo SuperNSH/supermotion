@@ -66,7 +66,7 @@ struct Hemisphere {
     ground: Vec3,
 }
 
-pub(crate) struct Surface {
+pub(crate) struct Surface<'a> {
     pub position: Vec3,
     pub normal: Vec3,
     pub albedo: Vec3,
@@ -81,6 +81,8 @@ pub(crate) struct Surface {
     pub sheen_color: Vec3,
     pub sheen_roughness: f32,
     pub toon_steps: u32,
+    pub gradient_map: Option<&'a Texture>,
+    pub light_map: Vec3,
     pub anisotropy: f32,
     pub anisotropy_direction: Vec2,
     pub tangents: Option<(Vec3, Vec3)>,
@@ -96,7 +98,7 @@ pub(crate) struct Surface {
     pub thickness: f32,
 }
 
-impl Surface {
+impl<'a> Surface<'a> {
     fn coat_only(&self) -> Self {
         Self {
             normal: self.coat_normal,
@@ -106,6 +108,8 @@ impl Surface {
             metalness: 0.0,
             sheen: 0.0,
             toon_steps: 0,
+            gradient_map: None,
+            light_map: Vec3::ZERO,
             anisotropy: 0.0,
             iridescence: 0.0,
             emissive: Vec3::ZERO,
@@ -124,6 +128,7 @@ pub(crate) struct Lighting {
     env_cos: f32,
     env_sin: f32,
     sh: [Vec3; 9],
+    light_probe_sh: Option<[Vec3; 9]>,
     shadows: Vec<LightShadow>,
     gobos: Vec<Arc<Texture>>,
 }
@@ -202,9 +207,14 @@ impl Lighting {
             env_cos: env_rotation.cos(),
             env_sin: env_rotation.sin(),
             sh: env_map.map_or_else(|| project(environment), |map| map.sh),
+            light_probe_sh: None,
             shadows,
             gobos,
         })
+    }
+
+    pub(crate) fn set_light_probe(&mut self, sh: Option<[Vec3; 9]>, intensity: f32) {
+        self.light_probe_sh = sh.filter(|_| intensity != 0.0).map(|coeffs| coeffs.map(|c| c * intensity));
     }
 
     fn rotate_env(&self, d: Vec3) -> Vec3 {
@@ -249,7 +259,10 @@ impl Lighting {
     }
 
     pub(crate) fn fill(&self) -> Vec3 {
-        let matte = self.matte_fill(Vec3::Y);
+        let mut matte = self.matte_fill(Vec3::Y);
+        if let Some(probe) = &self.light_probe_sh {
+            matte += irradiance(probe, Vec3::Y).max(Vec3::ZERO) / PI;
+        }
         if self.environment == Environment::None || self.env_intensity <= 0.0 {
             return matte;
         }
@@ -368,7 +381,7 @@ impl Lighting {
         } else {
             0.0
         };
-        let is_toon = surface.toon_steps >= 2;
+        let is_toon = surface.toon_steps >= 2 || surface.gradient_map.is_some();
         let toon_f = surface.toon_steps as f32;
         let anisotropy = surface.anisotropy.clamp(0.0, 1.0);
         let has_aniso = anisotropy > 0.0;
@@ -417,6 +430,7 @@ impl Lighting {
                     rim_factor,
                     sheen_atten,
                     toon_steps: surface.toon_steps,
+                    gradient_map: surface.gradient_map,
                     has_aniso,
                     at,
                     ab,
@@ -480,7 +494,10 @@ impl Lighting {
                 }
                 color += contrib * radiance * (nl * visibility);
             } else if is_toon {
-                let toon_nl = quantize_toon(nl, toon_f);
+                let toon_nl = match surface.gradient_map {
+                    Some(gradient) => sample_texture(gradient, Vec2::new(nl.clamp(0.0, 1.0), 0.5)).x,
+                    None => quantize_toon(nl, toon_f),
+                };
                 let diffuse = (Vec3::ONE - f0) * (diffuse_albedo / PI) * diffuse_scale * toon_nl;
                 let gloss = ((0.8 - roughness) / 0.8).clamp(0.0, 1.0);
                 let spec_edge = 1.0 - 0.04 - roughness * 0.08;
@@ -528,7 +545,10 @@ impl Lighting {
                 color += contrib * radiance * (nl * visibility);
             }
         }
-        let mut indirect_diffuse = self.ambient;
+        let mut indirect_diffuse = self.ambient + surface.light_map;
+        if let Some(probe) = &self.light_probe_sh {
+            indirect_diffuse += irradiance(probe, normal).max(Vec3::ZERO) / PI;
+        }
         for hemi in &self.hemispheres {
             let weight = 0.5 * normal.dot(hemi.up) + 0.5;
             indirect_diffuse += hemi.ground.lerp(hemi.sky, weight);
@@ -609,7 +629,7 @@ fn direct_terms(light: &Direct, position: Vec3) -> Option<(Vec3, Vec3)> {
     }
 }
 
-struct ShadePoint {
+struct ShadePoint<'a> {
     position: Vec3,
     normal: Vec3,
     view: Vec3,
@@ -633,6 +653,7 @@ struct ShadePoint {
     rim_factor: f32,
     sheen_atten: f32,
     toon_steps: u32,
+    gradient_map: Option<&'a Texture>,
     has_aniso: bool,
     at: f32,
     ab: f32,
@@ -703,11 +724,14 @@ fn shade_rect_area(rect: RectArea, s: &ShadePoint) -> Vec3 {
     let half_diff = (to_diff + s.view).normalize_or_zero();
     let vh_diff = s.view.dot(half_diff).max(0.0);
     let f_diff_pow5 = (1.0 - vh_diff).powi(5);
-    let is_toon = s.toon_steps >= 2;
+    let is_toon = s.toon_steps >= 2 || s.gradient_map.is_some();
     let has_sheen = s.sheen > 0.0;
     let has_iridescence = s.iridescence > 0.0;
     let mut diffuse = if is_toon {
-        let q_ff = quantize_toon(form_factor, s.toon_steps as f32);
+        let q_ff = match s.gradient_map {
+            Some(gradient) => sample_texture(gradient, Vec2::new(form_factor.clamp(0.0, 1.0), 0.5)).x,
+            None => quantize_toon(form_factor, s.toon_steps as f32),
+        };
         (Vec3::ONE - s.f0) * (s.diffuse_albedo / PI) * q_ff
     } else {
         let base_fresnel_diff = s.f0 + (Vec3::splat(s.f90) - s.f0) * f_diff_pow5;

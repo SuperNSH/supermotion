@@ -439,6 +439,97 @@ pub(crate) fn draw_canvas(painter: &mut Painter, canvas: &Canvas, item: &CanvasI
     canvas.restore();
 }
 
+const MAX_CANVAS_RENDER_SIDE: u32 = 16_384;
+
+pub fn render_canvas_rgba(
+    drawing: &Drawing,
+    slots: &[CanvasValue],
+    width: u32,
+    height: u32,
+    pixel_ratio: f32,
+    rtl: bool,
+    fonts: Arc<crate::fonts::FontRegistry>,
+    resolve_image: impl FnMut(&str) -> Option<Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    let mut surface = render_canvas_surface(drawing, slots, width, height, pixel_ratio, rtl, fonts, resolve_image)?;
+    let unpremul = skia_safe::ImageInfo::new(
+        (width as i32, height as i32),
+        skia_safe::ColorType::RGBA8888,
+        skia_safe::AlphaType::Unpremul,
+        None,
+    );
+    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    surface.read_pixels(&unpremul, &mut rgba, width as usize * 4, (0, 0));
+    Ok(rgba)
+}
+
+pub fn render_canvas_png(
+    drawing: &Drawing,
+    slots: &[CanvasValue],
+    width: u32,
+    height: u32,
+    pixel_ratio: f32,
+    rtl: bool,
+    fonts: Arc<crate::fonts::FontRegistry>,
+    resolve_image: impl FnMut(&str) -> Option<Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    let mut surface = render_canvas_surface(drawing, slots, width, height, pixel_ratio, rtl, fonts, resolve_image)?;
+    let image = surface.image_snapshot();
+    skia_safe::png_encoder::encode_image(None, &image, &Default::default())
+        .map(|data| data.as_bytes().to_vec())
+        .ok_or_else(|| "could not encode canvas as PNG".to_owned())
+}
+
+fn render_canvas_surface(
+    drawing: &Drawing,
+    slots: &[CanvasValue],
+    width: u32,
+    height: u32,
+    pixel_ratio: f32,
+    rtl: bool,
+    fonts: Arc<crate::fonts::FontRegistry>,
+    mut resolve_image: impl FnMut(&str) -> Option<Vec<u8>>,
+) -> Result<skia_safe::Surface, String> {
+    if width == 0 || height == 0 || width > MAX_CANVAS_RENDER_SIDE || height > MAX_CANVAS_RENDER_SIDE {
+        return Err(format!("canvas dimensions must be from 1 to {MAX_CANVAS_RENDER_SIDE}, not {width}x{height}"));
+    }
+    let scale = if pixel_ratio.is_finite() && pixel_ratio > 0.0 { pixel_ratio } else { 1.0 };
+    let store = crate::images::ImageStore::new(512 << 20);
+    for image in drawing.images() {
+        let Some(bytes) = resolve_image(&image.uri) else {
+            continue;
+        };
+        let uri: Arc<str> = image.uri.clone();
+        let _ = store.get_or_make(crate::images::Key::Image(uri), || decode_canvas_image(&bytes));
+    }
+    let mut painter = Painter::new();
+    painter.set_font_registry(fonts);
+    painter.set_image_store(store);
+    let info = skia_safe::ImageInfo::new(
+        (width as i32, height as i32),
+        skia_safe::ColorType::RGBA8888,
+        skia_safe::AlphaType::Premul,
+        None,
+    );
+    let mut surface = skia_safe::surfaces::raster(&info, None, None)
+        .ok_or_else(|| "could not allocate surface for canvas render".to_owned())?;
+    let canvas = surface.canvas();
+    canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
+    let base = affine(scale, 0.0, 0.0, scale, 0.0, 0.0);
+    replay(&mut painter, canvas, drawing, slots, Matrix::new_identity(), base, scale, rtl);
+    Ok(surface)
+}
+
+fn decode_canvas_image(bytes: &[u8]) -> Result<Asset, String> {
+    if bytes.starts_with(&[0x1f, 0x8b]) || nsh_core::svg::sniff(bytes) {
+        return svg_image(bytes).map(|svg| Asset::Svg(Arc::new(svg)));
+    }
+    crate::decode::decode_srgb(bytes)?
+        .make_raster_image(None::<&mut skia_safe::gpu::DirectContext>, skia_safe::image::CachingHint::Disallow)
+        .map(Asset::Raster)
+        .ok_or_else(|| format!("{} bytes are not a decodable image", bytes.len()))
+}
+
 pub(crate) fn replay(
     painter: &mut Painter,
     canvas: &Canvas,

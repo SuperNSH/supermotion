@@ -185,3 +185,190 @@ fn a_360_scene_refuses_motion_blur_on_a_frame_where_nothing_moves() {
         }
     }
 }
+
+fn frames_range(source: &str, start: u32, end: u32, workers: usize, renderer: Renderer) -> Result<Vec<Vec<u8>>, Error> {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let entry = dir.path().join("video.tsx");
+    std::fs::write(&entry, source).expect("writes the composition");
+    let out = tempfile::tempdir().expect("an output dir");
+    let mut job = FramesJob::new(entry, out.path());
+    job.composition = Some("Video".to_owned());
+    job.renderer = renderer;
+    job.concurrency = Some(workers);
+    job.frames = Some(supermotion::FrameRange { start, end }.into());
+    render_frames(&job, |_| {})?;
+    let mut files: Vec<PathBuf> =
+        std::fs::read_dir(out.path()).expect("the frames").map(|entry| entry.expect("a frame").path()).collect();
+    files.sort();
+    Ok(files.iter().map(|path| decode(path)).collect())
+}
+
+fn canvas_video(body: &str, duration: u32) -> String {
+    format!(
+        r##"import {{ mount }} from "nsh";
+import {{ canvasTexture, Composition, Mesh, Scene3D, svgTexture, useCurrentFrame }} from "supermotion";
+
+function Video() {{
+  const frame = useCurrentFrame();
+  const camera = {{ position: [0, 0, 5], target: [0, 0, 0] }};
+  {body}
+}}
+
+mount(() => <Composition id="Video" component={{Video}} width={{96}} height={{96}} fps={{30}} durationInFrames={{{duration}}} />);
+"##
+    )
+}
+
+fn similarity(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let diff: u64 = a.iter().zip(b).map(|(&x, &y)| u64::from(x.abs_diff(y))).sum();
+    1.0 - (diff as f64 / (a.len() as f64 * 255.0))
+}
+
+#[test]
+fn a_canvas_texture_counter_shows_the_right_frame_from_zero_or_fifty() {
+    let source = canvas_video(
+        r##"
+  const tex = canvasTexture("counter", 96, 96, (cx) => {
+    const f = frame();
+    cx.fillStyle = `rgb(${f * 4}, 20, ${220 - f * 2})`;
+    cx.fillRect(0, 0, 96, 96);
+    cx.fillStyle = "#ffffff";
+    cx.font = "bold 28px sans-serif";
+    cx.textAlign = "center";
+    cx.textBaseline = "middle";
+    cx.fillText(String(f), 48, 48);
+  });
+  return (
+    <Scene3D width={96} height={96} camera={camera} background="#000000" environment="none" toneMapping="linear">
+      <Mesh geometry="plane" args={[3, 3]} material={{ unlit: true, map: tex }} />
+    </Scene3D>
+  );
+"##,
+        60,
+    );
+    let from_zero = frames_range(&source, 0, 50, 1, Renderer::Cpu).expect("renders from 0");
+    let from_fifty = frames_range(&source, 50, 50, 1, Renderer::Cpu).expect("renders from 50");
+    assert_eq!(from_zero.len(), 51);
+    assert_eq!(from_fifty.len(), 1);
+    assert_ne!(from_zero[0], from_zero[1]);
+    assert_ne!(from_zero[1], from_zero[50]);
+    assert_eq!(from_zero[50], from_fifty[0]);
+}
+
+#[test]
+fn a_canvas_texture_matches_an_svg_of_the_same_picture() {
+    let canvas_source = canvas_video(
+        r##"
+  const tex = canvasTexture("card", 96, 96, (cx) => {
+    cx.fillStyle = "#1d4ed8";
+    cx.fillRect(0, 0, 96, 96);
+    cx.fillStyle = "#facc15";
+    cx.fillRect(20, 20, 56, 56);
+    cx.fillStyle = "#e11d48";
+    cx.fillRect(36, 36, 24, 24);
+  });
+  return (
+    <Scene3D width={96} height={96} camera={camera} background="#000000" environment="none" toneMapping="linear">
+      <Mesh geometry="plane" args={[3, 3]} material={{ unlit: true, map: tex }} />
+    </Scene3D>
+  );
+"##,
+        1,
+    );
+    let svg_source = canvas_video(
+        r##"
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96"><rect width="96" height="96" fill="#1d4ed8"/><rect x="20" y="20" width="56" height="56" fill="#facc15"/><rect x="36" y="36" width="24" height="24" fill="#e11d48"/></svg>';
+  return (
+    <Scene3D width={96} height={96} camera={camera} background="#000000" environment="none" toneMapping="linear">
+      <Mesh geometry="plane" args={[3, 3]} material={{ unlit: true, map: svgTexture(svg, 96, 96) }} />
+    </Scene3D>
+  );
+"##,
+        1,
+    );
+    let gpu = nsh_render::SharedGpuContext::get().and_then(|shared| shared.ganesh_available()).is_ok();
+    for renderer in [Renderer::Cpu, Renderer::Gpu].into_iter().filter(|r| gpu || *r == Renderer::Cpu) {
+        let canvas_frame = frames_range(&canvas_source, 0, 0, 1, renderer).expect("canvas renders").remove(0);
+        let svg_frame = frames_range(&svg_source, 0, 0, 1, renderer).expect("svg renders").remove(0);
+        let score = similarity(&canvas_frame, &svg_frame);
+        assert!(score >= 0.98, "{renderer:?}: similarity {score} < 0.98");
+    }
+}
+
+#[test]
+fn a_canvas_texture_preserves_half_transparent_edge_alpha() {
+    let source = canvas_video(
+        r##"
+  const tex = canvasTexture("alpha", 96, 96, (cx) => {
+    cx.clearRect(0, 0, 96, 96);
+    cx.fillStyle = "rgba(255, 0, 0, 0.5)";
+    cx.fillRect(0, 0, 96, 96);
+  });
+  return (
+    <Scene3D width={96} height={96} camera={camera} background="#000000" environment="none" toneMapping="linear">
+      <Mesh geometry="plane" args={[3, 3]} material={{ unlit: true, transparent: true, map: tex }} />
+    </Scene3D>
+  );
+"##,
+        1,
+    );
+    let rgba = frames_range(&source, 0, 0, 1, Renderer::Cpu).expect("renders").remove(0);
+    let center = &rgba[(48 * 96 + 48) * 4..][..4];
+    assert!(
+        (180..=196).contains(&center[0]) && center[1] < 8 && center[2] < 8 && center[3] == 255,
+        "half-transparent red in linear light over black encodes to ~188 sRGB, not double-premultiplied (~137): {center:?}"
+    );
+}
+
+#[test]
+fn a_canvas_texture_is_identical_at_one_and_four_workers() {
+    let source = canvas_video(
+        r##"
+  const tex = canvasTexture("motion", 96, 96, (cx) => {
+    const f = frame();
+    cx.fillStyle = "#111827";
+    cx.fillRect(0, 0, 96, 96);
+    cx.fillStyle = "#38bdf8";
+    cx.fillRect(10 + f * 18, 24, 32, 48);
+  });
+  return (
+    <Scene3D width={96} height={96} camera={camera} background="#000000" environment="none" toneMapping="linear">
+      <Mesh geometry="plane" args={[3, 3]} material={{ unlit: true, map: tex }} />
+    </Scene3D>
+  );
+"##,
+        4,
+    );
+    let one = frames_range(&source, 0, 3, 1, Renderer::Cpu).expect("1 worker");
+    let four = frames_range(&source, 0, 3, 4, Renderer::Cpu).expect("4 workers");
+    assert_eq!(one, four);
+    assert_ne!(one[0], one[2]);
+}
+
+#[test]
+fn duplicate_canvas_name_with_different_drawing_fails_the_render() {
+    let source = canvas_video(
+        r##"
+  const a = canvasTexture("dup", 32, 32, (cx) => {
+    cx.fillStyle = "#ff0000";
+    cx.fillRect(0, 0, 32, 32);
+  });
+  const b = canvasTexture("dup", 32, 32, (cx) => {
+    cx.fillStyle = "#0000ff";
+    cx.fillRect(0, 0, 32, 32);
+  });
+  return (
+    <Scene3D width={96} height={96} camera={camera} background="#000000" environment="none">
+      <Mesh geometry="plane" args={[1, 1]} position={[-1, 0, 0]} material={{ unlit: true, map: a }} />
+      <Mesh geometry="plane" args={[1, 1]} position={[1, 0, 0]} material={{ unlit: true, map: b }} />
+    </Scene3D>
+  );
+"##,
+        1,
+    );
+    let error =
+        frames_range(&source, 0, 0, 1, Renderer::Cpu).expect_err("duplicate canvas name should fail").to_string();
+    assert!(error.contains("dup"), "error should name the canvas: {error}");
+    assert!(error.to_ascii_lowercase().contains("duplicate"), "error should mention duplicate: {error}");
+}

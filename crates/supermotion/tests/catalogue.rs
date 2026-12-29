@@ -57,6 +57,7 @@ const SETTING_TYPES: &[(&str, &str)] = &[
     ("Reflector3D", "Reflector3DProps"),
     ("Edges3D", "Edges3DProps"),
     ("Text3D", "Text3DProps"),
+    ("LightProbe3D", "LightProbe3DProps"),
 ];
 
 const MAX_WORDS: usize = 6;
@@ -637,7 +638,7 @@ fn every_3d_scene_example_renders() {
         })
         .collect();
     let source = format!(
-        "import {{ AbsoluteFill, AxesHelper3D, Composition, Mesh, Scene3D, Sequence, gridInstances, materials, proceduralTexture, ringInstances, shaderMaterial, surfaceMaterial, useCurrentFrame }} from \"supermotion\";\n\
+        "import {{ AbsoluteFill, AxesHelper3D, Composition, Mesh, Scene3D, Sequence, depthMaterial, gridInstances, lambertMaterial, materials, normalMaterial, phongMaterial, proceduralTexture, ringInstances, shaderMaterial, surfaceMaterial, useCurrentFrame }} from \"supermotion\";\n\
          import {{ mount }} from \"nsh\";\n\
          const WGSL = `fn surface(input: CustomInput, s: Surface) -> Surface {{ return s; }}`;\n\
          const time = 0;\n\

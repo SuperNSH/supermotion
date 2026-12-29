@@ -1,5 +1,4 @@
 use std::{
-    cell::RefCell,
     collections::{BTreeSet, VecDeque},
     io::Write,
     path::Path,
@@ -48,26 +47,47 @@ impl Uncaught {
     }
 }
 
-thread_local! {
-    static WARNINGS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+#[derive(Default)]
+struct WarningRegistry {
+    next_id: u64,
+    scopes: Vec<(u64, Vec<String>)>,
 }
 
-pub(crate) struct Warnings(());
+static WARNINGS: Mutex<WarningRegistry> = Mutex::new(WarningRegistry { next_id: 0, scopes: Vec::new() });
+
+pub(crate) struct Warnings {
+    id: u64,
+}
 
 impl Warnings {
     pub(crate) fn collect() -> Self {
-        WARNINGS.set(Some(Vec::new()));
-        Self(())
+        let mut registry = locked(&WARNINGS);
+        registry.next_id += 1;
+        let id = registry.next_id;
+        registry.scopes.push((id, Vec::new()));
+        Self { id }
     }
 
     pub(crate) fn take(&self) -> Vec<String> {
-        WARNINGS.replace(Some(Vec::new())).unwrap_or_default()
+        let mut registry = locked(&WARNINGS);
+        let Some((_, entries)) = registry.scopes.iter_mut().find(|(id, _)| *id == self.id) else {
+            return Vec::new();
+        };
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries.drain(..) {
+            if seen.insert(entry.clone()) {
+                out.push(entry);
+            }
+        }
+        out
     }
 }
 
 impl Drop for Warnings {
     fn drop(&mut self) {
-        WARNINGS.set(None);
+        let mut registry = locked(&WARNINGS);
+        registry.scopes.retain(|(id, _)| *id != self.id);
     }
 }
 
@@ -179,12 +199,14 @@ impl Log for AppLog {
 
     fn log(&self, record: &Record) {
         let engine = record.target().starts_with("nsh_");
-        if record.level() == Level::Warn && (engine || record.target() == APP_TARGET) {
-            WARNINGS.with_borrow_mut(|warnings| {
-                if let Some(warnings) = warnings {
-                    warnings.push(record.args().to_string());
-                }
-            });
+        if record.level() == Level::Warn
+            && (engine || record.target() == APP_TARGET || record.target() == USER_LOG_TARGET)
+        {
+            let text = record.args().to_string();
+            let mut registry = locked(&WARNINGS);
+            for (_, entries) in &mut registry.scopes {
+                entries.push(text.clone());
+            }
         }
         if !self.enabled(record.metadata()) {
             return;
@@ -280,5 +302,18 @@ mod tests {
         assert!(!enabled("wgpu_core", Level::Warn));
         assert!(enabled(APP_TARGET, Level::Info));
         assert!(enabled(USER_LOG_TARGET, Level::Info));
+    }
+
+    #[test]
+    fn warnings_collector_captures_user_log_target_across_threads() {
+        let warnings = Warnings::collect();
+        let meta = Metadata::builder().target(USER_LOG_TARGET).level(Level::Warn).build();
+        std::thread::spawn(move || {
+            APP_LOG.log(&Record::builder().metadata(meta).args(format_args!("worker thread warning")).build());
+        })
+        .join()
+        .unwrap();
+        let captured = warnings.take();
+        assert!(captured.iter().any(|item| item == "worker thread warning"), "{captured:?}");
     }
 }

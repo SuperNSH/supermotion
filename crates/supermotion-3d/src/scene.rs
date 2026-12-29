@@ -22,6 +22,8 @@ pub struct Camera {
     pub near: f32,
     pub far: f32,
     pub equirect: bool,
+    pub lens_shift: Vec2,
+    pub projection_matrix: Option<Mat4>,
 }
 
 impl Default for Camera {
@@ -35,19 +37,34 @@ impl Default for Camera {
             near: 0.1,
             far: 100.0,
             equirect: false,
+            lens_shift: Vec2::ZERO,
+            projection_matrix: None,
         }
     }
 }
 
 impl Camera {
     pub fn projection(&self, aspect: f32) -> Mat4 {
-        if let Some(height) = self.ortho_height {
+        if let Some(matrix) = self.projection_matrix {
+            return matrix;
+        }
+        let mut matrix = if let Some(height) = self.ortho_height {
             let half_h = height * 0.5;
             let half_w = half_h * aspect;
             glam::camera::rh::proj::directx::orthographic(-half_w, half_w, -half_h, half_h, self.near, self.far)
         } else {
             glam::camera::rh::proj::directx::perspective(self.fov_y_degrees.to_radians(), aspect, self.near, self.far)
+        };
+        if self.lens_shift != Vec2::ZERO {
+            if self.ortho_height.is_some() {
+                matrix.w_axis.x += self.lens_shift.x * 2.0;
+                matrix.w_axis.y += self.lens_shift.y * 2.0;
+            } else {
+                matrix.z_axis.x += self.lens_shift.x * 2.0;
+                matrix.z_axis.y += self.lens_shift.y * 2.0;
+            }
         }
+        matrix
     }
 }
 
@@ -136,6 +153,15 @@ pub(crate) fn check_lights(lights: &[Light]) -> Result<()> {
         if light.shadow_samples > 16 {
             return Err(Error::new(format!("Light: shadowSamples must be 0 to 16, not {}", light.shadow_samples)));
         }
+        if !(light.shadow_normal_bias.is_finite() && light.shadow_normal_bias >= 0.0) {
+            return Err(Error::new(format!(
+                "Light: shadowNormalBias must be a finite number 0 or above, not {}",
+                light.shadow_normal_bias
+            )));
+        }
+        if !(1..=4).contains(&light.shadow_cascades) {
+            return Err(Error::new(format!("Light: shadowCascades must be 1 to 4, not {}", light.shadow_cascades)));
+        }
         if matches!(light.kind, LightKind::RectArea { .. }) {
             rect_area_basis(light)?;
         }
@@ -156,8 +182,11 @@ pub struct Light {
     pub shadow_strength: f32,
     pub shadow_radius: f32,
     pub shadow_bias: Option<f32>,
+    pub shadow_normal_bias: f32,
     pub shadow_bounds: Option<f32>,
     pub shadow_samples: u32,
+    pub shadow_blur_samples: u32,
+    pub shadow_cascades: u32,
     pub penumbra: Option<f32>,
     pub distance: Option<f32>,
     pub cast_shadow: bool,
@@ -177,8 +206,11 @@ impl Default for Light {
             shadow_strength: 1.0,
             shadow_radius: 0.0,
             shadow_bias: None,
+            shadow_normal_bias: 0.0,
             shadow_bounds: None,
             shadow_samples: 0,
+            shadow_blur_samples: 0,
+            shadow_cascades: 1,
             penumbra: None,
             distance: None,
             cast_shadow: true,
@@ -271,13 +303,86 @@ pub enum Blending {
     #[default]
     Normal,
     Additive,
+    Multiply,
 }
 
+pub const MAX_CLIP_PLANES: usize = 4;
 pub const DEFAULT_IOR: f32 = 1.5;
 pub(crate) const MIN_IOR: f32 = 1.0;
 pub(crate) const MAX_IOR: f32 = 2.5;
 pub const MAX_SHADER_BYTES: usize = 32 * 1024;
 pub const MAX_SHADER_UNIFORMS: usize = 16;
+pub const MAX_SHADER_MAPS: usize = 4;
+pub const MAX_POINT_ATTRIBUTES: usize = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OutputColorSpace {
+    #[default]
+    Srgb,
+    DisplayP3,
+    Rec2020,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ShadowMapType {
+    Basic,
+    #[default]
+    Pcf,
+    PcfSoft,
+    Vsm,
+    Pcss,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StencilFunc {
+    #[default]
+    Always,
+    Never,
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StencilOp {
+    #[default]
+    Keep,
+    Zero,
+    Replace,
+    IncrementClamp,
+    DecrementClamp,
+    Invert,
+    IncrementWrap,
+    DecrementWrap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StencilState {
+    pub func: StencilFunc,
+    pub ref_value: u32,
+    pub read_mask: u32,
+    pub write_mask: u32,
+    pub fail_op: StencilOp,
+    pub z_fail_op: StencilOp,
+    pub pass_op: StencilOp,
+}
+
+impl Default for StencilState {
+    fn default() -> Self {
+        Self {
+            func: StencilFunc::Always,
+            ref_value: 0,
+            read_mask: 0xff,
+            write_mask: 0xff,
+            fail_op: StencilOp::Keep,
+            z_fail_op: StencilOp::Keep,
+            pass_op: StencilOp::Keep,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ShaderUniformKind {
@@ -294,8 +399,10 @@ pub struct ShaderMaterial {
     pub time: f32,
     pub uniforms: [Vec4; MAX_SHADER_UNIFORMS],
     pub uniform_layout: Vec<(String, ShaderUniformKind)>,
+    pub maps: Vec<(String, Arc<Texture>)>,
     pub transparent: bool,
     pub surface: bool,
+    pub(crate) point_attrs: Option<Arc<[String]>>,
 }
 
 impl PartialEq for ShaderMaterial {
@@ -306,11 +413,26 @@ impl PartialEq for ShaderMaterial {
             && self.transparent == other.transparent
             && self.surface == other.surface
             && self.uniform_layout == other.uniform_layout
+            && self.point_attrs == other.point_attrs
             && self
                 .uniforms
                 .iter()
                 .zip(&other.uniforms)
                 .all(|(a, b)| a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits))
+            && self.maps.len() == other.maps.len()
+            && self.maps.iter().zip(&other.maps).all(|((na, ta), (nb, tb))| {
+                na == nb
+                    && ta.linear == tb.linear
+                    && ta.wrap_u == tb.wrap_u
+                    && ta.wrap_v == tb.wrap_v
+                    && ta.filter == tb.filter
+                    && ta.repeat == tb.repeat
+                    && ta.offset == tb.offset
+                    && ta.rotation.to_bits() == tb.rotation.to_bits()
+                    && ta.flip_y == tb.flip_y
+                    && ta.anisotropy == tb.anisotropy
+                    && (Arc::ptr_eq(ta, tb) || ta.pixel_digest() == tb.pixel_digest())
+            })
     }
 }
 
@@ -322,8 +444,10 @@ impl ShaderMaterial {
             time: 0.0,
             uniforms: [Vec4::ZERO; MAX_SHADER_UNIFORMS],
             uniform_layout: Vec::new(),
+            maps: Vec::new(),
             transparent: false,
             surface: false,
+            point_attrs: None,
         }
     }
 
@@ -337,6 +461,28 @@ impl ShaderMaterial {
     }
 
     pub fn check(&self) -> Result<()> {
+        let (entry, signature) = if self.surface {
+            ("surface", "fn surface(input: CustomInput, s: Surface) -> Surface")
+        } else {
+            ("shade_custom", "fn shade_custom(input: CustomInput) -> vec4f")
+        };
+        let extra = if self.surface { &["Surface"][..] } else { &[][..] };
+        self.check_entry(entry, signature, extra, true)
+    }
+
+    pub(crate) fn check_point(&self, attr_names: &[&str]) -> Result<()> {
+        if self.surface {
+            return Err(Error::new("Points3D: surfaceMaterial is not supported on Points3D"));
+        }
+        if self.vertex_wgsl.is_some() {
+            return Err(Error::new("Points3D: vertexWgsl is not supported on Points3D"));
+        }
+        self.check_entry("shade_point", "fn shade_point(input: PointInput) -> vec4f", &["PointInput"], false)?;
+        let _ = attr_names;
+        Ok(())
+    }
+
+    fn check_entry(&self, entry: &str, signature: &str, extra_reserved: &[&str], allow_vertex: bool) -> Result<()> {
         if self.wgsl.trim().is_empty() {
             return Err(Error::new("material shader wgsl must not be empty"));
         }
@@ -346,7 +492,7 @@ impl ShaderMaterial {
                 self.wgsl.len()
             )));
         }
-        if let Some(vertex_wgsl) = &self.vertex_wgsl {
+        if allow_vertex && let Some(vertex_wgsl) = &self.vertex_wgsl {
             if vertex_wgsl.trim().is_empty() {
                 return Err(Error::new("material shader vertexWgsl must not be empty"));
             }
@@ -372,26 +518,41 @@ impl ShaderMaterial {
             )));
         }
         for (index, (name, _)) in self.uniform_layout.iter().enumerate() {
-            check_shader_uniform_name(name)?;
+            check_shader_ident(name, "uniform")?;
             if self.uniform_layout[..index].iter().any(|(prev, _)| prev == name) {
                 return Err(Error::new(format!("material shader duplicate uniform \"{name}\"")));
             }
         }
+        if self.maps.len() > MAX_SHADER_MAPS {
+            return Err(Error::new(format!(
+                "material shader accepts at most {MAX_SHADER_MAPS} maps, not {}",
+                self.maps.len()
+            )));
+        }
+        for (index, (name, tex)) in self.maps.iter().enumerate() {
+            check_shader_ident(name, "map")?;
+            if matches!(name.as_str(), "map" | "content") {
+                return Err(Error::new(format!("material shader map name \"{name}\" is reserved")));
+            }
+            if self.maps[..index].iter().any(|(prev, _)| prev == name) {
+                return Err(Error::new(format!("material shader duplicate map \"{name}\"")));
+            }
+            tex.check(&format!("material shader map \"{name}\""))?;
+        }
         let fragment = wgsl_module_names(&self.wgsl)?;
-        let (entry, signature) = if self.surface {
-            ("surface", "fn surface(input: CustomInput, s: Surface) -> Surface")
-        } else {
-            ("shade_custom", "fn shade_custom(input: CustomInput) -> vec4f")
-        };
         if !fragment.contains(&(entry.to_owned(), true)) {
             return Err(Error::new(format!("material shader wgsl must define {signature}")));
         }
+        let map_fns: Vec<String> =
+            self.maps.iter().flat_map(|(name, _)| [format!("sample_{name}"), format!("load_{name}")]).collect();
         let mut reserved = vec!["CustomInput", "normalize_or", "params", "sample_map"];
-        if self.surface {
-            reserved.push("Surface");
+        reserved.extend_from_slice(extra_reserved);
+        for name in &map_fns {
+            reserved.push(name.as_str());
         }
-        if let Some(vertex_wgsl) = &self.vertex_wgsl {
+        if allow_vertex && let Some(vertex_wgsl) = &self.vertex_wgsl {
             reserved.extend(["VertexInput", "VertexOutput"]);
+            check_vertex_no_sampling(vertex_wgsl, &self.maps)?;
             let vertex = wgsl_module_names(vertex_wgsl)?;
             if !vertex.contains(&("displace_vertex".to_owned(), true)) {
                 return Err(Error::new(
@@ -409,15 +570,40 @@ impl ShaderMaterial {
     }
 }
 
-fn check_shader_uniform_name(name: &str) -> Result<()> {
+fn check_vertex_no_sampling(source: &str, maps: &[(String, Arc<Texture>)]) -> Result<()> {
+    let clean = strip_wgsl_comments(source);
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i < clean.len() {
+        if !is_word(clean[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < clean.len() && is_word(clean[i]) {
+            i += 1;
+        }
+        let word = std::str::from_utf8(&clean[start..i]).unwrap_or("");
+        let forbidden = word == "sample_map"
+            || maps.iter().any(|(name, _)| {
+                word.strip_prefix("sample_") == Some(name.as_str()) || word.strip_prefix("load_") == Some(name.as_str())
+            });
+        if forbidden {
+            return Err(Error::new(format!("material shader vertexWgsl cannot sample textures (found \"{word}\")")));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_shader_ident(name: &str, kind: &str) -> Result<()> {
     let bytes = name.as_bytes();
     let valid_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
     let valid_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     if bytes.is_empty() || bytes.len() > 64 || !valid_start(bytes[0]) || !bytes[1..].iter().all(|&b| valid_cont(b)) {
-        return Err(Error::new(format!("material shader uniform name \"{name}\" is not a valid WGSL identifier")));
+        return Err(Error::new(format!("material shader {kind} name \"{name}\" is not a valid WGSL identifier")));
     }
     if name.starts_with("nsh_") || name.starts_with("__") {
-        return Err(Error::new(format!("material shader uniform name \"{name}\" uses a reserved prefix")));
+        return Err(Error::new(format!("material shader {kind} name \"{name}\" uses a reserved prefix")));
     }
     const RESERVED: &[&str] = &[
         "alias",
@@ -496,7 +682,7 @@ fn check_shader_uniform_name(name: &str) -> Result<()> {
         "while",
     ];
     if RESERVED.contains(&name) {
-        return Err(Error::new(format!("material shader uniform name \"{name}\" is reserved in WGSL")));
+        return Err(Error::new(format!("material shader {kind} name \"{name}\" is reserved in WGSL")));
     }
     Ok(())
 }
@@ -616,6 +802,8 @@ pub struct Texture {
     pub rotation: f32,
     pub linear: bool,
     pub uv_set: u8,
+    pub flip_y: bool,
+    pub anisotropy: u16,
     pub(crate) raw_rgba8: Option<Arc<[u8]>>,
     unconverted_rgba8: Option<Arc<[u8]>>,
     texels: Arc<OnceLock<Box<[Vec4]>>>,
@@ -694,6 +882,8 @@ impl Texture {
             rotation: 0.0,
             linear: false,
             uv_set: 0,
+            flip_y: false,
+            anisotropy: 1,
             raw_rgba8: Some(Arc::from(rgba)),
             unconverted_rgba8: None,
             texels: Arc::default(),
@@ -727,6 +917,8 @@ impl Texture {
             rotation: 0.0,
             linear: true,
             uv_set: 0,
+            flip_y: false,
+            anisotropy: 1,
             raw_rgba8: Some(Arc::from(rgba)),
             unconverted_rgba8: None,
             texels: Arc::default(),
@@ -767,6 +959,8 @@ impl Texture {
                 rotation: self.rotation,
                 linear: true,
                 uv_set: self.uv_set,
+                flip_y: self.flip_y,
+                anisotropy: self.anisotropy,
                 raw_rgba8: Some(Arc::clone(raw)),
                 unconverted_rgba8: None,
                 texels: Arc::default(),
@@ -797,6 +991,8 @@ impl Texture {
             rotation: self.rotation,
             linear: true,
             uv_set: self.uv_set,
+            flip_y: self.flip_y,
+            anisotropy: self.anisotropy,
             raw_rgba8: None,
             unconverted_rgba8: None,
             texels: Arc::new(OnceLock::from(texels)),
@@ -862,6 +1058,9 @@ impl Texture {
         }
         if !self.rotation.is_finite() {
             return Err(Error::new(format!("{what} rotation must be finite, got {}", self.rotation)));
+        }
+        if !(1..=16).contains(&self.anisotropy) {
+            return Err(Error::new(format!("{what} anisotropy must be from 1 to 16, got {}", self.anisotropy)));
         }
         Ok(())
     }
@@ -949,6 +1148,45 @@ fn decode_ktx2(bytes: &[u8], what: &str) -> Result<Decoded> {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct MaterialExtras {
+    pub(crate) clip_planes: Vec<Vec4>,
+    pub(crate) depth_write: Option<bool>,
+    pub(crate) polygon_offset: bool,
+    pub(crate) polygon_offset_factor: f32,
+    pub(crate) polygon_offset_units: f32,
+    pub(crate) color_write: bool,
+    pub(crate) dithering: bool,
+    pub(crate) alpha_map: Option<Arc<Texture>>,
+    pub(crate) light_map: Option<Arc<Texture>>,
+    pub(crate) light_map_intensity: f32,
+    pub(crate) gradient_map: Option<Arc<Texture>>,
+    pub(crate) render_order: i32,
+    pub(crate) stencil: Option<StencilState>,
+    pub(crate) data: Option<Box<crate::data::DataShade>>,
+}
+
+impl Default for MaterialExtras {
+    fn default() -> Self {
+        Self {
+            clip_planes: Vec::new(),
+            depth_write: None,
+            polygon_offset: false,
+            polygon_offset_factor: 0.0,
+            polygon_offset_units: 0.0,
+            color_write: true,
+            dithering: false,
+            alpha_map: None,
+            light_map: None,
+            light_map_intensity: 1.0,
+            gradient_map: None,
+            render_order: 0,
+            stencil: None,
+            data: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Material {
     pub color: Vec4,
@@ -997,6 +1235,7 @@ pub struct Material {
     pub cast_shadow: bool,
     pub receive_shadow: bool,
     pub clip_plane: Option<Vec4>,
+    pub(crate) extras: Option<Box<MaterialExtras>>,
     pub(crate) point_disc: bool,
     pub(crate) depth_test: bool,
     pub transmission: f32,
@@ -1005,7 +1244,6 @@ pub struct Material {
     pub attenuation_color: Vec3,
     pub attenuation_distance: f32,
     pub shader: Option<Box<ShaderMaterial>>,
-    pub(crate) data: Option<Box<crate::data::DataShade>>,
     pub(crate) fur: bool,
 }
 
@@ -1058,6 +1296,7 @@ impl Default for Material {
             cast_shadow: true,
             receive_shadow: true,
             clip_plane: None,
+            extras: None,
             point_disc: false,
             depth_test: true,
             transmission: 0.0,
@@ -1066,7 +1305,6 @@ impl Default for Material {
             attenuation_color: Vec3::ONE,
             attenuation_distance: f32::INFINITY,
             shader: None,
-            data: None,
             fur: false,
         }
     }
@@ -1075,7 +1313,7 @@ impl Default for Material {
 impl Material {
     pub fn is_transparent(&self) -> bool {
         if self.shadow_catcher.is_some()
-            || self.blending == Blending::Additive
+            || matches!(self.blending, Blending::Additive | Blending::Multiply)
             || self.point_disc
             || self.transmission > 0.0
             || self.shader.as_ref().is_some_and(|shader| shader.transparent)
@@ -1099,12 +1337,131 @@ impl Material {
         self.shader.as_ref().is_some_and(|shader| shader.vertex_wgsl.is_some())
     }
 
+    pub(crate) fn extras_mut(&mut self) -> &mut MaterialExtras {
+        self.extras.get_or_insert_with(Default::default)
+    }
+
+    pub fn clip_planes(&self) -> &[Vec4] {
+        self.extras.as_deref().map_or(&[], |e| &e.clip_planes)
+    }
+
+    pub fn set_clip_planes(&mut self, planes: Vec<Vec4>) {
+        self.extras_mut().clip_planes = planes;
+    }
+
+    pub fn depth_write(&self) -> Option<bool> {
+        self.extras.as_deref().and_then(|e| e.depth_write)
+    }
+
+    pub fn set_depth_write(&mut self, depth_write: Option<bool>) {
+        self.extras_mut().depth_write = depth_write;
+    }
+
+    pub fn polygon_offset(&self) -> bool {
+        self.extras.as_deref().is_some_and(|e| e.polygon_offset)
+    }
+
+    pub fn set_polygon_offset(&mut self, polygon_offset: bool) {
+        self.extras_mut().polygon_offset = polygon_offset;
+    }
+
+    pub fn polygon_offset_factor(&self) -> f32 {
+        self.extras.as_deref().map_or(0.0, |e| e.polygon_offset_factor)
+    }
+
+    pub fn set_polygon_offset_factor(&mut self, factor: f32) {
+        self.extras_mut().polygon_offset_factor = factor;
+    }
+
+    pub fn polygon_offset_units(&self) -> f32 {
+        self.extras.as_deref().map_or(0.0, |e| e.polygon_offset_units)
+    }
+
+    pub fn set_polygon_offset_units(&mut self, units: f32) {
+        self.extras_mut().polygon_offset_units = units;
+    }
+
+    pub fn color_write(&self) -> bool {
+        self.extras.as_deref().is_none_or(|e| e.color_write)
+    }
+
+    pub fn set_color_write(&mut self, color_write: bool) {
+        self.extras_mut().color_write = color_write;
+    }
+
+    pub fn dithering(&self) -> bool {
+        self.extras.as_deref().is_some_and(|e| e.dithering)
+    }
+
+    pub fn set_dithering(&mut self, dithering: bool) {
+        self.extras_mut().dithering = dithering;
+    }
+
+    pub fn alpha_map(&self) -> Option<&Arc<Texture>> {
+        self.extras.as_deref().and_then(|e| e.alpha_map.as_ref())
+    }
+
+    pub fn set_alpha_map(&mut self, map: Option<Arc<Texture>>) {
+        self.extras_mut().alpha_map = map;
+    }
+
+    pub fn light_map(&self) -> Option<&Arc<Texture>> {
+        self.extras.as_deref().and_then(|e| e.light_map.as_ref())
+    }
+
+    pub fn set_light_map(&mut self, map: Option<Arc<Texture>>) {
+        self.extras_mut().light_map = map;
+    }
+
+    pub fn light_map_intensity(&self) -> f32 {
+        self.extras.as_deref().map_or(1.0, |e| e.light_map_intensity)
+    }
+
+    pub fn set_light_map_intensity(&mut self, intensity: f32) {
+        self.extras_mut().light_map_intensity = intensity;
+    }
+
+    pub fn gradient_map(&self) -> Option<&Arc<Texture>> {
+        self.extras.as_deref().and_then(|e| e.gradient_map.as_ref())
+    }
+
+    pub fn set_gradient_map(&mut self, map: Option<Arc<Texture>>) {
+        self.extras_mut().gradient_map = map;
+    }
+
+    pub fn render_order(&self) -> i32 {
+        self.extras.as_deref().map_or(0, |e| e.render_order)
+    }
+
+    pub fn set_render_order(&mut self, order: i32) {
+        self.extras_mut().render_order = order;
+    }
+
+    pub fn stencil(&self) -> Option<StencilState> {
+        self.extras.as_deref().and_then(|e| e.stencil)
+    }
+
+    pub fn set_stencil(&mut self, stencil: Option<StencilState>) {
+        self.extras_mut().stencil = stencil;
+    }
+
+    pub(crate) fn data(&self) -> Option<&crate::data::DataShade> {
+        self.extras.as_deref().and_then(|e| e.data.as_deref())
+    }
+
+    pub(crate) fn set_data(&mut self, data: Option<Box<crate::data::DataShade>>) {
+        self.extras_mut().data = data;
+    }
+
     pub fn has_extra_maps(&self) -> bool {
         self.matcap.is_some()
             || self.emissive_map.is_some()
             || self.normal_map.is_some()
             || self.roughness_map.is_some()
             || self.ao_map.is_some()
+            || self.alpha_map().is_some()
+            || self.light_map().is_some()
+            || self.gradient_map().is_some()
             || self.surface_maps.is_some()
     }
 
@@ -1198,10 +1555,40 @@ impl Material {
             ("material normalMap", self.normal_map.as_deref()),
             ("material roughnessMap", self.roughness_map.as_deref()),
             ("material aoMap", self.ao_map.as_deref()),
+            ("material alphaMap", self.alpha_map().map(Arc::as_ref)),
+            ("material lightMap", self.light_map().map(Arc::as_ref)),
+            ("material gradientMap", self.gradient_map().map(Arc::as_ref)),
         ] {
             if let Some(tex) = texture {
                 tex.check(slot)?;
             }
+        }
+        if !self.polygon_offset_factor().is_finite() {
+            return Err(Error::new(format!(
+                "material polygonOffsetFactor must be finite, not {}",
+                self.polygon_offset_factor()
+            )));
+        }
+        if !self.polygon_offset_units().is_finite() {
+            return Err(Error::new(format!(
+                "material polygonOffsetUnits must be finite, not {}",
+                self.polygon_offset_units()
+            )));
+        }
+        if !(self.light_map_intensity().is_finite() && self.light_map_intensity() >= 0.0) {
+            return Err(Error::new(format!(
+                "material lightMapIntensity must be a finite number 0 or above, not {}",
+                self.light_map_intensity()
+            )));
+        }
+        if self.clip_planes().len() > MAX_CLIP_PLANES {
+            return Err(Error::new(format!(
+                "material accepts at most {MAX_CLIP_PLANES} clipPlanes, not {}",
+                self.clip_planes().len()
+            )));
+        }
+        for &plane in self.clip_planes() {
+            check_clip_plane(plane)?;
         }
         if self.texture.as_ref().is_some_and(|texture| texture.uv_set != 0) {
             return Err(Error::new("material map must read UV set 0"));
@@ -1286,6 +1673,7 @@ pub fn check_transform(matrix: &Mat4) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_points(
     positions: &[Vec3],
     colors: &[Vec4],
@@ -1294,6 +1682,8 @@ pub(crate) fn check_points(
     color: Vec4,
     texture: Option<&Texture>,
     matrix: &Mat4,
+    shader: Option<&ShaderMaterial>,
+    attributes: &[(String, Vec<f32>)],
 ) -> Result<()> {
     check_transform(matrix).map_err(|error| Error::new(format!("Points3D: {}", error.message())))?;
     if !(size.is_finite() && size > 0.0) {
@@ -1327,6 +1717,36 @@ pub(crate) fn check_points(
     }
     if let Some(tex) = texture {
         tex.check("Points3D map")?;
+    }
+    if attributes.len() > MAX_POINT_ATTRIBUTES {
+        return Err(Error::new(format!(
+            "Points3D: accepts at most {MAX_POINT_ATTRIBUTES} attributes, not {}",
+            attributes.len()
+        )));
+    }
+    let mut attr_names = Vec::with_capacity(attributes.len());
+    for (index, (name, values)) in attributes.iter().enumerate() {
+        check_shader_ident(name, "attribute").map_err(|e| Error::new(format!("Points3D: {}", e.message())))?;
+        if matches!(name.as_str(), "uv" | "local" | "color" | "world" | "time" | "attrs") {
+            return Err(Error::new(format!("Points3D: attribute name \"{name}\" is reserved")));
+        }
+        if attributes[..index].iter().any(|(prev, _)| prev == name) {
+            return Err(Error::new(format!("Points3D: duplicate attribute \"{name}\"")));
+        }
+        if values.len() != positions.len() {
+            return Err(Error::new(format!(
+                "Points3D: attribute \"{name}\" length {} must match positions length {}",
+                values.len(),
+                positions.len()
+            )));
+        }
+        if values.iter().any(|v| !v.is_finite()) {
+            return Err(Error::new(format!("Points3D: attribute \"{name}\" must be finite numbers")));
+        }
+        attr_names.push(name.as_str());
+    }
+    if let Some(shader) = shader {
+        shader.check_point(&attr_names)?;
     }
     Ok(())
 }
@@ -1449,11 +1869,12 @@ pub fn srgb_color(red: f32, green: f32, blue: f32) -> Vec3 {
 pub struct Instance {
     pub matrix: Mat4,
     pub color: Vec4,
+    pub attrs: Vec4,
 }
 
 impl Default for Instance {
     fn default() -> Self {
-        Self { matrix: Mat4::IDENTITY, color: Vec4::ONE }
+        Self { matrix: Mat4::IDENTITY, color: Vec4::ONE, attrs: Vec4::ZERO }
     }
 }
 
@@ -1475,12 +1896,23 @@ pub enum Object {
         width: f32,
         color: Vec4,
         matrix: Mat4,
+        closed: bool,
+        dash_size: f32,
+        gap_size: f32,
+        dash_scale: f32,
+        dash_offset: f32,
+        colors: Vec<Vec4>,
     },
     LineSegments {
         segments: Vec<[Vec3; 2]>,
         width: f32,
         color: Vec4,
         matrix: Mat4,
+        dash_size: f32,
+        gap_size: f32,
+        dash_scale: f32,
+        dash_offset: f32,
+        colors: Vec<Vec4>,
     },
     Points {
         positions: Vec<Vec3>,
@@ -1492,6 +1924,8 @@ pub enum Object {
         blending: Blending,
         texture: Option<Arc<Texture>>,
         matrix: Mat4,
+        shader: Option<Box<ShaderMaterial>>,
+        attributes: Vec<(String, Vec<f32>)>,
     },
     Sprite {
         position: Vec3,
@@ -1504,6 +1938,7 @@ pub enum Object {
         depth_test: bool,
         texture: Option<Arc<Texture>>,
         matrix: Mat4,
+        axis_lock_y: bool,
     },
     Reflector {
         width: f32,
@@ -1566,6 +2001,8 @@ pub enum ToneMapping {
     Neutral,
     AgX,
     Linear,
+    Reinhard,
+    Cineon,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1836,6 +2273,27 @@ pub struct PostFx {
     pub lut_intensity: f32,
     pub halation: f32,
     pub halation_threshold: f32,
+    pub fxaa: bool,
+    pub smaa: bool,
+    pub sharpen: f32,
+    pub outline_thickness: f32,
+    pub outline_color: Vec3,
+    pub outline_threshold: f32,
+    pub halftone_scale: f32,
+    pub halftone_angle: f32,
+    pub halftone_dot_size: f32,
+    pub glitch: f32,
+    pub glitch_seed: f32,
+    pub tilt_shift_focus: f32,
+    pub tilt_shift_range: f32,
+    pub tilt_shift_blur: f32,
+    pub anamorphic_threshold: f32,
+    pub anamorphic_intensity: f32,
+    pub anamorphic_length: f32,
+    pub anamorphic_color: Vec3,
+    pub ssr_strength: f32,
+    pub ssr_max_distance: f32,
+    pub gtao: bool,
 }
 
 impl Default for PostFx {
@@ -1851,6 +2309,27 @@ impl Default for PostFx {
             lut_intensity: 1.0,
             halation: 0.0,
             halation_threshold: 0.8,
+            fxaa: false,
+            smaa: false,
+            sharpen: 0.0,
+            outline_thickness: 0.0,
+            outline_color: Vec3::ZERO,
+            outline_threshold: 0.2,
+            halftone_scale: 0.0,
+            halftone_angle: 0.0,
+            halftone_dot_size: 0.5,
+            glitch: 0.0,
+            glitch_seed: 0.0,
+            tilt_shift_focus: 0.5,
+            tilt_shift_range: 0.2,
+            tilt_shift_blur: 0.0,
+            anamorphic_threshold: 1.0,
+            anamorphic_intensity: 0.0,
+            anamorphic_length: 0.2,
+            anamorphic_color: Vec3::ONE,
+            ssr_strength: 0.0,
+            ssr_max_distance: 10.0,
+            gtao: false,
         }
     }
 }
@@ -1905,6 +2384,38 @@ impl PostFx {
                 self.halation_threshold
             )));
         }
+        for (name, value) in [
+            ("sharpen", self.sharpen),
+            ("outlineThickness", self.outline_thickness),
+            ("outlineThreshold", self.outline_threshold),
+            ("halftoneScale", self.halftone_scale),
+            ("halftoneDotSize", self.halftone_dot_size),
+            ("glitch", self.glitch),
+            ("tiltShiftFocus", self.tilt_shift_focus),
+            ("tiltShiftRange", self.tilt_shift_range),
+            ("tiltShiftBlur", self.tilt_shift_blur),
+            ("anamorphicThreshold", self.anamorphic_threshold),
+            ("anamorphicIntensity", self.anamorphic_intensity),
+            ("anamorphicLength", self.anamorphic_length),
+            ("ssrStrength", self.ssr_strength),
+            ("ssrMaxDistance", self.ssr_max_distance),
+        ] {
+            if !(value.is_finite() && value >= 0.0) {
+                return Err(Error::new(format!("Scene3D: post {name} must be finite and 0 or more, not {value}")));
+            }
+        }
+        if !self.halftone_angle.is_finite() {
+            return Err(Error::new(format!("Scene3D: post halftoneAngle must be finite, not {}", self.halftone_angle)));
+        }
+        if !self.glitch_seed.is_finite() {
+            return Err(Error::new(format!("Scene3D: post glitchSeed must be finite, not {}", self.glitch_seed)));
+        }
+        if !self.outline_color.is_finite() || self.outline_color.min_element() < 0.0 {
+            return Err(Error::new("Scene3D: post outlineColor must be finite and non-negative"));
+        }
+        if !self.anamorphic_color.is_finite() || self.anamorphic_color.min_element() < 0.0 {
+            return Err(Error::new("Scene3D: post anamorphicColor must be finite and non-negative"));
+        }
         if let Some(lut) = &self.lut {
             lut.check()?;
         }
@@ -1919,6 +2430,16 @@ impl PostFx {
             || self.grain > 0.0
             || self.halation > 0.0
             || (self.lut.is_some() && self.lut_intensity > 0.0)
+            || self.fxaa
+            || self.smaa
+            || self.sharpen > 0.0
+            || self.outline_thickness > 0.0
+            || self.halftone_scale > 0.0
+            || self.glitch > 0.0
+            || self.tilt_shift_blur > 0.0
+            || self.anamorphic_intensity > 0.0
+            || self.ssr_strength > 0.0
+            || self.gtao
     }
 }
 
@@ -2029,6 +2550,11 @@ pub struct Scene {
     pub output: Output,
     pub object_ids: Vec<u8>,
     pub path: Option<PathTrace>,
+    pub output_color_space: OutputColorSpace,
+    pub shadow_map_type: ShadowMapType,
+    pub clip_planes: Vec<Vec4>,
+    pub light_probe_sh: Option<[Vec3; 9]>,
+    pub light_probe_intensity: f32,
 }
 
 impl Default for Scene {
@@ -2062,6 +2588,11 @@ impl Default for Scene {
             output: Output::Color,
             object_ids: Vec::new(),
             path: None,
+            output_color_space: OutputColorSpace::Srgb,
+            shadow_map_type: ShadowMapType::Pcf,
+            clip_planes: Vec::new(),
+            light_probe_sh: None,
+            light_probe_intensity: 1.0,
         }
     }
 }

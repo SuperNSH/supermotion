@@ -211,7 +211,18 @@ fn path_mode_names_what_it_cannot_draw() -> Result<()> {
         let error = render(&scene, 8, 8, 1).expect_err(name).to_string();
         assert!(error.contains("path mode") && error.contains(name), "{name}: {error}");
     }
-    let line = Object::Line { points: vec![Vec3::ZERO, Vec3::X], width: 0.1, color: Vec4::ONE, matrix: Mat4::IDENTITY };
+    let line = Object::Line {
+        points: vec![Vec3::ZERO, Vec3::X],
+        width: 0.1,
+        color: Vec4::ONE,
+        matrix: Mat4::IDENTITY,
+        closed: false,
+        dash_size: 0.0,
+        gap_size: 0.0,
+        dash_scale: 1.0,
+        dash_offset: 0.0,
+        colors: Vec::new(),
+    };
     let error = render(&traced(vec![line], 1, 1), 8, 8, 1).expect_err("line").to_string();
     assert!(error.contains("Line3D"), "{error}");
     for (samples, bounces, name) in [(0, 1, "samples"), (4097, 1, "samples"), (1, 0, "bounces"), (1, 17, "bounces")] {

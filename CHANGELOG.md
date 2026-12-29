@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+- `supermotion`: `Fx.custom({ source, uniforms, maps })` adds custom WGSL post-processing effects with named maps and device-pixel safety limits.
+- `supermotion`: `canvasTexture(name, width, height, draw, options)` creates live procedural canvas textures cached by drawing hash.
+- `supermotion`: `shaderMaterial` and `surfaceMaterial` support `maps` for custom 3D shader material texture sampling (`sample_<name>`, `load_<name>`).
+- `supermotion`: `OffscreenCanvas.convertToBlob` supports PNG image export in headless renders.
+- `supermotion`: `usePixelImage` and `usePixels` provide setup-only pixel data access hooks.
+- `supermotion`: `canvasCompat(cx)` provides enhanced Canvas 2D context compatibility methods and explicit error throwing.
+- `supermotion`: `blending: "multiply"` is supported on 3D materials, sprites, and points.
+- `supermotion`: `Points3D` supports custom shaders (`shade_point`) and per-point attributes.
+- `supermotion`: F10 documentation (`skills/supermotion/reference/porting.md`) added for porting GLSL, Three.js, and Canvas 2D.
+
 ## [0.1.1] - 2026-12-29
 
 - `nsh-render`: Auto-probe Linux headless NVIDIA `libEGL_nvidia.so.0` Vulkan ICD (`prepare_vulkan_icd`), rank discrete GPUs ahead of integrated/CPU adapters, narrow `queue_lock` contention, add `VK_KHR_external_memory_fd` NV12 export on Linux, promote `layer_cache` hits, move `shader_cache` I/O off the index lock, skip redundant `gpu_lane` polls and release `gpu_view` validation scopes, and pipeline `gpu_yuv`/`gpu_blend`.

@@ -159,6 +159,11 @@ fn line_segments_taper_alike_and_stay_separate_on_both_renderers() -> Result<()>
         width: 0.3,
         color: WHITE,
         matrix: Mat4::IDENTITY,
+        dash_size: 0.0,
+        gap_size: 0.0,
+        dash_scale: 1.0,
+        dash_offset: 0.0,
+        colors: Vec::new(),
     }]);
     scene.camera.ortho_height = None;
     let images = both(&scene, SIZE)?;
@@ -177,12 +182,23 @@ fn bad_lines_fail_alike_and_an_empty_line_draws_nothing() -> Result<()> {
         width,
         color: WHITE,
         matrix: Mat4::IDENTITY,
+        closed: false,
+        dash_size: 0.0,
+        gap_size: 0.0,
+        dash_scale: 1.0,
+        dash_offset: 0.0,
+        colors: Vec::new(),
     };
     let segments = |width: f32, x: f32| Object::LineSegments {
         segments: vec![[Vec3::new(x, 0.0, 0.0), Vec3::ONE]],
         width,
         color: WHITE,
         matrix: Mat4::IDENTITY,
+        dash_size: 0.0,
+        gap_size: 0.0,
+        dash_scale: 1.0,
+        dash_offset: 0.0,
+        colors: Vec::new(),
     };
     for (object, name, word) in [
         (line(0.0, 0.0), "Line3D", "width"),
@@ -199,7 +215,18 @@ fn bad_lines_fail_alike_and_an_empty_line_draws_nothing() -> Result<()> {
             assert!(error.contains(name) && error.contains(word), "{error}");
         }
     }
-    let empty = Object::Line { points: Vec::new(), width: 0.1, color: WHITE, matrix: Mat4::IDENTITY };
+    let empty = Object::Line {
+        points: Vec::new(),
+        width: 0.1,
+        closed: false,
+        dash_size: 0.0,
+        gap_size: 0.0,
+        dash_scale: 1.0,
+        dash_offset: 0.0,
+        colors: Vec::new(),
+        color: WHITE,
+        matrix: Mat4::IDENTITY,
+    };
     for (name, image) in both(&front_scene(vec![empty]), (8, 8))? {
         assert_eq!(pixel(&image, 4, 4), [0, 0, 0, 255], "{name}");
     }
@@ -420,6 +447,7 @@ fn a_translucent_instance_leaves_the_shadows_of_the_solid_ones_alone() -> Result
             material: Material::default(),
             instances: [(-1.2, 1.0), (1.2, 0.4)]
                 .map(|(x, alpha)| Instance {
+                    attrs: Vec4::ZERO,
                     matrix: Mat4::from_translation(Vec3::new(x, 0.4, 0.0)),
                     color: Vec4::new(1.0, 0.4, 0.2, alpha),
                 })

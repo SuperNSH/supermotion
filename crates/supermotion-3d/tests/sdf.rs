@@ -311,10 +311,7 @@ fn sdf3d_cpu_is_deterministic_across_thread_counts_and_emissive_from_color_boost
 #[cfg(feature = "gpu")]
 #[test]
 fn sdf3d_and_emissive_from_color_match_between_cpu_and_gpu() -> Result<()> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
+    let instance = supermotion_3d::gpu::create_instance();
     let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
         if cfg!(target_os = "macos") {
             panic!("a Mac has a Metal adapter");

@@ -8,6 +8,7 @@ struct Tone {
     right: vec4f,
     up: vec4f,
     env: vec4f,
+    space: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> tone: Tone;
@@ -96,6 +97,37 @@ fn agx(color: vec3f) -> vec3f {
     return clamp(from_rec2020 * decoded, vec3f(0.0), vec3f(1.0));
 }
 
+fn reinhard(color: vec3f) -> vec3f {
+    let c = max(color, vec3f(0.0));
+    return c / (vec3f(1.0) + c);
+}
+
+fn cineon(color: vec3f) -> vec3f {
+    let x = max(color - vec3f(0.004), vec3f(0.0));
+    let mapped = (x * (6.2 * x + vec3f(0.5))) / (x * (6.2 * x + vec3f(1.7)) + vec3f(0.06));
+    return pow(clamp(mapped, vec3f(0.0), vec3f(1.0)), vec3f(2.2));
+}
+
+fn apply_space(color: vec3f) -> vec3f {
+    if tone.space.x > 1.5 {
+        let to_rec2020 = mat3x3f(
+            vec3f(0.6274, 0.0691, 0.0164),
+            vec3f(0.3293, 0.9195, 0.0880),
+            vec3f(0.0433, 0.0113, 0.8956),
+        );
+        return clamp(to_rec2020 * color, vec3f(0.0), vec3f(1.0));
+    }
+    if tone.space.x > 0.5 {
+        let to_p3 = mat3x3f(
+            vec3f(0.8224621, 0.0331941, 0.0170827),
+            vec3f(0.1775380, 0.9668058, 0.0723974),
+            vec3f(0.0000000, 0.0000000, 0.9105199),
+        );
+        return clamp(to_p3 * color, vec3f(0.0), vec3f(1.0));
+    }
+    return color;
+}
+
 fn tone_map(color: vec3f) -> vec3f {
     switch tone.info.z {
         case 1u: {
@@ -106,6 +138,12 @@ fn tone_map(color: vec3f) -> vec3f {
         }
         case 3u: {
             return agx(color);
+        }
+        case 4u: {
+            return reinhard(color);
+        }
+        case 5u: {
+            return cineon(color);
         }
         default: {
             return aces(color);
@@ -185,14 +223,14 @@ fn fs_accum(@builtin(position) position: vec4f) -> @location(0) vec4f {
 
 fn data_bytes(average: vec4f) -> vec4f {
     var out = vec4f(average.xyz, 1.0);
-    if tone.info.z == 4u {
+    if tone.info.z == 8u {
         out = vec4f(vec3f(average.x + (1.0 - average.w)), 1.0);
-    } else if tone.info.z == 5u {
+    } else if tone.info.z == 9u {
         out = vec4f(0.0);
         if average.w > 0.0 {
             out = vec4f(average.xyz / average.w, average.w);
         }
-    } else if tone.info.z == 7u {
+    } else if tone.info.z == 11u {
         out = vec4f(1.0, 1.0, 1.0, average.x);
     }
     return round(clamp(out, vec4f(0.0), vec4f(1.0)) * 255.0) / 255.0;
@@ -204,7 +242,7 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let rad_size = vec2f(textureDimensions(radiance));
     let uv = position.xy * f32(factor) / rad_size;
     let average = resolved_pixel(position);
-    if tone.info.z >= 4u {
+    if tone.info.z >= 8u {
         return data_bytes(average);
     }
     var light = average.xyz * tone.grade.x;
@@ -233,7 +271,7 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     }
     var straight = vec3f(0.0);
     if alpha > 0.0 {
-        straight = rgb / alpha;
+        straight = apply_space(rgb / alpha);
     }
     return vec4f(to_srgb3(straight), round(clamp(alpha, 0.0, 1.0) * 255.0) / 255.0);
 }

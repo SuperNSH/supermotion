@@ -702,6 +702,7 @@ pub struct DisplayList {
     items: Arc<Vec<DisplayItem>>,
     fonts: u32,
     named: Vec<NamedNode>,
+    named_canvases: Vec<(Arc<str>, CanvasItem)>,
     hash_cache: OnceLock<[u8; 32]>,
 }
 
@@ -718,6 +719,7 @@ impl DisplayList {
             items: Arc::new(Vec::with_capacity(capacity)),
             fonts: 0,
             named: Vec::new(),
+            named_canvases: Vec::new(),
             hash_cache: OnceLock::new(),
         }
     }
@@ -767,6 +769,14 @@ impl DisplayList {
 
     pub fn named(&self) -> &[NamedNode] {
         &self.named
+    }
+
+    pub fn named_canvases(&self) -> &[(Arc<str>, CanvasItem)] {
+        &self.named_canvases
+    }
+
+    pub fn push_named_canvas(&mut self, name: Arc<str>, item: CanvasItem) {
+        self.named_canvases.push((name, item));
     }
 
     pub(crate) fn name_items_from(&mut self, first: usize, id: u32, name: Arc<str>) {

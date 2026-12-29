@@ -13,6 +13,8 @@ const TSX_FILE_NAMES: &[&str] = &[
     "kit.ts",
     "path-tools.tsx",
     "text-outline.ts",
+    "pixels.ts",
+    "canvas-compat.ts",
     "bake.ts",
     "physics.ts",
     "sim.ts",

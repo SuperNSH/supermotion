@@ -89,6 +89,20 @@ impl Encoder {
         }
     }
 
+    pub fn encoder_name(&self) -> &'static str {
+        match self {
+            Self::Ffmpeg(encoder) => encoder.encoder_name(),
+            #[cfg(target_os = "macos")]
+            Self::Apple(_) => "apple_videotoolbox",
+            #[cfg(target_os = "windows")]
+            Self::Windows(_) => "windows_mf",
+            #[cfg(target_os = "linux")]
+            Self::GStreamer(_) => "gstreamer",
+            #[cfg(target_os = "linux")]
+            Self::NvencDirect(_) => "nvenc_direct",
+        }
+    }
+
     pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
         match self {
             Self::Ffmpeg(encoder) => encoder.write_frame(frame),

@@ -309,6 +309,7 @@ pub struct RenderJob {
     pub cache: Option<PathBuf>,
     pub null_encoder: bool,
     pub renderer: Renderer,
+    pub allow_software_gpu: bool,
     pub studio: Option<(String, EditDocument)>,
     pub subtitles: Vec<SubtitleTrack>,
 }
@@ -341,6 +342,7 @@ impl RenderJob {
             cache: None,
             null_encoder: false,
             renderer: Renderer::Auto,
+            allow_software_gpu: false,
             studio: None,
             subtitles: Vec::new(),
         }
@@ -357,6 +359,12 @@ pub struct RenderSummary {
     pub output: PathBuf,
     pub left_out: Vec<(String, u64)>,
     pub audio_left_out: bool,
+    pub renderer_used: &'static str,
+    pub gpu_adapter: Option<String>,
+    pub encoder_used: Option<String>,
+    pub vram_bytes: u64,
+    pub size_bytes: u64,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -404,6 +412,7 @@ pub struct StillJob {
     pub scope: Option<Scope>,
     pub extensions: Extensions,
     pub renderer: Renderer,
+    pub allow_software_gpu: bool,
     pub studio: Option<(String, EditDocument)>,
 }
 
@@ -426,6 +435,7 @@ impl StillJob {
             delay_timeout: DriverOptions::default().delay_timeout,
             extensions: Extensions::default(),
             renderer: Renderer::Auto,
+            allow_software_gpu: false,
             studio: None,
         }
     }
@@ -459,6 +469,7 @@ pub struct FramesJob {
     pub delay_timeout: Duration,
     pub extensions: Extensions,
     pub renderer: Renderer,
+    pub allow_software_gpu: bool,
     pub studio: Option<(String, EditDocument)>,
 }
 
@@ -482,6 +493,7 @@ impl FramesJob {
             delay_timeout: DriverOptions::default().delay_timeout,
             extensions: Extensions::default(),
             renderer: Renderer::Auto,
+            allow_software_gpu: false,
             studio: None,
         }
     }
@@ -518,6 +530,7 @@ fn render_inner(
         check_job(job)?;
     }
     let started = Instant::now();
+    let warnings_guard = crate::app_log::Warnings::collect();
     let profiler = Arc::new(Profiler::default());
     let config = RunConfig {
         entry: job.entry.clone(),
@@ -537,6 +550,7 @@ fn render_inner(
         segments: job.segments,
         profiler: profiler.clone(),
         renderer: job.renderer,
+        allow_software_gpu: job.allow_software_gpu,
         studio: job.studio.clone(),
         mode: Mode::Video {
             output: job.output.clone(),
@@ -551,9 +565,15 @@ fn render_inner(
             subtitles: job.subtitles.clone(),
         },
     };
-    let (outcome, painted, deduped) = spawn(config, progress)?;
+    let (mut outcome, painted, deduped) = spawn(config, progress)?;
     let elapsed = started.elapsed();
     let fps = f64::from(outcome.frames) / elapsed.as_secs_f64().max(f64::EPSILON);
+    outcome.warnings = warnings_guard.take();
+    outcome.size_bytes =
+        if job.null_encoder { 0 } else { std::fs::metadata(&outcome.output).map(|m| m.len()).unwrap_or(0) };
+    if job.null_encoder && outcome.encoder_used.is_none() {
+        outcome.encoder_used = Some("null".to_owned());
+    }
     if let Some(path) = &job.timings {
         write_timings(path, &profiler.report(elapsed, &outcome, deduped, fps))?;
     }
@@ -566,6 +586,12 @@ fn render_inner(
         output: outcome.output,
         left_out: outcome.left_out,
         audio_left_out: outcome.audio_left_out,
+        renderer_used: outcome.renderer_used,
+        gpu_adapter: outcome.gpu_adapter.map(|adapter| adapter.name),
+        encoder_used: outcome.encoder_used,
+        vram_bytes: outcome.vram_bytes,
+        size_bytes: outcome.size_bytes,
+        warnings: outcome.warnings,
     })
 }
 
@@ -589,6 +615,7 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
         segments: Segments::Off,
         profiler: Arc::new(Profiler::default()),
         renderer: job.renderer,
+        allow_software_gpu: job.allow_software_gpu,
         studio: job.studio.clone(),
         mode: Mode::Still { path: job.output.clone(), format: job.format, crop: job.crop, scope: job.scope },
     };
@@ -617,6 +644,7 @@ pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 's
         segments: Segments::Off,
         profiler: Arc::new(Profiler::default()),
         renderer: job.renderer,
+        allow_software_gpu: job.allow_software_gpu,
         studio: job.studio.clone(),
         mode: Mode::Sequence {
             dir: job.output.clone(),
@@ -650,6 +678,8 @@ struct Profiler {
     encode_ns: AtomicU64,
     cache_hits: AtomicU64,
     zero_copy_frames: AtomicU64,
+    vram_bytes: AtomicU64,
+    encoder_used: Mutex<Option<String>>,
     bakes: Mutex<BTreeMap<String, BakeTime>>,
 }
 
@@ -698,13 +728,32 @@ impl Profiler {
         self.zero_copy_frames.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn record_vram_bytes(&self, bytes: u64) {
+        self.vram_bytes.fetch_max(bytes, Ordering::Relaxed);
+    }
+
+    fn set_encoder_used(&self, encoder: impl Into<String>) {
+        let mut slot = self.encoder_used.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(encoder.into());
+        }
+    }
+
+    fn encoder_used(&self) -> Option<String> {
+        self.encoder_used.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     fn report(&self, total: Duration, outcome: &RunOutcome, deduped: u32, fps: f64) -> Value {
         let bakes = self.bakes.lock().unwrap_or_else(PoisonError::into_inner);
+        let audio_ms = ns_to_ms(self.audio_prepass_ns.load(Ordering::Relaxed));
+        let vram_bytes = self.vram_bytes.load(Ordering::Relaxed).max(outcome.vram_bytes);
+        let encoder_used = outcome.encoder_used.clone().or_else(|| self.encoder_used());
         json!({
             "bake_ms": bakes.values().map(|bake| bake.ms).sum::<f64>(),
             "bake_cached": bakes.values().filter(|bake| bake.cached).count(),
             "bundle_ms": ns_to_ms(self.bundle_ns.load(Ordering::Relaxed)),
-            "audio_prepass_ms": ns_to_ms(self.audio_prepass_ns.load(Ordering::Relaxed)),
+            "audio_ms": audio_ms,
+            "audio_prepass_ms": audio_ms,
             "step_ms": ns_to_ms(self.step_ns.load(Ordering::Relaxed)),
             "paint_ms": ns_to_ms(self.paint_ns.load(Ordering::Relaxed)),
             "encode_ms": ns_to_ms(self.encode_ns.load(Ordering::Relaxed)),
@@ -713,13 +762,18 @@ impl Profiler {
             "held_frames": deduped,
             "cache_hits": self.cache_hits.load(Ordering::Relaxed),
             "zero_copy_frames": self.zero_copy_frames.load(Ordering::Relaxed),
+            "vram_bytes": vram_bytes,
+            "size_bytes": outcome.size_bytes,
             "width": outcome.width,
             "height": outcome.height,
             "fps": fps,
             "segments": outcome.segments,
+            "renderer_used": outcome.renderer_used,
             "gpu_adapter": outcome.gpu_adapter.as_ref().map(|adapter| adapter.name.as_str()),
             "gpu_device_type": outcome.gpu_adapter.as_ref().map(|adapter| adapter.device_type),
             "gpu_backend": outcome.gpu_adapter.as_ref().map(|adapter| adapter.backend),
+            "encoder_used": encoder_used,
+            "warnings": outcome.warnings,
         })
     }
 }
@@ -757,6 +811,7 @@ struct RunConfig {
     segments: Segments,
     profiler: Arc<Profiler>,
     renderer: Renderer,
+    allow_software_gpu: bool,
     studio: Option<(String, EditDocument)>,
     mode: Mode,
 }
@@ -795,7 +850,12 @@ struct RunOutcome {
     width: u32,
     height: u32,
     segments: u32,
+    renderer_used: &'static str,
     gpu_adapter: Option<nsh_render::GpuAdapterInfo>,
+    encoder_used: Option<String>,
+    vram_bytes: u64,
+    size_bytes: u64,
+    warnings: Vec<String>,
     left_out: Vec<(String, u64)>,
     audio_left_out: bool,
 }
@@ -1165,11 +1225,16 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     if let Mode::Sequence { every: 0, .. } = &config.mode {
         return Err(Error::invalid("--every must be at least 1"));
     }
+    let allow_software_gpu = config.allow_software_gpu || env_truthy("SUPERMOTION_ALLOW_SOFTWARE_GPU");
+    let strict_gpu = config.renderer == Renderer::Gpu || env_truthy("SUPERMOTION_STRICT_GPU");
     let mut gpu_adapter = None;
     if config.renderer == Renderer::Gpu {
-        let info = gpu_ready()?;
+        let info = gpu_ready_checked(allow_software_gpu)?;
         if let Some(warning) = cpu_gpu_adapter_warning(&info) {
             log::warn!(target: USER_LOG_TARGET, "{warning}");
+        }
+        if let Ok(shared) = nsh_render::SharedGpuContext::get() {
+            shared.reset_peak_vram_bytes();
         }
         gpu_adapter = Some(info);
     }
@@ -1287,6 +1352,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     if let Mode::Still { crop, .. } = &config.mode {
         stepper.crop = *crop;
     }
+    stepper.set_strict_gpu(strict_gpu);
     profiler.add_step(step_start_started.elapsed());
     profiler.add_bakes(stepper.bake_reports());
     if let Some(expected) = audio_meta.filter(|expected| expected != stepper.meta()) {
@@ -1659,6 +1725,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             studio.is_some(),
             stepper.declares_bakes(),
         );
+        let warned_auto_gpu = Arc::new(AtomicBool::new(false));
         let mut emit_frame = |frame: u32, stepped: Option<Stepped>| -> Result<(), Error> {
             let in_range = frame >= range.start && frame.is_multiple_of(every);
             let lane = in_range.then(|| lanes.lane_of(frame));
@@ -1674,7 +1741,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                     key = parts_key(parts.iter().map(|(list, _)| list.hash()), total);
                 }
             }
-            let on_gpu = should_use_gpu(config.renderer, &parts, total)?;
+            let on_gpu = should_use_gpu_with(config.renderer, allow_software_gpu, &parts, total, &warned_auto_gpu)?;
             if on_gpu {
                 used_gpu.store(true, Ordering::Release);
             }
@@ -1730,6 +1797,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 shared_fonts: shared_fonts_arc.clone(),
                 frames: config.frames,
                 cancel: config.cancel.clone(),
+                strict_gpu,
             };
             let start_frame = stepper.start_frame();
             run_parallel_stepping(
@@ -1838,19 +1906,32 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
         })?;
     }
     drop(segment_dir);
+    let used_gpu_any = used_gpu.load(Ordering::Acquire);
+    if (used_gpu_any || gpu_adapter.is_some())
+        && let Ok(shared) = nsh_render::SharedGpuContext::get()
+    {
+        profiler.record_vram_bytes(shared.peak_vram_bytes());
+    }
     let gpu_adapter = gpu_adapter.or_else(|| {
-        used_gpu
-            .load(Ordering::Acquire)
+        used_gpu_any
             .then(|| nsh_render::SharedGpuContext::get().ok().map(nsh_render::SharedGpuContext::adapter_info))
             .flatten()
     });
+    let renderer_used = if used_gpu_any || config.renderer == Renderer::Gpu { "gpu" } else { "cpu" };
+    let vram_bytes = profiler.vram_bytes.load(Ordering::Relaxed);
+    let encoder_used = profiler.encoder_used();
     let outcome = RunOutcome {
         output,
         frames: total_to_paint,
         width,
         height,
         segments,
+        renderer_used,
         gpu_adapter,
+        encoder_used,
+        vram_bytes,
+        size_bytes: 0,
+        warnings: Vec::new(),
         left_out: left_out(|kind| stepper.views_left_out(kind)),
         audio_left_out,
     };
@@ -2418,6 +2499,11 @@ fn paint(
             return if writer_stopped(&error, PUMP_STOPPED) { Ok(()) } else { Err(error) };
         }
     }
+    if painters.gpu.is_some()
+        && let Ok(shared_gpu) = nsh_render::SharedGpuContext::get()
+    {
+        shared.profiler.record_vram_bytes(shared_gpu.peak_vram_bytes());
+    }
     if fast_exit_enabled() && !shared.cancel.is_cancelled() && !shared.failures.failed.load(Ordering::Acquire) {
         std::mem::forget(painters);
         std::mem::forget(blur);
@@ -2636,20 +2722,20 @@ fn try_spawn_nvenc_direct(
     let shared_gpu = match nsh_render::SharedGpuContext::get() {
         Ok(gpu) => gpu,
         Err(error) => {
-            log::debug!("direct NVENC skipped: no shared GPU context ({error})");
+            log::warn!(target: USER_LOG_TARGET, "direct NVENC skipped: no shared GPU context ({error})");
             return None;
         }
     };
     if !shared_gpu.supports_vulkan_external_memory_fd() {
-        log::debug!("direct NVENC skipped: Vulkan external memory fd unavailable");
+        log::warn!(target: USER_LOG_TARGET, "direct NVENC skipped: Vulkan external memory fd unavailable");
         return None;
     }
     let Some(uuid) = shared_gpu.vulkan_device_uuid() else {
-        log::debug!("direct NVENC skipped: Vulkan device UUID unavailable");
+        log::warn!(target: USER_LOG_TARGET, "direct NVENC skipped: Vulkan device UUID unavailable");
         return None;
     };
     if let Err(error) = nsh_media::nvenc_direct_probe(uuid) {
-        log::debug!("direct NVENC probe failed, falling back to ffmpeg pipe: {error}");
+        log::warn!(target: USER_LOG_TARGET, "direct NVENC probe failed, falling back to ffmpeg pipe: {error}");
         return None;
     }
     let mut direct_config = encoder.clone();
@@ -3059,6 +3145,7 @@ impl Lanes {
                                 };
                                 #[cfg(not(target_os = "linux"))]
                                 let spawned = Encoder::spawn(encoder)?;
+                                profiler.set_encoder_used(spawned.encoder_name());
                                 #[cfg(target_os = "macos")]
                                 if let Some(pool) = choose_zero_copy_pool(
                                     segmented,
@@ -3107,6 +3194,7 @@ impl Lanes {
                     };
                     #[cfg(not(target_os = "linux"))]
                     let spawned = Encoder::spawn(encoder)?;
+                    self.shared.profiler.set_encoder_used(spawned.encoder_name());
                     #[cfg(target_os = "macos")]
                     if let Some(pool) = choose_zero_copy_pool(
                         segmented,
@@ -3569,6 +3657,7 @@ pub(crate) struct Stepper {
     samples: u32,
     start_frame: u32,
     crop: Option<Crop>,
+    strict_gpu: bool,
 }
 
 impl Stepper {
@@ -3650,6 +3739,7 @@ impl Stepper {
             samples,
             start_frame,
             crop: None,
+            strict_gpu: false,
         };
         if start_frame > 0 {
             // why: nsh-core's Animator anchors timing animations on their first tick, so Composition's clock must anchor at t = 0 before jumping.
@@ -3669,6 +3759,10 @@ impl Stepper {
             stepper.driver.seek_to(start_frame);
         }
         Ok(stepper)
+    }
+
+    pub(crate) fn set_strict_gpu(&mut self, strict: bool) {
+        self.strict_gpu = strict;
     }
 
     pub(crate) fn start_frame(&self) -> u32 {
@@ -3782,7 +3876,14 @@ impl Stepper {
                     let hash = list.hash();
                     subframes.push(list, hash, times);
                 }
-                Err(_) if index > 0 => {
+                Err(error) if index > 0 => {
+                    if self.strict_gpu {
+                        return Err(error);
+                    }
+                    log::warn!(
+                        target: USER_LOG_TARGET,
+                        "motion blur subframe {index} of frame {frame} failed ({error}); repeating whole frame"
+                    );
                     self.seen_images.clear();
                     subframes.repeat_whole();
                 }
@@ -3962,16 +4063,80 @@ const GPU_SAMPLES: u32 = 4;
 const HEAVY_SHADOW_BLUR: f32 = 64.0;
 
 pub(crate) fn should_use_gpu(renderer: Renderer, parts: &[(DisplayList, u32)], total: u32) -> Result<bool, Error> {
+    let warned = AtomicBool::new(false);
+    should_use_gpu_with(renderer, env_truthy("SUPERMOTION_ALLOW_SOFTWARE_GPU"), parts, total, &warned)
+}
+
+fn should_use_gpu_with(
+    renderer: Renderer,
+    allow_software_gpu: bool,
+    parts: &[(DisplayList, u32)],
+    total: u32,
+    warned_auto_gpu: &AtomicBool,
+) -> Result<bool, Error> {
     match renderer {
         Renderer::Cpu => Ok(false),
-        Renderer::Gpu => gpu_ready().map(|info| {
+        Renderer::Gpu => gpu_ready_checked(allow_software_gpu).map(|info| {
             if let Some(warning) = cpu_gpu_adapter_warning(&info) {
                 log::warn!(target: USER_LOG_TARGET, "{warning}");
             }
             true
         }),
-        Renderer::Auto => Ok(gains_from_gpu(parts, total) && gpu_ready().is_ok()),
+        Renderer::Auto => {
+            if !gains_from_gpu(parts, total) {
+                return Ok(false);
+            }
+            select_auto_gpu(&gpu_ready(), allow_software_gpu, warned_auto_gpu)
+        }
     }
+}
+
+fn select_auto_gpu(
+    probe: &Result<nsh_render::GpuAdapterInfo, Error>,
+    allow_software_gpu: bool,
+    warned_auto_gpu: &AtomicBool,
+) -> Result<bool, Error> {
+    match probe {
+        Ok(info) if info.is_cpu && !allow_software_gpu => {
+            if !warned_auto_gpu.swap(true, Ordering::AcqRel) {
+                log::warn!(
+                    target: USER_LOG_TARGET,
+                    "--renderer auto skipped CPU software GPU adapter {:?} ({}); falling back to CPU renderer",
+                    info.name,
+                    info.backend
+                );
+            }
+            Ok(false)
+        }
+        Ok(_) => Ok(true),
+        Err(error) => {
+            if !warned_auto_gpu.swap(true, Ordering::AcqRel) {
+                log::warn!(target: USER_LOG_TARGET, "--renderer auto falling back to CPU: {error}");
+            }
+            Ok(false)
+        }
+    }
+}
+
+fn env_truthy(key: &str) -> bool {
+    std::env::var_os(key).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn check_gpu_adapter(
+    info: nsh_render::GpuAdapterInfo,
+    allow_software_gpu: bool,
+) -> Result<nsh_render::GpuAdapterInfo, Error> {
+    if info.is_cpu && !allow_software_gpu {
+        return Err(Error::Render(nsh_render::RenderError::gpu_renderer(format!(
+            "--renderer gpu rejected CPU software rasterizer {:?} ({}); pass --allow-software-gpu or set SUPERMOTION_ALLOW_SOFTWARE_GPU=1",
+            info.name, info.backend
+        ))));
+    }
+    Ok(info)
+}
+
+fn gpu_ready_checked(allow_software_gpu: bool) -> Result<nsh_render::GpuAdapterInfo, Error> {
+    check_gpu_adapter(gpu_ready()?, allow_software_gpu)
 }
 
 fn gains_from_gpu(parts: &[(DisplayList, u32)], total: u32) -> bool {
@@ -4978,6 +5143,7 @@ struct ParallelDriverSetup {
     shared_fonts: Arc<FontRegistry>,
     frames: Option<FrameSpan>,
     cancel: Cancel,
+    strict_gpu: bool,
 }
 
 struct StepWindowState {
@@ -5179,7 +5345,10 @@ fn run_parallel_stepping(
                         extra.frames,
                         move || cancel.is_cancelled(),
                     ) {
-                        Ok(stepper) => stepper,
+                        Ok(mut stepper) => {
+                            stepper.set_strict_gpu(extra.strict_gpu);
+                            stepper
+                        }
                         Err(error) => {
                             window.fail(error);
                             return;
@@ -7300,18 +7469,26 @@ mount(() => (
         assert_eq!(summary.painted + summary.deduped, 12);
 
         let report: Value = serde_json::from_str(&std::fs::read_to_string(&timings).unwrap()).unwrap();
+        assert_eq!(report["audio_ms"].as_f64(), Some(0.0));
         assert_eq!(report["audio_prepass_ms"].as_f64(), Some(0.0));
         assert_eq!(report["encode_ms"].as_f64(), Some(0.0));
         assert_eq!(report["frames"].as_u64(), Some(12));
         assert_eq!(report["width"].as_u64(), Some(320));
         assert_eq!(report["height"].as_u64(), Some(180));
         assert_eq!(report["segments"].as_u64(), Some(1));
-        for key in ["bundle_ms", "step_ms", "paint_ms", "total_ms", "fps", "held_frames", "cache_hits"] {
+        assert_eq!(report["renderer_used"].as_str(), Some("cpu"));
+        assert_eq!(report["encoder_used"].as_str(), Some("null"));
+        assert_eq!(report["size_bytes"].as_u64(), Some(0));
+        assert!(report["warnings"].is_array(), "{report}");
+        for key in ["bundle_ms", "step_ms", "paint_ms", "total_ms", "fps", "held_frames", "cache_hits", "vram_bytes"] {
             assert!(report.get(key).is_some_and(Value::is_number), "missing numeric {key}: {report}");
         }
         assert!(report["gpu_adapter"].is_null(), "cpu-only render records null gpu_adapter: {report}");
         assert!(report["gpu_device_type"].is_null(), "{report}");
         assert!(report["gpu_backend"].is_null(), "{report}");
+        assert_eq!(summary.renderer_used, "cpu");
+        assert_eq!(summary.encoder_used.as_deref(), Some("null"));
+        assert_eq!(summary.size_bytes, 0);
     }
 
     #[test]
@@ -7400,6 +7577,24 @@ mount(() => <Composition id="a" width={64} height={64} fps={30} durationInFrames
             is_cpu: false,
         };
         assert_eq!(cpu_gpu_adapter_warning(&t4), None);
+    }
+
+    #[test]
+    fn gpu_adapter_rejection_respects_allow_software_gpu() {
+        let llvmpipe = nsh_render::GpuAdapterInfo {
+            name: "llvmpipe".to_owned(),
+            device_type: "cpu",
+            backend: "vulkan",
+            is_cpu: true,
+        };
+        let err = check_gpu_adapter(llvmpipe.clone(), false).unwrap_err().to_string();
+        assert!(err.contains("--allow-software-gpu"), "{err}");
+        assert!(check_gpu_adapter(llvmpipe, true).is_ok());
+
+        let warned = AtomicBool::new(false);
+        let probe_err = Err(Error::engine("no vulkan device"));
+        assert!(!select_auto_gpu(&probe_err, false, &warned).unwrap());
+        assert!(warned.load(Ordering::Acquire));
     }
 
     #[test]
@@ -9147,6 +9342,7 @@ mount(() => <Composition id="det" width={128} height={64} fps={30} durationInFra
                     shared_fonts,
                     frames,
                     cancel,
+                    strict_gpu: false,
                 };
                 let profiler = Profiler::default();
                 run_parallel_stepping(

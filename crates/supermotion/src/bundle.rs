@@ -234,7 +234,8 @@ fn link(
     if let Some(fps) = options.fps {
         prelude.push_str(&format!("\nglobalThis.__superMotionFps = {fps:?};"));
     }
-    let code = format!("{prelude}\n{}", bundled.code);
+    let bundled_code = wrap_audio_pass_imports(&bundled.code);
+    let code = format!("{prelude}\n{bundled_code}");
     let source_map =
         bundled.source_map.map(|map| LazySourceMap::new(map, prelude.lines().count(), scratch_dir, app.to_path_buf()));
     let used_ui_sets: Vec<SetDescription> =
@@ -1523,6 +1524,100 @@ fn resolve_local_import(dir: &Path, spec: &str) -> Option<PathBuf> {
     None
 }
 
+fn fresh_alias(code: &str, prefix: &str, counter: &mut usize) -> String {
+    loop {
+        let candidate = format!("{prefix}{}", *counter);
+        *counter += 1;
+        if !code.contains(&candidate) {
+            return candidate;
+        }
+    }
+}
+
+fn wrap_audio_pass_imports(code: &str) -> String {
+    if !code.contains("Canvas")
+        && !code.contains("bindProp")
+        && !code.contains("nsh/canvas")
+        && !code.contains("\"nsh\"")
+    {
+        return code.to_owned();
+    }
+    let allocator = oxc::allocator::Allocator::default();
+    let parsed = oxc::parser::Parser::new(&allocator, code, oxc::span::SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return code.to_owned();
+    }
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut counter = 0usize;
+    for stmt in &parsed.program.body {
+        let oxc::ast::ast::Statement::ImportDeclaration(import) = stmt else {
+            continue;
+        };
+        let source = import.source.value.as_str();
+        let is_nsh_canvas = matches!(source, "nsh" | "nsh/canvas");
+        let is_nsh_rt = source == "nsh:rt";
+        if !is_nsh_canvas && !is_nsh_rt {
+            continue;
+        }
+        let Some(specifiers) = &import.specifiers else {
+            continue;
+        };
+        let mut wrappers = String::new();
+        for specifier in specifiers {
+            match specifier {
+                oxc::ast::ast::ImportDeclarationSpecifier::ImportSpecifier(spec) => {
+                    let imported = spec.imported.name().as_str();
+                    let local = spec.local.name.as_str();
+                    if is_nsh_canvas && imported == "Canvas" {
+                        let alias = fresh_alias(code, "__sm_canvas_", &mut counter);
+                        edits.push((spec.span.start as usize, spec.span.end as usize, format!("Canvas as {alias}")));
+                        wrappers.push_str(&format!(
+                            r#"function {local}(p){{return {alias}(globalThis.__superMotionAudioPass&&p&&typeof p==="object"?new Proxy(p,{{get(t,k){{return k==="draw"?()=>{{}}:Reflect.get(t,k,t);}}}}):p);}}"#
+                        ));
+                    } else if is_nsh_rt && imported == "bindProp" {
+                        let alias = fresh_alias(code, "__sm_bindProp_", &mut counter);
+                        edits.push((spec.span.start as usize, spec.span.end as usize, format!("bindProp as {alias}")));
+                        wrappers.push_str(&format!(
+                            r#"function {local}(n,k,g){{if(k==="uniforms"&&globalThis.__superMotionAudioPass)return;return {alias}(n,k,g);}}"#
+                        ));
+                    }
+                }
+                oxc::ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(spec) if is_nsh_canvas => {
+                    let local = spec.local.name.as_str();
+                    let alias = fresh_alias(code, "__sm_nsh_", &mut counter);
+                    edits.push((spec.local.span.start as usize, spec.local.span.end as usize, alias.clone()));
+                    wrappers.push_str(&format!(
+                        r#"const {local}=new Proxy({alias},{{get(t,k){{if(k==="Canvas"&&globalThis.__superMotionAudioPass)return(p)=>t.Canvas(p&&typeof p==="object"?new Proxy(p,{{get(o,m){{return m==="draw"?()=>{{}}:Reflect.get(o,m,o);}}}}):p);return Reflect.get(t,k,t);}}}});"#
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if !wrappers.is_empty() {
+            let end = import.span.end as usize;
+            let needs_semi = end == 0 || code.as_bytes().get(end - 1) != Some(&b';');
+            if needs_semi {
+                wrappers.insert(0, ';');
+            }
+            edits.push((end, end, wrappers));
+        }
+    }
+    if edits.is_empty() {
+        return code.to_owned();
+    }
+    edits.sort_by_key(|(start, end, _)| (*start, *end));
+    let extra: usize = edits.iter().map(|(_, _, text)| text.len()).sum();
+    let mut out = String::with_capacity(code.len() + extra);
+    let mut cursor = 0usize;
+    for (start, end, replacement) in edits {
+        out.push_str(&code[cursor..start]);
+        out.push_str(&replacement);
+        cursor = end;
+    }
+    out.push_str(&code[cursor..]);
+    out
+}
+
 // why: QuickJS seeds Math.random from the wall clock, which would make frames differ between runs.
 fn prelude(seed: u64) -> String {
     let seed = if seed == 0 { 0x9e37_79b9 } else { seed };
@@ -1947,6 +2042,44 @@ mount(() => <Composition id=\"c\" width={10} height={10} fps={30} durationInFram
             for name in clause.exports {
                 assert!(INDEX_ALL_EXPORTS.binary_search(name).is_ok(), "{name} missing from INDEX_ALL_EXPORTS");
             }
+        }
+    }
+
+    #[test]
+    fn audio_pass_import_wrapper_handles_named_aliased_minified_and_namespace_forms() {
+        let named = "import { Canvas, mount } from \"nsh\";\nimport { bindProp as _$bindProp } from \"nsh:rt\";\nconst x = 1;\n";
+        let wrapped = super::wrap_audio_pass_imports(named);
+        assert_eq!(wrapped.lines().count(), named.lines().count());
+        assert!(wrapped.contains("Canvas as __sm_canvas_0"), "{wrapped}");
+        assert!(wrapped.contains("function Canvas(p)"), "{wrapped}");
+        assert!(wrapped.contains("bindProp as __sm_bindProp_1"), "{wrapped}");
+        assert!(wrapped.contains("function _$bindProp(n,k,g)"), "{wrapped}");
+
+        let aliased = "import { Canvas as MyCanvas } from \"nsh/canvas\"\nexport default MyCanvas;\n";
+        let wrapped_aliased = super::wrap_audio_pass_imports(aliased);
+        assert_eq!(wrapped_aliased.lines().count(), aliased.lines().count());
+        assert!(wrapped_aliased.contains(";function MyCanvas(p)"), "{wrapped_aliased}");
+
+        let minified = "import{Canvas as t,View as v}from\"nsh\";import{bindProp as b}from\"nsh:rt\";const y=t;";
+        let wrapped_min = super::wrap_audio_pass_imports(minified);
+        assert_eq!(wrapped_min.lines().count(), minified.lines().count());
+        assert!(wrapped_min.contains("Canvas as __sm_canvas_0"), "{wrapped_min}");
+        assert!(wrapped_min.contains("function t(p)"), "{wrapped_min}");
+        assert!(wrapped_min.contains("bindProp as __sm_bindProp_1"), "{wrapped_min}");
+        assert!(wrapped_min.contains("function b(n,k,g)"), "{wrapped_min}");
+
+        let ns = "import * as nsh from \"nsh\";\nconst c = nsh.Canvas;\n";
+        let wrapped_ns = super::wrap_audio_pass_imports(ns);
+        assert_eq!(wrapped_ns.lines().count(), ns.lines().count());
+        assert!(
+            wrapped_ns.contains("import * as __sm_nsh_0 from \"nsh\";const nsh=new Proxy(__sm_nsh_0"),
+            "{wrapped_ns}"
+        );
+
+        let allocator = oxc::allocator::Allocator::default();
+        for sample in [&wrapped, &wrapped_aliased, &wrapped_min, &wrapped_ns] {
+            let parsed = oxc::parser::Parser::new(&allocator, sample, oxc::span::SourceType::mjs()).parse();
+            assert!(parsed.diagnostics.is_empty(), "invalid JS: {sample}\n{:?}", parsed.diagnostics);
         }
     }
 }

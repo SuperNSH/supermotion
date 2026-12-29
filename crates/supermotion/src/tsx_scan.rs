@@ -4,10 +4,10 @@ use nsh_core::js::host::style_patch_prop;
 use oxc::{
     allocator::Allocator,
     ast::ast::{
-        Declaration, ExportAllDeclaration, ExportFromDeclaration, Expression, IdentifierReference, ImportDeclaration,
-        ImportDeclarationSpecifier, ImportExpression, JSXAttribute, JSXAttributeItem, JSXAttributeName, JSXElementName,
-        JSXMemberExpressionObject, JSXOpeningElement, ModuleExportName, ObjectProperty, Program, Statement,
-        TSExternalModuleReference,
+        AssignmentExpression, AssignmentTarget, CallExpression, Declaration, ExportAllDeclaration,
+        ExportFromDeclaration, Expression, IdentifierReference, ImportDeclaration, ImportDeclarationSpecifier,
+        ImportExpression, JSXAttribute, JSXAttributeItem, JSXAttributeName, JSXElementName, JSXMemberExpressionObject,
+        JSXOpeningElement, ModuleExportName, ObjectProperty, Program, Statement, TSExternalModuleReference,
     },
     ast_visit::{Visit, walk},
     parser::Parser,
@@ -19,8 +19,8 @@ use rustc_hash::FxHashSet;
 use crate::{props, suggest};
 
 pub(crate) struct SourceFile {
-    name: String,
-    text: String,
+    pub(crate) name: String,
+    pub(crate) text: String,
     kind: SourceType,
 }
 
@@ -434,6 +434,94 @@ impl<'a> Visit<'a> for StyleKeys<'_> {
     }
 }
 
+pub(crate) fn canvas_compat_warnings(source: &str, path: &Path) -> Vec<String> {
+    let kind = SourceType::from_path(path).unwrap_or_else(|_| SourceType::tsx());
+    let name = path.to_string_lossy().replace('\\', "/");
+    let file = SourceFile { name, text: source.to_owned(), kind };
+    file.parse(|program| {
+        let mut scan = CanvasCompat { file: &file, warnings: Vec::new() };
+        scan.visit_program(program);
+        scan.warnings
+    })
+    .unwrap_or_default()
+}
+
+struct CanvasCompat<'a> {
+    file: &'a SourceFile,
+    warnings: Vec<String>,
+}
+
+fn is_likely_canvas_ctx(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::Identifier(id) => {
+            let lower = id.name.to_ascii_lowercase();
+            lower == "ctx"
+                || lower == "context"
+                || lower.ends_with("ctx")
+                || lower.ends_with("context")
+                || lower.contains("canvas")
+        }
+        Expression::StaticMemberExpression(member) => {
+            let lower = member.property.name.to_ascii_lowercase();
+            lower == "ctx"
+                || lower == "context"
+                || lower.ends_with("ctx")
+                || lower.ends_with("context")
+                || lower.contains("canvas")
+        }
+        Expression::CallExpression(call) => matches!(
+            &call.callee,
+            Expression::StaticMemberExpression(member) if member.property.name == "getContext"
+        ),
+        _ => false,
+    }
+}
+
+fn is_likely_canvas_source(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::NewExpression(new_expr) => matches!(
+            &new_expr.callee,
+            Expression::Identifier(id) if id.name == "OffscreenCanvas"
+        ),
+        Expression::Identifier(id) => {
+            let lower = id.name.to_ascii_lowercase();
+            lower == "canvas" || lower == "offscreen" || lower.ends_with("canvas") || lower.ends_with("offscreen")
+        }
+        _ => false,
+    }
+}
+
+impl<'a> Visit<'a> for CanvasCompat<'_> {
+    fn visit_assignment_expression(&mut self, expr: &AssignmentExpression<'a>) {
+        if let AssignmentTarget::StaticMemberExpression(member) = &expr.left
+            && is_likely_canvas_ctx(&member.object)
+        {
+            let prop = member.property.name.as_str();
+            if prop == "filter" || prop == "letterSpacing" {
+                self.warnings.push(format!(
+                    "{}: canvas context `.{prop}` assignment is not supported in headless rendering",
+                    self.file.location(member.property.span)
+                ));
+            }
+        }
+        walk::walk_assignment_expression(self, expr);
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if let Expression::StaticMemberExpression(member) = &call.callee
+            && member.property.name == "drawImage"
+            && let Some(arg_expr) = call.arguments.first().and_then(|arg| arg.as_expression())
+            && is_likely_canvas_source(arg_expr)
+        {
+            self.warnings.push(format!(
+                "{}: `.drawImage(...)` with a canvas or OffscreenCanvas source is not supported in headless rendering",
+                self.file.location(call.span)
+            ));
+        }
+        walk::walk_call_expression(self, call);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,5 +550,25 @@ mod tests {
         let file = file("one\n  two three\n");
         let framed = file.framed(Span::new(10, 15));
         assert_eq!(framed, "  at video.tsx:2:7\n 2 |   two three\n   |       ^^^^^");
+    }
+
+    #[test]
+    fn canvas_compat_warns_on_filter_letter_spacing_and_canvas_draw_image() {
+        let source = r#"
+ctx.filter = "blur(4px)";
+renderCtx.letterSpacing = "2px";
+ctx.drawImage(offscreen, 0, 0);
+ctx.drawImage(srcCanvas, 0, 0);
+ctx.drawImage(new OffscreenCanvas(10, 10), 0, 0);
+ctx.drawImage("hero.png", 0, 0);
+img.filter = "none";
+"#;
+        let warnings = canvas_compat_warnings(source, Path::new("video.tsx"));
+        assert_eq!(warnings.len(), 5, "{warnings:?}");
+        assert!(warnings[0].contains(".filter"));
+        assert!(warnings[1].contains(".letterSpacing"));
+        assert!(warnings[2].contains(".drawImage"));
+        assert!(warnings[3].contains(".drawImage"));
+        assert!(warnings[4].contains(".drawImage"));
     }
 }

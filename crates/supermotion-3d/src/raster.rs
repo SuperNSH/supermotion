@@ -4,7 +4,9 @@ use crate::contact::ContactMap;
 use crate::parallel;
 use crate::refraction::{Refraction, refractive_output};
 use crate::render::{compute_coc, linearize_depth, reflector_strength};
-use crate::scene::{AlphaMode, Blending, Dof, Fog, Material, Texture, TextureFilter, TextureWrap};
+use crate::scene::{
+    AlphaMode, Blending, Dof, Fog, Material, StencilFunc, StencilOp, Texture, TextureFilter, TextureWrap,
+};
 use crate::shade::{Lighting, Surface};
 use crate::surface_maps::SurfaceMap;
 use crate::world::{Attributes, Part, Unit, World, clip_code, clip_positions, outside, units};
@@ -65,6 +67,7 @@ pub(crate) struct ScreenTri {
     inv_area: f32,
     part: u32,
     bounds: [u16; 4],
+    render_order: i32,
     back: bool,
 }
 
@@ -234,7 +237,7 @@ impl<'a> Screen<'a> {
         self.batches.iter().any(|batch| batch.refractive)
     }
 
-    pub(crate) fn gather(&self, tile: usize, pass: Pass, out: &mut Vec<(u64, u32, u32)>) {
+    pub(crate) fn gather(&self, tile: usize, pass: Pass, out: &mut Vec<(i32, u64, u32, u32)>) {
         out.clear();
         for (index, batch) in self.batches.iter().enumerate() {
             if pass == Pass::Transparent && !batch.transparent {
@@ -244,7 +247,7 @@ impl<'a> Screen<'a> {
             out.extend(batch.tiled[span].iter().filter_map(|&triangle| {
                 let tri = &batch.triangles[triangle as usize];
                 let drawn = pass == Pass::All || tri.is_transparent() == (pass == Pass::Transparent);
-                drawn.then_some((tri.rank, index as u32, triangle))
+                drawn.then_some((tri.render_order, tri.rank, index as u32, triangle))
             }));
         }
         out.sort_unstable();
@@ -353,6 +356,7 @@ impl Batch {
             inv_area: 1.0 / area,
             part: part_index as u32,
             bounds: [low.x as u16, low.y as u16, high.x as u16, high.y as u16],
+            render_order: material.render_order(),
             back,
         });
     }
@@ -432,15 +436,45 @@ pub(crate) struct Drawing<'a> {
     pub fog: Option<Fog>,
     pub refraction: Option<&'a Refraction>,
     pub reflect_clip: Option<Vec4>,
+    pub clip_planes: &'a [Vec4],
     pub reflectors: &'a [ReflectorTarget],
     pub contacts: &'a [ContactMap],
     pub focus: Option<FocusLens>,
 }
 
+fn stencil_passes(func: StencilFunc, ref_value: u8, mask: u8, buf: u8) -> bool {
+    let lhs = ref_value & mask;
+    let rhs = buf & mask;
+    match func {
+        StencilFunc::Never => false,
+        StencilFunc::Less => lhs < rhs,
+        StencilFunc::Equal => lhs == rhs,
+        StencilFunc::LessEqual => lhs <= rhs,
+        StencilFunc::Greater => lhs > rhs,
+        StencilFunc::NotEqual => lhs != rhs,
+        StencilFunc::GreaterEqual => lhs >= rhs,
+        StencilFunc::Always => true,
+    }
+}
+
+fn apply_stencil_op(op: StencilOp, ref_value: u8, buf: u8, write_mask: u8) -> u8 {
+    let next = match op {
+        StencilOp::Keep => buf,
+        StencilOp::Zero => 0,
+        StencilOp::Replace => ref_value,
+        StencilOp::IncrementClamp => buf.saturating_add(1),
+        StencilOp::DecrementClamp => buf.saturating_sub(1),
+        StencilOp::Invert => !buf,
+        StencilOp::IncrementWrap => buf.wrapping_add(1),
+        StencilOp::DecrementWrap => buf.wrapping_sub(1),
+    };
+    (buf & !write_mask) | (next & write_mask)
+}
+
 pub(crate) fn draw_tile(
     drawing: &Drawing,
     tile: Tile,
-    list: &[(u64, u32, u32)],
+    list: &[(i32, u64, u32, u32)],
     depth: &mut [f32],
     color: &mut [[f32; 4]],
     focus: &mut [[f32; 4]],
@@ -472,16 +506,25 @@ pub(crate) fn draw_tile(
     let lane_x = Vec4::new(0.5, 1.5, 0.5, 1.5);
     let lane_y = Vec4::new(0.5, 0.5, 1.5, 1.5);
     let mut occlusion = Occlusion::new(stride, samples, resume.is_some());
+    let mut stencil_buf: Option<Vec<u8>> = None;
     let depth = &mut depth[..count];
-    for &(_, batch, index) in list {
+    for &(_, _, batch, index) in list {
         let screen = drawing.screen;
         let tri = &screen.batches[batch as usize].triangles[index as usize];
         let part = &screen.world.parts[tri.part as usize];
         let material = &drawing.materials[part.material as usize];
         let heights = material.wireframe.then(|| tri.heights());
-        let writes_depth = !tri.is_transparent() && !matches!(part.overlay, Some(Overlay::Contact(_)));
+        let writes_depth = material
+            .depth_write()
+            .unwrap_or_else(|| !tri.is_transparent() && !matches!(part.overlay, Some(Overlay::Contact(_))));
+        let writes_color = material.color_write();
+        let stencil = material.stencil();
+        if stencil.is_some() && stencil_buf.is_none() {
+            stencil_buf = Some(vec![0u8; count]);
+        }
         let additive = material.blending == Blending::Additive;
-        let lens = drawing.focus.filter(|_| tri.is_transparent() && !additive);
+        let multiply = material.blending == Blending::Multiply;
+        let lens = drawing.focus.filter(|_| tri.is_transparent() && !additive && !multiply && writes_color);
         let mut vertices = None;
         let [p0, p1, p2] = tri.pixels;
         let edges = tri.edges();
@@ -490,8 +533,18 @@ pub(crate) fn draw_tile(
         let (x0, x1) = (min_x.max(tile.x), max_x.min(tile.x + tile.width));
         let (y0, y1) = (min_y.max(tile.y), max_y.min(tile.y + tile.height));
         let area = [x0 - tile.x, y0 - tile.y, x1 - tile.x, y1 - tile.y];
-        let nearest = tri.depth[0].min(tri.depth[1]).min(tri.depth[2]) - DEPTH_SLACK;
-        if material.depth_test && occlusion.hides(area, nearest, depth) {
+        let poly_bias = if material.polygon_offset() {
+            let dz1 = tri.depth[1] - tri.depth[0];
+            let dz2 = tri.depth[2] - tri.depth[0];
+            let dz_dx = (dz1 * (p2.y - p0.y) - dz2 * (p1.y - p0.y)) * tri.inv_area;
+            let dz_dy = (dz2 * (p1.x - p0.x) - dz1 * (p2.x - p0.x)) * tri.inv_area;
+            let max_slope = dz_dx.abs().max(dz_dy.abs());
+            material.polygon_offset_factor() * max_slope + material.polygon_offset_units() * f32::EPSILON
+        } else {
+            0.0
+        };
+        let nearest = tri.depth[0].min(tri.depth[1]).min(tri.depth[2]) + poly_bias.min(0.0) - DEPTH_SLACK;
+        if material.depth_test && stencil.is_none() && occlusion.hides(area, nearest, depth) {
             continue;
         }
         let mut written = 0;
@@ -519,14 +572,29 @@ pub(crate) fn draw_tile(
                     let inner = (w0 * h0).cmpge(Vec4::ONE) & (w1 * h1).cmpge(Vec4::ONE) & (w2 * h2).cmpge(Vec4::ONE);
                     covered &= !inner.bitmask();
                 }
-                let z = (w0 * tri.depth[0] + w1 * tri.depth[1] + w2 * tri.depth[2]).to_array();
+                let z = (w0 * tri.depth[0] + w1 * tri.depth[1] + w2 * tri.depth[2] + Vec4::splat(poly_bias)).to_array();
                 let base = (first_row - first_y) as usize * stride + (first_column - first_x) as usize;
                 let mut centre = Vec2::ZERO;
                 for lane in 0..4 {
                     if covered & (1 << lane) == 0 {
                         continue;
                     }
-                    if material.depth_test && z[lane] >= depth[base + slot_steps[lane]] {
+                    let slot = base + slot_steps[lane];
+                    if let Some(st) = stencil
+                        && let Some(buf) = stencil_buf.as_mut()
+                        && !stencil_passes(st.func, st.ref_value as u8, st.read_mask as u8, buf[slot])
+                    {
+                        buf[slot] = apply_stencil_op(st.fail_op, st.ref_value as u8, buf[slot], st.write_mask as u8);
+                        covered &= !(1 << lane);
+                        continue;
+                    }
+                    if material.depth_test && z[lane] >= depth[slot] {
+                        if let Some(st) = stencil
+                            && let Some(buf) = stencil_buf.as_mut()
+                        {
+                            buf[slot] =
+                                apply_stencil_op(st.z_fail_op, st.ref_value as u8, buf[slot], st.write_mask as u8);
+                        }
                         covered &= !(1 << lane);
                         continue;
                     }
@@ -543,7 +611,9 @@ pub(crate) fn draw_tile(
                     tri.barycentric(centre / covered.count_ones() as f32)
                 };
                 let vertices = vertices.get_or_insert_with(|| screen.vertices(batch as usize, tri));
-                let Some(shaded) = shade_pixel(drawing, tri, vertices, part, material, weights) else {
+                let px = first_column / per_cell;
+                let py = first_row / per_cell;
+                let Some(shaded) = shade_pixel(drawing, tri, vertices, part, material, weights, (px, py)) else {
                     continue;
                 };
                 let Shaded { color: [red, green, blue, alpha], cover } = shaded;
@@ -553,19 +623,33 @@ pub(crate) fn draw_tile(
                         continue;
                     }
                     let slot = base + slot_steps[lane];
-                    let below = color[slot];
-                    color[slot] = if additive {
-                        [red + below[0], green + below[1], blue + below[2], alpha + below[3] * behind]
-                    } else {
-                        [
-                            red + below[0] * behind,
-                            green + below[1] * behind,
-                            blue + below[2] * behind,
-                            alpha + below[3] * behind,
-                        ]
-                    };
-                    if let Some(lens) = lens {
-                        focus[slot] = lens.cover(focus[slot], z[lane], cover);
+                    if let Some(st) = stencil
+                        && let Some(buf) = stencil_buf.as_mut()
+                    {
+                        buf[slot] = apply_stencil_op(st.pass_op, st.ref_value as u8, buf[slot], st.write_mask as u8);
+                    }
+                    if writes_color {
+                        let below = color[slot];
+                        color[slot] = if additive {
+                            [red + below[0], green + below[1], blue + below[2], alpha + below[3] * behind]
+                        } else if multiply {
+                            [
+                                below[0] * (red + behind),
+                                below[1] * (green + behind),
+                                below[2] * (blue + behind),
+                                alpha + below[3] * behind,
+                            ]
+                        } else {
+                            [
+                                red + below[0] * behind,
+                                green + below[1] * behind,
+                                blue + below[2] * behind,
+                                alpha + below[3] * behind,
+                            ]
+                        };
+                        if let Some(lens) = lens {
+                            focus[slot] = lens.cover(focus[slot], z[lane], cover);
+                        }
                     }
                     if writes_depth {
                         depth[slot] = z[lane];
@@ -640,6 +724,7 @@ fn shade_pixel(
     part: &Part,
     material: &Material,
     weights: [f32; 3],
+    pixel: (u32, u32),
 ) -> Option<Shaded> {
     let overlay = part.overlay;
     let perspective = [0, 1, 2].map(|k| weights[k] * tri.inv_w[k]);
@@ -663,6 +748,12 @@ fn shade_pixel(
     if let Some(plane) = material.clip_plane
         && plane.truncate().dot(world) + plane.w < 0.0
     {
+        return None;
+    }
+    if material.clip_planes().iter().any(|plane| plane.truncate().dot(world) + plane.w < 0.0) {
+        return None;
+    }
+    if drawing.clip_planes.iter().any(|plane| plane.truncate().dot(world) + plane.w < 0.0) {
         return None;
     }
     if let Some(plane) = drawing.reflect_clip
@@ -716,6 +807,10 @@ fn shade_pixel(
         albedo *= texel.truncate();
         alpha *= texel.w;
     }
+    if let Some(alpha_map) = material.alpha_map() {
+        let alpha_uv = if alpha_map.uv_set == 0 { uv } else { uv1 };
+        alpha *= sample_texture(alpha_map, alpha_uv).y;
+    }
     alpha = match material.alpha_mode {
         AlphaMode::Auto | AlphaMode::Blend => alpha,
         AlphaMode::Opaque => 1.0,
@@ -729,7 +824,7 @@ fn shade_pixel(
     if alpha <= 0.0 {
         return None;
     }
-    if let Some(data) = &material.data {
+    if let Some(data) = material.data() {
         let facing = normal.try_normalize().unwrap_or(Vec3::Y);
         let facing = if tri.back && material.double_sided { -facing } else { facing };
         return Some(data.color(world, facing).extend(1.0).to_array().into());
@@ -829,6 +924,8 @@ fn shade_pixel(
         emissive += albedo * material.emissive_from_color;
         let strength = material.ao_strength;
         let ao = material.ao_map.as_ref().map_or(1.0, |ao_map| sample_map(ao_map).x * strength + (1.0 - strength));
+        let light_map =
+            material.light_map().map_or(Vec3::ZERO, |map| sample_map(map).truncate() * material.light_map_intensity());
         if material.transmission > 0.0 {
             let refraction: &Refraction =
                 drawing.refraction.expect("transmissive triangles only draw in the pass that has an opaque snapshot");
@@ -850,6 +947,8 @@ fn shade_pixel(
                 .map_or(material.sheen_color, |texel| material.sheen_color * texel.truncate()),
             sheen_roughness: scaled(material.sheen_roughness, SurfaceMap::SheenRoughness, 3),
             toon_steps: material.toon_steps,
+            gradient_map: material.gradient_map().map(|t| &**t),
+            light_map,
             anisotropy,
             anisotropy_direction,
             tangents,
@@ -875,6 +974,10 @@ fn shade_pixel(
     }
     if let Some(fog) = drawing.fog {
         shaded = shaded.lerp(fog.color(), fog.amount_at(drawing.eye, world));
+    }
+    if material.dithering() {
+        let ign = (52.982_918 * (0.067_110_56 * pixel.0 as f32 + 0.005_837_15 * pixel.1 as f32).fract()).fract();
+        shaded = (shaded + Vec3::splat((ign - 0.5) / 255.0)).max(Vec3::ZERO);
     }
     let premultiplied = shaded * alpha;
     Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha].into())
@@ -1010,8 +1113,10 @@ pub(crate) fn wrap_linear(coord: f32, size: u32, mode: TextureWrap) -> (usize, u
 }
 
 fn transform_uv(texture: &Texture, uv: Vec2) -> (f32, f32) {
+    let raw_v = if uv.y.is_finite() { uv.y } else { 0.0 };
+    let v_coord = if texture.flip_y { 1.0 - raw_v } else { raw_v };
     let u = if uv.x.is_finite() { uv.x * texture.repeat.x } else { 0.0 };
-    let v = if uv.y.is_finite() { uv.y * texture.repeat.y } else { 0.0 };
+    let v = v_coord * texture.repeat.y;
     if texture.rotation == 0.0 && texture.offset == Vec2::ZERO {
         return (u, v);
     }

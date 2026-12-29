@@ -7,10 +7,10 @@ use std::sync::{
 };
 
 use glam::Vec2;
-use nsh_render::{FontRegistry, SharedGpuContext, TextureSource, rasterize_svg};
+use nsh_render::{FontRegistry, SharedGpuContext, TextureSource, rasterize_svg, render_canvas_rgba};
 use nsh_scene::{
     DisplayItem, DisplayList,
-    display::{ImageItem, PixelBytes, Pixels, Rect, Size},
+    display::{CanvasItem, ImageItem, PixelBytes, Pixels, Rect, Rgba, Size},
 };
 use rustc_hash::FxHashMap;
 use serde_json::Value;
@@ -43,6 +43,8 @@ const MAX_ENV_MAPS: usize = 16;
 const MAX_LUTS: usize = 16;
 const MAX_SVG_TEXTURES: usize = 64;
 const MAX_SCENE_TEXTURES: usize = 32;
+const MAX_CANVAS_TEXTURES: usize = 64;
+const MAX_CANVAS_SIDE: u32 = 8192;
 const MAX_TEXTURE_CACHE_BYTES: usize = 256 << 20;
 const MAX_NESTING_DEPTH: u8 = 6;
 const MAX_MOTION_BLUR_SAMPLES: usize = supermotion_3d::MotionBlur::MAX_SAMPLES as usize;
@@ -65,21 +67,66 @@ enum StoredScene {
     Blurred { whole: Arc<str>, subframes: Arc<[Arc<str>]> },
 }
 
+type CanvasSnapshot = FxHashMap<Arc<str>, ([u8; 32], CanvasItem)>;
+
+fn canvas_item_hash(item: &CanvasItem) -> [u8; 32] {
+    let mut list = DisplayList::new(item.size, 1.0, Rgba::TRANSPARENT);
+    list.push(DisplayItem::Canvas(Box::new(CanvasItem {
+        size: item.size,
+        pixel_ratio: 1.0,
+        drawing: item.drawing.clone(),
+        slots: item.slots.clone(),
+        rtl: item.rtl,
+    })));
+    list.hash()
+}
+
+fn snapshot_named_canvases(list: &DisplayList) -> Result<(Option<Arc<CanvasSnapshot>>, Option<String>), Error> {
+    let named = list.named_canvases();
+    if named.is_empty() {
+        return Ok((None, None));
+    }
+    let mut map: CanvasSnapshot = FxHashMap::default();
+    let mut hashes: BTreeMap<&str, [u8; 32]> = BTreeMap::new();
+    for (name, item) in named {
+        let hash = canvas_item_hash(item);
+        if let Some((existing_hash, _)) = map.get(name) {
+            if *existing_hash != hash {
+                return Err(Error::invalid(format!(
+                    "canvasTexture: duplicate canvas name \"{name}\" with different drawing"
+                )));
+            }
+            continue;
+        }
+        hashes.insert(name.as_ref(), hash);
+        map.insert(name.clone(), (hash, item.clone()));
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(hashes.len() as u64).to_le_bytes());
+    for (name, hash) in hashes {
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(&hash);
+    }
+    Ok((Some(Arc::new(map)), Some(hasher.finalize().to_hex().to_string())))
+}
+
 struct LazyScene {
     stored: StoredScene,
     assets: Arc<SceneAssets>,
+    canvases: Option<Arc<CanvasSnapshot>>,
     parsed_cpu: OnceLock<Result<Arc<[Arc<Scene>]>, String>>,
     parsed_gpu: OnceLock<Result<Arc<[Arc<Scene>]>, String>>,
 }
 
 impl LazyScene {
-    fn new(stored: StoredScene, assets: Arc<SceneAssets>) -> Self {
-        Self { stored, assets, parsed_cpu: OnceLock::new(), parsed_gpu: OnceLock::new() }
+    fn new(stored: StoredScene, assets: Arc<SceneAssets>, canvases: Option<Arc<CanvasSnapshot>>) -> Self {
+        Self { stored, assets, canvases, parsed_cpu: OnceLock::new(), parsed_gpu: OnceLock::new() }
     }
 
     fn get(&self, gpu: Option<&SharedGpuContext>) -> Result<Arc<[Arc<Scene>]>, String> {
         let cell = if gpu.is_some() { &self.parsed_gpu } else { &self.parsed_cpu };
-        cell.get_or_init(|| parse_stored(&self.stored, &self.assets, gpu)).clone()
+        cell.get_or_init(|| parse_stored(&self.stored, &self.assets, self.canvases.as_deref(), gpu)).clone()
     }
 
     fn get_traced(&self) -> Result<Arc<[Arc<Scene>]>, String> {
@@ -105,9 +152,10 @@ impl LazyScene {
 fn parse_stored(
     stored: &StoredScene,
     assets: &Arc<SceneAssets>,
+    canvases: Option<&CanvasSnapshot>,
     gpu: Option<&SharedGpuContext>,
 ) -> Result<Arc<[Arc<Scene>]>, String> {
-    let mut loader = SharedLoader { assets, gpu, depth: 0, max_subtree_depth: 0 };
+    let mut loader = SharedLoader { assets, gpu, canvases, depth: 0, max_subtree_depth: 0 };
     match stored {
         StoredScene::Single(description) => {
             let scene = supermotion_3d::parse_scene(description, &mut loader)
@@ -231,6 +279,10 @@ fn render_on_gpu(picture: &GpuPicture, shared: &SharedGpuContext) -> Result<wgpu
         renderer.encode_and_submit_scenes(&refs, picture.width, picture.height)
     }
     .map_err(|error| error.message().to_owned())?;
+    shared.record_vram_peak(renderer.peak_vram_bytes());
+    if let Some(reason) = renderer.take_path_fallback() {
+        log::warn!(target: nsh_media::USER_LOG_TARGET, "Scene3D GPU path tracing fallback: {reason}");
+    }
     Ok(image.texture)
 }
 
@@ -449,6 +501,8 @@ pub(crate) struct SceneAssets {
     luts: Mutex<Lru<Arc<Lut3D>>>,
     svg_textures: Mutex<TextureCache>,
     scene_textures: Mutex<TextureCache>,
+    canvas_textures: Mutex<TextureCache>,
+    canvas_paint_count: AtomicUsize,
 }
 
 impl SceneAssets {
@@ -466,7 +520,14 @@ impl SceneAssets {
             luts: Mutex::default(),
             svg_textures: Mutex::new(TextureCache::new(MAX_SVG_TEXTURES, MAX_TEXTURE_CACHE_BYTES)),
             scene_textures: Mutex::new(TextureCache::new(MAX_SCENE_TEXTURES, MAX_TEXTURE_CACHE_BYTES)),
+            canvas_textures: Mutex::new(TextureCache::new(MAX_CANVAS_TEXTURES, MAX_TEXTURE_CACHE_BYTES)),
+            canvas_paint_count: AtomicUsize::new(0),
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn canvas_paint_count(&self) -> usize {
+        self.canvas_paint_count.load(Ordering::Relaxed)
     }
 
     pub(crate) fn set_fonts(&self, fonts: SharedFonts) {
@@ -516,13 +577,21 @@ pub(crate) fn render_preview_rgba(
                     .map_err(|error| error.message().to_owned())
             }) {
                 Ok(renderer) => {
-                    let mut loader = SharedLoader { assets, gpu: Some(shared), depth: 0, max_subtree_depth: 0 };
+                    let mut loader =
+                        SharedLoader { assets, gpu: Some(shared), canvases: None, depth: 0, max_subtree_depth: 0 };
                     let scene = supermotion_3d::parse_scene(scene_json, &mut loader)
                         .map_err(|error| error.message().to_owned())?;
                     // why: the encode lock is taken inside the queue lock, never the other way, so Vulkan workers cannot deadlock.
                     let gpu_result = {
                         let _queue = shared.lock_queue();
                         renderer.encode_and_submit(&scene, width, height).and_then(|gpu_image| {
+                            shared.record_vram_peak(renderer.peak_vram_bytes());
+                            if let Some(reason) = renderer.take_path_fallback() {
+                                log::warn!(
+                                    target: nsh_media::USER_LOG_TARGET,
+                                    "Scene3D GPU path tracing fallback: {reason}"
+                                );
+                            }
                             let read = renderer.read_image(&gpu_image);
                             renderer.recycle(gpu_image.texture);
                             read
@@ -557,7 +626,7 @@ pub(crate) fn render_preview_rgba(
             }
         }
     }
-    let mut loader = SharedLoader { assets, gpu: None, depth: 0, max_subtree_depth: 0 };
+    let mut loader = SharedLoader { assets, gpu: None, canvases: None, depth: 0, max_subtree_depth: 0 };
     let scene = supermotion_3d::parse_scene(scene_json, &mut loader).map_err(|error| error.message().to_owned())?;
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let image = supermotion_3d::render(&scene, width, height, cores).map_err(|error| error.message().to_owned())?;
@@ -717,7 +786,13 @@ impl ThreeScenes {
         self.lock().descriptions.len()
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn canvas_paint_count(&self) -> usize {
+        self.scene_assets.canvas_paint_count()
+    }
+
     pub(crate) fn resolve(&self, list: &mut DisplayList, crop: Option<Crop>) -> Result<(), Error> {
+        let (canvases, canvases_key) = snapshot_named_canvases(list)?;
         let pixel_ratio = list.pixel_ratio();
         let mut views = crop.map(|crop| cropped_views(list, crop)).unwrap_or_default().into_iter();
         let mut failure = None;
@@ -727,7 +802,8 @@ impl ThreeScenes {
             {
                 let view = if nested { None } else { views.next().flatten() };
                 if failure.is_none()
-                    && let Err(error) = self.resolve_image(image, pixel_ratio, view)
+                    && let Err(error) =
+                        self.resolve_image(image, pixel_ratio, view, canvases.as_ref(), canvases_key.as_deref())
                 {
                     failure = Some(error);
                 }
@@ -743,7 +819,14 @@ impl ThreeScenes {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn resolve_image(&self, image: &mut ImageItem, pixel_ratio: f32, view: Option<Edges>) -> Result<(), Error> {
+    fn resolve_image(
+        &self,
+        image: &mut ImageItem,
+        pixel_ratio: f32,
+        view: Option<Edges>,
+        canvases: Option<&Arc<CanvasSnapshot>>,
+        canvases_key: Option<&str>,
+    ) -> Result<(), Error> {
         if image.rect.width <= 0.0 || image.rect.height <= 0.0 {
             if let Some(token) = picture_hash(&image.key) {
                 let slot_key = slot_token(token);
@@ -762,7 +845,7 @@ impl ThreeScenes {
         let (width, height) = parse_size(size)?;
         let (width, height) = (device_pixels(width, pixel_ratio), device_pixels(height, pixel_ratio));
         let window = view.and_then(|view| window_of(view, image.rect, (width, height)));
-        let (hash, pixels) = self.resolve_picture(token, width, height, window)?;
+        let (hash, pixels) = self.resolve_picture(token, width, height, window, canvases, canvases_key)?;
         image.key = Arc::from(format!("{RESOLVED}{}", picture_key(&hash, width, height, window)));
         image.natural_size = Some(Size::new(width as f32, height as f32));
         image.pixels = Some(pixels);
@@ -771,7 +854,7 @@ impl ThreeScenes {
 
     #[cfg(test)]
     fn picture(&self, token: &str, width: u32, height: u32) -> Result<Arc<Pixels>, Error> {
-        self.resolve_picture(token, width, height, None).map(|(_, pixels)| pixels)
+        self.resolve_picture(token, width, height, None, None, None).map(|(_, pixels)| pixels)
     }
 
     fn resolve_picture(
@@ -780,6 +863,8 @@ impl ThreeScenes {
         width: u32,
         height: u32,
         window: Option<Window>,
+        canvases: Option<&Arc<CanvasSnapshot>>,
+        canvases_key: Option<&str>,
     ) -> Result<(String, Arc<Pixels>), Error> {
         let mut guard = self.lock();
         let state = &mut *guard;
@@ -789,14 +874,18 @@ impl ThreeScenes {
             None => (token.to_owned(), None),
         };
         state.descriptions.touch(&hash);
-        let key = picture_key(&hash, width, height, window);
+        let effective_hash = match canvases_key {
+            Some(canvases_key) => format!("{hash}+c:{canvases_key}"),
+            None => hash.clone(),
+        };
+        let key = picture_key(&effective_hash, width, height, window);
         if let Some(pixels) = state.rendered.get(&key) {
-            return Ok((hash, pixels.clone()));
+            return Ok((effective_hash, pixels.clone()));
         }
         let stored = slot_description
             .or_else(|| state.descriptions.get(&hash).cloned().map(StoredScene::Single))
             .ok_or_else(|| Error::invalid("a 3D picture names a scene that was not stored"))?;
-        let scene = Arc::new(LazyScene::new(stored, self.scene_assets.clone()));
+        let scene = Arc::new(LazyScene::new(stored, self.scene_assets.clone(), canvases.cloned()));
         let (rendering, cpu_renders) = (self.rendering.clone(), self.cpu_renders.clone());
         let on_cpu = scene.clone();
         let rgba = PixelBytes::lazy(move || {
@@ -816,7 +905,7 @@ impl ThreeScenes {
         while state.rendered.len() > MAX_RENDERED {
             state.rendered.pop_oldest();
         }
-        Ok((hash, pixels))
+        Ok((effective_hash, pixels))
     }
 }
 
@@ -917,6 +1006,7 @@ fn parse_size(size: &str) -> Result<(u32, u32), Error> {
 struct SharedLoader<'a> {
     assets: &'a SceneAssets,
     gpu: Option<&'a SharedGpuContext>,
+    canvases: Option<&'a CanvasSnapshot>,
     depth: u8,
     max_subtree_depth: u8,
 }
@@ -1020,8 +1110,13 @@ impl SharedLoader<'_> {
         if self.depth >= MAX_NESTING_DEPTH {
             return Err(depth_exceeded());
         }
-        let mut child_loader =
-            SharedLoader { assets: self.assets, gpu: self.gpu, depth: self.depth + 1, max_subtree_depth: 0 };
+        let mut child_loader = SharedLoader {
+            assets: self.assets,
+            gpu: self.gpu,
+            canvases: self.canvases,
+            depth: self.depth + 1,
+            max_subtree_depth: 0,
+        };
         let child_scene = supermotion_3d::parse_scene(scene_json, &mut child_loader)?;
         let subtree_depth = 1u8.saturating_add(child_loader.max_subtree_depth);
         let rgba = if let Some(shared) = self.gpu.filter(|_| child_scene.traced_path().is_none()) {
@@ -1036,6 +1131,10 @@ impl SharedLoader<'_> {
             // why: the encode lock is taken inside the queue lock, never the other way, so Vulkan workers cannot deadlock.
             let _queue = shared.lock_queue();
             let gpu_image = renderer.encode_and_submit(&child_scene, width, height)?;
+            shared.record_vram_peak(renderer.peak_vram_bytes());
+            if let Some(reason) = renderer.take_path_fallback() {
+                log::warn!(target: nsh_media::USER_LOG_TARGET, "Scene3D GPU path tracing fallback: {reason}");
+            }
             let image = renderer.read_image(&gpu_image)?;
             renderer.recycle(gpu_image.texture);
             image.rgba
@@ -1291,6 +1390,78 @@ impl Assets for SharedLoader<'_> {
         );
         Ok(texture)
     }
+
+    fn canvas_texture(
+        &mut self,
+        name: &str,
+        width: u32,
+        height: u32,
+        linear: bool,
+    ) -> supermotion_3d::Result<Arc<Texture>> {
+        if !(1..=MAX_CANVAS_SIDE).contains(&width) || !(1..=MAX_CANVAS_SIDE).contains(&height) {
+            return Err(supermotion_3d::Error::new(format!(
+                "canvasTexture \"{name}\": dimensions must be from 1 to {MAX_CANVAS_SIDE}, got {width}x{height}"
+            )));
+        }
+        let Some((item_hash, item)) = self.canvases.and_then(|canvases| canvases.get(name)) else {
+            return Err(supermotion_3d::Error::new(format!(
+                "canvasTexture: no <Canvas name=\"{name}\"> was found in this frame"
+            )));
+        };
+        let mut resolved_images: FxHashMap<Arc<str>, Vec<u8>> = FxHashMap::default();
+        for image in item.drawing.images() {
+            if resolved_images.contains_key(&image.uri) {
+                continue;
+            }
+            let bytes = if image.uri.starts_with("data:") {
+                nsh_render::decode_data_uri(&image.uri).ok()
+            } else {
+                read_confined_svg_asset(&self.assets.assets, &image.uri)
+            };
+            if let Some(bytes) = bytes {
+                resolved_images.insert(image.uri.clone(), bytes);
+            }
+        }
+        let fonts = self.assets.font_registry();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(item_hash);
+        hasher.update(&width.to_le_bytes());
+        hasher.update(&height.to_le_bytes());
+        hasher.update(&[u8::from(linear), u8::from(item.rtl), u8::from(fonts.system_fonts())]);
+        hasher.update(&fonts.version().to_le_bytes());
+        let mut image_keys: Vec<&str> = resolved_images.keys().map(AsRef::as_ref).collect();
+        image_keys.sort_unstable();
+        hasher.update(&(image_keys.len() as u64).to_le_bytes());
+        for key in image_keys {
+            hasher.update(&(key.len() as u64).to_le_bytes());
+            hasher.update(key.as_bytes());
+            let bytes = &resolved_images[key];
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+        let cache_key = hasher.finalize().to_hex().to_string();
+        if let Some((cached, _)) =
+            self.assets.canvas_textures.lock().unwrap_or_else(PoisonError::into_inner).get(&cache_key)
+        {
+            return Ok(cached);
+        }
+        self.assets.canvas_paint_count.fetch_add(1, Ordering::Relaxed);
+        let rgba = render_canvas_rgba(&item.drawing, &item.slots, width, height, 1.0, item.rtl, fonts.clone(), |uri| {
+            resolved_images.get(uri).cloned()
+        })
+        .map_err(supermotion_3d::Error::new)?;
+        let texture = Arc::new(if linear {
+            Texture::from_linear_rgba8(width, height, &rgba)?
+        } else {
+            Texture::from_srgb_rgba8(width, height, &rgba)?
+        });
+        self.assets.canvas_textures.lock().unwrap_or_else(PoisonError::into_inner).insert(
+            cache_key,
+            texture.clone(),
+            0,
+        );
+        Ok(texture)
+    }
 }
 
 #[cfg(test)]
@@ -1317,7 +1488,7 @@ mod tests {
         let traced = EMPTY_SCENE.replacen('{', r#"{"quality":{"mode":"path","samples":1,"bounces":1},"#, 1);
         for (scene, early) in [(traced.as_str(), true), (EMPTY_SCENE, false)] {
             let stored = super::StoredScene::Single(scene.into());
-            let scene = Arc::new(super::LazyScene::new(stored, assets.clone()));
+            let scene = Arc::new(super::LazyScene::new(stored, assets.clone(), None));
             let picture = super::GpuPicture { scene, width: 4, height: 4, texture: Default::default() };
             let made = Arc::new(AtomicBool::new(false));
             let flag = made.clone();
@@ -1397,8 +1568,13 @@ mod tests {
         std::thread::scope(|scope| {
             for _ in 0..8 {
                 scope.spawn(|| {
-                    let mut loader =
-                        super::SharedLoader { assets: &scenes.scene_assets, gpu: None, depth: 0, max_subtree_depth: 0 };
+                    let mut loader = super::SharedLoader {
+                        assets: &scenes.scene_assets,
+                        gpu: None,
+                        canvases: None,
+                        depth: 0,
+                        max_subtree_depth: 0,
+                    };
                     loader
                         .derived_texture([7; 32], &mut || {
                             builds.fetch_add(1, Ordering::SeqCst);
@@ -1533,8 +1709,13 @@ mod tests {
         for n in 1..=300 {
             scenes.store_outline(outline(n));
         }
-        let mut loader =
-            super::SharedLoader { assets: &scenes.scene_assets, gpu: None, depth: 0, max_subtree_depth: 0 };
+        let mut loader = super::SharedLoader {
+            assets: &scenes.scene_assets,
+            gpu: None,
+            canvases: None,
+            depth: 0,
+            max_subtree_depth: 0,
+        };
         let held = loader.outline(&first).expect("handle 0 resolves after 300 more outlines");
         assert_eq!(held[0][1], Vec2::new(1.0, 0.0));
     }
@@ -1554,8 +1735,13 @@ mod tests {
             )
         };
         let parse = |json: &str| {
-            let mut loader =
-                super::SharedLoader { assets: &scenes.scene_assets, gpu: None, depth: 0, max_subtree_depth: 0 };
+            let mut loader = super::SharedLoader {
+                assets: &scenes.scene_assets,
+                gpu: None,
+                canvases: None,
+                depth: 0,
+                max_subtree_depth: 0,
+            };
             supermotion_3d::parse_scene(json, &mut loader).expect("the scene parses")
         };
         let (first, second) = (parse(&describe(0.0)), parse(&describe(1.0)));
@@ -1577,8 +1763,13 @@ mod tests {
 
         let (dir, scenes) = scenes();
         std::fs::write(dir.path().join("slider.gltf"), SLIDER_GLTF).unwrap();
-        let mut loader =
-            super::SharedLoader { assets: &scenes.scene_assets, gpu: None, depth: 0, max_subtree_depth: 0 };
+        let mut loader = super::SharedLoader {
+            assets: &scenes.scene_assets,
+            gpu: None,
+            canvases: None,
+            depth: 0,
+            max_subtree_depth: 0,
+        };
         let pose = |clip, seconds| {
             let layers = [ClipLayer::new(clip, seconds, true)];
             scenes.scene_assets.model_asset("slider.gltf")?.pose(&Posing { layers: &layers, ..Posing::default() })
@@ -1634,7 +1825,8 @@ mod tests {
 
         let assets = Arc::new(AssetResolver::new(dir.path(), &[]).expect("resolver"));
         let scene_assets = super::SceneAssets::new(assets);
-        let mut loader = super::SharedLoader { assets: &scene_assets, gpu: None, depth: 0, max_subtree_depth: 0 };
+        let mut loader =
+            super::SharedLoader { assets: &scene_assets, gpu: None, canvases: None, depth: 0, max_subtree_depth: 0 };
 
         for name in ["tex.png", "tex.jpg", "tex.webp"] {
             let loaded = loader.texture(name).expect("decodes encoded texture");
@@ -1658,7 +1850,8 @@ mod tests {
 
         let assets = Arc::new(AssetResolver::new(dir.path(), &[]).expect("resolver"));
         let scene_assets = super::SceneAssets::new(assets);
-        let mut loader = super::SharedLoader { assets: &scene_assets, gpu: None, depth: 0, max_subtree_depth: 0 };
+        let mut loader =
+            super::SharedLoader { assets: &scene_assets, gpu: None, canvases: None, depth: 0, max_subtree_depth: 0 };
         let hdr = loader.env_map("studio.hdr").expect("decodes the Radiance map");
         assert_eq!((hdr.width, hdr.height), (2, 1));
         let fixture = supermotion_3d::EnvMap::from_radiance(include_bytes!("../tests/fixtures/three/studio.hdr"))
@@ -1691,7 +1884,8 @@ mod tests {
         let (dir, _scenes) = scenes();
         let assets = Arc::new(AssetResolver::new(dir.path(), &[]).expect("resolver"));
         let scene_assets = super::SceneAssets::new(assets);
-        let mut loader = super::SharedLoader { assets: &scene_assets, gpu: None, depth: 0, max_subtree_depth: 0 };
+        let mut loader =
+            super::SharedLoader { assets: &scene_assets, gpu: None, canvases: None, depth: 0, max_subtree_depth: 0 };
         let mut sky = |elevation: f32| {
             let json = format!(
                 r#"{{"camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":40,"near":0.1,"far":100}},"environment":{{"sky":{{"sunElevation":{elevation},"sunAzimuth":0}}}},"objects":[]}}"#
@@ -1971,7 +2165,8 @@ mod tests {
 
         let assets = Arc::new(AssetResolver::new(&root, &[]).expect("resolver"));
         let scene_assets = super::SceneAssets::new(assets);
-        let mut loader = super::SharedLoader { assets: &scene_assets, gpu: None, depth: 0, max_subtree_depth: 0 };
+        let mut loader =
+            super::SharedLoader { assets: &scene_assets, gpu: None, canvases: None, depth: 0, max_subtree_depth: 0 };
 
         for blocked in [
             "../secret.png".to_owned(),
@@ -2206,5 +2401,78 @@ mod tests {
 
         super::mesh_get_or_build(&state, key, &mut || Ok(supermotion_3d::Mesh::default()))
             .expect("next call builds cleanly after panic");
+    }
+
+    #[test]
+    fn an_unchanging_canvas_is_painted_only_once() {
+        use super::Assets as _;
+        use nsh_core::canvas::{CanvasOp, Drawing, Num, Paint as CanvasPaint};
+
+        let (dir, scenes) = scenes();
+        let _ = dir;
+        let red_item = nsh_scene::display::CanvasItem {
+            size: Size::new(16.0, 16.0),
+            pixel_ratio: 1.0,
+            drawing: Arc::new(Drawing {
+                ops: vec![
+                    CanvasOp::FillStyle(CanvasPaint::Color(nsh_core::Color::rgba(255, 0, 0, 255))),
+                    CanvasOp::FillRect([Num::Const(0.0), Num::Const(0.0), Num::Const(16.0), Num::Const(16.0)]),
+                ],
+                ..Default::default()
+            }),
+            slots: Vec::new(),
+            rtl: false,
+        };
+        let mut list = DisplayList::new(Size::new(16.0, 16.0), 1.0, super::Rgba::TRANSPARENT);
+        list.push_named_canvas(Arc::from("hud"), red_item);
+        let (snapshot, _) = super::snapshot_named_canvases(&list).expect("snapshots");
+        let mut loader = super::SharedLoader {
+            assets: &scenes.scene_assets,
+            gpu: None,
+            canvases: snapshot.as_deref(),
+            depth: 0,
+            max_subtree_depth: 0,
+        };
+
+        assert_eq!(scenes.canvas_paint_count(), 0);
+        let first = loader.canvas_texture("hud", 16, 16, false).expect("first paint");
+        assert_eq!(scenes.canvas_paint_count(), 1);
+        let second = loader.canvas_texture("hud", 16, 16, false).expect("cached paint");
+        assert_eq!(scenes.canvas_paint_count(), 1);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let resized = loader.canvas_texture("hud", 32, 32, false).expect("resized paint");
+        assert_eq!(scenes.canvas_paint_count(), 2);
+        assert!(!Arc::ptr_eq(&first, &resized));
+    }
+
+    #[test]
+    fn duplicate_canvas_name_with_different_drawing_errors() {
+        use nsh_core::canvas::{CanvasOp, Drawing, Num, Paint as CanvasPaint};
+
+        let make = |r: u8, b: u8| nsh_scene::display::CanvasItem {
+            size: Size::new(16.0, 16.0),
+            pixel_ratio: 1.0,
+            drawing: Arc::new(Drawing {
+                ops: vec![
+                    CanvasOp::FillStyle(CanvasPaint::Color(nsh_core::Color::rgba(r, 0, b, 255))),
+                    CanvasOp::FillRect([Num::Const(0.0), Num::Const(0.0), Num::Const(16.0), Num::Const(16.0)]),
+                ],
+                ..Default::default()
+            }),
+            slots: Vec::new(),
+            rtl: false,
+        };
+
+        let mut same = DisplayList::new(Size::new(16.0, 16.0), 1.0, super::Rgba::TRANSPARENT);
+        same.push_named_canvas(Arc::from("dup"), make(255, 0));
+        same.push_named_canvas(Arc::from("dup"), make(255, 0));
+        assert!(super::snapshot_named_canvases(&same).is_ok());
+
+        let mut diff = DisplayList::new(Size::new(16.0, 16.0), 1.0, super::Rgba::TRANSPARENT);
+        diff.push_named_canvas(Arc::from("dup"), make(255, 0));
+        diff.push_named_canvas(Arc::from("dup"), make(0, 255));
+        let error = super::snapshot_named_canvases(&diff).expect_err("must reject conflicting duplicate").to_string();
+        assert!(error.contains("dup") && error.contains("duplicate"), "unexpected error: {error}");
     }
 }

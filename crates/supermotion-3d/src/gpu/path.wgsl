@@ -4,7 +4,7 @@ const EDGE: f32 = 1e-6;
 const SMOOTH_GLASS: f32 = 0.05;
 const ATTENUATION_FLOOR: f32 = 1e-4;
 const MAX_PATH_BOUNCES: u32 = 16u;
-const BVH_STACK_CAP: u32 = 65u;
+const BVH_STACK_CAP: u32 = 128u;
 
 const ENV_NONE: u32 = 0u;
 const ENV_STUDIO: u32 = 1u;
@@ -24,6 +24,12 @@ const MAT_FLAG_DOUBLE_SIDED: u32 = 1u;
 const MAT_FLAG_UNLIT: u32 = 2u;
 const MAT_FLAG_HAS_CLIP: u32 = 4u;
 const MAT_FLAG_SOLID: u32 = 8u;
+const MAT_FLAG_OPAQUE_BLOCKER: u32 = 16u;
+
+const PARAM_FLAG_ORTHO: u32 = 1u;
+const PARAM_FLAG_HAS_BVH: u32 = 2u;
+const PARAM_FLAG_SHADOW_ANY_OPAQUE: u32 = 4u;
+const PARAM_FLAG_SHADOW_ANY_ALL: u32 = 8u;
 
 const ARRIVAL_CAMERA: u32 = 0u;
 const ARRIVAL_SCATTER: u32 = 1u;
@@ -50,7 +56,7 @@ struct PathParams {
     env_intensity: f32,
     env_cos: f32,
     env_sin: f32,
-    ortho: u32,
+    flags: u32,
     eye: vec4<f32>,
     forward: vec4<f32>,
     right: vec4<f32>,
@@ -71,9 +77,9 @@ struct BvhNode {
 struct BvhTri {
     a: vec3<f32>,
     tri_idx: u32,
-    b: vec3<f32>,
+    ab: vec3<f32>,
     pad0: u32,
-    c: vec3<f32>,
+    ac: vec3<f32>,
     pad1: u32,
 }
 
@@ -287,10 +293,10 @@ fn try_normalize(v: vec3<f32>) -> vec4<f32> {
 }
 
 fn any_orthonormal_vector(n: vec3<f32>) -> vec3<f32> {
-    let sign = select(-1.0, 1.0, n.z >= 0.0);
+    let sign = select(1.0, -1.0, (bitcast<u32>(n.z) & 0x80000000u) != 0u);
     let a = -1.0 / (sign + n.z);
     let b = n.x * n.y * a;
-    return vec3<f32>(1.0 + sign * n.x * n.x * a, sign * b, -sign * n.x);
+    return vec3<f32>(b, sign + n.y * n.y * a, -n.y);
 }
 
 fn around(axis: vec3<f32>, cosine: f32, turn: f32) -> vec3<f32> {
@@ -422,7 +428,11 @@ fn sky_radiance(direction_in: vec3<f32>) -> vec3<f32> {
         let floor_c = vec3<f32>(0.018, 0.019, 0.024);
         let horizon = vec3<f32>(0.095, 0.10, 0.115);
         let ceiling = vec3<f32>(0.042, 0.046, 0.058);
-        let base = select(mix(horizon, floor_c, sqrt(-up)), mix(horizon, ceiling, sqrt(up)), up >= 0.0);
+        let base = select(
+            mix(horizon, floor_c, sqrt(max(-up, 0.0))),
+            mix(horizon, ceiling, sqrt(max(up, 0.0))),
+            up >= 0.0,
+        );
         let blur = 0.045;
         let k = softbox(direction, vec3<f32>(-0.62, 0.72, 0.58), vec3<f32>(0.0, 1.0, 0.0), 0.46, 0.27, blur);
         let s = softbox(direction, vec3<f32>(0.98, 0.22, 0.18), vec3<f32>(0.0, 1.0, 0.0), 0.13, 0.68, blur);
@@ -439,7 +449,11 @@ fn sky_radiance(direction_in: vec3<f32>) -> vec3<f32> {
         let horizon = vec3<f32>(1.0, 0.52, 0.30) * 0.55;
         let zenith = vec3<f32>(0.10, 0.14, 0.32) * 0.5;
         let ground = vec3<f32>(0.10, 0.06, 0.05) * 0.4;
-        let sky = select(mix(horizon, ground, min(-up, 1.0)), mix(horizon, zenith, pow(up, 0.6)), up >= 0.0);
+        let sky = select(
+            mix(horizon, ground, min(max(-up, 0.0), 1.0)),
+            mix(horizon, zenith, pow(max(up, 0.0), 0.6)),
+            up >= 0.0,
+        );
         let sun_dir = normalize(vec3<f32>(-0.5, 0.22, -0.8));
         radiance = sky + vec3<f32>(1.0, 0.78, 0.5) * pow(max(dot(direction, sun_dir), 0.0), 40.0) * 7.0;
     } else if (params.env_kind == ENV_NIGHT) {
@@ -463,6 +477,13 @@ fn matte_fill(direction: vec3<f32>) -> vec3<f32> {
     return fill;
 }
 
+fn ray_inverse(direction: vec3<f32>) -> vec3<f32> {
+    let tiny = abs(direction) < vec3<f32>(1e-20);
+    let safe = select(direction, vec3<f32>(1.0), tiny);
+    let fallback = select(vec3<f32>(-1e20), vec3<f32>(1e20), direction >= vec3<f32>(0.0));
+    return select(vec3<f32>(1.0) / safe, fallback, tiny);
+}
+
 fn node_entry(node: BvhNode, origin: vec3<f32>, inverse: vec3<f32>, near: f32, far: f32) -> f32 {
     let to_low = (node.low - origin) * inverse;
     let to_high = (node.high - origin) * inverse;
@@ -471,78 +492,162 @@ fn node_entry(node: BvhNode, origin: vec3<f32>, inverse: vec3<f32>, near: f32, f
     return select(-1.0, enter, enter <= leave);
 }
 
-fn intersect_triangle(ray: Ray, a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, tri_idx: u32) -> Hit {
-    let ab = b - a;
-    let ac = c - a;
+fn intersect_triangle(ray: Ray, a: vec3<f32>, ab: vec3<f32>, ac: vec3<f32>, tri_idx: u32) -> Hit {
     let p = cross(ray.direction, ac);
     let det = dot(ab, p);
-    if (abs(det) < 1e-12) {
+    let abs_det = abs(det);
+    if (abs_det < 1e-12) {
+        return Hit(0u, 0.0, 0.0, 0.0, false);
+    }
+    let offset = ray.origin - a;
+    let u_det = dot(offset, p);
+    let margin = 3.0 * EDGE * abs_det;
+    if (det > 0.0) {
+        if (u_det < -margin || u_det > abs_det + margin) {
+            return Hit(0u, 0.0, 0.0, 0.0, false);
+        }
+    } else if (u_det > margin || u_det < -abs_det - margin) {
         return Hit(0u, 0.0, 0.0, 0.0, false);
     }
     let inv = 1.0 / det;
-    let offset = ray.origin - a;
-    let u = dot(offset, p) * inv;
+    let u = u_det * inv;
+    if (u < -EDGE || u > 1.0 + 2.0 * EDGE) {
+        return Hit(0u, 0.0, 0.0, 0.0, false);
+    }
     let q = cross(offset, ab);
     let v = dot(ray.direction, q) * inv;
-    if (u >= -EDGE && v >= -EDGE && u + v <= 1.0 + EDGE) {
+    if (v >= -EDGE && u + v <= 1.0 + EDGE) {
         return Hit(tri_idx, dot(ac, q) * inv, u, v, true);
     }
     return Hit(0u, 0.0, 0.0, 0.0, false);
 }
 
 fn bvh_closest(ray: Ray, near: f32, far: f32) -> Hit {
-    let node_count = arrayLength(&bvh_nodes);
     var best = Hit(0u, 0.0, 0.0, 0.0, false);
-    if (node_count == 0u) {
+    if ((params.flags & PARAM_FLAG_HAS_BVH) == 0u) {
         return best;
     }
-    let inv_x = select(1.0 / ray.direction.x, select(-1e20, 1e20, ray.direction.x >= 0.0), abs(ray.direction.x) < 1e-20);
-    let inv_y = select(1.0 / ray.direction.y, select(-1e20, 1e20, ray.direction.y >= 0.0), abs(ray.direction.y) < 1e-20);
-    let inv_z = select(1.0 / ray.direction.z, select(-1e20, 1e20, ray.direction.z >= 0.0), abs(ray.direction.z) < 1e-20);
-    let inverse = vec3<f32>(inv_x, inv_y, inv_z);
-
-    var stack: array<u32, 65>;
-    stack[0] = 0u;
-    var waiting = 1u;
-    while (waiting > 0u) {
-        waiting -= 1u;
-        let node = bvh_nodes[stack[waiting]];
-        let reach = select(far, best.t, best.found);
-        if (node_entry(node, ray.origin, inverse, near, reach) < 0.0) {
-            continue;
-        }
+    let inverse = ray_inverse(ray.direction);
+    var best_t = far;
+    if (node_entry(bvh_nodes[0], ray.origin, inverse, near, best_t) < 0.0) {
+        return best;
+    }
+    var stack_idx: array<u32, BVH_STACK_CAP>;
+    var stack_t: array<f32, BVH_STACK_CAP>;
+    var waiting = 0u;
+    var cur = 0u;
+    loop {
+        let node = bvh_nodes[cur];
         let first = node.first;
         if (node.count == 0u) {
-            let ea = node_entry(bvh_nodes[first], ray.origin, inverse, near, reach);
-            let eb = node_entry(bvh_nodes[first + 1u], ray.origin, inverse, near, reach);
-            if (ea >= 0.0 && eb >= 0.0 && ea <= eb) {
-                if (waiting + 2u <= BVH_STACK_CAP) {
-                    stack[waiting] = first + 1u;
-                    stack[waiting + 1u] = first;
-                    waiting += 2u;
+            let ea = node_entry(bvh_nodes[first], ray.origin, inverse, near, best_t);
+            let eb = node_entry(bvh_nodes[first + 1u], ray.origin, inverse, near, best_t);
+            if (ea >= 0.0 && eb >= 0.0) {
+                if (ea <= eb) {
+                    if (waiting < BVH_STACK_CAP) {
+                        stack_idx[waiting] = first + 1u;
+                        stack_t[waiting] = eb;
+                        waiting += 1u;
+                    }
+                    cur = first;
+                    continue;
+                } else {
+                    if (waiting < BVH_STACK_CAP) {
+                        stack_idx[waiting] = first;
+                        stack_t[waiting] = ea;
+                        waiting += 1u;
+                    }
+                    cur = first + 1u;
+                    continue;
                 }
-            } else {
-                if (waiting + 2u <= BVH_STACK_CAP) {
-                    stack[waiting] = first;
-                    stack[waiting + 1u] = first + 1u;
-                    waiting += 2u;
-                }
-            }
-            continue;
-        }
-        for (var i = 0u; i < node.count; i++) {
-            let tri = bvh_tris[first + i];
-            let hit = intersect_triangle(ray, tri.a, tri.b, tri.c, tri.tri_idx);
-            if (!hit.found) {
+            } else if (ea >= 0.0) {
+                cur = first;
+                continue;
+            } else if (eb >= 0.0) {
+                cur = first + 1u;
                 continue;
             }
-            let closer = !best.found || hit.t < best.t || (hit.t == best.t && hit.triangle < best.triangle);
-            if (hit.t > near && hit.t <= far && closer) {
-                best = hit;
+        } else {
+            for (var i = 0u; i < node.count; i++) {
+                let tri = bvh_tris[first + i];
+                let hit = intersect_triangle(ray, tri.a, tri.ab, tri.ac, tri.tri_idx);
+                if (!hit.found) {
+                    continue;
+                }
+                let closer = !best.found || hit.t < best.t || (hit.t == best.t && hit.triangle < best.triangle);
+                if (hit.t > near && hit.t <= best_t && closer) {
+                    best = hit;
+                    best_t = hit.t;
+                }
             }
+        }
+        var has_next = false;
+        while (waiting > 0u) {
+            waiting -= 1u;
+            if (stack_t[waiting] <= best_t) {
+                cur = stack_idx[waiting];
+                has_next = true;
+                break;
+            }
+        }
+        if (!has_next) {
+            break;
         }
     }
     return best;
+}
+
+fn bvh_any_hit(ray: Ray, near: f32, far: f32, check_opaque: bool) -> bool {
+    if ((params.flags & PARAM_FLAG_HAS_BVH) == 0u) {
+        return false;
+    }
+    let inverse = ray_inverse(ray.direction);
+    if (node_entry(bvh_nodes[0], ray.origin, inverse, near, far) < 0.0) {
+        return false;
+    }
+    var stack: array<u32, BVH_STACK_CAP>;
+    var waiting = 0u;
+    var cur = 0u;
+    loop {
+        let node = bvh_nodes[cur];
+        let first = node.first;
+        if (node.count == 0u) {
+            let hit_a = node_entry(bvh_nodes[first], ray.origin, inverse, near, far) >= 0.0;
+            let hit_b = node_entry(bvh_nodes[first + 1u], ray.origin, inverse, near, far) >= 0.0;
+            if (hit_a && hit_b) {
+                if (waiting < BVH_STACK_CAP) {
+                    stack[waiting] = first + 1u;
+                    waiting += 1u;
+                }
+                cur = first;
+                continue;
+            } else if (hit_a) {
+                cur = first;
+                continue;
+            } else if (hit_b) {
+                cur = first + 1u;
+                continue;
+            }
+        } else {
+            for (var i = 0u; i < node.count; i++) {
+                let tri = bvh_tris[first + i];
+                let hit = intersect_triangle(ray, tri.a, tri.ab, tri.ac, tri.tri_idx);
+                if (hit.found && hit.t > near && hit.t <= far) {
+                    if (!check_opaque
+                        || (materials[faces[hit.triangle].material].flags_alpha.x & MAT_FLAG_OPAQUE_BLOCKER) != 0u)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        if (waiting == 0u) {
+            return false;
+        }
+        waiting -= 1u;
+        cur = stack[waiting];
+    }
+    return false;
 }
 
 fn empty_point() -> Point {
@@ -575,7 +680,8 @@ fn eval_point(ray: Ray, hit: Hit, primary: bool, state: ptr<function, vec2<u32>>
     }
     let color = va.color * w0 + vb.color * w1 + vc.color * w2;
     let albedo = mat.color.xyz * color.xyz;
-    let alpha = mat.color.w * color.w;
+    let opaque_alpha = mat.color.w == 1.0 && va.color.w == 1.0 && vb.color.w == 1.0 && vc.color.w == 1.0;
+    let alpha = select(mat.color.w * color.w, 1.0, opaque_alpha);
     let alpha_mode = mat.flags_alpha.y;
     var faded = false;
     if (alpha_mode == ALPHA_MASK) {
@@ -866,6 +972,14 @@ fn rect_lights(ray: Ray, near: f32, far: f32, arrival: u32, from_pos: vec3<f32>,
 }
 
 fn transmittance(ray: Ray, far: f32, state: ptr<function, vec2<u32>>) -> vec3<f32> {
+    if ((params.flags & PARAM_FLAG_SHADOW_ANY_ALL) != 0u) {
+        return select(vec3<f32>(1.0), vec3<f32>(0.0), bvh_any_hit(ray, 0.0, far, false));
+    }
+    if ((params.flags & PARAM_FLAG_SHADOW_ANY_OPAQUE) != 0u) {
+        if (bvh_any_hit(ray, 0.0, far, true)) {
+            return vec3<f32>(0.0);
+        }
+    }
     var through = vec3<f32>(1.0);
     var near = 0.0;
     for (var step = 0u; step < 64u; step++) {
@@ -937,12 +1051,15 @@ fn direct_lighting(pt: Point, state: ptr<function, vec2<u32>>) -> vec3<f32> {
         if (cosine <= 0.0 || dot(pt.geometric, to_light) <= 0.0) {
             continue;
         }
-        let r = eval_reflected(pt, to_light);
-        let weight = select(1.0, power_weight(rect_density, r.density), has_rect);
         var through = vec3<f32>(1.0);
         if (casts) {
             through = transmittance(Ray(point_lifted(pt), to_light), reach, state);
         }
+        if (all(through == vec3<f32>(0.0))) {
+            continue;
+        }
+        let r = eval_reflected(pt, to_light);
+        let weight = select(1.0, power_weight(rect_density, r.density), has_rect);
         sum += (r.specular + r.diffuse) * radiance * through * (cosine * weight);
     }
     return sum;
@@ -965,7 +1082,7 @@ fn lens_legs(ndc: vec2<f32>, state: ptr<function, vec2<u32>>) -> array<Leg, 3> {
     let spread = params.spread_near_far.xy;
     let across = params.right.xyz * (ndc.x * spread.x) + params.up.xyz * (ndc.y * spread.y);
     let empty = Leg(Ray(vec3<f32>(0.0), vec3<f32>(0.0)), 0.0, 0.0, false);
-    if (params.ortho != 0u) {
+    if ((params.flags & PARAM_FLAG_ORTHO) != 0u) {
         let leg = Leg(Ray(params.eye.xyz + across, params.forward.xyz), params.spread_near_far.z, params.spread_near_far.w, true);
         return array<Leg, 3>(leg, empty, empty);
     }

@@ -14,10 +14,7 @@ pub fn open_device() -> Option<(wgpu::Device, wgpu::Queue)> {
 }
 
 pub fn adapter() -> Option<wgpu::Adapter> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
+    let instance = supermotion_3d::gpu::create_instance();
     let found = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()));
     let required =
         cfg!(target_os = "macos") || std::env::var_os("NSH_REQUIRE_GPU").is_some_and(|value| !value.is_empty());

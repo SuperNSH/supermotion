@@ -53,10 +53,14 @@ fn request(args: &Value) -> Result<Request<'_>, Error> {
     })
 }
 
-fn registry(kit: &Kit) -> Result<&FontRegistry, Error> {
-    kit.fonts()
-        .map(Arc::as_ref)
-        .ok_or_else(|| Error::engine("fonts need the renderer's font registry, and this run has none"))
+fn target_registry(kit: &Kit) -> Result<Option<&FontRegistry>, Error> {
+    if !kit.has_fonts() {
+        return Err(Error::engine("fonts need the renderer's font registry, and this run has none"));
+    }
+    if kit.is_audio_pass() {
+        return Ok(kit.fonts_if_initialized().map(Arc::as_ref));
+    }
+    Ok(kit.fonts().map(Arc::as_ref))
 }
 
 fn register(registry: &FontRegistry, font: &LocalFont) -> Result<(), Error> {
@@ -65,22 +69,26 @@ fn register(registry: &FontRegistry, font: &LocalFont) -> Result<(), Error> {
 
 fn load(args: &Value, kit: &Kit) -> Result<Value, Error> {
     let request = request(args)?;
-    let registry = registry(kit)?;
+    let registry = target_registry(kit)?;
     let dir = kit.assets.root().join(FONTS_DIR);
     let local: Vec<LocalFont> = remote::local_fonts(&dir)?
         .into_iter()
         .filter(|font| font.family.eq_ignore_ascii_case(request.family))
         .collect();
     if !local.is_empty() {
-        for font in &local {
-            register(registry, font)?;
+        if let Some(registry) = registry {
+            for font in &local {
+                register(registry, font)?;
+            }
         }
         return Ok(json!({ "family": request.family, "source": "fonts", "files": local.len() }));
     }
     let installed = remote::installed_fonts(request.family);
     if !installed.is_empty() {
-        for font in &installed {
-            register(registry, font)?;
+        if let Some(registry) = registry {
+            for font in &installed {
+                register(registry, font)?;
+            }
         }
         return Ok(json!({ "family": request.family, "source": "installed", "files": installed.len() }));
     }
@@ -95,8 +103,11 @@ fn load(args: &Value, kit: &Kit) -> Result<Value, Error> {
     for file in &files {
         let path = remote::fetch(&file.url)?;
         kit.assets.note(&path);
-        let bytes = std::fs::read(&path).map_err(|error| Error::io(format!("reading {}", path.display()), error))?;
-        registry.register(&bytes).map_err(|error| Error::invalid(format!("{}: {error}", path.display())))?;
+        if let Some(registry) = registry {
+            let bytes =
+                std::fs::read(&path).map_err(|error| Error::io(format!("reading {}", path.display()), error))?;
+            registry.register(&bytes).map_err(|error| Error::invalid(format!("{}: {error}", path.display())))?;
+        }
     }
     Ok(json!({ "family": request.family, "source": "google", "files": files.len() }))
 }
@@ -104,9 +115,21 @@ fn load(args: &Value, kit: &Kit) -> Result<Value, Error> {
 fn load_file(args: &Value, kit: &Kit) -> Result<Value, Error> {
     let src =
         args["src"].as_str().filter(|src| !src.is_empty()).ok_or_else(|| Error::invalid("font-file needs a src"))?;
-    let path = resolve_media(src, &kit.assets, "font")?;
-    let bytes = std::fs::read(&path).map_err(|error| Error::io(format!("reading {}", path.display()), error))?;
-    let family = nsh_core::font_family(&bytes).map_err(|error| Error::invalid(format!("{src}: {error}")))?;
-    registry(kit)?.register(&bytes).map_err(|error| Error::invalid(format!("{src}: {error}")))?;
+    let answers = kit.shared_answers();
+    let (path, family, bytes) = answers
+        .cached_font_file(src, || {
+            let path = resolve_media(src, &kit.assets, "font").map_err(|error| error.to_string())?;
+            let bytes = std::fs::read(&path)
+                .map_err(|error| Error::io(format!("reading {}", path.display()), error).to_string())?;
+            let family =
+                nsh_core::font_family(&bytes).map_err(|error| Error::invalid(format!("{src}: {error}")).to_string())?;
+            Ok((path, family, Arc::from(bytes)))
+        })
+        .map_err(Error::invalid)?;
+    kit.assets.note(&path);
+    answers.reads().note(&path);
+    if let Some(registry) = target_registry(kit)? {
+        registry.register(&bytes).map_err(|error| Error::invalid(format!("{src}: {error}")))?;
+    }
     Ok(json!({ "family": family, "source": "file" }))
 }

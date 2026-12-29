@@ -18,6 +18,7 @@ static ENGLISH: LazyLock<Result<Standard, String>> =
 pub(super) fn run(name: &str, args: &Value, kit: &Kit) -> Option<Result<Value, String>> {
     match name {
         "measure-text" => Some(measure(args, kit)),
+        "text-bounds" => Some(bounds(args, kit)),
         "text-units" => Some(units(args, kit)),
         "fit-text" => Some(fit(args, kit)),
         "text-fit" => Some(text_fit(args, kit)),
@@ -135,6 +136,20 @@ fn measure(args: &Value, kit: &Kit) -> Result<Value, String> {
         "ascent": shaped.ascent,
         "descent": shaped.descent,
         "lines": lines,
+    }))
+}
+
+fn bounds(args: &Value, kit: &Kit) -> Result<Value, String> {
+    const CALL: &str = "text-bounds";
+    let fonts = registry(kit, CALL)?;
+    let shape = shape_of(args, CALL, font_size(args, CALL)?)?;
+    let [width, left, right, ascent, descent] = TextShaper::new(fonts).glyph_bounds(&shape);
+    Ok(json!({
+        "width": width,
+        "actualBoundingBoxLeft": left,
+        "actualBoundingBoxRight": right,
+        "actualBoundingBoxAscent": ascent,
+        "actualBoundingBoxDescent": descent,
     }))
 }
 

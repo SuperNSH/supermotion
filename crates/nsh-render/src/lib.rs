@@ -26,7 +26,7 @@ mod svg_motion;
 mod text;
 mod vulkan_icd;
 
-pub use canvas::rasterize_svg;
+pub use canvas::{rasterize_svg, render_canvas_png, render_canvas_rgba};
 pub use data_uri::decode_data_uri;
 pub use emoji::emoji_font_advice;
 pub use error::{RenderError, code};

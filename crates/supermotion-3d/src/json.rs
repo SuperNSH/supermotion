@@ -22,10 +22,11 @@ use crate::path;
 use crate::procedural::{self, Kind, Procedural};
 use crate::scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, LensBend, Light, LightKind,
-    MAX_GOBOS, MAX_IOR, MAX_PATH_BOUNCES, MAX_PATH_SAMPLES, MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur,
-    Object, Output, PathTrace, PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter,
-    TextureWrap, ToneMapping, check_clip_plane, check_contact_shadows, check_points, check_reflector, check_sprite,
-    check_transform, rect_area_basis, srgb_color,
+    MAX_CLIP_PLANES, MAX_GOBOS, MAX_IOR, MAX_PATH_BOUNCES, MAX_PATH_SAMPLES, MAX_POINT_ATTRIBUTES, MAX_SHADER_MAPS,
+    MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur, Object, Output, OutputColorSpace, PathTrace, PostFx,
+    Scene, ShaderMaterial, ShaderUniformKind, ShadowMapType, Ssao, StencilFunc, StencilOp, StencilState, Texture,
+    TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_contact_shadows, check_points, check_reflector,
+    check_sprite, check_transform, rect_area_basis, srgb_color,
 };
 use crate::sdf::{
     self, DEFAULT_SDF_RESOLUTION, MAX_SDF_RESOLUTION, MIN_SDF_RESOLUTION, SdfColor, SdfColorZone, SdfNode, SdfOptions,
@@ -108,6 +109,9 @@ pub trait Assets {
     fn scene_texture(&mut self, _scene_json: &str, _width: u32, _height: u32) -> Result<Arc<Texture>> {
         Err(Error::new("nested 3D scene textures require a scene renderer"))
     }
+    fn canvas_texture(&mut self, _name: &str, _width: u32, _height: u32, _linear: bool) -> Result<Arc<Texture>> {
+        Err(Error::new("canvasTexture requires the Super Motion renderer"))
+    }
     fn bake(&mut self, key: &str) -> Result<Arc<Bake>> {
         Err(Error::new(format!("the bake {key} was not stored")))
     }
@@ -150,8 +154,11 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
         background_blurriness: unit_or(root.get("backgroundBlurriness"), "backgroundBlurriness", 0.0)
             .map_err(scene_error)?,
         shadows: flag(root.get("shadows"), "shadows", false).map_err(scene_error)?,
+        shadow_map_type: shadow_map_type(root.get("shadowMapType")).map_err(scene_error)?,
         antialias: antialias(root.get("antialias")).map_err(scene_error)?,
         tone_mapping: tone_mapping(root.get("toneMapping")).map_err(scene_error)?,
+        output_color_space: output_color_space(root.get("outputColorSpace")).map_err(scene_error)?,
+        clip_planes: clip_planes(root.get("clipPlanes"), "scene clipPlanes").map_err(scene_error)?,
         exposure: match root.get("exposure") {
             None | Some(Value::Null) => 1.0,
             value => positive(value, "exposure").map_err(scene_error)?,
@@ -186,10 +193,21 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
     if let Some(objects) = root.get("objects").and_then(Value::as_array) {
         scene.objects.reserve(objects.len());
         for (index, value) in objects.iter().enumerate() {
+            let fields = object(value, "object")?;
+            if fields.get("kind").and_then(Value::as_str) == Some("lightProbe") {
+                let (sh, intensity) =
+                    light_probe(fields).map_err(|error| Error::new(format!("LightProbe: {}", error.message())))?;
+                let dst = scene.light_probe_sh.get_or_insert([Vec3::ZERO; 9]);
+                for (acc, coeff) in dst.iter_mut().zip(sh) {
+                    *acc += coeff * intensity;
+                }
+                scene.light_probe_intensity = 1.0;
+                continue;
+            }
             let start = scene.objects.len();
             drawables(value, index, assets, &mut scene.objects)?;
             if scene.traced_path().is_some() {
-                path::check_objects(&scene.objects[start..], Some(component_of(object(value, "object")?)))?;
+                path::check_objects(&scene.objects[start..], Some(component_of(fields)))?;
             }
             let id = object_id(value).map_err(scene_error)?;
             scene.object_ids.resize(scene.objects.len(), id);
@@ -335,7 +353,11 @@ fn clip_layer(value: &Value) -> Result<ClipLayer<'_>> {
     let clip = selector(fields.get("clip"), "model animations clip", "clip")?
         .ok_or_else(|| Error::new("model animations clip is required"))?;
     let time = number(fields.get("time"), "model animations time")?;
-    let mut layer = ClipLayer::new(clip, time, flag(fields.get("loop"), "model animations loop", true)?);
+    let time_scale = match fields.get("timeScale").filter(|value| !value.is_null()) {
+        Some(value) => number(Some(value), "model animations timeScale")?,
+        None => 1.0,
+    };
+    let mut layer = ClipLayer::new(clip, time * time_scale, flag(fields.get("loop"), "model animations loop", true)?);
     if let Some(weight) = fields.get("weight").filter(|value| !value.is_null()) {
         layer.weight = positive_or_zero(Some(weight), "model animations weight")?;
     }
@@ -973,9 +995,41 @@ fn shapes(
             let width = positive(fields.get("width"), "line width").map_err(fail)?;
             let color = color4(fields.get("color"), "line color").map_err(fail)?;
             let draw = draw_range(fields.get("draw")).map_err(fail)?;
+            let closed = flag(fields.get("closed"), "line closed", false).map_err(fail)?;
+            let dash_size = match fields.get("dashSize").filter(|v| !v.is_null()) {
+                Some(v) => positive_or_zero(Some(v), "line dashSize").map_err(fail)?,
+                None => 0.0,
+            };
+            let gap_size = match fields.get("gapSize").filter(|v| !v.is_null()) {
+                Some(v) => positive_or_zero(Some(v), "line gapSize").map_err(fail)?,
+                None => 0.0,
+            };
+            let dash_scale = match fields.get("dashScale").filter(|v| !v.is_null()) {
+                Some(v) => positive(Some(v), "line dashScale").map_err(fail)?,
+                None => 1.0,
+            };
+            let dash_offset = match fields.get("dashOffset").filter(|v| !v.is_null()) {
+                Some(v) => number(Some(v), "line dashOffset").map_err(fail)?,
+                None => 0.0,
+            };
+            let colors = match fields.get("colors").filter(|v| !v.is_null()) {
+                Some(v) => rgba_list(v, "line colors").map_err(fail)?,
+                None => Vec::new(),
+            };
             let points = geometry::cut_polyline(&points, draw).map_err(fail)?;
             if !points.is_empty() {
-                out.push(Object::Line { points, width, color, matrix });
+                out.push(Object::Line {
+                    points,
+                    width,
+                    color,
+                    matrix,
+                    closed,
+                    dash_size,
+                    gap_size,
+                    dash_scale,
+                    dash_offset,
+                    colors,
+                });
             }
             Ok(())
         }
@@ -993,9 +1047,39 @@ fn shapes(
                 Some(v) => unit(Some(v), "lineSegments opacity").map_err(fail)?,
                 None => 1.0,
             };
+            let dash_size = match fields.get("dashSize").filter(|v| !v.is_null()) {
+                Some(v) => positive_or_zero(Some(v), "lineSegments dashSize").map_err(fail)?,
+                None => 0.0,
+            };
+            let gap_size = match fields.get("gapSize").filter(|v| !v.is_null()) {
+                Some(v) => positive_or_zero(Some(v), "lineSegments gapSize").map_err(fail)?,
+                None => 0.0,
+            };
+            let dash_scale = match fields.get("dashScale").filter(|v| !v.is_null()) {
+                Some(v) => positive(Some(v), "lineSegments dashScale").map_err(fail)?,
+                None => 1.0,
+            };
+            let dash_offset = match fields.get("dashOffset").filter(|v| !v.is_null()) {
+                Some(v) => number(Some(v), "lineSegments dashOffset").map_err(fail)?,
+                None => 0.0,
+            };
+            let colors = match fields.get("colors").filter(|v| !v.is_null()) {
+                Some(v) => rgba_list(v, "lineSegments colors").map_err(fail)?,
+                None => Vec::new(),
+            };
             let color = Vec4::new(base_color.x, base_color.y, base_color.z, base_color.w * opacity);
             if !segments.is_empty() {
-                out.push(Object::LineSegments { segments, width, color, matrix });
+                out.push(Object::LineSegments {
+                    segments,
+                    width,
+                    color,
+                    matrix,
+                    dash_size,
+                    gap_size,
+                    dash_scale,
+                    dash_offset,
+                    colors,
+                });
             }
             Ok(())
         }
@@ -1014,7 +1098,39 @@ fn shapes(
                 None => 0.1,
             };
             let (color, size_attenuation, blending, texture) = billboard_appearance(fields, assets).map_err(fail)?;
-            check_points(&positions, &colors, &sizes, size, color, texture.as_deref(), &matrix)?;
+            let attributes = match fields.get("attributes").filter(|v| !v.is_null()) {
+                None => Vec::new(),
+                Some(Value::Object(map)) => {
+                    if map.len() > MAX_POINT_ATTRIBUTES {
+                        return Err(fail(Error::new(format!(
+                            "accepts at most {MAX_POINT_ATTRIBUTES} attributes, not {}",
+                            map.len()
+                        ))));
+                    }
+                    let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                    sorted
+                        .into_iter()
+                        .map(|(name, value)| {
+                            let vals = numbers(Some(value), &format!("attribute \"{name}\""))?;
+                            Ok((name.to_owned(), vals))
+                        })
+                        .collect::<Result<Vec<_>>>()
+                        .map_err(fail)?
+                }
+                Some(_) => return Err(fail(Error::new("attributes must be an object"))),
+            };
+            let shader = parse_shader_field(fields.get("shader"), assets, false).map_err(fail)?;
+            check_points(
+                &positions,
+                &colors,
+                &sizes,
+                size,
+                color,
+                texture.as_deref(),
+                &matrix,
+                shader.as_ref(),
+                &attributes,
+            )?;
             out.push(Object::Points {
                 positions,
                 colors,
@@ -1025,6 +1141,8 @@ fn shapes(
                 blending,
                 texture,
                 matrix,
+                shader: shader.map(Box::new),
+                attributes,
             });
             Ok(())
         }
@@ -1056,6 +1174,16 @@ fn shapes(
                 None => 0.0,
             };
             let depth_test = flag(fields.get("depthTest"), "depthTest", true).map_err(fail)?;
+            let axis_lock = match fields.get("axisLock").filter(|v| !v.is_null()) {
+                None => false,
+                Some(v) => match text(Some(v), "axisLock").map_err(fail)? {
+                    "none" => false,
+                    "y" => true,
+                    other => {
+                        return Err(fail(Error::new(format!("axisLock must be \"none\" or \"y\", not \"{other}\""))));
+                    }
+                },
+            };
             let (color, size_attenuation, blending, texture) = billboard_appearance(fields, assets).map_err(fail)?;
             check_sprite(position, size, center, rotation, color, texture.as_deref(), &matrix)?;
             out.push(Object::Sprite {
@@ -1067,6 +1195,7 @@ fn shapes(
                 size_attenuation,
                 blending,
                 depth_test,
+                axis_lock_y: axis_lock,
                 texture,
                 matrix,
             });
@@ -1204,7 +1333,17 @@ fn shapes(
                 }
             }
             if !segments.is_empty() {
-                out.push(Object::LineSegments { segments, width, color, matrix });
+                out.push(Object::LineSegments {
+                    segments,
+                    width,
+                    color,
+                    matrix,
+                    dash_size: 0.0,
+                    gap_size: 0.0,
+                    dash_scale: 1.0,
+                    dash_offset: 0.0,
+                    colors: Vec::new(),
+                });
             }
             Ok(())
         }
@@ -1280,7 +1419,10 @@ fn billboard_appearance(
         Some(v) => match text(Some(v), "blending")? {
             "normal" => Blending::Normal,
             "additive" => Blending::Additive,
-            other => return Err(Error::new(format!("blending must be normal or additive, not \"{other}\""))),
+            "multiply" => Blending::Multiply,
+            other => {
+                return Err(Error::new(format!("blending must be normal, additive, or multiply, not \"{other}\"")));
+            }
         },
     };
     let texture = texture_field(fields.get("map"), "map", false, assets)?;
@@ -1395,6 +1537,14 @@ fn camera(value: &Value, assets: &mut dyn Assets) -> Result<Camera> {
         None if ortho_height.is_some() => 45.0,
         None => return Err(Error::new("camera fov is required")),
     };
+    let lens_shift = match fields.get("lensShift").filter(|v| !v.is_null()) {
+        Some(v) => vec2_pair(Some(v), "camera lensShift")?,
+        None => Vec2::ZERO,
+    };
+    let projection_matrix = match fields.get("projectionMatrix").filter(|v| !v.is_null()) {
+        Some(v) => Some(matrix(Some(v))?),
+        None => None,
+    };
     let camera = Camera {
         position: vec3(fields.get("position"), "camera position")?,
         target: vec3(fields.get("target"), "camera target")?,
@@ -1408,6 +1558,8 @@ fn camera(value: &Value, assets: &mut dyn Assets) -> Result<Camera> {
             Some(value) if value == "equirect" => true,
             Some(value) => return Err(Error::new(format!("camera projection must be \"equirect\", not {value}"))),
         },
+        lens_shift,
+        projection_matrix,
     };
     if camera.equirect && camera.ortho_height.is_some() {
         return Err(Error::new("camera projection equirect does not take orthoHeight"));
@@ -1500,6 +1652,10 @@ fn light(value: &Value) -> Result<Light> {
         Some(v) => Some(positive_or_zero(Some(v), "light shadowBias")?),
         None => None,
     };
+    let shadow_normal_bias = match fields.get("shadowNormalBias").filter(|v| !v.is_null()) {
+        Some(v) => positive_or_zero(Some(v), "light shadowNormalBias")?,
+        None => 0.0,
+    };
     let shadow_bounds = match fields.get("shadowBounds").filter(|v| !v.is_null()) {
         Some(v) => Some(positive(Some(v), "light shadowBounds")?),
         None => None,
@@ -1507,6 +1663,14 @@ fn light(value: &Value) -> Result<Light> {
     let shadow_samples = match fields.get("shadowSamples").filter(|v| !v.is_null()) {
         Some(v) => u32_range(Some(v), "light shadowSamples", 0, 16)?,
         None => 0,
+    };
+    let shadow_blur_samples = match fields.get("shadowBlurSamples").filter(|v| !v.is_null()) {
+        Some(v) => u32_range(Some(v), "light shadowBlurSamples", 0, 64)?,
+        None => 0,
+    };
+    let shadow_cascades = match fields.get("shadowCascades").filter(|v| !v.is_null()) {
+        Some(v) => u32_range(Some(v), "light shadowCascades", 1, 4)?,
+        None => 1,
     };
     let penumbra = match fields.get("penumbra").filter(|v| !v.is_null()) {
         Some(v) => Some(unit(Some(v), "light penumbra")?),
@@ -1528,8 +1692,11 @@ fn light(value: &Value) -> Result<Light> {
         shadow_strength,
         shadow_radius,
         shadow_bias,
+        shadow_normal_bias,
         shadow_bounds,
         shadow_samples,
+        shadow_blur_samples,
+        shadow_cascades,
         penumbra,
         distance,
         cast_shadow,
@@ -1613,6 +1780,37 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
     if let Some(plane) = clip_plane(fields.get("clipPlane"))? {
         material.clip_plane = Some(plane);
     }
+    if let Some(value) = fields.get("clipPlanes").filter(|value| !value.is_null()) {
+        material.set_clip_planes(clip_planes(Some(value), "material clipPlanes")?);
+    }
+    if let Some(value) = fields.get("depthWrite").filter(|value| !value.is_null()) {
+        material.set_depth_write(Some(flag(Some(value), "material depthWrite", true)?));
+    }
+    if let Some(value) = fields.get("colorWrite").filter(|value| !value.is_null()) {
+        material.set_color_write(flag(Some(value), "material colorWrite", material.color_write())?);
+    }
+    if let Some(value) = fields.get("polygonOffset").filter(|value| !value.is_null()) {
+        material.set_polygon_offset(flag(Some(value), "material polygonOffset", material.polygon_offset())?);
+    }
+    if let Some(value) = fields.get("polygonOffsetFactor").filter(|value| !value.is_null()) {
+        material.set_polygon_offset_factor(number(Some(value), "material polygonOffsetFactor")?);
+    }
+    if let Some(value) = fields.get("polygonOffsetUnits").filter(|value| !value.is_null()) {
+        material.set_polygon_offset_units(number(Some(value), "material polygonOffsetUnits")?);
+    }
+    if let Some(value) = fields.get("dithering").filter(|value| !value.is_null()) {
+        material.set_dithering(flag(Some(value), "material dithering", material.dithering())?);
+    }
+    if let Some(value) = fields.get("renderOrder").filter(|value| !value.is_null()) {
+        let order = value
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| Error::new(format!("material renderOrder must be a 32-bit integer, not {value}")))?;
+        material.set_render_order(order);
+    }
+    if let Some(value) = fields.get("stencil").filter(|value| !value.is_null()) {
+        material.set_stencil(Some(stencil_state(value)?));
+    }
     if let Some(value) = fields.get("clearcoat").filter(|value| !value.is_null()) {
         material.clearcoat = unit(Some(value), "material clearcoat")?;
     }
@@ -1691,9 +1889,16 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
         None => material.blending,
         Some("normal") => Blending::Normal,
         Some("additive") => Blending::Additive,
+        Some("multiply") => Blending::Multiply,
         Some(other) => {
-            return Err(Error::new(format!("material blending must be normal or additive, not \"{other}\"")));
+            return Err(Error::new(format!(
+                "material blending must be normal, additive, or multiply, not \"{other}\""
+            )));
         }
+    };
+    let alpha_test = match fields.get("alphaTest").filter(|v| !v.is_null()) {
+        Some(v) => Some(unit(Some(v), "material alphaTest")?),
+        None => None,
     };
     let alpha_cutoff = match fields.get("alphaCutoff").filter(|v| !v.is_null()) {
         Some(v) => Some(unit(Some(v), "material alphaCutoff")?),
@@ -1703,8 +1908,9 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
         AlphaMode::Mask { cutoff } => cutoff,
         AlphaMode::Auto | AlphaMode::Opaque | AlphaMode::Blend => 0.5,
     };
-    let cutoff = alpha_cutoff.unwrap_or(base_cutoff);
+    let cutoff = alpha_cutoff.or(alpha_test).unwrap_or(base_cutoff);
     material.alpha_mode = match fields.get("alphaMode").filter(|v| !v.is_null()) {
+        None if alpha_test.is_some() => AlphaMode::Mask { cutoff },
         None if matches!(material.alpha_mode, AlphaMode::Mask { .. }) => AlphaMode::Mask { cutoff },
         None => material.alpha_mode,
         Some(v) => match text(Some(v), "material alphaMode")? {
@@ -1757,6 +1963,18 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
         material.metalness_from_roughness = false;
     }
     replace_map(&mut material.ao_map, texture_field(fields.get("aoMap"), "material aoMap", true, assets)?);
+    if let Some(map) = texture_field(fields.get("alphaMap"), "material alphaMap", true, assets)? {
+        replace_map(&mut material.extras_mut().alpha_map, Some(map));
+    }
+    if let Some(map) = texture_field(fields.get("lightMap"), "material lightMap", true, assets)? {
+        replace_map(&mut material.extras_mut().light_map, Some(map));
+    }
+    if let Some(value) = fields.get("lightMapIntensity").filter(|value| !value.is_null()) {
+        material.set_light_map_intensity(positive_or_zero(Some(value), "material lightMapIntensity")?);
+    }
+    if let Some(map) = texture_field(fields.get("gradientMap"), "material gradientMap", false, assets)? {
+        replace_map(&mut material.extras_mut().gradient_map, Some(map));
+    }
     for map in SurfaceMap::ALL {
         let what = format!("material {}", map.prop());
         if let Some(texture) = texture_field(fields.get(map.prop()), &what, map.is_linear(), assets)? {
@@ -1765,7 +1983,7 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
             material.set_surface_map(map, slot);
         }
     }
-    if let Some(shader) = shader_field(fields.get("shader"))? {
+    if let Some(shader) = shader_field(fields.get("shader"), assets)? {
         material.shader = Some(Box::new(shader));
     }
     Ok(material)
@@ -1801,7 +2019,15 @@ fn replace_map(slot: &mut Option<Arc<Texture>>, map: Option<Arc<Texture>>) {
     *slot = Some(map);
 }
 
-fn shader_field(value: Option<&Value>) -> Result<Option<ShaderMaterial>> {
+fn shader_field(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Option<ShaderMaterial>> {
+    parse_shader_field(value, assets, true)
+}
+
+fn parse_shader_field(
+    value: Option<&Value>,
+    assets: &mut dyn Assets,
+    check_mesh: bool,
+) -> Result<Option<ShaderMaterial>> {
     let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok(None);
     };
@@ -1851,7 +2077,29 @@ fn shader_field(value: Option<&Value>) -> Result<Option<ShaderMaterial>> {
         }
         Some(_) => return Err(Error::new("material shader uniforms must be an object or array")),
     }
-    shader.check()?;
+    if let Some(maps_val) = fields.get("maps").filter(|v| !v.is_null()) {
+        let map = object(maps_val, "material shader maps")?;
+        if map.len() > MAX_SHADER_MAPS {
+            return Err(Error::new(format!(
+                "material shader accepts at most {MAX_SHADER_MAPS} maps, not {}",
+                map.len()
+            )));
+        }
+        let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        for (name, entry) in sorted {
+            let is_color = match entry {
+                Value::Object(obj) => flag(obj.get("color"), &format!("material shader maps.{name} color"), false)?,
+                _ => false,
+            };
+            let linear = !is_color;
+            if let Some(tex) = texture_field(Some(entry), &format!("material shader maps.{name}"), linear, assets)? {
+                shader.maps.push((name.to_owned(), tex));
+            }
+        }
+    }
+    if check_mesh {
+        shader.check()?;
+    }
     Ok(Some(shader))
 }
 
@@ -1933,8 +2181,10 @@ fn texture_field(
     let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    let (base, repeat, offset, rotation, wrap, filter) = match value {
-        Value::String(src) => (load_texture_src(src, linear, assets)?, Vec2::ONE, Vec2::ZERO, 0.0, None, None),
+    let (base, repeat, offset, rotation, wrap, filter, flip_y, anisotropy) = match value {
+        Value::String(src) => {
+            (load_texture_src(src, linear, assets)?, Vec2::ONE, Vec2::ZERO, 0.0, None, None, None, None)
+        }
         Value::Object(fields) => {
             let repeat = match fields.get("repeat").filter(|v| !v.is_null()) {
                 Some(v) => vec2_pair(Some(v), &format!("{what} repeat"))?,
@@ -1971,6 +2221,14 @@ fn texture_field(
                     }
                 },
             };
+            let flip_y = match fields.get("flipY").filter(|v| !v.is_null()) {
+                Some(v) => Some(flag(Some(v), &format!("{what} flipY"), false)?),
+                None => None,
+            };
+            let anisotropy = match fields.get("anisotropy").filter(|v| !v.is_null()) {
+                Some(v) => Some(u32_range(Some(v), &format!("{what} anisotropy"), 1, 16)? as u16),
+                None => None,
+            };
             let tex = if let Some(kind) = fields.get("procedural").filter(|v| !v.is_null()) {
                 procedural_texture(kind, fields, what, linear, assets)?
             } else if let Some(src) = fields.get("src").and_then(Value::as_str) {
@@ -1990,10 +2248,18 @@ fn texture_field(
                     _ => return Err(Error::new(format!("{what} scene must be an object or JSON string"))),
                 };
                 assets.scene_texture(&scene_json, width, height)?
+            } else if let Some(canvas_val) = fields.get("canvas").filter(|v| !v.is_null()) {
+                let name = text(Some(canvas_val), &format!("{what} canvas"))?;
+                if name.is_empty() {
+                    return Err(Error::new(format!("{what} canvas must not be empty")));
+                }
+                let width = u32_range(fields.get("width"), &format!("{what} width"), 1, 8192)?;
+                let height = u32_range(fields.get("height"), &format!("{what} height"), 1, 8192)?;
+                assets.canvas_texture(name, width, height, linear)?
             } else {
-                return Err(Error::new(format!("{what} object must have src, svg, scene, or procedural")));
+                return Err(Error::new(format!("{what} object must have src, svg, scene, canvas, or procedural")));
             };
-            (tex, repeat, offset, rotation, wrap, filter)
+            (tex, repeat, offset, rotation, wrap, filter, flip_y, anisotropy)
         }
         _ => return Err(Error::new(format!("{what} must be a string or texture spec object"))),
     };
@@ -2003,7 +2269,17 @@ fn texture_field(
     let needs_rotation = rotation != base.rotation;
     let needs_wrap = wrap.is_some_and(|w| base.wrap_u != w || base.wrap_v != w);
     let needs_filter = filter.is_some_and(|f| base.filter != f);
-    let final_tex = if needs_linear || needs_repeat || needs_offset || needs_rotation || needs_wrap || needs_filter {
+    let needs_flip_y = flip_y.is_some_and(|f| base.flip_y != f);
+    let needs_anisotropy = anisotropy.is_some_and(|a| base.anisotropy != a);
+    let final_tex = if needs_linear
+        || needs_repeat
+        || needs_offset
+        || needs_rotation
+        || needs_wrap
+        || needs_filter
+        || needs_flip_y
+        || needs_anisotropy
+    {
         let mut t = if needs_linear { base.as_linear_data() } else { (*base).clone() };
         if needs_repeat {
             t = t.with_repeat(repeat);
@@ -2019,6 +2295,12 @@ fn texture_field(
         }
         if needs_rotation {
             t = t.with_rotation(rotation);
+        }
+        if let Some(flip_y) = flip_y {
+            t.flip_y = flip_y;
+        }
+        if let Some(anisotropy) = anisotropy {
+            t.anisotropy = anisotropy;
         }
         Arc::new(t)
     } else {
@@ -2086,7 +2368,7 @@ fn baked_instances(value: &Value, colors: Option<Vec<Vec4>>, assets: &mut dyn As
         let Some(matrix) = poses.bake.matrix(track, item, poses.at) else { continue };
         check_transform(&matrix)?;
         let color = colors.as_ref().map_or(Vec4::ONE, |colors| colors[item as usize]);
-        out.push(Instance { matrix, color });
+        out.push(Instance { matrix, color, attrs: Vec4::ZERO });
     }
     Ok(out)
 }
@@ -2113,12 +2395,42 @@ fn parse_instances(value: &Value, assets: &mut dyn Assets) -> Result<Vec<Instanc
             mats_arr.len()
         )));
     }
+    let attr_cols: Vec<Vec<f32>> = match fields.get("attributes").filter(|v| !v.is_null()) {
+        None => Vec::new(),
+        Some(Value::Object(map)) => {
+            if map.len() > 4 {
+                return Err(Error::new(format!(
+                    "instances.attributes accepts at most 4 attributes, not {}",
+                    map.len()
+                )));
+            }
+            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let mut cols = Vec::with_capacity(sorted.len());
+            for (name, val) in sorted {
+                let vals = numbers(Some(val), &format!("instances.attributes.{name}"))?;
+                if vals.len() != mats_arr.len() {
+                    return Err(Error::new(format!(
+                        "instances.attributes.{name} length {} must match instances.matrices length {}",
+                        vals.len(),
+                        mats_arr.len()
+                    )));
+                }
+                cols.push(vals);
+            }
+            cols
+        }
+        Some(_) => return Err(Error::new("instances.attributes must be an object")),
+    };
     let mut out = Vec::with_capacity(mats_arr.len());
     for (i, m_val) in mats_arr.iter().enumerate() {
         let m = matrix(Some(m_val))?;
         check_transform(&m)?;
         let color = colors.as_ref().map_or(Vec4::ONE, |c| c[i]);
-        out.push(Instance { matrix: m, color });
+        let mut attrs = [0.0f32; 4];
+        for (slot, col) in attrs.iter_mut().zip(&attr_cols) {
+            *slot = col[i];
+        }
+        out.push(Instance { matrix: m, color, attrs: Vec4::from_array(attrs) });
     }
     Ok(out)
 }
@@ -2500,9 +2812,52 @@ fn tone_mapping(value: Option<&Value>) -> Result<ToneMapping> {
         "aces" => Ok(ToneMapping::Aces),
         "neutral" => Ok(ToneMapping::Neutral),
         "agx" => Ok(ToneMapping::AgX),
+        "reinhard" => Ok(ToneMapping::Reinhard),
+        "cineon" => Ok(ToneMapping::Cineon),
         "linear" => Ok(ToneMapping::Linear),
-        other => Err(Error::new(format!("toneMapping must be aces, neutral, agx or linear, not \"{other}\""))),
+        other => Err(Error::new(format!(
+            "toneMapping must be aces, neutral, agx, reinhard, cineon or linear, not \"{other}\""
+        ))),
     }
+}
+
+fn output_color_space(value: Option<&Value>) -> Result<OutputColorSpace> {
+    match value.and_then(Value::as_str).unwrap_or("srgb") {
+        "srgb" => Ok(OutputColorSpace::Srgb),
+        "display-p3" => Ok(OutputColorSpace::DisplayP3),
+        "rec2020" => Ok(OutputColorSpace::Rec2020),
+        other => Err(Error::new(format!("outputColorSpace must be srgb, display-p3 or rec2020, not \"{other}\""))),
+    }
+}
+
+fn shadow_map_type(value: Option<&Value>) -> Result<ShadowMapType> {
+    match value.and_then(Value::as_str).unwrap_or("pcf") {
+        "basic" => Ok(ShadowMapType::Basic),
+        "pcf" => Ok(ShadowMapType::Pcf),
+        "pcfSoft" => Ok(ShadowMapType::PcfSoft),
+        "vsm" => Ok(ShadowMapType::Vsm),
+        "pcss" => Ok(ShadowMapType::Pcss),
+        other => Err(Error::new(format!("shadowMapType must be basic, pcf, pcfSoft, vsm or pcss, not \"{other}\""))),
+    }
+}
+
+fn light_probe(fields: &Map<String, Value>) -> Result<([Vec3; 9], f32)> {
+    let list = fields
+        .get("sh")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::new("sh must be an array of 9 [r, g, b] triples"))?;
+    if list.len() != 9 {
+        return Err(Error::new(format!("sh must have 9 [r, g, b] triples, not {}", list.len())));
+    }
+    let mut sh = [Vec3::ZERO; 9];
+    for (slot, item) in sh.iter_mut().zip(list) {
+        *slot = vec3(Some(item), "lightProbe sh")?;
+    }
+    let intensity = match fields.get("intensity").filter(|v| !v.is_null()) {
+        Some(v) => positive_or_zero(Some(v), "lightProbe intensity")?,
+        None => 1.0,
+    };
+    Ok((sh, intensity))
 }
 
 fn fog(value: Option<&Value>) -> Result<Option<Fog>> {
@@ -2698,6 +3053,98 @@ fn post(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Option<PostFx>
     }
     if let Some(value) = fields.get("halationThreshold").filter(|value| !value.is_null()) {
         post.halation_threshold = unit(Some(value), "post halationThreshold")?;
+    }
+    if let Some(value) = fields.get("aa").filter(|value| !value.is_null()) {
+        match text(Some(value), "post aa")? {
+            "none" => {
+                post.fxaa = false;
+                post.smaa = false;
+            }
+            "fxaa" => {
+                post.fxaa = true;
+                post.smaa = false;
+            }
+            "smaa" => {
+                post.fxaa = false;
+                post.smaa = true;
+            }
+            other => return Err(Error::new(format!("post aa must be none, fxaa or smaa, not \"{other}\""))),
+        }
+    }
+    if let Some(value) = fields.get("sharpen").filter(|value| !value.is_null()) {
+        post.sharpen = ranged(Some(value), "post sharpen", 0.0, 4.0)?;
+    }
+    if let Some(value) = fields.get("outline").filter(|value| !value.is_null()) {
+        let outline = object(value, "post outline")?;
+        if let Some(v) = outline.get("thickness").filter(|v| !v.is_null()) {
+            post.outline_thickness = positive_or_zero(Some(v), "post outline thickness")?;
+        }
+        if let Some(v) = outline.get("color").filter(|v| !v.is_null()) {
+            post.outline_color = color3(Some(v), "post outline color")?;
+        }
+        if let Some(v) = outline.get("threshold").filter(|v| !v.is_null()) {
+            post.outline_threshold = positive_or_zero(Some(v), "post outline threshold")?;
+        }
+    }
+    if let Some(value) = fields.get("halftone").filter(|value| !value.is_null()) {
+        let halftone = object(value, "post halftone")?;
+        if let Some(v) = halftone.get("scale").filter(|v| !v.is_null()) {
+            post.halftone_scale = positive_or_zero(Some(v), "post halftone scale")?;
+        }
+        if let Some(v) = halftone.get("angle").filter(|v| !v.is_null()) {
+            post.halftone_angle = number(Some(v), "post halftone angle")?.to_radians();
+        }
+        if let Some(v) = halftone.get("dotSize").filter(|v| !v.is_null()) {
+            post.halftone_dot_size = positive_or_zero(Some(v), "post halftone dotSize")?;
+        }
+    }
+    if let Some(value) = fields.get("glitch").filter(|value| !value.is_null()) {
+        let glitch = object(value, "post glitch")?;
+        if let Some(v) = glitch.get("amount").filter(|v| !v.is_null()) {
+            post.glitch = unit(Some(v), "post glitch amount")?;
+        }
+        if let Some(v) = glitch.get("seed").filter(|v| !v.is_null()) {
+            post.glitch_seed = number(Some(v), "post glitch seed")?;
+        }
+    }
+    if let Some(value) = fields.get("tiltShift").filter(|value| !value.is_null()) {
+        let tilt = object(value, "post tiltShift")?;
+        if let Some(v) = tilt.get("focus").filter(|v| !v.is_null()) {
+            post.tilt_shift_focus = unit(Some(v), "post tiltShift focus")?;
+        }
+        if let Some(v) = tilt.get("range").filter(|v| !v.is_null()) {
+            post.tilt_shift_range = unit(Some(v), "post tiltShift range")?;
+        }
+        if let Some(v) = tilt.get("blur").filter(|v| !v.is_null()) {
+            post.tilt_shift_blur = positive_or_zero(Some(v), "post tiltShift blur")?;
+        }
+    }
+    if let Some(value) = fields.get("anamorphicFlare").filter(|value| !value.is_null()) {
+        let flare = object(value, "post anamorphicFlare")?;
+        if let Some(v) = flare.get("threshold").filter(|v| !v.is_null()) {
+            post.anamorphic_threshold = positive_or_zero(Some(v), "post anamorphicFlare threshold")?;
+        }
+        if let Some(v) = flare.get("intensity").filter(|v| !v.is_null()) {
+            post.anamorphic_intensity = positive_or_zero(Some(v), "post anamorphicFlare intensity")?;
+        }
+        if let Some(v) = flare.get("length").filter(|v| !v.is_null()) {
+            post.anamorphic_length = positive_or_zero(Some(v), "post anamorphicFlare length")?;
+        }
+        if let Some(v) = flare.get("color").filter(|v| !v.is_null()) {
+            post.anamorphic_color = color3(Some(v), "post anamorphicFlare color")?;
+        }
+    }
+    if let Some(value) = fields.get("ssr").filter(|value| !value.is_null()) {
+        let ssr = object(value, "post ssr")?;
+        if let Some(v) = ssr.get("strength").filter(|v| !v.is_null()) {
+            post.ssr_strength = unit(Some(v), "post ssr strength")?;
+        }
+        if let Some(v) = ssr.get("maxDistance").filter(|v| !v.is_null()) {
+            post.ssr_max_distance = positive(Some(v), "post ssr maxDistance")?;
+        }
+    }
+    if let Some(value) = fields.get("gtao").filter(|value| !value.is_null()) {
+        post.gtao = flag(Some(value), "post gtao", false)?;
     }
     Ok(Some(post))
 }
@@ -2998,6 +3445,71 @@ fn numbers(value: Option<&Value>, what: &str) -> Result<Vec<f32>> {
     let array =
         value.and_then(Value::as_array).ok_or_else(|| Error::new(format!("{what} must be an array of numbers")))?;
     array.iter().map(|item| number(Some(item), what)).collect()
+}
+
+fn clip_planes(value: Option<&Value>, what: &str) -> Result<Vec<Vec4>> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let list = value.as_array().ok_or_else(|| Error::new(format!("{what} must be an array of plane vec4s")))?;
+    if list.len() > MAX_CLIP_PLANES {
+        return Err(Error::new(format!("{what} takes at most {MAX_CLIP_PLANES} planes, not {}", list.len())));
+    }
+    list.iter().filter_map(|item| clip_plane(Some(item)).transpose()).collect()
+}
+
+fn stencil_state(value: &Value) -> Result<StencilState> {
+    let fields = object(value, "material stencil")?;
+    let mut state = StencilState::default();
+    if let Some(v) = fields.get("func").filter(|v| !v.is_null()) {
+        state.func = match text(Some(v), "material stencil func")? {
+            "always" => StencilFunc::Always,
+            "never" => StencilFunc::Never,
+            "equal" => StencilFunc::Equal,
+            "notEqual" => StencilFunc::NotEqual,
+            "less" => StencilFunc::Less,
+            "lessEqual" => StencilFunc::LessEqual,
+            "greater" => StencilFunc::Greater,
+            "greaterEqual" => StencilFunc::GreaterEqual,
+            other => return Err(Error::new(format!("material stencil func has unknown value \"{other}\""))),
+        };
+    }
+    if let Some(v) = fields.get("ref").filter(|v| !v.is_null()) {
+        state.ref_value = whole(v, "material stencil ref")?;
+    }
+    if let Some(v) = fields.get("readMask").filter(|v| !v.is_null()) {
+        state.read_mask = whole(v, "material stencil readMask")?;
+    }
+    if let Some(v) = fields.get("writeMask").filter(|v| !v.is_null()) {
+        state.write_mask = whole(v, "material stencil writeMask")?;
+    }
+    let parse_op = |key: &str| -> Result<Option<StencilOp>> {
+        let Some(v) = fields.get(key).filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let op = match text(Some(v), &format!("material stencil {key}"))? {
+            "keep" => StencilOp::Keep,
+            "zero" => StencilOp::Zero,
+            "replace" => StencilOp::Replace,
+            "incrementClamp" => StencilOp::IncrementClamp,
+            "decrementClamp" => StencilOp::DecrementClamp,
+            "invert" => StencilOp::Invert,
+            "incrementWrap" => StencilOp::IncrementWrap,
+            "decrementWrap" => StencilOp::DecrementWrap,
+            other => return Err(Error::new(format!("material stencil {key} has unknown value \"{other}\""))),
+        };
+        Ok(Some(op))
+    };
+    if let Some(op) = parse_op("failOp")? {
+        state.fail_op = op;
+    }
+    if let Some(op) = parse_op("zFailOp")? {
+        state.z_fail_op = op;
+    }
+    if let Some(op) = parse_op("passOp")? {
+        state.pass_op = op;
+    }
+    Ok(state)
 }
 
 fn clip_plane(value: Option<&Value>) -> Result<Option<Vec4>> {
@@ -3626,8 +4138,13 @@ mod tests {
     #[test]
     fn tone_mapping_reads_agx_and_names_the_choices_for_another_word() -> Result<()> {
         assert_eq!(tone_mapping(Some(&serde_json::json!("agx")))?, ToneMapping::AgX);
+        assert_eq!(tone_mapping(Some(&serde_json::json!("reinhard")))?, ToneMapping::Reinhard);
+        assert_eq!(tone_mapping(Some(&serde_json::json!("cineon")))?, ToneMapping::Cineon);
         let message = tone_mapping(Some(&serde_json::json!("filmic"))).err().map(|error| error.message().to_owned());
-        assert_eq!(message.as_deref(), Some("toneMapping must be aces, neutral, agx or linear, not \"filmic\""));
+        assert_eq!(
+            message.as_deref(),
+            Some("toneMapping must be aces, neutral, agx, reinhard, cineon or linear, not \"filmic\"")
+        );
         Ok(())
     }
 

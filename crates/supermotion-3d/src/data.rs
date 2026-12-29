@@ -106,6 +106,11 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
         output: scene.output.clone(),
         object_ids: Vec::new(),
         path: scene.path,
+        output_color_space: scene.output_color_space,
+        shadow_map_type: scene.shadow_map_type,
+        clip_planes: scene.clip_planes.clone(),
+        light_probe_sh: None,
+        light_probe_intensity: 1.0,
     };
     let camera = scene.camera;
     let layout_height = scene.layout_height.unwrap_or(height as f32);
@@ -129,7 +134,22 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
                 line_quads(object, camera.position, |triangle| corners.extend(triangle));
                 out.objects.extend(flat_mesh(corners, surface(&line_material(*color))?));
             }
-            Object::Points { positions, colors, sizes, size, color, size_attenuation, blending, texture, matrix } => {
+            Object::Points {
+                positions,
+                colors,
+                sizes,
+                size,
+                color,
+                size_attenuation,
+                blending,
+                texture,
+                matrix,
+                shader,
+                ..
+            } => {
+                if let Some(shader) = shader {
+                    return Err(shader.cpu_error());
+                }
                 let mut corners = Vec::new();
                 point_quads(
                     &camera,
@@ -155,6 +175,7 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
                 depth_test,
                 texture,
                 matrix,
+                axis_lock_y,
             } => {
                 let mut corners = Vec::new();
                 sprite_quad(
@@ -165,6 +186,7 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
                     *center,
                     *rotation,
                     *size_attenuation,
+                    *axis_lock_y,
                     matrix,
                     |triangle, _| corners.extend(triangle),
                 );
@@ -191,7 +213,7 @@ fn surface(material: &Material, data: DataShade, gpu: bool) -> Result<Material> 
         AlphaMode::Auto | AlphaMode::Blend => IGNORED_BELOW,
     };
     let clear = material.shadow_catcher.is_some();
-    let flat = Material {
+    let mut flat = Material {
         color: if clear { Vec4::ZERO } else { material.color },
         texture: material.texture.clone(),
         triplanar: material.triplanar,
@@ -202,9 +224,9 @@ fn surface(material: &Material, data: DataShade, gpu: bool) -> Result<Material> 
         point_disc: material.point_disc,
         alpha_mode: AlphaMode::Mask { cutoff: if clear { IGNORED_BELOW } else { cutoff } },
         unlit: true,
-        data: Some(Box::new(data)),
         ..Material::default()
     };
+    flat.set_data(Some(Box::new(data)));
     if let Some(shader) = &material.shader {
         if !gpu {
             return Err(shader.cpu_error());

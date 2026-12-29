@@ -1075,6 +1075,37 @@ impl TextShaper<'_> {
         let min_width = paragraph.min_intrinsic_width();
         ShapedText { width, height, ascent, descent: height - ascent, min_width, lines, boxes }
     }
+
+    pub fn glyph_bounds(&mut self, shape: &TextShape) -> [f32; 5] {
+        if shape.text.is_empty() {
+            return [0.0; 5];
+        }
+        self.fonts.sync(self.registry, self.registry.version());
+        let spec = shape.spec();
+        let mut paragraph = build_paragraph(&self.fonts, &spec);
+        paragraph.layout(NATURAL_WIDTH);
+        let width = paragraph.max_intrinsic_width();
+        let Some(run) = spec.runs.first() else {
+            return [width, 0.0, width, 0.0, 0.0];
+        };
+        let families = &self.fonts.resolved(run.style.family.as_deref()).families;
+        let mut collection = self.fonts.collection().clone();
+        let faces =
+            collection.find_typefaces(&family_names(families), font_style(run.style.font_weight, run.style.italic));
+        let Some(face) = faces.into_iter().next() else {
+            let ascent = paragraph.alphabetic_baseline();
+            let descent = (paragraph.height() - ascent).max(0.0);
+            return [width, 0.0, width, ascent, descent];
+        };
+        let font = Font::new(face, run.style.font_size.max(0.0));
+        let (_, bounds) = font.measure_str(&shape.text, None::<&SkPaint>);
+        let spacing_extra = if run.style.letter_spacing != 0.0 {
+            run.style.letter_spacing * shape.text.chars().count().saturating_sub(1) as f32
+        } else {
+            0.0
+        };
+        [width, -bounds.left, bounds.right + spacing_extra, -bounds.top, bounds.bottom]
+    }
 }
 
 impl TextShape {

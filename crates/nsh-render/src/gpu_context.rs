@@ -1,11 +1,14 @@
 #[cfg(target_os = "linux")]
 use std::os::fd::{FromRawFd, OwnedFd};
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::{
     cell::Cell,
     ops::{Deref, DerefMut},
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use skia_safe::{
@@ -74,6 +77,8 @@ pub struct SharedGpuContext {
     persistent_cache: Option<PersistentCacheHandle>,
     wgpu_pipeline_cache: Option<WgpuPipelineCache>,
     queue_lock: Mutex<()>,
+    peak_vram_bytes: AtomicU64,
+    tracked_vram_bytes: AtomicU64,
 }
 
 #[cfg(target_os = "linux")]
@@ -196,21 +201,21 @@ impl SharedGpuContext {
     }
 
     fn open() -> Result<Self, String> {
-        let opt_in_ray_query = std::env::var_os("SUPERMOTION_RAY_QUERY").is_some_and(|v| v == "1");
+        let ray_query_env = std::env::var_os("SUPERMOTION_RAY_QUERY");
         let (adapter, device, queue, queue_count) = open_shared_device(NO_ADAPTER, |adapter| {
             let mut required_features = adapter.features() - wgpu::Features::all_experimental_mask();
             let enable_ray_query =
-                opt_in_ray_query && adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+                should_enable_ray_query(adapter.get_info().backend, adapter.features(), ray_query_env.as_deref());
             let experimental_features = if enable_ray_query {
                 required_features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
-                // SAFETY: SUPERMOTION_RAY_QUERY=1 explicitly opts into wgpu's experimental ray query feature.
+                // SAFETY: EXPERIMENTAL_RAY_QUERY is enabled on supported Vulkan adapters (opt-out via SUPERMOTION_RAY_QUERY=0).
                 unsafe { wgpu::ExperimentalFeatures::enabled() }
             } else {
                 wgpu::ExperimentalFeatures::disabled()
             };
             wgpu::DeviceDescriptor {
                 label: Some("nsh-render shared"),
-                // why: GPU views share this device, and NSH's renderers expect every stable feature; experimental ones need an opt-in.
+                // why: GPU views share this device, and NSH's renderers expect every stable feature; experimental ones are explicitly gated.
                 required_features,
                 required_limits: device_limits(adapter.limits()),
                 experimental_features,
@@ -234,7 +239,48 @@ impl SharedGpuContext {
             persistent_cache,
             wgpu_pipeline_cache,
             queue_lock: Mutex::new(()),
+            peak_vram_bytes: AtomicU64::new(0),
+            tracked_vram_bytes: AtomicU64::new(0),
         })
+    }
+
+    pub fn current_vram_bytes(&self) -> u64 {
+        let reported = {
+            #[cfg(target_os = "macos")]
+            {
+                use objc2_metal::MTLDevice;
+                self.native.as_ref().map_or(0, |native| native.device.currentAllocatedSize() as u64)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.device.generate_allocator_report().map_or(0, |report| report.total_allocated_bytes)
+            }
+        };
+        reported.max(self.tracked_vram_bytes.load(Ordering::Relaxed))
+    }
+
+    pub fn sample_vram_bytes(&self) -> u64 {
+        let current = self.current_vram_bytes();
+        self.peak_vram_bytes.fetch_max(current, Ordering::Relaxed);
+        self.peak_vram_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn peak_vram_bytes(&self) -> u64 {
+        self.sample_vram_bytes()
+    }
+
+    pub fn reset_peak_vram_bytes(&self) {
+        let current = self.current_vram_bytes();
+        self.peak_vram_bytes.store(current, Ordering::Relaxed);
+    }
+
+    pub fn record_vram_allocation(&self, bytes: u64) {
+        let total = self.tracked_vram_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.peak_vram_bytes.fetch_max(total, Ordering::Relaxed);
+    }
+
+    pub fn record_vram_peak(&self, bytes: u64) {
+        self.peak_vram_bytes.fetch_max(bytes, Ordering::Relaxed);
     }
 
     pub fn adapter(&self) -> &wgpu::Adapter {
@@ -938,6 +984,16 @@ impl Native {
     }
 }
 
+fn should_enable_ray_query(backend: wgpu::Backend, features: wgpu::Features, env: Option<&std::ffi::OsStr>) -> bool {
+    if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+        return false;
+    }
+    if env == Some(std::ffi::OsStr::new("0")) {
+        return false;
+    }
+    backend == wgpu::Backend::Vulkan || env == Some(std::ffi::OsStr::new("1"))
+}
+
 #[cfg(test)]
 mod tests {
     use skia_safe::{AlphaType, Color, ColorType, ImageInfo, gpu};
@@ -1140,5 +1196,16 @@ mod tests {
         } else {
             assert!(shared.wgpu_pipeline_cache().is_some());
         }
+    }
+
+    #[test]
+    fn ray_query_enables_by_default_on_supported_vulkan_and_honors_opt_out() {
+        use std::ffi::OsStr;
+        let has_rq = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+        assert!(should_enable_ray_query(wgpu::Backend::Vulkan, has_rq, None));
+        assert!(!should_enable_ray_query(wgpu::Backend::Vulkan, has_rq, Some(OsStr::new("0"))));
+        assert!(!should_enable_ray_query(wgpu::Backend::Vulkan, wgpu::Features::empty(), None));
+        assert!(!should_enable_ray_query(wgpu::Backend::Metal, has_rq, None));
+        assert!(should_enable_ray_query(wgpu::Backend::Metal, has_rq, Some(OsStr::new("1"))));
     }
 }

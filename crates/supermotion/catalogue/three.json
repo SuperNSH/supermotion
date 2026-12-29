@@ -4534,5 +4534,761 @@
     "technical": ["loop subdivision", "subdivision surface", "subdivide", "mesh smoothing"],
     "related": ["Mesh"],
     "example": "<Mesh src=\"assets/hero.glb\" subdivide={2} />"
+  },
+  {
+    "name": "Camera3D.lensShift",
+    "kind": "setting",
+    "one_line": "Offsets the camera projection off-center in normalized viewport units [x, y].",
+    "plain": ["shift camera lens offset", "tilt shift architectural camera", "off center camera frustum", "keep verticals straight"],
+    "technical": ["lens shift", "frustum offset"],
+    "related": ["Scene3D.camera", "Camera3D.projectionMatrix"],
+    "example": "camera={{ position: [0, 1, 5], target: [0, 0, 0], lensShift: [0, 0.1] }}"
+  },
+  {
+    "name": "Camera3D.projectionMatrix",
+    "kind": "setting",
+    "one_line": "Overrides the camera projection with an explicit 4x4 column-major matrix.",
+    "plain": ["custom camera matrix", "explicit projection matrix", "override perspective matrix", "custom frustum matrix"],
+    "technical": ["projection matrix", "custom frustum"],
+    "related": ["Scene3D.camera", "Camera3D.lensShift"],
+    "example": "camera={{ position: [0, 0, 5], target: [0, 0, 0], projectionMatrix: [1,0,0,0, 0,1,0,0, 0,0,-1,-1, 0,0,-0.2,0] }}"
+  },
+  {
+    "name": "Light.shadowBlurSamples",
+    "kind": "setting",
+    "one_line": "Sets extra shadow filter samples for softer shadow edges on supported lights.",
+    "plain": ["blurry shadow edges", "soften light shadow edge", "extra shadow filter taps", "smooth jagged light shadow"],
+    "technical": ["shadow blur samples", "pcf samples"],
+    "related": ["Light.shadowSamples", "Scene3D.shadowMapType"],
+    "example": "<Light type=\"directional\" position={[2, 4, 3]} shadowBlurSamples={8} />"
+  },
+  {
+    "name": "Light.shadowCascades",
+    "kind": "setting",
+    "one_line": "Splits directional shadows into 1 to 4 depth cascades for wide scenes.",
+    "plain": ["crisp distant sun shadows", "cascaded directional shadows", "sharp near and far shadows", "wide terrain shadow cascades"],
+    "technical": ["cascaded shadow maps", "csm"],
+    "related": ["Scene3D.shadows", "Light.shadowNormalBias"],
+    "example": "<Light type=\"directional\" position={[4, 8, 4]} shadowCascades={3} />"
+  },
+  {
+    "name": "Light.shadowNormalBias",
+    "kind": "setting",
+    "one_line": "Offsets shadow lookups along the surface normal to prevent self-shadow acne.",
+    "plain": ["fix shadow acne stripes", "clean shadow surface bias", "normal offset shadow bias", "remove shadow striping artifacts"],
+    "technical": ["normal bias", "shadow acne prevention"],
+    "related": ["Light.shadowBias", "Scene3D.shadows"],
+    "example": "<Light type=\"directional\" position={[2, 4, 3]} shadowNormalBias={0.02} />"
+  },
+  {
+    "name": "LightProbe3D",
+    "kind": "component",
+    "one_line": "Adds spherical-harmonic diffuse ambient light across a 3D scene.",
+    "plain": ["spherical harmonic ambient light", "diffuse light probe bounce", "baked environment irradiance", "soft global diffuse probe"],
+    "technical": ["light probe", "spherical harmonics irradiance"],
+    "related": ["Scene3D", "Light"],
+    "example": "<LightProbe3D sh={[[0.2, 0.25, 0.3], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]} />"
+  },
+  {
+    "name": "LightProbe3D.sh",
+    "kind": "setting",
+    "one_line": "Nine L2 spherical-harmonic RGB coefficients driving the light probe.",
+    "plain": ["probe harmonic weights", "nine rgb bounce vectors", "irradiance coefficient list", "baked diffuse coefficients"],
+    "technical": ["l2 spherical harmonics", "sh coefficients"],
+    "related": ["LightProbe3D", "LightProbe3D.intensity"],
+    "example": "<LightProbe3D sh={[[0.3, 0.3, 0.3], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]} />"
+  },
+  {
+    "name": "LightProbe3D.intensity",
+    "kind": "setting",
+    "one_line": "Scales the brightness contributed by the light probe.",
+    "plain": ["brighter light probe", "dimmer probe ambient", "scale probe strength", "tune diffuse probe brightness"],
+    "technical": ["probe intensity", "irradiance scale"],
+    "related": ["LightProbe3D", "LightProbe3D.sh"],
+    "example": "<LightProbe3D sh={[[0.2, 0.2, 0.2], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]} intensity={1.5} />"
+  },
+  {
+    "name": "LightProbe3D.objectId",
+    "kind": "setting",
+    "one_line": "Numeric object identifier assigned to the light probe node.",
+    "plain": ["tag probe object id", "identify light probe node", "probe id number", "numeric tag for probe"],
+    "technical": ["object identifier", "node id"],
+    "related": ["LightProbe3D"],
+    "example": "<LightProbe3D sh={[[0.2, 0.2, 0.2], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]} objectId={7} />"
+  },
+  {
+    "name": "Line3D.closed",
+    "kind": "setting",
+    "one_line": "Connects the last vertex of a Line3D back to its first vertex.",
+    "plain": ["close 3d line loop", "connect line end to start", "closed polyline ring", "join first and last point"],
+    "technical": ["closed polyline", "line loop"],
+    "related": ["Line3D", "LineLoop3D"],
+    "example": "<Line3D points={[[0, 0, 0], [1, 0, 0], [0, 1, 0]]} closed />"
+  },
+  {
+    "name": "Line3D.colors",
+    "kind": "setting",
+    "one_line": "Per-vertex colours along a 3D line.",
+    "plain": ["gradient along 3d line", "per vertex line colours", "multicolour 3d stroke", "colour each line vertex"],
+    "technical": ["vertex colors", "line vertex tint"],
+    "related": ["Line3D", "LineSegments3D.colors"],
+    "example": "<Line3D points={[[0, 0, 0], [1, 0, 0]]} colors={[\"#f00\", \"#0ff\"]} />"
+  },
+  {
+    "name": "Line3D.dashOffset",
+    "kind": "setting",
+    "one_line": "Phase shift along a dashed 3D line.",
+    "plain": ["marching ants on 3d line", "animate line dash offset", "shift line dashes", "sliding dashed stroke"],
+    "technical": ["dash phase", "dash offset"],
+    "related": ["Line3D.dashSize", "Line3D.gapSize"],
+    "example": "<Line3D points={[[0, 0, 0], [2, 0, 0]]} dashSize={0.2} gapSize={0.1} dashOffset={0.1} />"
+  },
+  {
+    "name": "Line3D.dashScale",
+    "kind": "setting",
+    "one_line": "Scales dash and gap lengths on a dashed 3D line.",
+    "plain": ["stretch line dashes", "scale dashed pattern", "tighter dashes on line", "wider line dash pattern"],
+    "technical": ["dash pattern scale"],
+    "related": ["Line3D.dashSize", "Line3D.gapSize"],
+    "example": "<Line3D points={[[0, 0, 0], [2, 0, 0]]} dashSize={0.2} gapSize={0.1} dashScale={2} />"
+  },
+  {
+    "name": "Line3D.dashSize",
+    "kind": "setting",
+    "one_line": "Length of each drawn dash along a 3D line.",
+    "plain": ["dashed 3d line", "length of line dashes", "dotted 3d path", "broken stroke segments"],
+    "technical": ["dash length", "dashed line"],
+    "related": ["Line3D.gapSize", "Line3D.dashOffset"],
+    "example": "<Line3D points={[[0, 0, 0], [2, 0, 0]]} dashSize={0.2} gapSize={0.1} />"
+  },
+  {
+    "name": "Line3D.gapSize",
+    "kind": "setting",
+    "one_line": "Length of each blank gap between dashes on a 3D line.",
+    "plain": ["space between line dashes", "dashed gap width", "empty gap along 3d line", "spacing in dashed path"],
+    "technical": ["dash gap length"],
+    "related": ["Line3D.dashSize", "Line3D.dashOffset"],
+    "example": "<Line3D points={[[0, 0, 0], [2, 0, 0]]} dashSize={0.2} gapSize={0.1} />"
+  },
+  {
+    "name": "LineLoop3D",
+    "kind": "component",
+    "one_line": "Draws a closed 3D polyline loop connecting the last point back to the first.",
+    "plain": ["closed 3d line loop", "wire loop in 3d", "closed outline polygon 3d", "connected 3d ring stroke"],
+    "technical": ["line loop primitive", "closed 3d polyline"],
+    "related": ["Line3D", "Line3D.closed"],
+    "example": "<LineLoop3D points={[[0, 0, 0], [1, 0, 0], [0, 1, 0]]} color=\"#38bdf8\" />"
+  },
+  {
+    "name": "LineSegments3D.colors",
+    "kind": "setting",
+    "one_line": "Per-vertex colours for disconnected 3D line segments.",
+    "plain": ["colour each segment endpoint", "gradient line segments", "multicolour wireframe segments", "per vertex segment tint"],
+    "technical": ["segment vertex colors"],
+    "related": ["LineSegments3D", "Line3D.colors"],
+    "example": "<LineSegments3D points={[[0, 0, 0], [1, 0, 0]]} colors={[\"#f00\", \"#00f\"]} />"
+  },
+  {
+    "name": "LineSegments3D.dashOffset",
+    "kind": "setting",
+    "one_line": "Phase shift along dashed 3D line segments.",
+    "plain": ["shift segment dashes", "animate dashed segments", "marching dashes on segments", "slide dash phase"],
+    "technical": ["segment dash offset"],
+    "related": ["LineSegments3D.dashSize", "LineSegments3D.gapSize"],
+    "example": "<LineSegments3D points={[[0, 0, 0], [2, 0, 0]]} dashSize={0.2} gapSize={0.1} dashOffset={0.1} />"
+  },
+  {
+    "name": "LineSegments3D.dashScale",
+    "kind": "setting",
+    "one_line": "Scales dash and gap lengths on dashed 3D line segments.",
+    "plain": ["scale segment dashes", "tighter dashes on segments", "wider segment dash pattern", "stretch segment dashes"],
+    "technical": ["segment dash scale"],
+    "related": ["LineSegments3D.dashSize", "LineSegments3D.gapSize"],
+    "example": "<LineSegments3D points={[[0, 0, 0], [2, 0, 0]]} dashSize={0.2} gapSize={0.1} dashScale={2} />"
+  },
+  {
+    "name": "LineSegments3D.dashSize",
+    "kind": "setting",
+    "one_line": "Length of each drawn dash on 3D line segments.",
+    "plain": ["dashed 3d segments", "broken line segments", "dash length on segments", "dotted wireframe segments"],
+    "technical": ["segment dash size"],
+    "related": ["LineSegments3D.gapSize", "LineSegments3D.dashOffset"],
+    "example": "<LineSegments3D points={[[0, 0, 0], [2, 0, 0]]} dashSize={0.2} gapSize={0.1} />"
+  },
+  {
+    "name": "LineSegments3D.gapSize",
+    "kind": "setting",
+    "one_line": "Length of each blank gap between dashes on 3D line segments.",
+    "plain": ["gap between segment dashes", "empty gap on segments", "spacing in dashed segments", "segment dash spacing"],
+    "technical": ["segment gap size"],
+    "related": ["LineSegments3D.dashSize", "LineSegments3D.dashOffset"],
+    "example": "<LineSegments3D points={[[0, 0, 0], [2, 0, 0]]} dashSize={0.2} gapSize={0.1} />"
+  },
+  {
+    "name": "Points3D.attributes",
+    "kind": "setting",
+    "one_line": "Up to four per-point float arrays exposed to custom point shaders.",
+    "plain": ["custom data per particle", "pass attributes to point shader", "extra floats per point", "animate individual point phase"],
+    "technical": ["per point vertex attributes", "instanced point attributes"],
+    "related": ["Points3D.shader", "Points3D.uniforms"],
+    "example": "<Points3D positions={[[0, 0, 0], [1, 0, 0]]} attributes={{ phase: [0, 1] }} />"
+  },
+  {
+    "name": "Points3D.maps",
+    "kind": "setting",
+    "one_line": "Named textures sampled inside a custom Points3D WGSL shader.",
+    "plain": ["textures in point shader", "sprite sheet on points", "custom maps for particles", "sample texture per point"],
+    "technical": ["point shader textures", "named sampler maps"],
+    "related": ["Points3D.shader", "canvasTexture"],
+    "example": "<Points3D positions={[[0, 0, 0]]} maps={{ sprite: \"assets/dot.png\" }} />"
+  },
+  {
+    "name": "Points3D.shader",
+    "kind": "setting",
+    "one_line": "Custom WGSL fragment shader function shading each point sprite.",
+    "plain": ["custom particle shader", "wgsl point sprite shader", "procedural glow dots", "shade each 3d point"],
+    "technical": ["wgsl point shader", "shade_point"],
+    "related": ["Points3D.attributes", "Points3D.uniforms"],
+    "example": "<Points3D positions={[[0, 0, 0]]} shader=\"fn shade_point(p: PointInput) -> vec4f { return p.color; }\" />"
+  },
+  {
+    "name": "Points3D.time",
+    "kind": "setting",
+    "one_line": "Time value passed to a custom Points3D shader.",
+    "plain": ["animate point shader time", "pass clock to particles", "time uniform for points", "drive particle shader animation"],
+    "technical": ["point shader time uniform"],
+    "related": ["Points3D.shader", "Points3D.uniforms"],
+    "example": "<Points3D positions={[[0, 0, 0]]} time={() => frame() / fps} />"
+  },
+  {
+    "name": "Points3D.uniforms",
+    "kind": "setting",
+    "one_line": "Custom scalar and vector uniforms passed to a Points3D shader.",
+    "plain": ["pass uniforms to point shader", "control particle shader values", "parameters for point shader", "animate point shader constants"],
+    "technical": ["point shader uniforms"],
+    "related": ["Points3D.shader", "Points3D.attributes"],
+    "example": "<Points3D positions={[[0, 0, 0]]} uniforms={{ glow: 1.5 }} />"
+  },
+  {
+    "name": "Scene3D.clipPlanes",
+    "kind": "setting",
+    "one_line": "Up to four global world-space planes clipping all objects in the 3D scene.",
+    "plain": ["slice whole 3d scene", "multiple global clipping planes", "cutaway box across scene", "section cut entire scene"],
+    "technical": ["global clip planes", "multi plane clipping"],
+    "related": ["material.clipPlanes", "material.clipPlane"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} clipPlanes={[[0, -1, 0, 1]]}>{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.outputColorSpace",
+    "kind": "setting",
+    "one_line": "Selects sRGB, Display P3, or Rec.2020 output colour space for Scene3D.",
+    "plain": ["wide gamut 3d output", "display p3 3d colour", "rec2020 colour space", "choose 3d output gamut"],
+    "technical": ["output color space", "wide gamut rendering"],
+    "related": ["Scene3D.toneMapping", "Scene3D"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} outputColorSpace=\"display-p3\">{children}</Scene3D>"
+  },
+  {
+    "name": "Scene3D.shadowMapType",
+    "kind": "setting",
+    "one_line": "Chooses basic, PCF, soft PCF, or VSM shadow filtering across the scene.",
+    "plain": ["change shadow filter style", "variance shadow maps", "soft filtered shadows", "hard crisp shadow map"],
+    "technical": ["shadow map filtering", "pcf soft vsm"],
+    "related": ["Scene3D.shadows", "Light.shadowBlurSamples"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} shadows shadowMapType=\"pcfSoft\">{children}</Scene3D>"
+  },
+  {
+    "name": "Sprite3D.axisLock",
+    "kind": "setting",
+    "one_line": "Locks a 3D billboard sprite rotation around the world Y axis instead of full facing.",
+    "plain": ["cylindrical billboard sprite", "tree upright sprite lock", "spin sprite around y only", "upright billboard card"],
+    "technical": ["cylindrical billboard", "axis locked sprite"],
+    "related": ["Sprite3D"],
+    "example": "<Sprite3D position={[0, 1, 0]} axisLock=\"y\" />"
+  },
+  {
+    "name": "arcCurve",
+    "kind": "function",
+    "one_line": "Creates a circular arc curve sampler in 3D space.",
+    "plain": ["sample circular arc points", "3d circular arc path", "curved arc helper", "angle arc curve sampler"],
+    "technical": ["circular arc curve", "parametric arc"],
+    "related": ["ellipseCurve", "createCurvePath"],
+    "example": "const curve = arcCurve(0, 0, 2, 0, Math.PI);"
+  },
+  {
+    "name": "box3Center",
+    "kind": "function",
+    "one_line": "Returns the center point of an axis-aligned 3D bounding box.",
+    "plain": ["center of 3d box", "midpoint of bounding box", "find box3 center", "average min max box"],
+    "technical": ["aabb center", "bounding box centroid"],
+    "related": ["box3FromPoints", "box3Size"],
+    "example": "const c = box3Center({ min: [-1, -1, -1], max: [1, 1, 1] });"
+  },
+  {
+    "name": "box3ContainsPoint",
+    "kind": "function",
+    "one_line": "Tests whether a 3D point lies inside an axis-aligned bounding box.",
+    "plain": ["is point inside box", "test point in bounds", "check 3d box containment", "point inside bounding box"],
+    "technical": ["aabb point test", "bounds containment"],
+    "related": ["box3FromPoints", "box3IntersectsBox"],
+    "example": "const inside = box3ContainsPoint({ min: [-1, -1, -1], max: [1, 1, 1] }, [0, 0, 0]);"
+  },
+  {
+    "name": "box3Expand",
+    "kind": "function",
+    "one_line": "Grows an axis-aligned 3D bounding box outward by a scalar or vector margin.",
+    "plain": ["pad a 3d bounding box", "grow box bounds by margin", "inflate bounding box", "expand box3 bounds"],
+    "technical": ["aabb expansion", "bounds padding"],
+    "related": ["box3FromPoints", "box3Size"],
+    "example": "const padded = box3Expand({ min: [0, 0, 0], max: [1, 1, 1] }, 0.2);"
+  },
+  {
+    "name": "box3FromPoints",
+    "kind": "function",
+    "one_line": "Computes the tightest axis-aligned 3D bounding box enclosing a list of points.",
+    "plain": ["bounding box of points", "fit box around vertices", "compute bounds from points", "tight 3d bounds"],
+    "technical": ["aabb from points", "bounding box fit"],
+    "related": ["box3Center", "box3Size", "sphereFromPoints"],
+    "example": "const box = box3FromPoints([[-1, 0, 0], [2, 1, 3]]);"
+  },
+  {
+    "name": "box3IntersectsBox",
+    "kind": "function",
+    "one_line": "Tests whether two axis-aligned 3D bounding boxes overlap.",
+    "plain": ["do two boxes overlap", "check 3d box collision", "test bounding box overlap", "aabb overlap test"],
+    "technical": ["aabb intersection", "box overlap test"],
+    "related": ["box3ContainsPoint", "sphereIntersectsSphere"],
+    "example": "const hit = box3IntersectsBox(boxA, boxB);"
+  },
+  {
+    "name": "box3Size",
+    "kind": "function",
+    "one_line": "Returns the [width, height, depth] dimensions of an axis-aligned 3D bounding box.",
+    "plain": ["dimensions of 3d box", "width height depth of box", "extent of bounding box", "measure box3 size"],
+    "technical": ["aabb extent", "bounding box dimensions"],
+    "related": ["box3FromPoints", "box3Center"],
+    "example": "const size = box3Size({ min: [0, 0, 0], max: [2, 3, 4] });"
+  },
+  {
+    "name": "canvasTexture",
+    "kind": "function",
+    "one_line": "Creates a live procedural 2D canvas texture for 3D materials, cached by drawing hash.",
+    "plain": ["draw 2d canvas onto 3d mesh", "live dynamic 3d texture", "procedural canvas map", "text on 3d surface texture"],
+    "technical": ["procedural canvas texture", "dynamic 2d texture"],
+    "related": ["material.map", "shaderMaterial"],
+    "example": "const tex = canvasTexture(\"label\", 256, 256, (cx) => { cx.fillRect(0, 0, 256, 256); });"
+  },
+  {
+    "name": "compileShaderDefines",
+    "kind": "function",
+    "one_line": "Prepends preprocessor define constants and expands simple conditionals in WGSL shader source.",
+    "plain": ["wgsl shader defines helper", "toggle shader features with defines", "preprocess wgsl constants", "conditional wgsl shader code"],
+    "technical": ["shader preprocessor", "wgsl defines"],
+    "related": ["shaderMaterial", "surfaceMaterial"],
+    "example": "const code = compileShaderDefines(\"fn shade_custom(input: CustomInput) -> vec4f { return vec4f(1.0); }\", { USE_GLOW: true });"
+  },
+  {
+    "name": "createCurvePath",
+    "kind": "function",
+    "one_line": "Combines multiple 3D curve samplers into a single continuous parameterized path.",
+    "plain": ["join 3d curves into path", "chain splines together", "combine multiple 3d curves", "sequence curve segments"],
+    "technical": ["composite curve path", "piecewise curve"],
+    "related": ["sampleCurvePath", "quadraticBezier3"],
+    "example": "const path = createCurvePath([(t) => [t, 0, 0], (t) => [1, t, 0]]);"
+  },
+  {
+    "name": "depthMaterial",
+    "kind": "function",
+    "one_line": "Builds a Material3D preset that shades surfaces by linear view depth.",
+    "plain": ["depth shaded 3d material", "z buffer visual material", "greyscale depth surface", "distance from camera material"],
+    "technical": ["depth material preset", "view depth shader"],
+    "related": ["normalMaterial", "materials"],
+    "example": "<Mesh geometry=\"sphere\" material={depthMaterial()} />"
+  },
+  {
+    "name": "ellipseCurve",
+    "kind": "function",
+    "one_line": "Creates an elliptical curve sampler on the XY plane in 3D space.",
+    "plain": ["sample oval 3d curve", "elliptical path generator", "2d ellipse in 3d space", "orbit ellipse sampler"],
+    "technical": ["parametric ellipse curve"],
+    "related": ["arcCurve", "createCurvePath"],
+    "example": "const curve = ellipseCurve(0, 0, 2, 1, 0, Math.PI * 2);"
+  },
+  {
+    "name": "intersectRayBox",
+    "kind": "function",
+    "one_line": "Returns the intersection point of a 3D ray and an axis-aligned box, or null.",
+    "plain": ["ray hit test against box", "pick 3d box with ray", "raycast bounding box", "line intersects 3d box"],
+    "technical": ["ray aabb intersection", "slab test"],
+    "related": ["rayFromScreen", "intersectRaySphere"],
+    "example": "const hit = intersectRayBox(ray, { min: [-1, -1, -1], max: [1, 1, 1] });"
+  },
+  {
+    "name": "intersectRayPlane",
+    "kind": "function",
+    "one_line": "Returns the intersection point of a 3D ray and an infinite plane, or null.",
+    "plain": ["ray hit test against plane", "raycast infinite plane", "cursor ray onto geometric plane", "find where ray meets plane"],
+    "technical": ["ray plane intersection"],
+    "related": ["rayFromScreen", "intersectRayTriangle"],
+    "example": "const hit = intersectRayPlane(ray, { normal: [0, 1, 0], constant: 0 });"
+  },
+  {
+    "name": "intersectRaySphere",
+    "kind": "function",
+    "one_line": "Returns the nearest intersection point of a 3D ray and a sphere, or null.",
+    "plain": ["ray hit test against sphere", "pick 3d sphere with ray", "raycast sphere bounds", "line intersects ball"],
+    "technical": ["ray sphere intersection"],
+    "related": ["rayFromScreen", "intersectRayBox"],
+    "example": "const hit = intersectRaySphere(ray, { center: [0, 0, 0], radius: 1 });"
+  },
+  {
+    "name": "intersectRayTriangle",
+    "kind": "function",
+    "one_line": "Returns the intersection point of a 3D ray and a triangle, or null.",
+    "plain": ["ray hit test against triangle", "raycast mesh face", "pick triangle with ray", "moller trumbore ray test"],
+    "technical": ["ray triangle intersection"],
+    "related": ["rayFromScreen", "intersectRayPlane"],
+    "example": "const hit = intersectRayTriangle(ray, [0, 0, 0], [1, 0, 0], [0, 1, 0]);"
+  },
+  {
+    "name": "isClockWise",
+    "kind": "function",
+    "one_line": "Reports whether a 2D polygon contour winds clockwise.",
+    "plain": ["check polygon winding order", "is 2d shape clockwise", "detect contour direction", "winding sign of points"],
+    "technical": ["polygon winding order", "signed area sign"],
+    "related": ["shapeArea", "triangulateShape"],
+    "example": "const cw = isClockWise([[0, 0], [1, 0], [1, 1]]);"
+  },
+  {
+    "name": "lambertMaterial",
+    "kind": "function",
+    "one_line": "Builds a non-metallic matte diffuse Material3D preset.",
+    "plain": ["matte diffuse 3d material", "chalky non shiny surface", "simple flat diffuse material", "threejs lambert material port"],
+    "technical": ["lambertian diffuse preset"],
+    "related": ["phongMaterial", "materials"],
+    "example": "<Mesh geometry=\"box\" material={lambertMaterial({ color: \"#38bdf8\" })} />"
+  },
+  {
+    "name": "lineCurve3",
+    "kind": "function",
+    "one_line": "Creates a straight-line curve sampler between two 3D points.",
+    "plain": ["straight line 3d sampler", "lerp segment curve", "linear 3d path helper", "point along 3d segment"],
+    "technical": ["linear 3d curve"],
+    "related": ["createCurvePath", "quadraticBezier3"],
+    "example": "const curve = lineCurve3([0, 0, 0], [2, 1, 0]);"
+  },
+  {
+    "name": "material.alphaMap",
+    "kind": "setting",
+    "one_line": "A greyscale texture whose green channel scales surface opacity.",
+    "plain": ["cutout opacity from texture", "greyscale alpha mask map", "transparency pattern image", "fade parts with mask map"],
+    "technical": ["alpha mask texture", "opacity map"],
+    "related": ["material.alphaMode", "material.alphaTest"],
+    "example": "material={{ transparent: true, alphaMap: \"assets/mask.png\" }}"
+  },
+  {
+    "name": "material.alphaTest",
+    "kind": "setting",
+    "one_line": "Alias for alpha cutoff threshold discarding pixels below the given alpha.",
+    "plain": ["discard faint alpha pixels", "leaf cutout alpha threshold", "hard edge transparency cutoff", "alpha clip threshold"],
+    "technical": ["alpha test cutoff", "alpha clip"],
+    "related": ["material.alphaMode", "material.alphaMap"],
+    "example": "material={{ map: \"assets/leaf.png\", alphaTest: 0.5 }}"
+  },
+  {
+    "name": "material.clipPlanes",
+    "kind": "setting",
+    "one_line": "Up to four per-material world-space clipping planes [nx, ny, nz, d].",
+    "plain": ["slice material with multiple planes", "box cutaway on one mesh", "multi plane material clip", "section cut single object"],
+    "technical": ["per material clip planes"],
+    "related": ["material.clipPlane", "Scene3D.clipPlanes"],
+    "example": "material={{ clipPlanes: [[0, -1, 0, 0.5], [1, 0, 0, 0.5]] }}"
+  },
+  {
+    "name": "material.colorWrite",
+    "kind": "setting",
+    "one_line": "Controls whether drawing this material writes colour pixels (false for depth/stencil masks).",
+    "plain": ["invisible occluder mesh", "write depth without colour", "hide colour keep stencil", "depth mask only material"],
+    "technical": ["color write mask", "depth prepass occluder"],
+    "related": ["material.depthWrite", "material.stencil"],
+    "example": "material={{ colorWrite: false }}"
+  },
+  {
+    "name": "material.depthWrite",
+    "kind": "setting",
+    "one_line": "Controls whether drawing this material writes to the depth buffer.",
+    "plain": ["stop writing depth buffer", "translucent glow without z occlusion", "disable z buffer writes", "force depth write on blend"],
+    "technical": ["depth buffer write", "z write toggle"],
+    "related": ["material.colorWrite", "material.renderOrder"],
+    "example": "material={{ transparent: true, depthWrite: false }}"
+  },
+  {
+    "name": "material.dithering",
+    "kind": "setting",
+    "one_line": "Adds subtle ordered screen-space dithering to reduce 8-bit gradient banding.",
+    "plain": ["remove colour banding on mesh", "smooth dark gradient steps", "dither 8 bit shading", "fix gradient stripes on surface"],
+    "technical": ["ordered dithering", "debanding"],
+    "related": ["Scene3D.toneMapping", "material.roughness"],
+    "example": "material={{ dithering: true }}"
+  },
+  {
+    "name": "material.gradientMap",
+    "kind": "setting",
+    "one_line": "A 1D ramp texture quantizing diffuse toon shading steps.",
+    "plain": ["custom cel shading ramp", "toon gradient texture map", "banded cartoon shading ramp", "stepped anime shade lookup"],
+    "technical": ["toon gradient map", "1d shading ramp"],
+    "related": ["material.toonSteps", "material.roughness"],
+    "example": "material={{ gradientMap: \"assets/toon-ramp.png\" }}"
+  },
+  {
+    "name": "material.lightMap",
+    "kind": "setting",
+    "one_line": "A pre-baked indirect irradiance texture added to diffuse lighting.",
+    "plain": ["baked global illumination map", "prelit indirect light texture", "baked room bounce lighting", "lightmap texture on mesh"],
+    "technical": ["baked lightmap", "indirect irradiance map"],
+    "related": ["material.lightMapIntensity", "material.aoMap"],
+    "example": "material={{ lightMap: \"assets/lightmap.png\" }}"
+  },
+  {
+    "name": "material.lightMapIntensity",
+    "kind": "setting",
+    "one_line": "Multiplier scaling the brightness of material.lightMap.",
+    "plain": ["brighten baked lightmap", "scale lightmap strength", "dim indirect light texture", "boost baked bounce glow"],
+    "technical": ["lightmap intensity"],
+    "related": ["material.lightMap"],
+    "example": "material={{ lightMap: \"assets/lightmap.png\", lightMapIntensity: 1.4 }}"
+  },
+  {
+    "name": "material.polygonOffset",
+    "kind": "setting",
+    "one_line": "Biases depth values to prevent z-fighting on coplanar overlays or decals.",
+    "plain": ["fix z fighting flicker", "coplanar sticker depth bias", "prevent overlapping face flicker", "depth offset for overlays"],
+    "technical": ["polygon offset", "depth bias"],
+    "related": ["material.polygonOffsetFactor", "material.polygonOffsetUnits"],
+    "example": "material={{ polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }}"
+  },
+  {
+    "name": "material.polygonOffsetFactor",
+    "kind": "setting",
+    "one_line": "Slope-scaled depth bias factor when material.polygonOffset is true.",
+    "plain": ["slope depth bias strength", "tune z fighting slope offset", "push coplanar surface forward", "polygon offset slope scale"],
+    "technical": ["depth slope scale"],
+    "related": ["material.polygonOffset", "material.polygonOffsetUnits"],
+    "example": "material={{ polygonOffset: true, polygonOffsetFactor: -1 }}"
+  },
+  {
+    "name": "material.polygonOffsetUnits",
+    "kind": "setting",
+    "one_line": "Constant depth bias units when material.polygonOffset is true.",
+    "plain": ["constant depth bias steps", "tune coplanar depth nudge", "polygon offset constant units", "small z buffer shift"],
+    "technical": ["constant depth bias"],
+    "related": ["material.polygonOffset", "material.polygonOffsetFactor"],
+    "example": "material={{ polygonOffset: true, polygonOffsetUnits: -2 }}"
+  },
+  {
+    "name": "material.renderOrder",
+    "kind": "setting",
+    "one_line": "Integer draw order overriding default sorting; higher values draw later.",
+    "plain": ["draw mesh after others", "control 3d draw priority", "layer transparent meshes manually", "sort draw order explicitly"],
+    "technical": ["explicit render order", "draw sort key"],
+    "related": ["material.depthWrite", "material.stencil"],
+    "example": "material={{ transparent: true, renderOrder: 10 }}"
+  },
+  {
+    "name": "material.stencil",
+    "kind": "setting",
+    "one_line": "Configures hardware stencil buffer tests and operations for portal or mask effects.",
+    "plain": ["portal window stencil mask", "cutout mask in 3d", "draw only inside stencil", "stencil buffer masking"],
+    "technical": ["stencil buffer state", "stencil test"],
+    "related": ["material.colorWrite", "material.renderOrder"],
+    "example": "material={{ stencil: { func: \"equal\", ref: 1 } }}"
+  },
+  {
+    "name": "normalMaterial",
+    "kind": "function",
+    "one_line": "Builds a Material3D preset visualizing world/surface normals as RGB colours.",
+    "plain": ["rainbow surface normal look", "debug mesh normals colour", "threejs normal material port", "normal vector colour shading"],
+    "technical": ["normal visualization material"],
+    "related": ["depthMaterial", "Scene3D.output"],
+    "example": "<Mesh geometry=\"sphere\" material={normalMaterial()} />"
+  },
+  {
+    "name": "phongMaterial",
+    "kind": "function",
+    "one_line": "Builds a glossy specular Material3D preset from shininess.",
+    "plain": ["classic glossy plastic look", "threejs phong material port", "shiny highlight material preset", "specular shininess material"],
+    "technical": ["phong specular preset"],
+    "related": ["lambertMaterial", "materials"],
+    "example": "<Mesh geometry=\"sphere\" material={phongMaterial({ color: \"#f43f5e\", shininess: 80 })} />"
+  },
+  {
+    "name": "post.aa",
+    "kind": "setting",
+    "one_line": "Enables screen-space FXAA anti-aliasing in the 3D post-processing pass.",
+    "plain": ["smooth jagged 3d edges", "post process anti aliasing", "fxaa edge smoothing", "clean aliased 3d outlines"],
+    "technical": ["fxaa post pass", "screen space anti aliasing"],
+    "related": ["Scene3D.antialias", "Scene3D.post"],
+    "example": "post={{ aa: true }}"
+  },
+  {
+    "name": "post.anamorphicFlare",
+    "kind": "setting",
+    "one_line": "Adds horizontal cinema-lens streak flares across bright highlights.",
+    "plain": ["wide horizontal lens streaks", "sci fi anamorphic glare", "cinema blue streak flare", "horizontal highlight bloom"],
+    "technical": ["anamorphic streak flare"],
+    "related": ["Scene3D.bloom", "LensFlare3D"],
+    "example": "post={{ anamorphicFlare: 0.6 }}"
+  },
+  {
+    "name": "post.glitch",
+    "kind": "setting",
+    "one_line": "Applies deterministic scanline jitter and RGB split glitching to the 3D frame.",
+    "plain": ["digital glitch on 3d", "cyberpunk scanline tear", "vhs jitter on 3d scene", "corrupted signal 3d pass"],
+    "technical": ["3d post glitch"],
+    "related": ["Fx.glitch", "Scene3D.post"],
+    "example": "post={{ glitch: 0.5 }}"
+  },
+  {
+    "name": "post.gtao",
+    "kind": "setting",
+    "one_line": "Ground-truth ambient occlusion strength darkening tight 3D contact crevices.",
+    "plain": ["deep contact corner shadows", "ground truth ambient occlusion", "rich crevice shading 3d", "soft contact darkening"],
+    "technical": ["gtao", "ground truth ao"],
+    "related": ["Scene3D.ssao", "Scene3D.post"],
+    "example": "post={{ gtao: 0.7 }}"
+  },
+  {
+    "name": "post.halftone",
+    "kind": "setting",
+    "one_line": "Quantizes the 3D render into printed halftone dot patterns.",
+    "plain": ["comic book dot 3d", "newspaper print dots render", "halftone screen on 3d", "pop art dots 3d"],
+    "technical": ["3d halftone screen"],
+    "related": ["Fx.halftone", "Scene3D.post"],
+    "example": "post={{ halftone: 0.6 }}"
+  },
+  {
+    "name": "post.outline",
+    "kind": "setting",
+    "one_line": "Draws screen-space edge outlines around depth and normal discontinuities.",
+    "plain": ["cel ink outlines on 3d", "cartoon edge lines render", "technical blueprint edges 3d", "ink contour around objects"],
+    "technical": ["screen space outline", "edge detection pass"],
+    "related": ["Edges3D", "material.toonSteps"],
+    "example": "post={{ outline: 0.8 }}"
+  },
+  {
+    "name": "post.sharpen",
+    "kind": "setting",
+    "one_line": "Enhances local crispness and edge micro-contrast in the 3D post pass.",
+    "plain": ["crisper 3d details", "sharpen soft 3d render", "bring out fine textures", "punchy edge sharpness"],
+    "technical": ["unsharp mask 3d", "edge contrast kernel"],
+    "related": ["Fx.sharpen", "Scene3D.post"],
+    "example": "post={{ sharpen: 0.4 }}"
+  },
+  {
+    "name": "post.ssr",
+    "kind": "setting",
+    "one_line": "Adds screen-space reflections across glossy 3D surfaces.",
+    "plain": ["glossy floor reflections", "mirror wet street reflections", "screen space reflection bounce", "shiny surface reflects scene"],
+    "technical": ["screen space reflections", "ssr"],
+    "related": ["Reflector3D", "material.roughness"],
+    "example": "post={{ ssr: 0.6 }}"
+  },
+  {
+    "name": "post.tiltShift",
+    "kind": "setting",
+    "one_line": "Blurs top and bottom bands for a miniature diorama lens look.",
+    "plain": ["miniature toy city blur", "diorama tilt shift focus", "blur top and bottom 3d", "tiny scale model look"],
+    "technical": ["tilt shift blur", "miniature faking"],
+    "related": ["Scene3D.dof", "Scene3D.post"],
+    "example": "post={{ tiltShift: 0.5 }}"
+  },
+  {
+    "name": "quadraticBezier3",
+    "kind": "function",
+    "one_line": "Evaluates a 3D quadratic Bezier curve at parameter t in 0..1.",
+    "plain": ["point on 3d bezier", "curved arc between three points", "smooth 3d spline helper", "evaluate quadratic curve"],
+    "technical": ["quadratic bezier 3d"],
+    "related": ["sampleQuadraticBezier3", "createCurvePath"],
+    "example": "const p = quadraticBezier3([0, 0, 0], [1, 2, 0], [2, 0, 0], 0.5);"
+  },
+  {
+    "name": "rayFromScreen",
+    "kind": "function",
+    "one_line": "Builds a 3D world-space ray passing through a 2D pixel coordinate.",
+    "plain": ["cast ray from screen pixel", "pick 3d object at cursor", "screen point to 3d ray", "camera picking ray helper"],
+    "technical": ["camera picking ray", "screen to ray"],
+    "related": ["unprojectFromScreen", "intersectRayPlane"],
+    "example": "const ray = rayFromScreen([960, 540], { position: [0, 0, 5], target: [0, 0, 0] }, 1920, 1080);"
+  },
+  {
+    "name": "sampleCurvePath",
+    "kind": "function",
+    "one_line": "Samples a list of points evenly along a 3D curve path.",
+    "plain": ["polyline points from curve", "bake curve into vertices", "discretize 3d spline path", "get points for line3d"],
+    "technical": ["curve sampling", "polyline discretization"],
+    "related": ["createCurvePath", "Line3D"],
+    "example": "const pts = sampleCurvePath([(t) => [t, Math.sin(t), 0]], 24);"
+  },
+  {
+    "name": "sampleQuadraticBezier3",
+    "kind": "function",
+    "one_line": "Samples a 3D quadratic Bezier curve into a list of evenly spaced points.",
+    "plain": ["points along bezier arc", "bezier curve to line points", "draw bezier with line3d", "sample 3d curved arc"],
+    "technical": ["bezier discretization"],
+    "related": ["quadraticBezier3", "Line3D"],
+    "example": "const pts = sampleQuadraticBezier3([0, 0, 0], [1, 2, 0], [2, 0, 0], 16);"
+  },
+  {
+    "name": "shapeArea",
+    "kind": "function",
+    "one_line": "Computes the signed area of a 2D polygon contour.",
+    "plain": ["measure 2d polygon area", "signed area of contour", "area inside 2d points", "shoelace polygon area"],
+    "technical": ["shoelace formula", "signed polygon area"],
+    "related": ["isClockWise", "triangulateShape"],
+    "example": "const area = shapeArea([[0, 0], [2, 0], [2, 2], [0, 2]]);"
+  },
+  {
+    "name": "sphereContainsPoint",
+    "kind": "function",
+    "one_line": "Tests whether a 3D point lies inside a bounding sphere.",
+    "plain": ["is point inside sphere", "check radius distance 3d", "test point in ball", "sphere containment check"],
+    "technical": ["bounding sphere test"],
+    "related": ["sphereFromPoints", "sphereIntersectsSphere"],
+    "example": "const inside = sphereContainsPoint({ center: [0, 0, 0], radius: 2 }, [0, 1, 0]);"
+  },
+  {
+    "name": "sphereFromPoints",
+    "kind": "function",
+    "one_line": "Computes a bounding sphere enclosing a list of 3D points.",
+    "plain": ["fit sphere around points", "bounding ball of vertices", "center and radius from points", "enclosing sphere helper"],
+    "technical": ["bounding sphere fit"],
+    "related": ["box3FromPoints", "sphereContainsPoint"],
+    "example": "const s = sphereFromPoints([[-1, 0, 0], [1, 0, 0]]);"
+  },
+  {
+    "name": "sphereIntersectsSphere",
+    "kind": "function",
+    "one_line": "Tests whether two 3D bounding spheres overlap.",
+    "plain": ["do two spheres overlap", "check ball collision 3d", "sphere distance overlap test", "bounding sphere intersection"],
+    "technical": ["sphere overlap test"],
+    "related": ["sphereContainsPoint", "box3IntersectsBox"],
+    "example": "const hit = sphereIntersectsSphere({ center: [0, 0, 0], radius: 1 }, { center: [1, 0, 0], radius: 1 });"
+  },
+  {
+    "name": "triangulateShape",
+    "kind": "function",
+    "one_line": "Triangulates a 2D polygon contour and optional holes into triangle index triples.",
+    "plain": ["split 2d polygon into triangles", "earcut polygon with holes", "mesh triangles from 2d shape", "triangulate flat contour"],
+    "technical": ["polygon triangulation", "ear clipping"],
+    "related": ["Extrude3D", "Polygon3D", "shapeArea"],
+    "example": "const tris = triangulateShape([[0, 0], [2, 0], [2, 2], [0, 2]]);"
+  },
+  {
+    "name": "unprojectFromScreen",
+    "kind": "function",
+    "one_line": "Maps a 2D screen pixel and NDC depth back into 3D world coordinates.",
+    "plain": ["screen pixel to world point", "convert mouse xy to 3d", "reverse project screen coordinate", "pixel coordinate in world space"],
+    "technical": ["screen unprojection", "inverse view projection"],
+    "related": ["rayFromScreen", "Camera3D.projectionMatrix"],
+    "example": "const world = unprojectFromScreen([960, 540], { position: [0, 0, 5], target: [0, 0, 0] }, 1920, 1080);"
   }
 ]

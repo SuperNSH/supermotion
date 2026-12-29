@@ -104,6 +104,16 @@ pub fn primitive(kind: &str, args: &[f32]) -> Result<Mesh> {
         "dodecahedron" => dodecahedron(args.positive(0, 1.0)?, args.detail(1)?),
         "torusKnot" => torus_knot(&args)?,
         "ring" => ring(args.non_negative(0, 0.5)?, args.positive(1, 1.0)?, args.count(2, 32)?)?,
+        "convex" => {
+            if args.values.len() < 12 || !args.values.len().is_multiple_of(3) {
+                return Err(Error::new(
+                    "geometry \"convex\" needs a flat list of at least 4 3D points (multiple of 3 floats)",
+                ));
+            }
+            let points: Vec<Vec3> =
+                args.values.as_chunks::<3>().0.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
+            convex_hull(&points)?
+        }
         other => return Err(Error::new(format!("unknown geometry \"{other}\""))),
     };
     mesh.check()?;
@@ -1735,6 +1745,125 @@ fn icosahedron(radius: f32, detail: u32) -> Mesh {
     ];
     let triangles = FACES.iter().map(|face| face.map(|index| vertices[index])).collect();
     subdivided_polyhedron(triangles, radius, detail)
+}
+
+fn convex_hull(points: &[Vec3]) -> Result<Mesh> {
+    if points.len() < 4 {
+        return Err(Error::new("geometry \"convex\" needs at least 4 points"));
+    }
+    if points.iter().any(|p| !p.is_finite()) {
+        return Err(Error::new("geometry \"convex\" points must be finite"));
+    }
+    let cmp_vec =
+        |a: &Vec3, b: &Vec3| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)).then_with(|| a.z.total_cmp(&b.z));
+    let i0 = (0..points.len()).min_by(|&a, &b| cmp_vec(&points[a], &points[b])).unwrap();
+    let i1 = (0..points.len())
+        .max_by(|&a, &b| points[a].distance_squared(points[i0]).total_cmp(&points[b].distance_squared(points[i0])))
+        .unwrap();
+    let scale = points[i1].distance(points[i0]);
+    if scale <= 1e-6 {
+        return Err(Error::new("geometry \"convex\" needs at least 4 non-coplanar points"));
+    }
+    let dir = (points[i1] - points[i0]) / scale;
+    let line_dist_sq = |p: Vec3| {
+        let v = p - points[i0];
+        (v - dir * v.dot(dir)).length_squared()
+    };
+    let i2 = (0..points.len()).max_by(|&a, &b| line_dist_sq(points[a]).total_cmp(&line_dist_sq(points[b]))).unwrap();
+    if line_dist_sq(points[i2]).sqrt() <= 1e-6 * scale {
+        return Err(Error::new("geometry \"convex\" needs at least 4 non-coplanar points"));
+    }
+    let tri_normal = (points[i1] - points[i0]).cross(points[i2] - points[i0]).normalize();
+    let plane_dist = |p: Vec3| (p - points[i0]).dot(tri_normal).abs();
+    let i3 = (0..points.len()).max_by(|&a, &b| plane_dist(points[a]).total_cmp(&plane_dist(points[b]))).unwrap();
+    let eps = 1e-6 * scale;
+    if plane_dist(points[i3]) <= eps {
+        return Err(Error::new("geometry \"convex\" needs at least 4 non-coplanar points"));
+    }
+
+    let interior = (points[i0] + points[i1] + points[i2] + points[i3]) * 0.25;
+    let make_face = |a: usize, b: usize, c: usize| -> ([usize; 3], Vec3) {
+        let (pa, pb, pc) = (points[a], points[b], points[c]);
+        let n = (pb - pa).cross(pc - pa);
+        if n.dot(interior - pa) > 0.0 {
+            ([a, c, b], -n.normalize_or_zero())
+        } else {
+            ([a, b, c], n.normalize_or_zero())
+        }
+    };
+
+    let mut faces: Vec<([usize; 3], Vec3)> =
+        vec![make_face(i0, i1, i2), make_face(i0, i1, i3), make_face(i1, i2, i3), make_face(i2, i0, i3)];
+
+    for p_idx in 0..points.len() {
+        if p_idx == i0 || p_idx == i1 || p_idx == i2 || p_idx == i3 {
+            continue;
+        }
+        let p = points[p_idx];
+        let mut visible = Vec::new();
+        for (fi, &(tri, normal)) in faces.iter().enumerate() {
+            if (p - points[tri[0]]).dot(normal) > eps {
+                visible.push(fi);
+            }
+        }
+        if visible.is_empty() {
+            continue;
+        }
+        let mut is_visible = vec![false; faces.len()];
+        for &fi in &visible {
+            is_visible[fi] = true;
+        }
+        let mut visible_edges: FxHashMap<(usize, usize), usize> = FxHashMap::default();
+        for &fi in &visible {
+            let [a, b, c] = faces[fi].0;
+            for edge in [(a, b), (b, c), (c, a)] {
+                *visible_edges.entry(edge).or_insert(0) += 1;
+            }
+        }
+        let mut horizon = Vec::new();
+        for &fi in &visible {
+            let [a, b, c] = faces[fi].0;
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                if !visible_edges.contains_key(&(v, u)) {
+                    horizon.push((u, v));
+                }
+            }
+        }
+        let mut kept = Vec::with_capacity(faces.len() - visible.len() + horizon.len());
+        for (fi, face) in faces.into_iter().enumerate() {
+            if !is_visible[fi] {
+                kept.push(face);
+            }
+        }
+        for (u, v) in horizon {
+            let face = make_face(u, v, p_idx);
+            if face.1.length_squared() > 0.0 {
+                kept.push(face);
+            }
+        }
+        faces = kept;
+    }
+
+    let out_len = faces.len() * 3;
+    let mut mesh = Mesh {
+        positions: Vec::with_capacity(out_len),
+        normals: Vec::with_capacity(out_len),
+        uvs: Vec::with_capacity(out_len),
+        uvs1: Vec::new(),
+        colors: Vec::new(),
+        indices: Vec::with_capacity(out_len),
+        laid_on: Vec::new(),
+    };
+    for ([ia, ib, ic], normal) in faces {
+        let (a, b, c) = (points[ia], points[ib], points[ic]);
+        let base = mesh.positions.len() as u32;
+        mesh.positions.extend([a, b, c]);
+        mesh.normals.extend([normal; 3]);
+        mesh.uvs.extend(seam_free([sphere_uv(a), sphere_uv(b), sphere_uv(c)]));
+        mesh.indices.extend([base, base + 1, base + 2]);
+    }
+    mesh.check()?;
+    Ok(mesh)
 }
 
 fn sphere_uv(point: Vec3) -> Vec2 {

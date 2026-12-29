@@ -47,6 +47,9 @@ pub(crate) fn check(scene: &Scene, settings: PathTrace) -> Result<()> {
     if scene.ssao.is_some_and(|ssao| ssao.intensity > 0.0) {
         return refuse("ssao; it traces its own contact shading");
     }
+    if !scene.clip_planes.is_empty() {
+        return refuse("scene clipPlanes");
+    }
     check_objects(&scene.objects, None)
 }
 
@@ -73,7 +76,14 @@ pub(crate) fn check_objects(objects: &[Object], component: Option<&str>) -> Resu
             ("wireframe", material.wireframe),
             ("shadowCatcher", material.shadow_catcher.is_some()),
             ("additive blending", material.blending == Blending::Additive),
+            ("multiply blending", material.blending == Blending::Multiply),
             ("fur", material.fur),
+            ("stencil", material.stencil().is_some()),
+            ("colorWrite=false", !material.color_write()),
+            ("polygonOffset", material.polygon_offset()),
+            ("clipPlanes", !material.clip_planes().is_empty()),
+            ("lightMap", material.light_map().is_some()),
+            ("gradientMap", material.gradient_map().is_some()),
         ] {
             if present {
                 return refuse(name);
@@ -1119,6 +1129,8 @@ mod tests {
             near: 0.1,
             far: 100.0,
             equirect: false,
+            lens_shift: Vec2::ZERO,
+            projection_matrix: None,
         };
         (world, materials, lights, camera)
     }
