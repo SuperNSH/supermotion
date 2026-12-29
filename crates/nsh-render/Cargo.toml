@@ -35,6 +35,9 @@ unicode-segmentation.workspace = true
 skia-safe = { workspace = true, features = ["ganesh", "vulkan"] }
 ash.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 skia-safe = { workspace = true, features = ["ganesh", "metal"] }
 objc2.workspace = true

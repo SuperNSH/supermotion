@@ -1,3 +1,7 @@
+#[cfg(target_os = "linux")]
+use std::collections::VecDeque;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
 use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
@@ -10,18 +14,25 @@ use skia_safe::{
     gpu::{self, BackendTexture, Budgeted, FlushInfo, Mipmapped, SurfaceOrigin},
 };
 
+#[cfg(target_os = "linux")]
+use crate::gpu_context::VulkanExternalBuffer;
+#[cfg(target_os = "linux")]
+use crate::gpu_yuv::ExternalYuv;
 use crate::{
     RenderError,
-    gpu::SHARED_TEXTURE_USAGES,
+    gpu::{SHARED_TEXTURE_USAGES, ShaderScratch},
     gpu_blend::{self, Batch, BlendBuffers},
-    gpu_context::{GaneshContext, SharedGpuContext},
+    gpu_context::{GaneshContext, QueueGuard, QueueSync, SharedGpuContext},
     gpu_filter::{self, FilterAtlas, FilterTile},
     gpu_yuv::{self, YuvBuffers},
 };
 
 const RESOURCE_CACHE_BYTES: usize = 512 << 20;
 const POOLED_TEXTURES: usize = 16;
+const POOLED_SHADER_TARGETS: usize = 8;
 const DEFERRED_DROP_FRAMES: u64 = 2;
+#[cfg(target_os = "linux")]
+const MAX_EXT_IN_FLIGHT_FRAMES: usize = 4;
 pub(crate) const MAP_PENDING: u8 = 0;
 const MAP_READY: u8 = 1;
 const MAP_FAILED: u8 = 2;
@@ -68,16 +79,27 @@ pub(crate) struct GpuLane {
     pub(crate) frame: u64,
     pub(crate) held: Vec<wgpu::Texture>,
     borrowed: Vec<Borrowed>,
+    restoring: Vec<Borrowed>,
     pool: Vec<wgpu::Texture>,
     pooled: Vec<wgpu::Texture>,
+    shader_target_pool: Vec<wgpu::Texture>,
+    shader_targets_used: Vec<wgpu::Texture>,
+    shader_scratch: Option<ShaderScratch>,
     deferred_drops: Vec<(u64, Arc<wgpu::Texture>)>,
     yuv: Option<YuvBuffers>,
+    #[cfg(target_os = "linux")]
+    ext_yuv: Option<ExternalYuv>,
+    #[cfg(target_os = "linux")]
+    ext_in_flight: VecDeque<(wgpu::SubmissionIndex, Arc<AtomicBool>, Vec<wgpu::Texture>)>,
     blend: Option<BlendBuffers>,
     filter_atlas: Option<FilterAtlas>,
     #[cfg(target_os = "macos")]
     io_surface: Option<IoSurfaceCache>,
     pub(crate) unflushed: usize,
     layouts: LayoutTracker,
+    pending_wgpu_waits: Vec<QueueSync>,
+    pending_skia_waits: Vec<QueueSync>,
+    gpu_in_flight: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,21 +181,36 @@ impl GpuLane {
             frame: 0,
             held: Vec::new(),
             borrowed: Vec::new(),
+            restoring: Vec::new(),
             pool: Vec::new(),
             pooled: Vec::new(),
+            shader_target_pool: Vec::new(),
+            shader_targets_used: Vec::new(),
+            shader_scratch: None,
             deferred_drops: Vec::new(),
             yuv: None,
+            #[cfg(target_os = "linux")]
+            ext_yuv: None,
+            #[cfg(target_os = "linux")]
+            ext_in_flight: VecDeque::new(),
             blend: None,
             filter_atlas: None,
             #[cfg(target_os = "macos")]
             io_surface: None,
             unflushed: 0,
             layouts: LayoutTracker::default(),
+            pending_wgpu_waits: Vec::new(),
+            pending_skia_waits: Vec::new(),
+            gpu_in_flight: false,
         })
     }
 
     pub(crate) fn shared(&self) -> &'static SharedGpuContext {
         self.shared
+    }
+
+    pub(crate) fn lock_ganesh_queue(&self) -> QueueGuard<'static> {
+        self.context.lock_queue()
     }
 
     pub(crate) fn surface(&mut self, size: (i32, i32)) -> Option<Surface> {
@@ -355,13 +392,83 @@ impl GpuLane {
         let texture = match self.pool.iter().position(|texture| (texture.width(), texture.height()) == size) {
             Some(index) => {
                 let texture = self.pool.remove(index);
-                self.recycle(&texture);
+                if !self.shared.is_multi_queue() {
+                    self.recycle(&texture);
+                }
                 texture
             }
             None => self.new_texture(size),
         };
         self.pooled.push(texture.clone());
         texture
+    }
+
+    pub(crate) fn shader_target(&mut self, size: (u32, u32)) -> wgpu::Texture {
+        let texture = match self.shader_target_pool.iter().position(|t| (t.width(), t.height()) == size) {
+            Some(index) => self.shader_target_pool.remove(index),
+            None => crate::gpu::make_shader_target(self.shared.device(), size.0, size.1),
+        };
+        self.set_texture_layout(&texture, ImageLayout::ColorAttachment);
+        self.shader_targets_used.push(texture.clone());
+        texture
+    }
+
+    pub(crate) fn shader_scratch_and_waits(&mut self) -> (&mut ShaderScratch, &mut Vec<QueueSync>) {
+        let device = self.shared.device();
+        let scratch = self.shader_scratch.get_or_insert_with(|| ShaderScratch::new(device));
+        (scratch, &mut self.pending_wgpu_waits)
+    }
+
+    pub(crate) fn push_skia_wait(&mut self, sync: QueueSync) {
+        self.pending_skia_waits.push(sync);
+    }
+
+    pub(crate) fn mark_external_wgpu_texture(&mut self) {
+        if let Some(sync) = self.shared.signal_from_wgpu() {
+            self.pending_skia_waits.push(sync);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_wgpu_waits(&mut self) -> Vec<QueueSync> {
+        std::mem::take(&mut self.pending_wgpu_waits)
+    }
+
+    fn drain_skia_waits_into(&mut self, surface: &mut Surface) {
+        if self.pending_skia_waits.is_empty() {
+            return;
+        }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            let syncs = std::mem::take(&mut self.pending_skia_waits);
+            let backend: Vec<_> = syncs.iter().map(|sync| sync.to_skia_semaphore()).collect();
+            if !surface.wait(&backend, true) {
+                let _ = self.shared.device().poll(wgpu::PollType::wait_indefinitely());
+                for sync in syncs {
+                    self.shared.destroy_sync(sync);
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            let _ = surface;
+            self.pending_skia_waits.clear();
+        }
+    }
+
+    pub(crate) fn drain_skia_waits_on_canvas(&mut self, canvas: &skia_safe::Canvas) {
+        if self.pending_skia_waits.is_empty() {
+            return;
+        }
+        // SAFETY: the canvas belongs to a live Ganesh surface for the duration of this draw call.
+        if let Some(mut surface) = unsafe { canvas.surface() } {
+            self.drain_skia_waits_into(&mut surface);
+        } else {
+            let _ = self.shared.device().poll(wgpu::PollType::wait_indefinitely());
+            for sync in self.pending_skia_waits.drain(..) {
+                self.shared.destroy_sync(sync);
+            }
+        }
     }
 
     pub(crate) fn new_texture(&mut self, (width, height): (u32, u32)) -> wgpu::Texture {
@@ -380,7 +487,7 @@ impl GpuLane {
         texture
     }
 
-    fn clear(&self, texture: &wgpu::Texture) {
+    fn clear(&mut self, texture: &wgpu::Texture) {
         let view = texture.create_view(&Default::default());
         let mut encoder = self.shared.device().create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         // why: wgpu zero-fills a texture it never wrote before sampling it, which would erase what Skia drew.
@@ -400,15 +507,17 @@ impl GpuLane {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let _queue = self.shared.lock_queue();
-        self.shared.queue().submit([encoder.finish()]);
+        let (_, signal) = self.shared.submit_wgpu(encoder.finish(), &mut Vec::new(), true);
+        if let Some(sync) = signal {
+            self.pending_skia_waits.push(sync);
+        }
     }
 
     pub(crate) fn texture_surface(&mut self, texture: &wgpu::Texture) -> Option<Surface> {
         let layout = self.texture_layout(texture);
         let backend = backend_texture(self.shared, texture, layout)?;
         let props = surface_props();
-        let surface = gpu::surfaces::wrap_backend_texture(
+        let mut surface = gpu::surfaces::wrap_backend_texture(
             &mut self.context,
             &backend,
             SurfaceOrigin::TopLeft,
@@ -417,39 +526,187 @@ impl GpuLane {
             None,
             Some(&props),
         )?;
+        self.drain_skia_waits_into(&mut surface);
         self.held.push(texture.clone());
         self.unflushed += 1;
+        self.gpu_in_flight = true;
         Some(surface)
     }
 
     pub(crate) fn read_yuv(&mut self, texture: &wgpu::Texture, planar: bool, out: &mut [u8]) -> Result<(), String> {
-        gpu_yuv::convert(self.shared, &mut self.yuv, texture, planar, out)
+        let result = gpu_yuv::convert(self.shared, &mut self.yuv, texture, planar, &mut self.pending_wgpu_waits, out);
+        self.set_texture_layout(texture, ImageLayout::ShaderReadOnly);
+        if result.is_ok() {
+            self.gpu_in_flight = false;
+        }
+        result
     }
 
-    pub(crate) fn hand_back(&mut self, surface: &mut Surface) -> bool {
-        self.hand_back_all(std::slice::from_mut(surface))
+    #[cfg(target_os = "linux")]
+    pub(crate) fn write_external_nv12(
+        &mut self,
+        texture: &wgpu::Texture,
+        dst: &VulkanExternalBuffer,
+        from_blend: bool,
+    ) -> Result<wgpu::SubmissionIndex, String> {
+        let (submission, done) = gpu_yuv::encode_to_external_nv12(
+            self.shared,
+            &mut self.ext_yuv,
+            texture,
+            dst.wgpu_buffer(),
+            dst.pitch(),
+            &mut self.pending_wgpu_waits,
+        )?;
+        if !from_blend {
+            self.set_texture_layout(texture, ImageLayout::ShaderReadOnly);
+        }
+        let textures = std::mem::take(&mut self.pooled);
+        if !textures.is_empty() {
+            self.ext_in_flight.push_back((submission.clone(), done, textures));
+        }
+        Ok(submission)
     }
 
-    pub(crate) fn hand_back_all(&mut self, surfaces: &mut [Surface]) -> bool {
-        let state = handed_back_state(self.shared, ImageLayout::ColorAttachment);
+    #[cfg(target_os = "linux")]
+    fn reclaim_ext_in_flight(&mut self) {
+        if self.ext_in_flight.is_empty() {
+            return;
+        }
+        let _ = self.shared.device().poll(wgpu::PollType::Poll);
+        while self.ext_in_flight.front().is_some_and(|(_, done, _)| done.load(Ordering::Acquire)) {
+            if let Some((_, _, textures)) = self.ext_in_flight.pop_front() {
+                for texture in textures {
+                    if self.pool.len() >= POOLED_TEXTURES {
+                        self.pool.remove(0);
+                    }
+                    self.pool.push(texture);
+                }
+            }
+        }
+        while self.ext_in_flight.len() > MAX_EXT_IN_FLIGHT_FRAMES
+            || self.ext_in_flight.iter().map(|(_, _, textures)| textures.len()).sum::<usize>() > POOLED_TEXTURES
+        {
+            let Some((submission, _, textures)) = self.ext_in_flight.pop_front() else {
+                break;
+            };
+            let _ = self.shared.wait_submission(submission);
+            for texture in textures {
+                if self.pool.len() >= POOLED_TEXTURES {
+                    self.pool.remove(0);
+                }
+                self.pool.push(texture);
+            }
+        }
+    }
+
+    pub(crate) fn hand_back(&mut self, surface: &mut Surface, texture: &wgpu::Texture) -> bool {
+        self.hand_back_all(std::slice::from_mut(surface), std::slice::from_ref(texture), false)
+    }
+
+    pub(crate) fn hand_back_final(&mut self, surface: &mut Surface, texture: &wgpu::Texture) -> bool {
+        self.hand_back_all(std::slice::from_mut(surface), std::slice::from_ref(texture), true)
+    }
+
+    pub(crate) fn hand_back_all(
+        &mut self,
+        surfaces: &mut [Surface],
+        textures: &[wgpu::Texture],
+        restore_borrowed: bool,
+    ) -> bool {
+        debug_assert_eq!(surfaces.len(), textures.len());
         self.unflushed = self.unflushed.saturating_sub(surfaces.len());
-        let _queue = self.shared.lock_queue();
-        surfaces.iter_mut().all(|surface| {
-            self.context.flush_surface_with_texture_state(surface, &FlushInfo::default(), state.as_ref()).is_ok()
-        }) && self.context.submit(None)
+        if surfaces.is_empty() {
+            return true;
+        }
+        let _queue = self.context.lock_queue();
+        self.drain_skia_waits_into(&mut surfaces[0]);
+        let mut ok = true;
+        let last = surfaces.len() - 1;
+        for (surface, texture) in surfaces[..last].iter_mut().zip(&textures[..last]) {
+            let state = handed_back_state(self.shared, self.texture_layout(texture));
+            if self.context.flush_surface_with_texture_state(surface, &FlushInfo::default(), state.as_ref()).is_err() {
+                ok = false;
+            }
+        }
+        let last_state = handed_back_state(self.shared, self.texture_layout(&textures[last]));
+        let signal_sync = self.shared.acquire_skia_signal_sync();
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let signaled_by_skia = {
+            let mut backend_sems = signal_sync.map(|sync| [sync.to_skia_semaphore()]);
+            let mut info = FlushInfo::default();
+            if let Some(sems) = backend_sems.as_mut() {
+                // SAFETY: `backend_sems` lives until after `flush_surface_with_texture_state` returns.
+                unsafe { info.set_signal_semaphores(sems) };
+            }
+            match self.context.flush_surface_with_texture_state(&mut surfaces[last], &info, last_state.as_ref()) {
+                Ok(submitted) => submitted == gpu::SemaphoresSubmitted::Yes,
+                Err(error) => {
+                    ok = false;
+                    error.submitted == gpu::SemaphoresSubmitted::Yes
+                }
+            }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let signaled_by_skia = {
+            let _ = signal_sync;
+            if self
+                .context
+                .flush_surface_with_texture_state(&mut surfaces[last], &FlushInfo::default(), last_state.as_ref())
+                .is_err()
+            {
+                ok = false;
+            }
+            false
+        };
+        if restore_borrowed {
+            self.queue_borrowed_restores();
+        }
+        let submitted = self.context.submit(None);
+        if let Some(sync) = signal_sync {
+            if signaled_by_skia && submitted {
+                self.pending_wgpu_waits.push(sync);
+            } else if signaled_by_skia {
+                let _ = self.context.submit(gpu::SyncCpu::Yes);
+                self.shared.destroy_sync(sync);
+            } else {
+                self.shared.recycle_unused_sync(sync);
+            }
+        }
+        self.gpu_in_flight = true;
+        ok && submitted
     }
 
     pub(crate) fn hand_back_readonly(&mut self, surface: &mut Surface) -> bool {
         let state = readonly_handed_back_state(self.shared);
         self.unflushed = self.unflushed.saturating_sub(1);
-        let _queue = self.shared.lock_queue();
-        self.context.flush_surface_with_texture_state(surface, &FlushInfo::default(), state.as_ref()).is_ok()
-            && self.context.submit(None)
+        let _queue = self.context.lock_queue();
+        self.drain_skia_waits_into(surface);
+        // why: multi-queue workers can sample a published shared-cache texture immediately on another VkQueue.
+        let sync = if self.shared.is_multi_queue() { gpu::SyncCpu::Yes } else { gpu::SyncCpu::No };
+        let ok = self.context.flush_surface_with_texture_state(surface, &FlushInfo::default(), state.as_ref()).is_ok()
+            && self.context.submit(sync);
+        if !self.shared.is_multi_queue() {
+            self.gpu_in_flight = true;
+        }
+        ok
+    }
+
+    pub(crate) fn prepare_for_read_pixels(&mut self, surface: &mut Surface) {
+        let _queue = self.context.lock_queue();
+        self.drain_skia_waits_into(surface);
+        if self.shared.backend() == wgpu::Backend::Vulkan && !self.borrowed.is_empty() {
+            let _ = self.context.flush_surface(surface);
+            self.queue_borrowed_restores();
+        }
+    }
+
+    pub(crate) fn mark_gpu_idle(&mut self) {
+        self.gpu_in_flight = false;
     }
 
     pub(crate) fn flush_unflushed(&mut self) {
         if self.unflushed > 0 {
-            let _queue = self.shared.lock_queue();
+            let _queue = self.context.lock_queue();
             let _ = self.context.flush_and_submit();
             self.unflushed = 0;
         }
@@ -467,7 +724,7 @@ impl GpuLane {
         texture_layout_key(texture).map_or(ImageLayout::ColorAttachment, |key| self.layouts.get(key))
     }
 
-    fn set_texture_layout(&mut self, texture: &wgpu::Texture, layout: ImageLayout) {
+    pub(crate) fn set_texture_layout(&mut self, texture: &wgpu::Texture, layout: ImageLayout) {
         if let Some(key) = texture_layout_key(texture) {
             self.layouts.set(key, layout);
         }
@@ -504,6 +761,7 @@ impl GpuLane {
             None,
         )?;
         borrowed.images[usize::from(premultiplied)] = Some(image.clone());
+        self.gpu_in_flight = true;
         Some(image)
     }
 
@@ -536,6 +794,7 @@ impl GpuLane {
             None,
         )?;
         borrowed.images[1] = Some(image.clone());
+        self.gpu_in_flight = true;
         Some(image)
     }
 
@@ -557,6 +816,26 @@ impl GpuLane {
 
     pub(crate) fn release_held(&mut self) {
         self.restore_borrowed();
+        if !self.pending_wgpu_waits.is_empty() {
+            let _queue = self.context.lock_queue();
+            let _ = self.context.submit(gpu::SyncCpu::Yes);
+            self.gpu_in_flight = false;
+            for sync in self.pending_wgpu_waits.drain(..) {
+                self.shared.destroy_sync(sync);
+            }
+        }
+        if !self.pending_skia_waits.is_empty() {
+            let _ = self.shared.device().poll(wgpu::PollType::wait_indefinitely());
+            for sync in self.pending_skia_waits.drain(..) {
+                self.shared.destroy_sync(sync);
+            }
+        }
+        if self.shared.is_multi_queue() && self.gpu_in_flight && !self.held.is_empty() {
+            let _queue = self.context.lock_queue();
+            let _ = self.context.submit(gpu::SyncCpu::Yes);
+            self.gpu_in_flight = false;
+        }
+        self.restoring.clear();
         self.held.clear();
         for texture in self.pooled.drain(..) {
             if self.pool.len() >= POOLED_TEXTURES {
@@ -564,30 +843,60 @@ impl GpuLane {
             }
             self.pool.push(texture);
         }
-        let _ = self.shared.device().poll(wgpu::PollType::Poll);
-        let frame = self.frame;
-        self.deferred_drops.retain(|(retired_at, _)| frame.saturating_sub(*retired_at) < DEFERRED_DROP_FRAMES);
+        #[cfg(target_os = "linux")]
+        self.reclaim_ext_in_flight();
+        for texture in self.shader_targets_used.drain(..) {
+            if self.shader_target_pool.len() >= POOLED_SHADER_TARGETS {
+                self.shader_target_pool.remove(0);
+            }
+            self.shader_target_pool.push(texture);
+        }
+        if !self.deferred_drops.is_empty() {
+            let _ = self.shared.device().poll(wgpu::PollType::Poll);
+            let frame = self.frame;
+            self.deferred_drops.retain(|(retired_at, _)| frame.saturating_sub(*retired_at) < DEFERRED_DROP_FRAMES);
+        }
+    }
+
+    fn queue_borrowed_restores(&mut self) -> bool {
+        let borrowed = std::mem::take(&mut self.borrowed);
+        if borrowed.is_empty() || self.shared.backend() != wgpu::Backend::Vulkan {
+            return false;
+        }
+        let mut transitioned = false;
+        for entry in &borrowed {
+            if entry.readonly || entry.layout == ImageLayout::ShaderReadOnly {
+                continue;
+            }
+            if let Some(state) = handed_back_state(self.shared, entry.layout) {
+                self.context.set_backend_texture_state(&entry.backend, &state);
+                transitioned = true;
+            }
+        }
+        if transitioned {
+            self.restoring.extend(borrowed);
+        }
+        transitioned
     }
 
     // why: Skia leaves a sampled Vulkan image in SHADER_READ_ONLY_OPTIMAL, while wgpu expects the tracked layout on next use.
     fn restore_borrowed(&mut self) {
-        let borrowed = std::mem::take(&mut self.borrowed);
-        if borrowed.is_empty() || self.shared.backend() != wgpu::Backend::Vulkan {
+        if self.borrowed.is_empty() || self.shared.backend() != wgpu::Backend::Vulkan {
+            self.borrowed.clear();
             return;
         }
-        let _queue = self.shared.lock_queue();
-        let _ = self.context.flush_and_submit();
-        for entry in &borrowed {
-            let state = if entry.readonly {
-                readonly_handed_back_state(self.shared)
-            } else {
-                handed_back_state(self.shared, entry.layout)
-            };
-            if let Some(state) = state {
-                self.context.set_backend_texture_state(&entry.backend, &state);
+        let _queue = self.context.lock_queue();
+        if self.unflushed > 0 {
+            let _ = self.context.flush_and_submit();
+            self.unflushed = 0;
+        }
+        if self.queue_borrowed_restores() {
+            let sync = if self.shared.is_multi_queue() { gpu::SyncCpu::Yes } else { gpu::SyncCpu::No };
+            let _ = self.context.submit(sync);
+            if self.shared.is_multi_queue() {
+                self.gpu_in_flight = false;
             }
         }
-        self.context.submit(None);
     }
 
     pub(crate) fn texture(
@@ -618,18 +927,33 @@ impl GpuLane {
     }
 
     pub(crate) fn blend(&mut self, batch: &Batch<'_>) -> Result<Option<wgpu::SubmissionIndex>, String> {
-        gpu_blend::blend(self.shared, &mut self.blend, batch)
+        let (submission, signal) = gpu_blend::blend(self.shared, &mut self.blend, batch, &mut self.pending_wgpu_waits)?;
+        for texture in batch.frames {
+            self.set_texture_layout(texture, ImageLayout::ShaderReadOnly);
+        }
+        if let Some(sync) = signal {
+            self.pending_skia_waits.push(sync);
+        }
+        Ok(submission)
     }
 
     pub(crate) fn read_blend(&mut self, submission: wgpu::SubmissionIndex, out: &mut [u8]) -> Result<(), String> {
-        gpu_blend::read_pixels(self.shared, &mut self.blend, submission, out)
+        let result = gpu_blend::read_pixels(self.shared, &mut self.blend, submission, out);
+        if result.is_ok() {
+            self.gpu_in_flight = false;
+        }
+        result
     }
 
     pub(crate) fn read_blend_yuv(&mut self, submission: wgpu::SubmissionIndex, out: &mut [u8]) -> Result<(), String> {
-        gpu_blend::read_yuv(self.shared, &mut self.blend, submission, out)
+        let result = gpu_blend::read_yuv(self.shared, &mut self.blend, submission, out);
+        if result.is_ok() {
+            self.gpu_in_flight = false;
+        }
+        result
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn blend_target(&self) -> Option<wgpu::Texture> {
         self.blend.as_ref().map(|buffers| buffers.target.clone())
     }
@@ -639,16 +963,30 @@ impl GpuLane {
     }
 
     pub(crate) fn prepare_filter_atlas(&mut self, size: (u32, u32)) -> wgpu::Texture {
-        let atlas = gpu_filter::prepare_atlas(self.shared, &mut self.filter_atlas, size);
+        let (atlas, clear_sync) = gpu_filter::prepare_atlas(self.shared, &mut self.filter_atlas, size);
         let src = atlas.src_texture().clone();
-        self.recycle(&src);
+        if let Some(sync) = clear_sync {
+            self.set_texture_layout(&src, ImageLayout::ColorAttachment);
+            self.pending_skia_waits.push(sync);
+        } else if !self.shared.is_multi_queue() {
+            self.recycle(&src);
+        }
         src
     }
 
     pub(crate) fn run_filter_atlas(&mut self, tiles: &[FilterTile]) -> Option<wgpu::Texture> {
         let atlas = self.filter_atlas.as_mut()?;
-        let (texture, layout) = gpu_filter::run_with_layout(self.shared, atlas, tiles);
-        self.set_texture_layout(&texture, layout);
+        let (texture, touched, signal) =
+            gpu_filter::run_with_layout(self.shared, atlas, tiles, &mut self.pending_wgpu_waits, true);
+        let textures = atlas.textures().clone();
+        for (tex, layout) in textures.iter().zip(touched) {
+            if let Some(layout) = layout {
+                self.set_texture_layout(tex, layout);
+            }
+        }
+        if let Some(sync) = signal {
+            self.pending_skia_waits.push(sync);
+        }
         Some(texture)
     }
 }
@@ -820,7 +1158,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lane_closes_only_when_no_other_thread_uses_the_vulkan_queue() {
+    fn a_lane_closes_only_when_no_other_thread_uses_its_vulkan_queue() {
         let Ok(shared) = SharedGpuContext::get() else {
             return;
         };
@@ -831,18 +1169,43 @@ mod tests {
         let (close, closing) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let lane = GpuLane::open().expect("a lane");
-            step.send("open").expect("the test waits");
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            let slot = lane.context.queue_index();
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            let slot = 0usize;
+            step.send(slot).expect("the test waits");
             closing.recv().expect("the test says when");
             drop(lane);
-            step.send("closed").expect("the test waits");
+            step.send(usize::MAX).expect("the test waits");
         });
-        assert_eq!(steps.recv(), Ok("open"));
-        let queue = shared.lock_queue();
+        let slot = steps.recv().expect("lane opened");
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let queue = shared.lock_ganesh_queue(slot);
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let queue = {
+            let _ = slot;
+            shared.lock_queue()
+        };
         close.send(()).expect("the lane waits");
-        assert!(steps.recv_timeout(Duration::from_millis(300)).is_err(), "the lane closed while the queue was in use");
+        assert!(steps.recv_timeout(Duration::from_millis(300)).is_err(), "the lane closed while its queue was in use");
         drop(queue);
-        assert_eq!(steps.recv(), Ok("closed"));
+        assert_eq!(steps.recv(), Ok(usize::MAX));
         worker.join().expect("the lane's thread");
+    }
+
+    #[test]
+    fn shader_target_pool_reuses_same_sized_textures_across_frames_without_aliasing() {
+        let Ok(mut lane) = GpuLane::open() else {
+            return;
+        };
+        let a = lane.shader_target((16, 16));
+        let b = lane.shader_target((16, 16));
+        assert_ne!(a, b, "two targets in the same frame must not alias");
+        lane.release_held();
+        assert_eq!(lane.shader_target_pool.len(), 2);
+        let c = lane.shader_target((16, 16));
+        assert!(c == a || c == b, "next frame reuses a pooled shader target");
+        lane.release_held();
     }
 
     #[test]

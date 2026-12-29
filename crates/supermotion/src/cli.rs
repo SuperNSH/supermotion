@@ -308,8 +308,8 @@ struct RenderArgs {
     /// Video bitrate: 12M, 8000k or a raw bits-per-second number.
     #[arg(long)]
     bitrate: Option<String>,
-    /// Hardware: auto, software or videotoolbox (ffmpeg on macOS). The native encoders take auto and software;
-    /// hevc-alpha takes auto or videotoolbox only.
+    /// Hardware: auto, software, videotoolbox (ffmpeg on macOS) or nvenc (ffmpeg with NVIDIA GPUs for H.264, HEVC
+    /// and AV1). The native encoders take auto and software; hevc-alpha takes auto or videotoolbox only.
     #[arg(long, value_enum, default_value = "auto")]
     hardware: HardwareArg,
     /// Encoder: auto uses ffmpeg when it is installed. native is the platform's own encoder: AVFoundation on macOS
@@ -324,7 +324,8 @@ struct RenderArgs {
     /// How long a delayRender may hold a frame before the render fails, in seconds: 30 unless set.
     #[arg(long, value_name = "SECONDS", value_parser = parse_timeout)]
     timeout: Option<Duration>,
-    /// Painter threads, 1-256; defaults to min(8, cores).
+    /// Painter threads, 1-256; defaults by renderer and encoder (up to 4 on GPU, 12 for software video, 16 for
+    /// native or VideoToolbox).
     #[arg(long)]
     concurrency: Option<usize>,
     /// Painter: auto paints heavy frames (4K, motion blur, filters, shaders) on the GPU when there is one; cpu or gpu
@@ -756,7 +757,7 @@ struct FramesArgs {
     /// The composition id; defaults to the first registered one.
     #[arg(long)]
     composition: Option<String>,
-    /// Painter threads, 1-256; defaults to min(8, cores).
+    /// Painter threads, 1-256; defaults to cores - 2, clamped to 1-16 (up to 4 on GPU).
     #[arg(long)]
     concurrency: Option<usize>,
     /// Painter: auto paints heavy frames (4K, motion blur, filters, shaders) on the GPU when there is one; cpu or gpu
@@ -1439,6 +1440,7 @@ enum HardwareArg {
     Auto,
     Software,
     Videotoolbox,
+    Nvenc,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -1486,6 +1488,7 @@ impl From<HardwareArg> for Hardware {
             HardwareArg::Auto => Self::Auto,
             HardwareArg::Software => Self::Software,
             HardwareArg::Videotoolbox => Self::VideoToolbox,
+            HardwareArg::Nvenc => Self::Nvenc,
         }
     }
 }
@@ -1503,6 +1506,7 @@ pub fn run_for_main(extensions: Extensions) -> (ExitCode, bool) {
 }
 
 fn run_inner(extensions: Extensions, allow_fast_exit: bool) -> (ExitCode, bool) {
+    nsh_render::prepare_vulkan_icd();
     let command = std::thread::Builder::new()
         .name("supermotion-command".into())
         .stack_size(crate::render::ENGINE_STACK_BYTES)
@@ -4172,5 +4176,17 @@ mod fast_exit_tests {
         assert!(!can_fast_exit(false, ExitCode::SUCCESS));
         assert!(!can_fast_exit(true, ExitCode::FAILURE));
         assert!(!can_fast_exit(true, ExitCode::from(INTERRUPTED)));
+    }
+
+    #[test]
+    fn hardware_nvenc_parses_and_maps_to_media_hardware() {
+        let parsed =
+            Cli::try_parse_from(["supermotion", "render", "video.tsx", "-o", "out.mp4", "--hardware", "nvenc"])
+                .expect("parses");
+        let super::Cmd::Render(args) = parsed.command else {
+            panic!("expected render command");
+        };
+        assert_eq!(args.hardware, super::HardwareArg::Nvenc);
+        assert_eq!(super::Hardware::from(args.hardware), super::Hardware::Nvenc);
     }
 }

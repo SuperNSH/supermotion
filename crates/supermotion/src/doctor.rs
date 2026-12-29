@@ -6,11 +6,13 @@ use std::{
 };
 
 use nsh_media::{ffmpeg_binary, ffprobe_binary};
-use nsh_render::Gpu;
+use nsh_render::{GpuAdapterInfo, SharedGpuContext};
 
 use crate::{prep, voice};
 
 const ENCODERS: [&str; 5] = ["libx264", "libx265", "libvpx-vp9", "prores_ks", "gif"];
+const OPTIONAL_ENCODERS: [&str; 4] = ["h264_nvenc", "hevc_nvenc", "av1_nvenc", "libsvtav1"];
+const MIN_FFMPEG_VERSION: (u32, u32) = (5, 1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Status {
@@ -53,14 +55,7 @@ pub(crate) fn run() -> Vec<Check> {
     let ffmpeg = version_line(&ffmpeg_binary());
     let ffprobe = version_line(&ffprobe_binary());
     vec![
-        match &ffmpeg {
-            Some(line) => Check::new("ffmpeg", Status::Ok, line.clone()),
-            None => Check::new(
-                "ffmpeg",
-                WITHOUT_FFMPEG,
-                format!("{} did not run: install ffmpeg or set FFMPEG{NATIVE_MEDIA}", ffmpeg_binary()),
-            ),
-        },
+        ffmpeg_check(ffmpeg.as_deref()),
         match &ffprobe {
             Some(line) => Check::new("ffprobe", Status::Ok, line.clone()),
             None => Check::new(
@@ -91,6 +86,33 @@ pub(crate) fn version_line(binary: &str) -> Option<String> {
     String::from_utf8_lossy(&output.stdout).lines().next().map(|line| line.trim().to_owned())
 }
 
+fn ffmpeg_check(version: Option<&str>) -> Check {
+    let Some(line) = version else {
+        return Check::new(
+            "ffmpeg",
+            WITHOUT_FFMPEG,
+            format!("{} did not run: install ffmpeg or set FFMPEG{NATIVE_MEDIA}", ffmpeg_binary()),
+        );
+    };
+    match parse_ffmpeg_version(line) {
+        Some(parsed) if parsed < MIN_FFMPEG_VERSION => {
+            Check::new("ffmpeg", Status::Warn, format!("{line} (ffmpeg 5.1+ recommended for <Video>)"))
+        }
+        _ => Check::new("ffmpeg", Status::Ok, line.to_owned()),
+    }
+}
+
+fn parse_ffmpeg_version(line: &str) -> Option<(u32, u32)> {
+    let token = line.strip_prefix("ffmpeg version ")?.split_whitespace().next()?;
+    let token = token.strip_prefix('n').unwrap_or(token);
+    let mut parts = token.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor_raw = parts.next()?;
+    let minor_digits = minor_raw.split(|c: char| !c.is_ascii_digit()).next()?;
+    let minor = minor_digits.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
 fn encoders_check(ffmpeg_runs: bool) -> Check {
     if !ffmpeg_runs {
         return Check::new("encoders", WITHOUT_FFMPEG, "ffmpeg is needed to list its encoders");
@@ -102,13 +124,30 @@ fn encoders_check(ffmpeg_runs: bool) -> Check {
         .output()
         .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
         .unwrap_or_default();
-    let available = encoder_names(&listing);
+    encoders_summary(&listing)
+}
+
+fn encoders_summary(listing: &str) -> Check {
+    let available = encoder_names(listing);
     let missing: Vec<&str> = ENCODERS.into_iter().filter(|name| !available.contains(*name)).collect();
     let present: Vec<&str> = ENCODERS.into_iter().filter(|name| available.contains(*name)).collect();
-    if missing.is_empty() {
-        Check::new("encoders", Status::Ok, present.join(", "))
+    let optional: Vec<&str> = OPTIONAL_ENCODERS.into_iter().filter(|name| available.contains(*name)).collect();
+    let absent_optional: Vec<&str> = OPTIONAL_ENCODERS.into_iter().filter(|name| !available.contains(*name)).collect();
+    let optional_detail = if optional.is_empty() {
+        format!("; optional absent: {}", OPTIONAL_ENCODERS.join(", "))
+    } else if absent_optional.is_empty() {
+        format!("; optional: {}", optional.join(", "))
     } else {
-        Check::new("encoders", Status::Warn, format!("missing {}; present {}", missing.join(", "), present.join(", ")))
+        format!("; optional: {} (absent: {})", optional.join(", "), absent_optional.join(", "))
+    };
+    if missing.is_empty() {
+        Check::new("encoders", Status::Ok, format!("{}{optional_detail}", present.join(", ")))
+    } else {
+        Check::new(
+            "encoders",
+            Status::Warn,
+            format!("missing {}; present {}{optional_detail}", missing.join(", "), present.join(", ")),
+        )
     }
 }
 
@@ -194,10 +233,20 @@ fn font_directories() -> Vec<PathBuf> {
 }
 
 fn gpu_check() -> Check {
-    if Gpu::lazy().available() {
-        Check::new("gpu", Status::Ok, "a GPU adapter is available for shader compositions")
-    } else {
-        Check::new("gpu", Status::Warn, format!("{}; CPU compositions are unaffected", nsh_render::NO_ADAPTER))
+    gpu_check_from(SharedGpuContext::get().map(SharedGpuContext::adapter_info))
+}
+
+fn gpu_check_from(result: Result<GpuAdapterInfo, String>) -> Check {
+    match result {
+        Ok(info) => {
+            let label = format!("{} ({}, {})", info.name, info.device_type, info.backend);
+            if info.is_cpu {
+                Check::new("gpu", Status::Warn, format!("{label}; software adapter, GPU rendering will be slow"))
+            } else {
+                Check::new("gpu", Status::Ok, label)
+            }
+        }
+        Err(error) => Check::new("gpu", Status::Warn, format!("{error}; CPU compositions are unaffected")),
     }
 }
 
@@ -229,10 +278,15 @@ fn transcribe_check() -> Check {
 
 fn painters_check() -> Check {
     let cores = thread::available_parallelism().map_or(1, usize::from);
+    let sw = (cores * 3 / 4).clamp(1, 12);
+    let light = cores.saturating_sub(2).clamp(1, 16);
+    let gpu = cores.clamp(1, 4);
     Check::new(
         "painters",
         Status::Ok,
-        format!("{cores} core(s): renders default to {} painter thread(s)", cores.min(8)),
+        format!(
+            "{cores} core(s): defaults to {sw} (software video), {light} (frames/native/VideoToolbox), {gpu} (GPU)"
+        ),
     )
 }
 
@@ -245,6 +299,53 @@ mod tests {
         let listing = "Encoders:\n V..... = Video\n A..... = Audio\n ------\n V....D libx264              libx264 H.264 / AVC\n A....D aac                  AAC\n VFS... prores_ks            Apple ProRes (iCodec Pro) (codec prores)\n V....D gif                  GIF (Graphics Interchange Format)\n";
         let names: Vec<String> = encoder_names(listing).into_iter().collect();
         assert_eq!(names, ["aac", "gif", "libx264", "prores_ks"]);
+    }
+
+    #[test]
+    fn encoders_summary_reports_nvenc_and_svtav1_without_warning_when_absent() {
+        let base = " V....D libx264 x\n V....D libx265 x\n V....D libvpx-vp9 x\n V....D prores_ks x\n V....D gif x\n";
+        let without_optional = encoders_summary(base);
+        assert_eq!(without_optional.status, Status::Ok);
+        assert!(without_optional.detail.contains("optional absent: h264_nvenc, hevc_nvenc, av1_nvenc, libsvtav1"));
+
+        let with_nvenc = format!("{base} V....D h264_nvenc x\n V....D hevc_nvenc x\n V....D libsvtav1 x\n");
+        let summary = encoders_summary(&with_nvenc);
+        assert_eq!(summary.status, Status::Ok);
+        assert!(summary.detail.contains("optional: h264_nvenc, hevc_nvenc, libsvtav1 (absent: av1_nvenc)"));
+    }
+
+    #[test]
+    fn ffmpeg_version_warns_below_5_1() {
+        assert_eq!(parse_ffmpeg_version("ffmpeg version 5.1.2-0ubuntu1 Copyright"), Some((5, 1)));
+        assert_eq!(parse_ffmpeg_version("ffmpeg version n6.1.1 Copyright"), Some((6, 1)));
+        assert_eq!(parse_ffmpeg_version("ffmpeg version N-118257-g1234567"), None);
+
+        assert_eq!(ffmpeg_check(Some("ffmpeg version 5.0.3")).status, Status::Warn);
+        assert_eq!(ffmpeg_check(Some("ffmpeg version 4.4.2")).status, Status::Warn);
+        assert_eq!(ffmpeg_check(Some("ffmpeg version 5.1.0")).status, Status::Ok);
+        assert_eq!(ffmpeg_check(Some("ffmpeg version 7.1.1")).status, Status::Ok);
+        assert_eq!(ffmpeg_check(Some("ffmpeg version N-118257-g1234567")).status, Status::Ok);
+    }
+
+    #[test]
+    fn gpu_check_warns_on_cpu_adapter_and_reports_details() {
+        let cpu = gpu_check_from(Ok(GpuAdapterInfo {
+            name: "llvmpipe".to_owned(),
+            device_type: "cpu",
+            backend: "vulkan",
+            is_cpu: true,
+        }));
+        assert_eq!(cpu.status, Status::Warn);
+        assert!(cpu.detail.contains("llvmpipe (cpu, vulkan)"));
+
+        let discrete = gpu_check_from(Ok(GpuAdapterInfo {
+            name: "NVIDIA T4".to_owned(),
+            device_type: "discrete",
+            backend: "vulkan",
+            is_cpu: false,
+        }));
+        assert_eq!(discrete.status, Status::Ok);
+        assert_eq!(discrete.detail, "NVIDIA T4 (discrete, vulkan)");
     }
 
     #[test]

@@ -2,6 +2,8 @@
 use crate::apple::{AppleCancel, AppleEncoder};
 #[cfg(target_os = "linux")]
 use crate::gstreamer::GStreamerEncoder;
+#[cfg(target_os = "linux")]
+use crate::nvenc_direct::{NvencCancel, NvencDirectEncoder};
 #[cfg(target_os = "windows")]
 use crate::windows::WindowsEncoder;
 use crate::{
@@ -26,6 +28,8 @@ pub enum Encoder {
     Windows(Box<WindowsEncoder>),
     #[cfg(target_os = "linux")]
     GStreamer(Box<GStreamerEncoder>),
+    #[cfg(target_os = "linux")]
+    NvencDirect(Box<NvencDirectEncoder>),
 }
 
 impl Encoder {
@@ -61,6 +65,16 @@ impl Encoder {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn spawn_nvenc_direct(
+        config: EncoderConfig,
+        vulkan_device_uuid: [u8; 16],
+        alloc_slot: impl FnMut(u32, u32, u32) -> Result<crate::ExternalMemorySlotSpec, String>,
+    ) -> Result<Self, MediaError> {
+        NvencDirectEncoder::spawn(config, vulkan_device_uuid, alloc_slot)
+            .map(|encoder| Self::NvencDirect(Box::new(encoder)))
+    }
+
     pub fn config(&self) -> &EncoderConfig {
         match self {
             Self::Ffmpeg(encoder) => encoder.config(),
@@ -70,6 +84,8 @@ impl Encoder {
             Self::Windows(encoder) => encoder.config(),
             #[cfg(target_os = "linux")]
             Self::GStreamer(encoder) => encoder.config(),
+            #[cfg(target_os = "linux")]
+            Self::NvencDirect(encoder) => encoder.config(),
         }
     }
 
@@ -85,14 +101,22 @@ impl Encoder {
                 }
                 encoder.write_frame(frame)
             }
-            #[cfg(not(target_os = "macos"))]
-            _ if frame.layout() != FrameLayout::Rgba => {
-                Err(MediaError::invalid_frame("the native encoders take straight RGBA frames"))
-            }
-            #[cfg(target_os = "windows")]
-            Self::Windows(encoder) => encoder.write_frame(frame),
             #[cfg(target_os = "linux")]
-            Self::GStreamer(encoder) => encoder.write_frame(frame),
+            Self::NvencDirect(encoder) => encoder.write_frame(frame),
+            #[cfg(target_os = "windows")]
+            Self::Windows(encoder) => {
+                if frame.layout() != FrameLayout::Rgba {
+                    return Err(MediaError::invalid_frame("the native encoders take straight RGBA frames"));
+                }
+                encoder.write_frame(frame)
+            }
+            #[cfg(target_os = "linux")]
+            Self::GStreamer(encoder) => {
+                if frame.layout() != FrameLayout::Rgba {
+                    return Err(MediaError::invalid_frame("the native encoders take straight RGBA frames"));
+                }
+                encoder.write_frame(frame)
+            }
         }
     }
 
@@ -105,6 +129,8 @@ impl Encoder {
             Self::Windows(encoder) => encoder.finish(),
             #[cfg(target_os = "linux")]
             Self::GStreamer(encoder) => encoder.finish(),
+            #[cfg(target_os = "linux")]
+            Self::NvencDirect(encoder) => encoder.finish(),
         }
     }
 
@@ -124,6 +150,14 @@ impl Encoder {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn zero_copy_nvenc_pool(&self) -> Option<crate::NvencPixelPool> {
+        match self {
+            Self::NvencDirect(encoder) => Some(encoder.pool()),
+            _ => None,
+        }
+    }
+
     pub fn cancel_handle(&self) -> EncoderCancel {
         match self {
             Self::Ffmpeg(encoder) => EncoderCancel::Ffmpeg(encoder.process()),
@@ -133,6 +167,8 @@ impl Encoder {
             Self::Windows(encoder) => EncoderCancel::Windows(encoder.cancel_flag()),
             #[cfg(target_os = "linux")]
             Self::GStreamer(encoder) => EncoderCancel::GStreamer(encoder.process()),
+            #[cfg(target_os = "linux")]
+            Self::NvencDirect(encoder) => EncoderCancel::NvencDirect(encoder.cancel_handle()),
         }
     }
 }
@@ -140,6 +176,13 @@ impl Encoder {
 impl From<FfmpegEncoder> for Encoder {
     fn from(encoder: FfmpegEncoder) -> Self {
         Self::Ffmpeg(Box::new(encoder))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl From<NvencDirectEncoder> for Encoder {
+    fn from(encoder: NvencDirectEncoder) -> Self {
+        Self::NvencDirect(Box::new(encoder))
     }
 }
 
@@ -152,6 +195,8 @@ pub enum EncoderCancel {
     Windows(Arc<AtomicBool>),
     #[cfg(target_os = "linux")]
     GStreamer(FfmpegProcess),
+    #[cfg(target_os = "linux")]
+    NvencDirect(NvencCancel),
 }
 
 impl EncoderCancel {
@@ -164,6 +209,8 @@ impl EncoderCancel {
             Self::Windows(flag) => flag.store(true, std::sync::atomic::Ordering::Release),
             #[cfg(target_os = "linux")]
             Self::GStreamer(process) => process.kill(),
+            #[cfg(target_os = "linux")]
+            Self::NvencDirect(cancel) => cancel.kill(),
         }
     }
 }

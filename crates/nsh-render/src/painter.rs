@@ -31,6 +31,8 @@ use skia_safe::{
     textlayout::{Paragraph, RectHeightStyle, RectWidthStyle},
 };
 
+#[cfg(target_os = "linux")]
+use crate::gpu_context::VulkanExternalBuffer;
 use crate::{
     RenderError, bounds,
     canvas::{self, SvgImage},
@@ -598,6 +600,27 @@ impl Painter {
         Ok(true)
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn paint_blended_into_external_nv12(
+        &mut self,
+        parts: &[(DisplayList, u32)],
+        total: u32,
+        dst: &VulkanExternalBuffer,
+    ) -> Result<Option<wgpu::SubmissionIndex>, RenderError> {
+        if self.lane.is_none() || !dst.pitch().is_multiple_of(gpu_yuv::BLOCK_WIDTH) {
+            return Ok(None);
+        }
+        let Some((width, height)) = self.blend_size(parts)?.filter(|(w, h)| gpu_yuv::fits(*w, *h) && dst.pitch() >= *w)
+        else {
+            return Ok(None);
+        };
+        let submission = self.blend_parts(parts, total, (width, height), Resolve::Target, |lane, _| {
+            let target = lane.blend_target().ok_or_else(|| RenderError::readback(width, height))?;
+            lane.write_external_nv12(&target, dst, true).map_err(RenderError::gpu_renderer)
+        })?;
+        Ok(Some(submission))
+    }
+
     fn blend_size(&self, parts: &[(DisplayList, u32)]) -> Result<Option<(u32, u32)>, RenderError> {
         if self.lane.is_none() {
             return Err(RenderError::gpu_renderer("a CPU painter blends on the CPU"));
@@ -615,8 +638,6 @@ impl Painter {
         resolve: Resolve,
         finish: impl FnOnce(&mut GpuLane, wgpu::SubmissionIndex) -> Result<T, RenderError>,
     ) -> Result<T, RenderError> {
-        let shared = self.lane_mut().shared();
-        let _queue = shared.lock_queue();
         let finished =
             self.blend_batches(parts, total, size, resolve).and_then(|submission| finish(self.lane_mut(), submission));
         self.end_lane_frame();
@@ -640,6 +661,7 @@ impl Painter {
         {
             self.atlas_batch = self.build_filter_atlas(parts, repeated)?;
         }
+        let multi_queue = self.lane_mut().shared().is_multi_queue();
         let lane = self.lane_mut();
         let textures: Vec<_> =
             (0..parts.len().min(batch_limit)).map(|_| lane.shared_texture((width, height))).collect();
@@ -653,8 +675,13 @@ impl Painter {
                 let mut drawn = Ok(());
                 for (local_i, ((list, _), texture)) in chunk.iter().zip(frames).enumerate() {
                     let subframe_idx = index * batch_limit + local_i;
+                    if let Err(error) = self.prepare_frame_inputs(list) {
+                        drawn = Err(error);
+                        break;
+                    }
+                    let _queue = self.lane_mut().lock_ganesh_queue();
                     let lane = self.lane_mut();
-                    if index > 0 {
+                    if index > 0 && !multi_queue {
                         lane.recycle(texture);
                     }
                     let Some(target) = lane.texture_surface(texture) else {
@@ -662,7 +689,7 @@ impl Painter {
                         break;
                     };
                     self.current_subframe = Some((subframe_idx, list.items().as_ptr() as usize));
-                    let res = self.draw_list_on(list, true, Some(target));
+                    let res = self.draw_list_prepared(list, true, Some(target));
                     self.current_subframe = None;
                     match res {
                         Ok(surface) => surfaces.push(surface),
@@ -673,7 +700,8 @@ impl Painter {
                     }
                 }
                 let lane = self.lane_mut();
-                let handed_back = lane.hand_back_all(&mut surfaces);
+                let drawn_count = surfaces.len();
+                let handed_back = lane.hand_back_all(&mut surfaces, &frames[..drawn_count], index + 1 == batches);
                 drop(surfaces);
                 drawn?;
                 if !handed_back {
@@ -742,13 +770,11 @@ impl Painter {
         else {
             return Ok(false);
         };
-        let shared = lane.shared();
-        let _queue = shared.lock_queue();
         let texture = lane.shared_texture((width, height));
         let target = lane.texture_surface(&texture).ok_or_else(|| RenderError::surface(width, height))?;
         let written = self.draw_list_on(list, true, Some(target)).and_then(|mut surface| {
             let lane = self.lane_mut();
-            if !lane.hand_back(&mut surface) {
+            if !lane.hand_back_final(&mut surface, &texture) {
                 return Err(RenderError::readback(width, height));
             }
             drop(surface);
@@ -764,30 +790,102 @@ impl Painter {
     pub fn paint_yuv(&mut self, list: &DisplayList, planar: bool, out: &mut [u8]) -> Result<bool, RenderError> {
         let width = list.size().width.round().max(1.0) as u32;
         let height = list.size().height.round().max(1.0) as u32;
-        let Some(lane) = self.lane.as_mut().filter(|_| gpu_yuv::fits(width, height)) else {
+        if self.lane.is_none() || !gpu_yuv::fits(width, height) {
             return Ok(false);
-        };
+        }
         let failed = RenderError::readback(width, height);
         if out.len() as u64 != u64::from(width) * u64::from(height) * 3 / 2 {
             return Err(failed);
         }
-        let shared = lane.shared();
-        let _queue = shared.lock_queue();
-        let texture = lane.shared_texture((width, height));
-        let target = lane.texture_surface(&texture).ok_or_else(|| RenderError::surface(width, height))?;
-        let converted = self.draw_list_on(list, true, Some(target)).and_then(|mut surface| {
-            let lane = self.lane_mut();
-            if !lane.hand_back(&mut surface) {
-                return Err(RenderError::readback(width, height));
+        if let Err(error) = self.prepare_frame_inputs(list) {
+            self.end_lane_frame();
+            self.invalidate_prefix_cache();
+            return Err(error);
+        }
+        let texture = {
+            let _queue = self.lane_mut().lock_ganesh_queue();
+            let texture = self.lane_mut().shared_texture((width, height));
+            let Some(target) = self.lane_mut().texture_surface(&texture) else {
+                drop(_queue);
+                self.end_lane_frame();
+                self.invalidate_prefix_cache();
+                return Err(RenderError::surface(width, height));
+            };
+            let drawn = self.draw_list_prepared(list, true, Some(target)).and_then(|mut surface| {
+                let lane = self.lane_mut();
+                if !lane.hand_back_final(&mut surface, &texture) {
+                    return Err(RenderError::readback(width, height));
+                }
+                drop(surface);
+                Ok(())
+            });
+            drop(_queue);
+            if let Err(error) = drawn {
+                self.end_lane_frame();
+                self.invalidate_prefix_cache();
+                return Err(error);
             }
-            drop(surface);
-            lane.read_yuv(&texture, planar, out).map_err(RenderError::gpu_renderer)
-        });
+            texture
+        };
+        let converted = self.lane_mut().read_yuv(&texture, planar, out).map_err(RenderError::gpu_renderer);
         self.end_lane_frame();
         if converted.is_err() {
             self.invalidate_prefix_cache();
         }
         converted.map(|()| true)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn paint_into_external_nv12(
+        &mut self,
+        list: &DisplayList,
+        dst: &VulkanExternalBuffer,
+    ) -> Result<Option<wgpu::SubmissionIndex>, RenderError> {
+        let width = list.size().width.round().max(1.0) as u32;
+        let height = list.size().height.round().max(1.0) as u32;
+        if self.lane.is_none()
+            || !gpu_yuv::fits(width, height)
+            || dst.pitch() < width
+            || !dst.pitch().is_multiple_of(gpu_yuv::BLOCK_WIDTH)
+        {
+            return Ok(None);
+        }
+        if let Err(error) = self.prepare_frame_inputs(list) {
+            self.end_lane_frame();
+            self.invalidate_prefix_cache();
+            return Err(error);
+        }
+        let texture = {
+            let _queue = self.lane_mut().lock_ganesh_queue();
+            let texture = self.lane_mut().shared_texture((width, height));
+            let Some(target) = self.lane_mut().texture_surface(&texture) else {
+                drop(_queue);
+                self.end_lane_frame();
+                self.invalidate_prefix_cache();
+                return Err(RenderError::surface(width, height));
+            };
+            let drawn = self.draw_list_prepared(list, true, Some(target)).and_then(|mut surface| {
+                let lane = self.lane_mut();
+                if !lane.hand_back_final(&mut surface, &texture) {
+                    return Err(RenderError::readback(width, height));
+                }
+                drop(surface);
+                Ok(())
+            });
+            drop(_queue);
+            if let Err(error) = drawn {
+                self.end_lane_frame();
+                self.invalidate_prefix_cache();
+                return Err(error);
+            }
+            texture
+        };
+        let submitted = self.lane_mut().write_external_nv12(&texture, dst, false).map_err(RenderError::gpu_renderer);
+        self.end_lane_frame();
+        if submitted.is_err() {
+            self.invalidate_prefix_cache();
+        }
+        submitted.map(Some)
     }
 
     fn lane_mut(&mut self) -> &mut GpuLane {
@@ -824,6 +922,7 @@ impl Painter {
             }
             skia_resident.remove(&key);
             if let (Some(lane), Some(source)) = (lane.as_mut(), skia_source) {
+                let _queue = lane.lock_ganesh_queue();
                 let mut ctx = SkiaImageContext { lane };
                 match source.image(pixels, &mut ctx) {
                     Some(Ok(img)) => {
@@ -838,11 +937,15 @@ impl Painter {
                     None => {}
                 }
             }
-            match lane.as_ref().zip(texture_source).and_then(|(lane, source)| source.texture(pixels, lane.shared())) {
-                Some(Ok(texture)) => {
+            match lane.as_mut().zip(texture_source).and_then(|(lane, source)| {
+                let shared = lane.shared();
+                source.texture(pixels, shared).map(|result| (lane, result))
+            }) {
+                Some((lane, Ok(texture))) => {
+                    lane.mark_external_wgpu_texture();
                     resident.insert(key, texture);
                 }
-                Some(Err(message)) => failure = Some(RenderError::gpu_renderer(message)),
+                Some((_, Err(message))) => failure = Some(RenderError::gpu_renderer(message)),
                 None => {
                     if let Err(message) = pixels.rgba.load() {
                         failure = Some(RenderError::image_decode(&image.key, message));
@@ -871,35 +974,7 @@ impl Painter {
         }
     }
 
-    fn paint_as(&mut self, list: &DisplayList, out: &mut [u8], alpha: AlphaType) -> Result<(), RenderError> {
-        let (width, height) = frame_bytes(list, out)?;
-        let _queue = self.lane.as_ref().map(|lane| lane.shared().lock_queue());
-        let is_cpu = self.lane.is_none();
-        let read = self.draw_list(list, alpha == AlphaType::Premul).map(|mut surface| {
-            let read = read_surface_rgba(&mut surface, width, height, alpha, out, is_cpu);
-            self.surface = Some(surface);
-            read
-        });
-        self.end_lane_frame();
-        if !read? {
-            self.invalidate_prefix_cache();
-            return Err(RenderError::readback(width as u32, height as u32));
-        }
-        Ok(())
-    }
-
-    fn draw_list(&mut self, list: &DisplayList, alpha_premul: bool) -> Result<Surface, RenderError> {
-        self.draw_list_on(list, alpha_premul, None)
-    }
-
-    fn draw_list_on(
-        &mut self,
-        list: &DisplayList,
-        alpha_premul: bool,
-        target: Option<Surface>,
-    ) -> Result<Surface, RenderError> {
-        let width = list.size().width.round().max(1.0) as i32;
-        let height = list.size().height.round().max(1.0) as i32;
+    fn prepare_frame_inputs(&mut self, list: &DisplayList) -> Result<(), RenderError> {
         let version = list.fonts();
         let registered = self.registry.version();
         if version > registered {
@@ -913,6 +988,63 @@ impl Painter {
         self.load_pixels(list)?;
         self.pixel_ratio = list.pixel_ratio();
         self.font_version = version;
+        Ok(())
+    }
+
+    fn paint_as(&mut self, list: &DisplayList, out: &mut [u8], alpha: AlphaType) -> Result<(), RenderError> {
+        let (width, height) = frame_bytes(list, out)?;
+        let is_cpu = self.lane.is_none();
+        if let Err(error) = self.prepare_frame_inputs(list) {
+            self.end_lane_frame();
+            self.invalidate_prefix_cache();
+            return Err(error);
+        }
+        let _queue = self.lane.as_ref().map(GpuLane::lock_ganesh_queue);
+        let read = self.draw_list_prepared(list, alpha == AlphaType::Premul, None).map(|mut surface| {
+            if let Some(lane) = &mut self.lane {
+                lane.prepare_for_read_pixels(&mut surface);
+            }
+            let read = read_surface_rgba(&mut surface, width, height, alpha, out, is_cpu);
+            if let Some(lane) = &mut self.lane {
+                lane.mark_gpu_idle();
+            }
+            self.surface = Some(surface);
+            read
+        });
+        drop(_queue);
+        self.end_lane_frame();
+        if !read? {
+            self.invalidate_prefix_cache();
+            return Err(RenderError::readback(width as u32, height as u32));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn draw_list(&mut self, list: &DisplayList, alpha_premul: bool) -> Result<Surface, RenderError> {
+        self.draw_list_on(list, alpha_premul, None)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn draw_list_on(
+        &mut self,
+        list: &DisplayList,
+        alpha_premul: bool,
+        target: Option<Surface>,
+    ) -> Result<Surface, RenderError> {
+        self.prepare_frame_inputs(list)?;
+        self.draw_list_prepared(list, alpha_premul, target)
+    }
+
+    fn draw_list_prepared(
+        &mut self,
+        list: &DisplayList,
+        alpha_premul: bool,
+        target: Option<Surface>,
+    ) -> Result<Surface, RenderError> {
+        let width = list.size().width.round().max(1.0) as i32;
+        let height = list.size().height.round().max(1.0) as i32;
+        let version = self.font_version;
         let mut surface = match target.or_else(|| self.surface.take().filter(|_| self.surface_size == (width, height)))
         {
             Some(surface) => surface,
@@ -1302,6 +1434,10 @@ impl Painter {
             let offset_bytes = (after.as_ptr() as usize).wrapping_sub(base_ptr);
             let after_idx = offset_bytes / std::mem::size_of::<DisplayItem>();
             if let Some(tile) = batch.tiles.get(&(subframe_idx, after_idx)).cloned() {
+                let image = batch.image.clone();
+                if let Some(lane) = &mut self.lane {
+                    lane.drain_skia_waits_on_canvas(canvas);
+                }
                 let matrix = canvas.local_to_device_as_3x3();
                 let shift = (matrix.translate_x(), matrix.translate_y());
                 self.skipped += tile.skipped;
@@ -1316,7 +1452,7 @@ impl Painter {
                 canvas.save();
                 canvas.reset_matrix();
                 canvas.draw_image_rect_with_sampling_options(
-                    &batch.image,
+                    &image,
                     Some((&tile.src, skia_safe::canvas::SrcRectConstraint::Strict)),
                     dst,
                     SamplingOptions::new(FilterMode::Nearest, MipmapMode::None),
@@ -1629,6 +1765,7 @@ impl Painter {
         }
 
         let src_tex = self.lane_mut().prepare_filter_atlas((used_w, used_h));
+        let _queue = self.lane_mut().lock_ganesh_queue();
         let Some(mut surface) = self.lane_mut().texture_surface(&src_tex) else {
             return Ok(None);
         };
@@ -1688,8 +1825,9 @@ impl Painter {
         self.in_cached_layer = false;
         self.pixel_ratio = saved_ratio;
         self.font_version = saved_font_ver;
-        let handed = self.lane_mut().hand_back(&mut surface);
+        let handed = self.lane_mut().hand_back(&mut surface, &src_tex);
         drop(surface);
+        drop(_queue);
         drawn?;
         if !handed {
             return Ok(None);
@@ -1697,6 +1835,7 @@ impl Painter {
         let Some(out_tex) = self.lane_mut().run_filter_atlas(&filter_tiles) else {
             return Ok(None);
         };
+        let _queue = self.lane_mut().lock_ganesh_queue();
         let Some(image) = self.lane_mut().texture_image(&out_tex, true) else {
             return Ok(None);
         };
@@ -1993,7 +2132,29 @@ impl Painter {
                 inputs.push((input, picture));
             }
         }
-        let frame = gpu.render(item, &inputs, self.lane.is_some()).map_err(RenderError::shader)?;
+        if let Some(lane) = &mut self.lane {
+            let (width, height) = crate::gpu::frame_size(item);
+            let limit = lane.shared().device().limits().max_texture_dimension_2d;
+            if width > limit || height > limit {
+                return Err(RenderError::shader(format!(
+                    "a shader frame of {width}x{height} is larger than the device's {limit} pixels a side"
+                )));
+            }
+            let target = lane.shader_target((width, height));
+            let (scratch, waits) = lane.shader_scratch_and_waits();
+            let (frame, signal) =
+                gpu.render_for_lane(item, &inputs, target, scratch, waits).map_err(RenderError::shader)?;
+            for (_, input_frame) in &inputs {
+                if let RenderedFrame::GpuTexture { texture, .. } = input_frame {
+                    lane.set_texture_layout(texture, crate::gpu_lane::ImageLayout::ShaderReadOnly);
+                }
+            }
+            if let Some(sync) = signal {
+                lane.push_skia_wait(sync);
+            }
+            return Ok(frame);
+        }
+        let frame = gpu.render(item, &inputs, false).map_err(RenderError::shader)?;
         if matches!(frame, RenderedFrame::Pixels(_)) {
             self.shader_readbacks += 1;
         }
@@ -2078,7 +2239,7 @@ impl Painter {
         self.page = page;
         drawn?;
         if let Some(texture) = texture {
-            if !self.lane_mut().hand_back(&mut surface) {
+            if !self.lane_mut().hand_back(&mut surface, &texture) {
                 return Err(RenderError::readback(width, height));
             }
             return Ok(RenderedFrame::GpuTexture { texture, width, height, premultiplied: true });
@@ -2170,7 +2331,7 @@ impl Painter {
             paint.set_blend_mode(BlendMode::Src);
             target.canvas().draw_image(&image, ((inside.left - x0) as f32, (inside.top - y0) as f32), Some(&paint));
         }
-        if !lane.hand_back(&mut target) {
+        if !lane.hand_back(&mut target, &texture) {
             return Err(failed);
         }
         Ok(RenderedFrame::GpuTexture { texture, width, height, premultiplied: true })
@@ -2187,9 +2348,10 @@ impl Painter {
                 );
                 images::raster_from_data(&info, Data::new_copy(&picture.pixels), picture.width as usize * 4)
             }
-            RenderedFrame::GpuTexture { texture, premultiplied, .. } => {
-                self.lane.as_mut().and_then(|lane| lane.texture_image(&texture, premultiplied))
-            }
+            RenderedFrame::GpuTexture { texture, premultiplied, .. } => self.lane.as_mut().and_then(|lane| {
+                lane.drain_skia_waits_on_canvas(canvas);
+                lane.texture_image(&texture, premultiplied)
+            }),
         }
         .ok_or_else(|| RenderError::shader("the GPU's frame does not wrap as an image"))?;
         canvas.save();
@@ -2379,7 +2541,9 @@ impl Painter {
                 return Some(image.clone());
             }
             let texture = self.resident.get(&key)?;
-            self.lane.as_mut()?.texture_image(texture, pixels.premultiplied)
+            let lane = self.lane.as_mut()?;
+            lane.drain_skia_waits_on_canvas(canvas);
+            lane.texture_image(texture, pixels.premultiplied)
         });
         let image = match (&item.pixels, resident.clone()) {
             (_, Some(image)) => image,
@@ -6870,5 +7034,56 @@ mod tests {
         let retired = cache.take_retired();
         assert_eq!(retired.len(), 1);
         assert!(Arc::ptr_eq(&retired[0], &first_tex));
+    }
+
+    #[test]
+    fn concurrent_gpu_painters_produce_bit_identical_yuv_and_blended_frames() {
+        let Ok(mut reference) = Painter::with_gpu() else {
+            return;
+        };
+        let (width, height) = (160u32, 120u32);
+        let yuv_len = (width * height * 3 / 2) as usize;
+        let frames: Vec<DisplayList> = (0..8u32).map(filtered_scene).collect();
+        let mut expected_yuv = Vec::with_capacity(frames.len());
+        for list in &frames {
+            let mut out = vec![0u8; yuv_len];
+            assert!(reference.paint_yuv(list, true, &mut out).expect("ref yuv"));
+            expected_yuv.push(out);
+        }
+        let blend_parts: Vec<(DisplayList, u32)> =
+            frames[..4].iter().cloned().enumerate().map(|(i, l)| (l, (i as u32) + 1)).collect();
+        let total: u32 = blend_parts.iter().map(|(_, w)| *w).sum();
+        let mut expected_blend = vec![0u8; yuv_len];
+        assert!(reference.paint_blended_yuv(&blend_parts, total, false, &mut expected_blend).expect("ref blend"));
+        drop(reference);
+
+        let caches = Painter::new_shared_caches();
+        let frames = Arc::new(frames);
+        let blend_parts = Arc::new(blend_parts);
+        let expected_yuv = Arc::new(expected_yuv);
+        let expected_blend = Arc::new(expected_blend);
+        std::thread::scope(|scope| {
+            for worker in 0..4usize {
+                let caches = Arc::clone(&caches);
+                let frames = Arc::clone(&frames);
+                let blend_parts = Arc::clone(&blend_parts);
+                let expected_yuv = Arc::clone(&expected_yuv);
+                let expected_blend = Arc::clone(&expected_blend);
+                scope.spawn(move || {
+                    let mut painter = Painter::with_gpu().expect("worker painter");
+                    painter.attach_shared_caches(&caches);
+                    let mut out = vec![0u8; yuv_len];
+                    for round in 0..2 {
+                        for idx in 0..frames.len() {
+                            let i = (idx + worker + round) % frames.len();
+                            assert!(painter.paint_yuv(&frames[i], true, &mut out).expect("worker yuv"));
+                            assert_eq!(out, expected_yuv[i], "worker {worker} round {round} frame {i}");
+                        }
+                        assert!(painter.paint_blended_yuv(&blend_parts, total, false, &mut out).expect("worker blend"));
+                        assert_eq!(out, *expected_blend, "worker {worker} round {round} blend");
+                    }
+                });
+            }
+        });
     }
 }

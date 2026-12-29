@@ -1,4 +1,4 @@
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::OnceLock;
 use std::{
     fmt,
@@ -93,6 +93,11 @@ enum FrameBacking {
         buffer: crate::apple::ApplePixelBuffer,
         bytes: OnceLock<Vec<u8>>,
     },
+    #[cfg(target_os = "linux")]
+    NvencBuffer {
+        buffer: crate::nvenc_direct::NvencPixelBuffer,
+        bytes: OnceLock<Vec<u8>>,
+    },
 }
 
 #[derive(Clone)]
@@ -138,6 +143,24 @@ impl Frame {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn from_nvenc_buffer(buffer: crate::nvenc_direct::NvencPixelBuffer) -> Self {
+        let size = buffer.size();
+        Self {
+            size,
+            layout: FrameLayout::Nv12,
+            pixels: Arc::new(FrameBacking::NvencBuffer { buffer, bytes: OnceLock::new() }),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn nvenc_buffer(&self) -> Option<&crate::nvenc_direct::NvencPixelBuffer> {
+        match &*self.pixels {
+            FrameBacking::NvencBuffer { buffer, .. } => Some(buffer),
+            FrameBacking::Bytes(_) => None,
+        }
+    }
+
     fn wrap(size: FrameSize, layout: FrameLayout, data: Vec<u8>, pool: Option<BufferPool>) -> Result<Self, MediaError> {
         if layout.is_4_2_0() && !(size.width.is_multiple_of(2) && size.height.is_multiple_of(2)) {
             return Err(MediaError::invalid_frame(format!(
@@ -173,6 +196,10 @@ impl Frame {
                     buffer.straight_rgba().unwrap_or_else(|_| vec![0; self.size.rgba_len()])
                 }
             }),
+            #[cfg(target_os = "linux")]
+            FrameBacking::NvencBuffer { buffer, bytes } => {
+                bytes.get_or_init(|| buffer.nv12_bytes().unwrap_or_else(|_| vec![0; self.byte_len()]))
+            }
         }
     }
 
@@ -183,7 +210,7 @@ impl Frame {
     pub fn into_data(self) -> Vec<u8> {
         match Arc::try_unwrap(self.pixels) {
             Ok(FrameBacking::Bytes(mut pixels)) => std::mem::take(&mut pixels.data),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             Ok(backing) => Self { size: self.size, layout: self.layout, pixels: Arc::new(backing) }.data().to_vec(),
             Err(shared) => Self { size: self.size, layout: self.layout, pixels: shared }.data().to_vec(),
         }

@@ -1,4 +1,4 @@
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::OnceLock;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -46,6 +46,8 @@ use crate::{
 pub(crate) const MAX_CONCURRENCY: usize = 256;
 
 const MAX_AUTO_GPU_CONCURRENCY: usize = 4;
+
+const MAX_DISCRETE_VULKAN_GPU_CONCURRENCY: usize = 8;
 
 const MAX_CPU_SW_CONCURRENCY: usize = 12;
 
@@ -691,7 +693,7 @@ impl Profiler {
         self.cache_hits.fetch_add(1, Ordering::Relaxed);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn record_zero_copy(&self) {
         self.zero_copy_frames.fetch_add(1, Ordering::Relaxed);
     }
@@ -715,6 +717,9 @@ impl Profiler {
             "height": outcome.height,
             "fps": fps,
             "segments": outcome.segments,
+            "gpu_adapter": outcome.gpu_adapter.as_ref().map(|adapter| adapter.name.as_str()),
+            "gpu_device_type": outcome.gpu_adapter.as_ref().map(|adapter| adapter.device_type),
+            "gpu_backend": outcome.gpu_adapter.as_ref().map(|adapter| adapter.backend),
         })
     }
 }
@@ -790,6 +795,7 @@ struct RunOutcome {
     width: u32,
     height: u32,
     segments: u32,
+    gpu_adapter: Option<nsh_render::GpuAdapterInfo>,
     left_out: Vec<(String, u64)>,
     audio_left_out: bool,
 }
@@ -916,12 +922,40 @@ enum FrameKind {
 
 #[derive(Clone)]
 enum Sink {
-    Pump(SyncSender<FrameJob>),
-    Sequence { sequence: ImageSequence, flatten: bool },
-    Still { path: PathBuf, format: ImageFormat, crop: Option<Crop>, scope: Option<Scope> },
+    Pump {
+        sender: SyncSender<FrameJob>,
+        #[cfg(target_os = "linux")]
+        nvenc_pool: Option<Arc<OnceLock<nsh_media::NvencPixelPool>>>,
+    },
+    Sequence {
+        sequence: ImageSequence,
+        flatten: bool,
+    },
+    Still {
+        path: PathBuf,
+        format: ImageFormat,
+        crop: Option<Crop>,
+        scope: Option<Scope>,
+    },
 }
 
 impl Sink {
+    fn pump(sender: SyncSender<FrameJob>) -> Self {
+        Self::Pump {
+            sender,
+            #[cfg(target_os = "linux")]
+            nvenc_pool: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn nvenc_pool(&self) -> Option<&nsh_media::NvencPixelPool> {
+        match self {
+            Self::Pump { nvenc_pool: Some(cell), .. } => cell.get(),
+            _ => None,
+        }
+    }
+
     fn store(
         &self,
         index: u32,
@@ -930,7 +964,7 @@ impl Sink {
         in_flight: Option<InFlightGuard>,
     ) -> Result<(), Error> {
         match self {
-            Self::Pump(sender) => sender
+            Self::Pump { sender, .. } => sender
                 .send(FrameJob { index, kind: FrameKind::Paint(frame), _in_flight: in_flight })
                 .map_err(|_| Error::Media(nsh_media::MediaError::writer(PUMP_STOPPED))),
             Self::Sequence { sequence, flatten } => {
@@ -966,7 +1000,7 @@ impl Sink {
     }
 
     fn duplicate(&self, index: u32, in_flight: Option<InFlightGuard>) -> Result<(), Error> {
-        let Self::Pump(sender) = self else {
+        let Self::Pump { sender, .. } = self else {
             unreachable!("a still sink cannot receive a held frame");
         };
         sender
@@ -1117,12 +1151,11 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
         return Err(Error::invalid(format!("scale must be positive, got {}", config.scale)));
     }
     let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    let concurrency =
-        config.concurrency.unwrap_or_else(|| default_concurrency_for(config.renderer, &config.mode, cores));
-    if !(1..=MAX_CONCURRENCY).contains(&concurrency) {
-        return Err(Error::invalid(format!("concurrency must be between 1 and {MAX_CONCURRENCY}, got {concurrency}")));
+    if let Some(explicit) = config.concurrency
+        && !(1..=MAX_CONCURRENCY).contains(&explicit)
+    {
+        return Err(Error::invalid(format!("concurrency must be between 1 and {MAX_CONCURRENCY}, got {explicit}")));
     }
-    let gpu_concurrency = gpu_concurrency_for(config.renderer, config.concurrency, concurrency, cores);
     if let Some(blur) = config.motion_blur {
         MotionBlur::new(blur.samples, blur.shutter_angle)?;
     }
@@ -1132,9 +1165,21 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     if let Mode::Sequence { every: 0, .. } = &config.mode {
         return Err(Error::invalid("--every must be at least 1"));
     }
+    let mut gpu_adapter = None;
     if config.renderer == Renderer::Gpu {
-        gpu_ready()?;
+        let info = gpu_ready()?;
+        if let Some(warning) = cpu_gpu_adapter_warning(&info) {
+            log::warn!(target: USER_LOG_TARGET, "{warning}");
+        }
+        gpu_adapter = Some(info);
     }
+    let is_discrete_vulkan = cfg!(target_os = "linux")
+        && gpu_adapter.as_ref().is_some_and(|info| info.device_type == "discrete" && info.backend == "vulkan");
+    let concurrency = config
+        .concurrency
+        .unwrap_or_else(|| default_concurrency_for(config.renderer, &config.mode, cores, is_discrete_vulkan));
+    let gpu_concurrency =
+        gpu_concurrency_for(config.renderer, config.concurrency, concurrency, cores, is_discrete_vulkan);
     let profiler = config.profiler.clone();
     let video = matches!(config.mode, Mode::Video { .. });
     let null_encoder = matches!(config.mode, Mode::Video { null_encoder: true, .. });
@@ -1164,7 +1209,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     let answers = KitAnswers::default();
     let kit_reads = answers.reads();
     let shared_fonts = SharedFonts::lazy(config.system_fonts);
-    let needs_audio_pass = video && !muted && bundle_may_emit_audio(&bundle);
+    let needs_audio_pass = should_run_audio_pass(video, muted, null_encoder, &bundle);
     let overlap_audio = needs_audio_pass
         && !silent
         && !null_encoder
@@ -1299,8 +1344,11 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     }
     let audio_left_out = silent && !audio.is_empty();
     let counts = match &config.mode {
-        Mode::Video { codec, backend, hardware, null_encoder, .. } => {
-            let counts = segment_frame_counts(config.segments, range.count(), meta.fps, size)?;
+        Mode::Video { codec, backend, hardware, null_encoder, cache, .. } => {
+            let is_nvenc =
+                !*null_encoder && matches!(nsh_media::resolve_hardware(*codec, *hardware), Ok(Hardware::Nvenc));
+            let chosen = effective_segments(config.segments, range.count(), cache.is_some(), is_nvenc);
+            let counts = segment_frame_counts(chosen, range.count(), meta.fps, size)?;
             if !*null_encoder && !matches!(config.segments, Segments::Off) {
                 check_segmenting(*codec, *backend, *hardware)?;
             }
@@ -1330,6 +1378,12 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
         _ => FrameLayout::Rgba,
     };
     let window = segment_window(config.segments, counts.len(), concurrency, cores);
+    if video
+        && !null_encoder
+        && let Some(warning) = segments_exceed_cores_warning(config.segments, counts.len(), window, cores)
+    {
+        log::warn!(target: USER_LOG_TARGET, "{warning}");
+    }
     let seg_threads = segment_threads(window, cores);
     let failures: FailureSlot = Arc::default();
     let mut partial: Option<PartialVideo> = None;
@@ -1340,6 +1394,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     let mut cached_lanes = vec![false; counts.len()];
     let mut segment_commits: Option<Arc<SegmentCommits>> = None;
     let paints_on_gpu = Arc::new(AtomicBool::new(false));
+    let used_gpu = Arc::new(AtomicBool::new(false));
     let target = match &config.mode {
         Mode::Video { null_encoder: true, .. } => LaneTarget::Null,
         Mode::Video { output, codec, crf, bitrate, hardware, backend, encoding, cache, subtitles, .. } => {
@@ -1587,6 +1642,8 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             hashes: config.frame_hashes.is_some(),
             flatten: video_flatten,
             opaque: !alpha_background,
+            #[cfg(target_os = "linux")]
+            renderer: config.renderer,
             #[cfg(target_os = "macos")]
             apple_pool: Arc::new(OnceLock::new()),
         };
@@ -1618,6 +1675,9 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 }
             }
             let on_gpu = should_use_gpu(config.renderer, &parts, total)?;
+            if on_gpu {
+                used_gpu.store(true, Ordering::Release);
+            }
             if on_gpu || gains_from_gpu(&parts, total) {
                 paints_on_gpu.store(true, Ordering::Release);
             }
@@ -1707,6 +1767,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             })()
         };
         if stepped.is_err() || failures.failed.load(Ordering::Acquire) {
+            failures.failed.store(true, Ordering::Release);
             lanes.abort_audio();
             if let Some(audio_job) = pending_seg_audio.as_ref() {
                 audio_job.abort();
@@ -1777,12 +1838,19 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
         })?;
     }
     drop(segment_dir);
+    let gpu_adapter = gpu_adapter.or_else(|| {
+        used_gpu
+            .load(Ordering::Acquire)
+            .then(|| nsh_render::SharedGpuContext::get().ok().map(nsh_render::SharedGpuContext::adapter_info))
+            .flatten()
+    });
     let outcome = RunOutcome {
         output,
         frames: total_to_paint,
         width,
         height,
         segments,
+        gpu_adapter,
         left_out: left_out(|kind| stepper.views_left_out(kind)),
         audio_left_out,
     };
@@ -1802,17 +1870,26 @@ fn configure(painter: &mut Painter, assets: &AssetResolver) {
 }
 
 #[cfg(test)]
-static INJECTED_PAINT_FAILURE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+static INJECTED_PAINT_FAILURE: Mutex<Option<(PathBuf, u32)>> = Mutex::new(None);
 
-fn injected_failure(index: u32) -> Result<(), Error> {
+#[cfg(test)]
+fn injected_failure_root(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn injected_failure(root: &Path, index: u32) -> Result<(), Error> {
     #[cfg(test)]
     {
-        if index == INJECTED_PAINT_FAILURE.load(Ordering::SeqCst) {
+        let active = INJECTED_PAINT_FAILURE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((target_root, target_index)) = active.as_ref()
+            && *target_index == index
+            && injected_failure_root(root) == *target_root
+        {
             return Err(Error::engine("an injected paint failure"));
         }
     }
     #[cfg(not(test))]
-    let _ = index;
+    let _ = (root, index);
     Ok(())
 }
 
@@ -2288,7 +2365,7 @@ fn paint(
         }
         let outcome = match task {
             Task::Paint { sink, index, key, list, on_gpu } => {
-                injected_failure(index)?;
+                injected_failure(shared.assets.root(), index)?;
                 let painter = painters.get(
                     on_gpu,
                     &shared.assets,
@@ -2297,8 +2374,19 @@ fn paint(
                     &shared.images,
                     shared.shared_caches.as_ref(),
                 )?;
-                cached_frame(&output, key, || paint_list(painter, &list, &output, &mut scratch))
-                    .and_then(|frame| sink.store(index, frame, &shared.events, Some(in_flight)))
+                #[cfg(target_os = "linux")]
+                let nvenc_pool = sink.nvenc_pool();
+                cached_frame(&output, key, || {
+                    paint_list(
+                        painter,
+                        &list,
+                        &output,
+                        &mut scratch,
+                        #[cfg(target_os = "linux")]
+                        nvenc_pool,
+                    )
+                })
+                .and_then(|frame| sink.store(index, frame, &shared.events, Some(in_flight)))
             }
             Task::Blend { sink, index, key, parts, total, on_gpu } => {
                 let painter = painters.get(
@@ -2309,8 +2397,20 @@ fn paint(
                     &shared.images,
                     shared.shared_caches.as_ref(),
                 )?;
-                cached_frame(&output, key, || blend(painter, &mut blur, &parts, total, &output))
-                    .and_then(|frame| sink.store(index, frame, &shared.events, Some(in_flight)))
+                #[cfg(target_os = "linux")]
+                let nvenc_pool = sink.nvenc_pool();
+                cached_frame(&output, key, || {
+                    blend(
+                        painter,
+                        &mut blur,
+                        &parts,
+                        total,
+                        &output,
+                        #[cfg(target_os = "linux")]
+                        nvenc_pool,
+                    )
+                })
+                .and_then(|frame| sink.store(index, frame, &shared.events, Some(in_flight)))
             }
             Task::Duplicate { sink, index } => sink.duplicate(index, Some(in_flight)),
         };
@@ -2403,6 +2503,18 @@ impl FrameCache {
     }
 }
 
+fn is_pinned_gpu_slot(frame: &Frame) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        frame.nvenc_buffer().is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = frame;
+        false
+    }
+}
+
 fn cached_frame(
     output: &FrameOutput,
     key: [u8; 32],
@@ -2427,7 +2539,9 @@ fn cached_frame(
     if let Some(profiler) = &output.profiler {
         profiler.add_paint(started.elapsed());
     }
-    lock_cache(cache).remember(key, frame.clone());
+    if !is_pinned_gpu_slot(&frame) {
+        lock_cache(cache).remember(key, frame.clone());
+    }
     Ok(frame)
 }
 
@@ -2497,6 +2611,93 @@ fn paint_into_pixel_buffer(
     Ok(Some(Frame::from_apple_pixel_buffer(buffer)))
 }
 
+#[cfg(target_os = "linux")]
+fn try_spawn_nvenc_direct(
+    encoder: &EncoderConfig,
+    renderer: Renderer,
+    hashes: bool,
+    flatten: bool,
+    opaque: bool,
+) -> Option<Encoder> {
+    if renderer == Renderer::Cpu || hashes || flatten || !opaque || !ffmpeg_installed() {
+        return None;
+    }
+    if !nsh_media::nvenc_direct_supports_config(encoder) {
+        return None;
+    }
+    if encoder.hardware != Hardware::Nvenc
+        && !matches!(nsh_media::resolve_hardware(encoder.codec, encoder.hardware), Ok(Hardware::Nvenc))
+    {
+        return None;
+    }
+    if !encoder.size.width.is_multiple_of(8) || !encoder.size.height.is_multiple_of(2) {
+        return None;
+    }
+    let shared_gpu = match nsh_render::SharedGpuContext::get() {
+        Ok(gpu) => gpu,
+        Err(error) => {
+            log::debug!("direct NVENC skipped: no shared GPU context ({error})");
+            return None;
+        }
+    };
+    if !shared_gpu.supports_vulkan_external_memory_fd() {
+        log::debug!("direct NVENC skipped: Vulkan external memory fd unavailable");
+        return None;
+    }
+    let Some(uuid) = shared_gpu.vulkan_device_uuid() else {
+        log::debug!("direct NVENC skipped: Vulkan device UUID unavailable");
+        return None;
+    };
+    if let Err(error) = nsh_media::nvenc_direct_probe(uuid) {
+        log::debug!("direct NVENC probe failed, falling back to ffmpeg pipe: {error}");
+        return None;
+    }
+    let mut direct_config = encoder.clone();
+    direct_config.input = FrameLayout::Nv12;
+    match Encoder::spawn_nvenc_direct(direct_config, uuid, move |w, h, pitch| {
+        let (buf, fd, allocation_size) = shared_gpu.alloc_external_nv12_buffer(w, h, pitch)?;
+        Ok(nsh_media::ExternalMemorySlotSpec { fd, allocation_size, pitch, owner: Arc::new(buf) })
+    }) {
+        Ok(spawned) => Some(spawned),
+        Err(error) => {
+            log::warn!(target: USER_LOG_TARGET, "direct NVENC init failed, falling back to ffmpeg pipe: {error}");
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn paint_into_nvenc_buffer(
+    painter: &mut Painter,
+    output: &FrameOutput,
+    nvenc_pool: Option<&nsh_media::NvencPixelPool>,
+    paint: impl FnOnce(
+        &mut Painter,
+        &nsh_render::VulkanExternalBuffer,
+    ) -> Result<Option<wgpu::SubmissionIndex>, nsh_render::RenderError>,
+) -> Result<Option<Frame>, Error> {
+    let Some(pool) = nvenc_pool.filter(|_| painter.is_gpu() && output.layout == FrameLayout::Nv12) else {
+        return Ok(None);
+    };
+    let Some(shared_gpu) = painter.gpu_context() else {
+        return Ok(None);
+    };
+    let Some(buffer) = pool.try_checkout()? else {
+        return Ok(None);
+    };
+    let Some(ext_buf) = buffer.owner().downcast_ref::<nsh_render::VulkanExternalBuffer>() else {
+        return Ok(None);
+    };
+    let Some(submission) = paint(painter, ext_buf)? else {
+        return Ok(None);
+    };
+    buffer.set_gpu_wait(move || shared_gpu.wait_submission(submission));
+    if let Some(profiler) = &output.profiler {
+        profiler.record_zero_copy();
+    }
+    Ok(Some(Frame::from_nvenc_buffer(buffer)))
+}
+
 fn lock_cache(cache: &Mutex<FrameCache>) -> MutexGuard<'_, FrameCache> {
     cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -2506,6 +2707,7 @@ fn paint_list(
     list: &DisplayList,
     output: &FrameOutput,
     scratch: &mut Vec<u8>,
+    #[cfg(target_os = "linux")] nvenc_pool: Option<&nsh_media::NvencPixelPool>,
 ) -> Result<Frame, Error> {
     crate::three::prepare_list(list, painter.gpu_context())?;
     let width = list.size().width.round().max(1.0) as u32;
@@ -2518,6 +2720,12 @@ fn paint_list(
         |painter, surface| painter.paint_into_io_surface(list, surface),
         |painter, y, uv| painter.paint_into_420v_io_surface(list, y, uv),
     )? {
+        return Ok(frame);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(frame) = paint_into_nvenc_buffer(painter, output, nvenc_pool, |painter, dst| {
+        painter.paint_into_external_nv12(list, dst)
+    })? {
         return Ok(frame);
     }
     match output.layout {
@@ -2640,6 +2848,8 @@ struct LaneShared {
     hashes: bool,
     flatten: bool,
     opaque: bool,
+    #[cfg(target_os = "linux")]
+    renderer: Renderer,
     #[cfg(target_os = "macos")]
     apple_pool: Arc<OnceLock<nsh_media::ApplePixelPool>>,
 }
@@ -2693,7 +2903,7 @@ impl Lanes {
             let window_frames: usize = total.iter().take(window).map(|&n| n as usize).sum();
             (in_flight, window_frames.clamp(in_flight * 2, 1024), scheduler_chunk_size(threads, &total))
         } else {
-            (threads.max(1), (threads * 2).max(4), 1)
+            unsegmented_scheduler_limits(threads, &total)
         };
         let queue = ChunkScheduler::new(first.len(), threads, chunk_size, max_in_flight, max_queued);
         let mut painters = Vec::with_capacity(threads);
@@ -2797,12 +3007,20 @@ impl Lanes {
                 let failures = self.shared.failures.clone();
                 let profiler = self.shared.profiler.clone();
                 let (hashes, flatten) = (self.shared.hashes, self.shared.flatten);
+                #[cfg(target_os = "linux")]
+                let mut nvenc_pool: Option<Arc<OnceLock<nsh_media::NvencPixelPool>>> = None;
                 let pump = if let Some(deferred) = deferred {
                     self.audio_abort = Some(deferred.pending.abort.clone());
                     #[cfg(target_os = "macos")]
                     let apple_pool = self.shared.apple_pool.clone();
                     #[cfg(target_os = "macos")]
                     let layout = self.shared.layout;
+                    #[cfg(target_os = "linux")]
+                    let (nvenc_pool_for_pump, renderer, opaque) = {
+                        let cell = Arc::new(OnceLock::new());
+                        nvenc_pool = Some(Arc::clone(&cell));
+                        (cell, self.shared.renderer, self.shared.opaque)
+                    };
                     thread::Builder::new()
                         .name(format!("supermotion-pump-{lane}"))
                         .spawn(move || {
@@ -2828,6 +3046,18 @@ impl Lanes {
                                 encoder.audio = inputs;
                                 encoder.loudness = loudness;
                                 encoder.validate().map_err(Error::Media)?;
+                                #[cfg(target_os = "linux")]
+                                let spawned = match try_spawn_nvenc_direct(&encoder, renderer, hashes, flatten, opaque)
+                                {
+                                    Some(direct) => {
+                                        if let Some(pool) = direct.zero_copy_nvenc_pool() {
+                                            let _ = nvenc_pool_for_pump.set(pool);
+                                        }
+                                        direct
+                                    }
+                                    None => Encoder::spawn(encoder)?,
+                                };
+                                #[cfg(not(target_os = "linux"))]
                                 let spawned = Encoder::spawn(encoder)?;
                                 #[cfg(target_os = "macos")]
                                 if let Some(pool) = choose_zero_copy_pool(
@@ -2857,6 +3087,25 @@ impl Lanes {
                         encoder.audio = std::mem::take(inputs);
                     }
                     encoder.validate().map_err(Error::Media)?;
+                    #[cfg(target_os = "linux")]
+                    let spawned = match try_spawn_nvenc_direct(
+                        &encoder,
+                        self.shared.renderer,
+                        hashes,
+                        self.shared.flatten,
+                        self.shared.opaque,
+                    ) {
+                        Some(direct) => {
+                            if let Some(pool) = direct.zero_copy_nvenc_pool() {
+                                let cell = Arc::new(OnceLock::new());
+                                let _ = cell.set(pool);
+                                nvenc_pool = Some(cell);
+                            }
+                            direct
+                        }
+                        None => Encoder::spawn(encoder)?,
+                    };
+                    #[cfg(not(target_os = "linux"))]
                     let spawned = Encoder::spawn(encoder)?;
                     #[cfg(target_os = "macos")]
                     if let Some(pool) = choose_zero_copy_pool(
@@ -2889,7 +3138,14 @@ impl Lanes {
                         })
                         .map_err(|error| Error::io("spawning the frame pump thread", error))?
                 };
-                (Sink::Pump(job_sender), Some(pump))
+                (
+                    Sink::Pump {
+                        sender: job_sender,
+                        #[cfg(target_os = "linux")]
+                        nvenc_pool,
+                    },
+                    Some(pump),
+                )
             }
             LaneTarget::Null => {
                 let (job_sender, jobs) = mpsc::sync_channel::<FrameJob>(self.painters.len() * 2);
@@ -2907,7 +3163,7 @@ impl Lanes {
                         }
                     })
                     .map_err(|error| Error::io("spawning the null frame pump thread", error))?;
-                (Sink::Pump(job_sender), Some(pump))
+                (Sink::pump(job_sender), Some(pump))
             }
             LaneTarget::Frames { sink } => (sink.clone(), None),
         };
@@ -2962,7 +3218,8 @@ impl Lanes {
 }
 
 fn segment_window(segments: Segments, lane_count: usize, concurrency: usize, cores: usize) -> usize {
-    let cap = (cores / 4).clamp(2, 4);
+    let max_cap = if cores >= 24 { 8 } else { 4 };
+    let cap = if cores <= 2 { 1 } else { (cores / 4).clamp(2, max_cap) };
     match segments {
         Segments::Off => 1,
         Segments::Count(count) => (count as usize).min(lane_count).min(cap).max(1),
@@ -2977,7 +3234,45 @@ fn segment_threads(window: usize, cores: usize) -> Option<u32> {
     Some(((cores * 3 / 2) / window).clamp(2, cores.max(2)) as u32)
 }
 
+fn segments_exceed_cores_warning(segments: Segments, lane_count: usize, window: usize, cores: usize) -> Option<String> {
+    let Segments::Count(count) = segments else {
+        return None;
+    };
+    (count as usize > cores && lane_count > 1).then(|| {
+        format!(
+            "--segments {count} exceeds the {cores} available CPU core(s); running at most {window} encoder(s) at once (use --segments auto or <= {cores} to avoid starving encoders)"
+        )
+    })
+}
+
 const AUTO_SEGMENT_PIXEL_BUDGET: u64 = 300_000_000;
+
+fn auto_nvenc_segments(total: u32) -> u32 {
+    if total < 90 {
+        1
+    } else if total < 240 {
+        2
+    } else {
+        3
+    }
+}
+
+fn effective_segments(segments: Segments, total: u32, cached: bool, is_nvenc: bool) -> Segments {
+    if segments == Segments::Auto && !cached && is_nvenc {
+        Segments::Count(auto_nvenc_segments(total))
+    } else {
+        segments
+    }
+}
+
+fn unsegmented_scheduler_limits(threads: usize, total: &[u32]) -> (usize, usize, usize) {
+    let threads = threads.max(1);
+    let chunk_size = scheduler_chunk_size(threads, total);
+    let min_in_flight = threads.max(4);
+    let max_in_flight = (threads * chunk_size).min(64).max(min_in_flight);
+    let max_queued = max_in_flight.max((threads * 3).max(8));
+    (max_in_flight, max_queued, chunk_size)
+}
 
 fn auto_segment_length(total: u32, fps: f64, size: FrameSize) -> u32 {
     let by_time = (2.0 * fps).ceil() as u32;
@@ -3044,6 +3339,7 @@ fn blend(
     parts: &[(DisplayList, u32)],
     total: u32,
     output: &FrameOutput,
+    #[cfg(target_os = "linux")] nvenc_pool: Option<&nsh_media::NvencPixelPool>,
 ) -> Result<Frame, Error> {
     let parts = &whole_for_undrawable(parts, painter.gpu_context())?;
     let Some((first, _)) = parts.first() else {
@@ -3056,6 +3352,12 @@ fn blend(
         |painter, surface| painter.paint_blended_into_io_surface(parts, total, surface),
         |painter, y, uv| painter.paint_blended_into_420v_io_surface(parts, total, y, uv),
     )? {
+        return Ok(frame);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(frame) = paint_into_nvenc_buffer(painter, output, nvenc_pool, |painter, dst| {
+        painter.paint_blended_into_external_nv12(parts, total, dst)
+    })? {
         return Ok(frame);
     }
     let width = first.size().width.round().max(1.0) as u32;
@@ -3498,33 +3800,84 @@ impl Stepper {
 
     fn resolved_list(&mut self, time: f64) -> Result<DisplayList, Error> {
         let mut list = self.scene.display_list();
-        if let Some(gpu) = self.gpu.as_deref()
+        let mut has_shader = false;
+        let mut has_image = false;
+        let mut has_bake = false;
+        let mut has_video = false;
+        let mut has_sksl = false;
+        let mut has_lottie = false;
+        let mut has_three = false;
+        let mut has_webgpu = false;
+        let mut has_gpu_view = false;
+        let mut has_canvas_image = false;
+        list.visit(&mut |item| match item {
+            DisplayItem::ShaderFill { .. } | DisplayItem::SaveLayerShader { .. } => {
+                has_shader = true;
+            }
+            DisplayItem::Canvas(canvas) => {
+                if !has_canvas_image && canvas.drawing.images().next().is_some() {
+                    has_canvas_image = true;
+                }
+            }
+            DisplayItem::Image(image) => {
+                has_image = true;
+                let key = image.key.as_ref();
+                if key.starts_with(crate::bake::picture::CARRIER) {
+                    has_bake = true;
+                } else if key.starts_with(crate::video::CARRIER) {
+                    has_video = true;
+                } else if key.starts_with(crate::sksl::CARRIER) {
+                    has_sksl = true;
+                } else if key.starts_with(crate::lottie::CARRIER) {
+                    has_lottie = true;
+                } else if key.starts_with(crate::three::CARRIER) {
+                    has_three = true;
+                } else if key.starts_with(nsh_scene::WEBGPU_VIEW_PREFIX) {
+                    has_webgpu = true;
+                } else if key.starts_with(nsh_scene::GPU_VIEW_PREFIX) {
+                    has_gpu_view = true;
+                }
+            }
+            _ => {}
+        });
+        if has_shader
             && !self.gpu_checked
-            && list
-                .items()
-                .iter()
-                .any(|item| matches!(item, DisplayItem::ShaderFill { .. } | DisplayItem::SaveLayerShader { .. }))
+            && let Some(gpu) = self.gpu.as_deref()
         {
             require_gpu(gpu, &mut self.gpu_checked)?;
         }
         list.set_fonts(self.fonts.version());
-        crate::remote::resolve_images(&mut list)?;
-        crate::materialized::resolve_stills(&mut list, &self.assets)?;
-        crate::bake::picture::resolve(&mut list)?;
-        self.videos.resolve(&mut list)?;
-        self.sksl.resolve(&mut list, &mut self.videos, &self.fonts)?;
-        self.lottie.resolve(&mut list, time * self.meta.fps)?;
-        self.svgs.resolve(&mut list, time, |key| {
-            let path = self.preloader.image_path(key).ok()?;
-            self.assets.note(&path);
-            Some(path)
-        });
-        self.three.resolve(&mut list, self.crop)?;
-        self.webgpu.resolve(&mut list)?;
-        if let Some(views) = self.gpu_views.as_mut() {
-            views.resolve(&mut list)?;
+        if has_image {
+            crate::remote::resolve_images(&mut list)?;
+            crate::materialized::resolve_stills(&mut list, &self.assets)?;
+            if has_bake {
+                crate::bake::picture::resolve(&mut list)?;
+            }
+            if has_video {
+                self.videos.resolve(&mut list)?;
+            }
+            if has_sksl {
+                self.sksl.resolve(&mut list, &mut self.videos, &self.fonts)?;
+            }
+            if has_lottie {
+                self.lottie.resolve(&mut list, time * self.meta.fps)?;
+            }
+            self.svgs.resolve(&mut list, time, |key| {
+                let path = self.preloader.image_path(key).ok()?;
+                self.assets.note(&path);
+                Some(path)
+            });
+            if has_three {
+                self.three.resolve(&mut list, self.crop)?;
+            }
+            if has_webgpu {
+                self.webgpu.resolve(&mut list)?;
+            }
+            if has_gpu_view && let Some(views) = self.gpu_views.as_mut() {
+                views.resolve(&mut list)?;
+            }
         }
-        if has_new_image(&list, &mut self.seen_images) {
+        if (has_image || has_canvas_image) && has_new_image(&list, &mut self.seen_images) {
             visit_image_files(&list, |key| {
                 if !key.starts_with(nsh_render::MOVED_SVG)
                     && let Ok(path) = self.preloader.image_path(key)
@@ -3575,8 +3928,23 @@ impl FramePainter {
         let on_gpu = should_use_gpu(self.renderer, &stepped.parts, stepped.total)?;
         let painter = self.painters.get(on_gpu, &self.assets, &self.fonts, &self.gpu, &self.images, None)?;
         match stepped.parts.as_slice() {
-            [(list, _)] => paint_list(painter, list, &self.output, &mut Vec::new()),
-            parts => blend(painter, &mut self.blur, parts, stepped.total, &self.output),
+            [(list, _)] => paint_list(
+                painter,
+                list,
+                &self.output,
+                &mut Vec::new(),
+                #[cfg(target_os = "linux")]
+                None,
+            ),
+            parts => blend(
+                painter,
+                &mut self.blur,
+                parts,
+                stepped.total,
+                &self.output,
+                #[cfg(target_os = "linux")]
+                None,
+            ),
         }
     }
 }
@@ -3596,7 +3964,12 @@ const HEAVY_SHADOW_BLUR: f32 = 64.0;
 pub(crate) fn should_use_gpu(renderer: Renderer, parts: &[(DisplayList, u32)], total: u32) -> Result<bool, Error> {
     match renderer {
         Renderer::Cpu => Ok(false),
-        Renderer::Gpu => gpu_ready().map(|()| true),
+        Renderer::Gpu => gpu_ready().map(|info| {
+            if let Some(warning) = cpu_gpu_adapter_warning(&info) {
+                log::warn!(target: USER_LOG_TARGET, "{warning}");
+            }
+            true
+        }),
         Renderer::Auto => Ok(gains_from_gpu(parts, total) && gpu_ready().is_ok()),
     }
 }
@@ -3628,10 +4001,20 @@ fn gains_from_gpu(parts: &[(DisplayList, u32)], total: u32) -> bool {
         })
 }
 
-fn gpu_ready() -> Result<(), Error> {
-    nsh_render::SharedGpuContext::get()
-        .and_then(|shared| shared.ganesh_available())
-        .map_err(|message| Error::Render(nsh_render::RenderError::gpu_renderer(message)))
+fn gpu_ready() -> Result<nsh_render::GpuAdapterInfo, Error> {
+    let shared = nsh_render::SharedGpuContext::get()
+        .map_err(|message| Error::Render(nsh_render::RenderError::gpu_renderer(message)))?;
+    shared.ganesh_available().map_err(|message| Error::Render(nsh_render::RenderError::gpu_renderer(message)))?;
+    Ok(shared.adapter_info())
+}
+
+fn cpu_gpu_adapter_warning(info: &nsh_render::GpuAdapterInfo) -> Option<String> {
+    info.is_cpu.then(|| {
+        format!(
+            "--renderer gpu selected CPU software rasterizer {:?} ({}); rendering may be slower than --renderer cpu",
+            info.name, info.backend
+        )
+    })
 }
 
 #[derive(Default)]
@@ -4144,6 +4527,10 @@ fn write_frame(
     Ok(())
 }
 
+fn should_run_audio_pass(video: bool, muted: bool, null_encoder: bool, bundle: &Bundle) -> bool {
+    video && !muted && !null_encoder && bundle_may_emit_audio(bundle)
+}
+
 // why: Rolldown tree-shakes unused Audio, Video and Narration components but keeps postClip whenever audio is reachable.
 fn bundle_may_emit_audio(bundle: &Bundle) -> bool {
     let code = bundle.code();
@@ -4179,15 +4566,72 @@ fn bundle_imports_nsh_list(bundle: &Bundle) -> bool {
     })
 }
 
+struct LayoutAudioScan {
+    needs_layout: bool,
+}
+
+impl<'a> oxc::ast_visit::Visit<'a> for LayoutAudioScan {
+    fn visit_identifier_reference(&mut self, it: &oxc::ast::ast::IdentifierReference<'a>) {
+        let name = it.name.as_str();
+        if name == "onLayout" || name == "requestAnimationFrame" || name.starts_with("scrollTo") {
+            self.needs_layout = true;
+        }
+    }
+
+    fn visit_identifier_name(&mut self, it: &oxc::ast::ast::IdentifierName<'a>) {
+        let name = it.name.as_str();
+        if name == "onLayout" || name == "requestAnimationFrame" || name.starts_with("scrollTo") {
+            self.needs_layout = true;
+        }
+    }
+
+    fn visit_property_key(&mut self, it: &oxc::ast::ast::PropertyKey<'a>) {
+        if let oxc::ast::ast::PropertyKey::StringLiteral(lit) = it {
+            let value = lit.value.as_str();
+            if value == "onLayout" || value.starts_with("scrollTo") {
+                self.needs_layout = true;
+            }
+        }
+        oxc::ast_visit::walk::walk_property_key(self, it);
+    }
+
+    fn visit_computed_member_expression(&mut self, it: &oxc::ast::ast::ComputedMemberExpression<'a>) {
+        if let oxc::ast::ast::Expression::StringLiteral(lit) = &it.expression {
+            let value = lit.value.as_str();
+            if value == "onLayout" || value.starts_with("scrollTo") {
+                self.needs_layout = true;
+            }
+        }
+        oxc::ast_visit::walk::walk_computed_member_expression(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &oxc::ast::ast::CallExpression<'a>) {
+        for arg in &it.arguments {
+            if let oxc::ast::ast::Argument::StringLiteral(lit) = arg {
+                let value = lit.value.as_str();
+                if value == "onLayout" || value == "scroll" || value.starts_with("scrollTo") {
+                    self.needs_layout = true;
+                }
+            }
+        }
+        oxc::ast_visit::walk::walk_call_expression(self, it);
+    }
+}
+
+fn user_region_needs_layout_for_audio(source: &str) -> bool {
+    let allocator = oxc::allocator::Allocator::default();
+    let parsed = oxc::parser::Parser::new(&allocator, source, oxc::span::SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return true;
+    }
+    let mut scan = LayoutAudioScan { needs_layout: false };
+    oxc::ast_visit::Visit::visit_program(&mut scan, &parsed.program);
+    scan.needs_layout
+}
+
 fn bundle_needs_layout_for_audio(bundle: &Bundle) -> bool {
     bundle_imports_nsh_list(bundle)
-        || any_user_line(bundle, |line| {
-            line.contains("scrollTo")
-                || line.contains("requestAnimationFrame")
-                || line.contains("onLayout")
-                || line.contains("\"scroll\"")
-                || line.contains("'scroll'")
-        })
+        || user_code_regions(bundle).into_iter().any(|region| user_region_needs_layout_for_audio(&region))
 }
 
 fn next_overlapping_sequence_start(tracks: &[crate::driver::TrackMeta], after: u32, target: u32) -> Option<u32> {
@@ -4257,6 +4701,7 @@ fn bundle_can_direct_seek(bundle: &Bundle) -> bool {
 }
 
 const MULTI_DRIVER_MAX: usize = 4;
+const MULTI_DRIVER_HIGH_CORE_MAX: usize = 8;
 const MULTI_DRIVER_MIN_STEPS: u32 = 96;
 
 fn parallel_driver_count(
@@ -4277,7 +4722,8 @@ fn parallel_driver_count(
     if total_steps < MULTI_DRIVER_MIN_STEPS {
         return 1;
     }
-    ((total_steps / 64) as usize).min((cores / 3).max(1)).clamp(1, MULTI_DRIVER_MAX)
+    let max_drivers = (cores / 4).clamp(MULTI_DRIVER_MAX, MULTI_DRIVER_HIGH_CORE_MAX);
+    ((total_steps / 64) as usize).min((cores / 3).max(1)).clamp(1, max_drivers)
 }
 
 fn bundle_can_parallel_step(bundle: &Bundle) -> bool {
@@ -4561,6 +5007,33 @@ impl StepWindow {
         }
     }
 
+    fn try_claim_chunk(
+        &self,
+        end: u32,
+        chunk_size: u32,
+        max_step_ahead: u32,
+        aborted: &dyn Fn() -> bool,
+    ) -> Option<(u32, u32)> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.abort || aborted() {
+            state.abort = true;
+            self.cv.notify_all();
+            return None;
+        }
+        if state.next_chunk > end || state.ready.contains_key(&state.oldest_unemitted) {
+            return None;
+        }
+        if state.next_chunk == state.oldest_unemitted
+            || state.next_chunk < state.oldest_unemitted.saturating_add(max_step_ahead)
+        {
+            let chunk_start = state.next_chunk;
+            let chunk_end = chunk_start.saturating_add(chunk_size.saturating_sub(1)).min(end);
+            state.next_chunk = chunk_end.saturating_add(1);
+            return Some((chunk_start, chunk_end));
+        }
+        None
+    }
+
     fn claim_chunk(
         &self,
         end: u32,
@@ -4767,8 +5240,24 @@ fn run_parallel_stepping(
                 window.set_oldest(next_emit);
                 continue;
             }
-            let Some((chunk_start, chunk_end)) = window.claim_chunk(end, chunk_size, max_step_ahead, aborted) else {
-                break;
+            let Some((chunk_start, chunk_end)) = window.try_claim_chunk(end, chunk_size, max_step_ahead, aborted)
+            else {
+                if window.is_aborted() || aborted() {
+                    window.fail(if extra.cancel.is_cancelled() {
+                        Error::Cancelled
+                    } else {
+                        Error::engine(PAINTERS_STOPPED)
+                    });
+                    break;
+                }
+                let Some(stepped) = window.wait_for_ready(next_emit, aborted) else { break };
+                if let Err(error) = emit(next_emit, stepped) {
+                    window.fail(error);
+                    break;
+                }
+                next_emit = next_emit.saturating_add(1);
+                window.set_oldest(next_emit);
+                continue;
             };
             if let Err(error) = primary.seek_for_parallel(primary_cursor, chunk_start) {
                 window.fail(error);
@@ -5691,14 +6180,24 @@ fn resolve_range(frames: Option<FrameSpan>, meta: &CompositionMeta) -> Result<Fr
     }
 }
 
-fn default_concurrency_for(renderer: Renderer, mode: &Mode, cores: usize) -> usize {
+fn auto_gpu_concurrency(cores: usize, is_discrete_vulkan: bool) -> usize {
+    let cap = if is_discrete_vulkan && cores >= 16 {
+        (cores / 4).clamp(6, MAX_DISCRETE_VULKAN_GPU_CONCURRENCY)
+    } else {
+        MAX_AUTO_GPU_CONCURRENCY
+    };
+    cores.clamp(1, cap)
+}
+
+fn default_concurrency_for(renderer: Renderer, mode: &Mode, cores: usize, is_discrete_vulkan: bool) -> usize {
     match renderer {
-        Renderer::Gpu => cores.clamp(1, MAX_AUTO_GPU_CONCURRENCY),
+        Renderer::Gpu => auto_gpu_concurrency(cores, is_discrete_vulkan),
         Renderer::Auto | Renderer::Cpu => match mode {
             Mode::Still { .. } => 1,
             Mode::Sequence { .. } => cores.saturating_sub(2).clamp(1, MAX_CPU_LIGHT_CONCURRENCY),
             Mode::Video { null_encoder: true, .. } => cores.saturating_sub(2).clamp(1, MAX_CPU_LIGHT_CONCURRENCY),
-            Mode::Video { hardware: Hardware::VideoToolbox, .. } | Mode::Video { backend: Backend::Native, .. } => {
+            Mode::Video { hardware: Hardware::VideoToolbox | Hardware::Nvenc, .. }
+            | Mode::Video { backend: Backend::Native, .. } => {
                 cores.saturating_sub(2).clamp(1, MAX_CPU_LIGHT_CONCURRENCY)
             }
             Mode::Video { .. } => (cores * 3 / 4).clamp(1, MAX_CPU_SW_CONCURRENCY),
@@ -5706,10 +6205,16 @@ fn default_concurrency_for(renderer: Renderer, mode: &Mode, cores: usize) -> usi
     }
 }
 
-fn gpu_concurrency_for(renderer: Renderer, explicit: Option<usize>, concurrency: usize, cores: usize) -> usize {
+fn gpu_concurrency_for(
+    renderer: Renderer,
+    explicit: Option<usize>,
+    concurrency: usize,
+    cores: usize,
+    is_discrete_vulkan: bool,
+) -> usize {
     match (renderer, explicit) {
         (Renderer::Cpu, _) => 0,
-        (Renderer::Auto, None) => concurrency.min(cores.clamp(1, MAX_AUTO_GPU_CONCURRENCY)),
+        (Renderer::Auto, None) => concurrency.min(auto_gpu_concurrency(cores, is_discrete_vulkan)),
         (Renderer::Auto, Some(_)) | (Renderer::Gpu, _) => concurrency,
     }
 }
@@ -5944,11 +6449,12 @@ mod tests {
         let stepped = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let seen = stepped.clone();
         let _serial = INJECTION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        INJECTED_PAINT_FAILURE.store(120, Ordering::SeqCst);
+        *INJECTED_PAINT_FAILURE.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((injected_failure_root(dir.path()), 120));
         let result = render_frames(&job, move |progress| {
             seen.fetch_max(progress.frame, Ordering::SeqCst);
         });
-        INJECTED_PAINT_FAILURE.store(u32::MAX, Ordering::SeqCst);
+        *INJECTED_PAINT_FAILURE.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let error = result.expect_err("the render fails with the painter's error");
         assert!(error.to_string().contains("an injected paint failure"), "{error}");
         let last = stepped.load(Ordering::SeqCst);
@@ -5972,9 +6478,10 @@ mod tests {
         job.hardware = Hardware::Software;
         job.segments = Segments::Count(3);
         let _serial = INJECTION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        INJECTED_PAINT_FAILURE.store(120, Ordering::SeqCst);
+        *INJECTED_PAINT_FAILURE.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((injected_failure_root(dir.path()), 120));
         let result = render(&job, |_| {});
-        INJECTED_PAINT_FAILURE.store(u32::MAX, Ordering::SeqCst);
+        *INJECTED_PAINT_FAILURE.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let error = result.expect_err("the segmented render fails with the painter's error");
         assert!(error.to_string().contains("an injected paint failure"), "{error}");
         assert!(!output.exists());
@@ -6048,6 +6555,173 @@ mount(<Composition id="c" component={Comp} width={320} height={180} fps={30} dur
         let clips = stepper.mix_clips();
         assert_eq!(clips.len(), 2, "collects both root and sequenced audio clips");
         assert_eq!(stepper.three.description_count(), 0, "does not serialize 3D scenes during audio pre-pass");
+    }
+
+    #[test]
+    fn audio_prepass_skips_canvas_draw_and_shader_uniforms_while_collecting_audio_and_rendering_normally() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("canvas-audio.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { Canvas, mount, ShaderEffect, signal, View } from "nsh";
+import { AbsoluteFill, Audio, Composition, Sequence, useCurrentFrame } from "supermotion";
+
+const SHADER = `
+struct Uniforms { level: f32 };
+fn shade(uv: vec2f) -> vec4f {
+  let c = sample_content(uv);
+  return vec4f(c.rgb * uniforms.level, c.a);
+}
+`;
+
+function Comp() {
+  const frame = useCurrentFrame();
+  const laidOut = signal(false);
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+      <ShaderEffect
+        source={SHADER}
+        uniforms={{
+          level: (() => {
+            if ((globalThis as { __superMotionAudioPass?: boolean }).__superMotionAudioPass) {
+              throw new Error("ShaderEffect uniforms ran during audio pre-pass");
+            }
+            return 0.5 + frame() * 0.05;
+          })(),
+        }}
+        style={{ width: 64, height: 64 }}
+      >
+        <Canvas
+          style={{ width: 64, height: 64 }}
+          onLayout={() => {
+            laidOut.set(true);
+          }}
+          draw={(cx, size) => {
+            if ((globalThis as { __superMotionAudioPass?: boolean }).__superMotionAudioPass) {
+              throw new Error("Canvas draw ran during audio pre-pass");
+            }
+            const f = frame();
+            cx.fillStyle = f >= 3 ? "#ff0000" : "#00ff00";
+            cx.fillRect(0, 0, size.width, size.height);
+          }}
+        />
+        <View style={{ width: 1, height: 1 }} />
+      </ShaderEffect>
+      {() => (laidOut() ? <Audio src="from-layout.wav" /> : null)}
+      <Audio src="root.wav" />
+      <Sequence from={4} durationInFrames={4}>
+        <Audio src="late.wav" />
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30} durationInFrames={8} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        let pass = AudioPass {
+            answers: KitAnswers::default(),
+            props: None,
+            composition: None,
+            system_fonts: false,
+            scale: 1.0,
+            delay_timeout: DriverOptions::default().delay_timeout,
+        };
+        let stepper = step_audio_pass(&bundle, pass, &Cancel::new()).expect("audio pre-pass skips draw & uniforms");
+        let clips = stepper.mix_clips();
+        assert_eq!(clips.len(), 3, "collects root, onLayout-gated, and sequenced audio clips");
+
+        let canvas_only = dir.path().join("canvas-render.tsx");
+        std::fs::write(
+            &canvas_only,
+            r##"
+import { Canvas, mount } from "nsh";
+import { AbsoluteFill, Audio, Composition, Sequence, useCurrentFrame } from "supermotion";
+
+function Comp() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+      <Canvas
+        style={{ width: 32, height: 32 }}
+        draw={(cx, size) => {
+          if ((globalThis as { __superMotionAudioPass?: boolean }).__superMotionAudioPass) {
+            throw new Error("Canvas draw ran during audio pre-pass");
+          }
+          cx.fillStyle = frame() >= 2 ? "#ff0000" : "#00ff00";
+          cx.fillRect(0, 0, size.width, size.height);
+        }}
+      />
+      <Audio src="root.wav" />
+      <Sequence from={2} durationInFrames={2}>
+        <Audio src="late.wav" />
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="c" component={Comp} width={32} height={32} fps={30} durationInFrames={4} />);
+"##,
+        )
+        .unwrap();
+        let canvas_bundle = crate::bundle::compile(&canvas_only).unwrap();
+        assert!(!bundle_needs_layout_for_audio(&canvas_bundle), "plain Canvas avoids FullScene audio pre-pass");
+        let audio = step_audio_pass(
+            &canvas_bundle,
+            AudioPass {
+                answers: KitAnswers::default(),
+                props: None,
+                composition: None,
+                system_fonts: false,
+                scale: 1.0,
+                delay_timeout: DriverOptions::default().delay_timeout,
+            },
+            &Cancel::new(),
+        )
+        .expect("sweep audio pre-pass succeeds without running draw");
+        assert_eq!(audio.mix_clips().len(), 2);
+
+        let frames_dir = dir.path().join("frames");
+        let mut job = FramesJob::new(&canvas_only, &frames_dir);
+        job.renderer = Renderer::Cpu;
+        render_frames(&job, |_| {}).expect("normal render runs Canvas draw");
+        let f0 = std::fs::read(frames_dir.join("frame-00000.png")).expect("frame 0");
+        let f2 = std::fs::read(frames_dir.join("frame-00002.png")).expect("frame 2");
+        assert_ne!(f0, f2, "Canvas draw executes normally during frame rendering");
+    }
+
+    #[test]
+    fn bundle_needs_layout_for_audio_ignores_comments_and_plain_scroll_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("plain-scroll-comment.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount, Text } from "nsh";
+import { AbsoluteFill, Audio, Composition } from "supermotion";
+
+function Comp() {
+  const mode = "scroll";
+  return (
+    <AbsoluteFill>
+      <Text style={{ fontSize: 16 }}>{mode}</Text>
+      <Audio src="clip.wav" />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30} durationInFrames={4} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        assert!(
+            !bundle_needs_layout_for_audio(&bundle),
+            "plain string literal \"scroll\" must not force FullScene layout audio pre-pass"
+        );
     }
 
     #[test]
@@ -6368,7 +7042,7 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
         queue
             .push(
                 0,
-                Task::Duplicate { sink: Arc::new(Sink::Pump(pump)), index: 3 },
+                Task::Duplicate { sink: Arc::new(Sink::pump(pump)), index: 3 },
                 false,
                 &FailureSlot::default(),
                 &Cancel::new(),
@@ -6393,6 +7067,8 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
             hashes: false,
             flatten: false,
             opaque: false,
+            #[cfg(target_os = "linux")]
+            renderer: Renderer::Auto,
             #[cfg(target_os = "macos")]
             apple_pool: Arc::default(),
         };
@@ -6633,6 +7309,111 @@ mount(() => (
         for key in ["bundle_ms", "step_ms", "paint_ms", "total_ms", "fps", "held_frames", "cache_hits"] {
             assert!(report.get(key).is_some_and(Value::is_number), "missing numeric {key}: {report}");
         }
+        assert!(report["gpu_adapter"].is_null(), "cpu-only render records null gpu_adapter: {report}");
+        assert!(report["gpu_device_type"].is_null(), "{report}");
+        assert!(report["gpu_backend"].is_null(), "{report}");
+    }
+
+    #[test]
+    fn null_encoder_skips_audio_prepass_even_when_bundle_has_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("with-audio.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount, View } from "nsh";
+import { Audio, Composition } from "supermotion";
+
+function Comp() {
+  return (
+    <View style={{ width: 64, height: 64 }}>
+      <Audio src="missing.wav" />
+    </View>
+  );
+}
+
+mount(() => <Composition id="a" width={64} height={64} fps={30} durationInFrames={6} component={Comp} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        assert!(should_run_audio_pass(true, false, false, &bundle));
+        assert!(!should_run_audio_pass(true, false, true, &bundle));
+        assert!(!should_run_audio_pass(true, true, false, &bundle));
+        assert!(!should_run_audio_pass(false, false, false, &bundle));
+
+        let timings = dir.path().join("timings.json");
+        let mut job = RenderJob::new(&entry, dir.path().join("out.mp4"));
+        job.null_encoder = true;
+        job.timings = Some(timings.clone());
+        let summary = render(&job, |_| {}).expect("null encoder skips audio pre-pass");
+        assert_eq!(summary.frames, 6);
+        let report: Value = serde_json::from_str(&std::fs::read_to_string(&timings).unwrap()).unwrap();
+        assert_eq!(report["audio_prepass_ms"].as_f64(), Some(0.0));
+    }
+
+    #[test]
+    fn gpu_render_timings_record_adapter_name_type_and_backend() {
+        if gpu_ready().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render/animated.tsx");
+        let output = dir.path().join("gpu-timings.mp4");
+        let timings = dir.path().join("gpu-timings.json");
+
+        let mut job = RenderJob::new(&entry, &output);
+        job.renderer = Renderer::Gpu;
+        job.null_encoder = true;
+        job.timings = Some(timings.clone());
+        render(&job, |_| {}).expect("gpu null encoder render succeeds");
+
+        let report: Value = serde_json::from_str(&std::fs::read_to_string(&timings).unwrap()).unwrap();
+        assert!(report["gpu_adapter"].as_str().is_some_and(|name| !name.is_empty()), "{report}");
+        assert!(
+            matches!(report["gpu_device_type"].as_str(), Some("discrete" | "integrated" | "virtual" | "cpu" | "other")),
+            "{report}"
+        );
+        assert!(
+            matches!(report["gpu_backend"].as_str(), Some("vulkan" | "metal" | "dx12" | "gl" | "webgpu" | "noop")),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn cpu_gpu_adapter_warning_flags_software_rasterizer_only() {
+        let llvmpipe = nsh_render::GpuAdapterInfo {
+            name: "llvmpipe (LLVM 15.0.7, 256 bits)".to_owned(),
+            device_type: "cpu",
+            backend: "vulkan",
+            is_cpu: true,
+        };
+        let warning = cpu_gpu_adapter_warning(&llvmpipe).expect("warns on CPU rasterizer");
+        assert!(warning.contains("llvmpipe"), "{warning}");
+        assert!(warning.contains("vulkan"), "{warning}");
+        assert!(warning.contains("--renderer gpu"), "{warning}");
+
+        let t4 = nsh_render::GpuAdapterInfo {
+            name: "Tesla T4".to_owned(),
+            device_type: "discrete",
+            backend: "vulkan",
+            is_cpu: false,
+        };
+        assert_eq!(cpu_gpu_adapter_warning(&t4), None);
+    }
+
+    #[test]
+    fn segments_exceed_cores_warning_flags_explicit_oversubscription() {
+        let warning = segments_exceed_cores_warning(Segments::Count(12), 12, 2, 2)
+            .expect("warns when explicit segments exceed cores");
+        assert!(warning.contains("--segments 12"), "{warning}");
+        assert!(warning.contains("2 available CPU core(s)"), "{warning}");
+        assert!(warning.contains("at most 2 encoder(s)"), "{warning}");
+
+        assert_eq!(segments_exceed_cores_warning(Segments::Count(2), 2, 2, 2), None);
+        assert_eq!(segments_exceed_cores_warning(Segments::Count(12), 1, 1, 2), None);
+        assert_eq!(segments_exceed_cores_warning(Segments::Auto, 12, 2, 2), None);
+        assert_eq!(segments_exceed_cores_warning(Segments::Off, 1, 1, 2), None);
     }
 
     #[test]
@@ -6881,7 +7662,16 @@ mod plane_tests {
         let output = FrameOutput { layout: FrameLayout::Yuv420p, ..FrameOutput::rgba() };
         output.pool.give(vec![0; size.pixel_count() * 3 / 2]);
         output.pool.give(vec![0xAB; size.rgba_len()]);
-        let frame = blend(&mut painter, &mut BlurBuffers::default(), &parts, 6, &output).expect("a GPU blend");
+        let frame = blend(
+            &mut painter,
+            &mut BlurBuffers::default(),
+            &parts,
+            6,
+            &output,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .expect("a GPU blend");
         assert!(output.pool.take(size.rgba_len()).iter().all(|byte| *byte == 0xAB), "no RGBA frame was painted");
         let mut straight = vec![0; size.rgba_len()];
         painter.paint_blended(&parts, 6, &mut straight).expect("an RGBA GPU blend");
@@ -6949,16 +7739,62 @@ mod plane_tests {
     #[test]
     fn segment_window_and_threads_cap_parallel_encoder_oversubscription() {
         assert_eq!(super::segment_window(Segments::Off, 1, 8, 16), 1);
+        assert_eq!(super::segment_window(Segments::Count(12), 12, 2, 1), 1);
+        assert_eq!(super::segment_window(Segments::Count(12), 12, 2, 2), 1);
+        assert_eq!(super::segment_window(Segments::Auto, 12, 2, 2), 1);
+        assert_eq!(super::segment_window(Segments::Count(12), 12, 2, 3), 2);
         assert_eq!(super::segment_window(Segments::Count(2), 2, 8, 16), 2);
         assert_eq!(super::segment_window(Segments::Count(4), 4, 8, 16), 4);
         assert_eq!(super::segment_window(Segments::Count(16), 16, 8, 16), 4);
         assert_eq!(super::segment_window(Segments::Auto, 15, 8, 16), 4);
         assert_eq!(super::segment_window(Segments::Auto, 2, 8, 16), 2);
         assert_eq!(super::segment_window(Segments::Auto, 15, 1, 16), 1);
+        assert_eq!(super::segment_window(Segments::Auto, 15, 8, 24), 6);
+        assert_eq!(super::segment_window(Segments::Count(16), 16, 8, 24), 6);
+        assert_eq!(super::segment_window(Segments::Auto, 15, 8, 32), 8);
+        assert_eq!(super::segment_window(Segments::Auto, 15, 8, 48), 8);
+        assert_eq!(super::segment_window(Segments::Count(16), 16, 8, 48), 8);
+        assert_eq!(super::segment_threads(1, 2), None);
         assert_eq!(super::segment_threads(1, 16), None);
         assert_eq!(super::segment_threads(2, 16), Some(12));
         assert_eq!(super::segment_threads(4, 16), Some(6));
         assert_eq!(super::segment_threads(4, 4), Some(2));
+    }
+
+    #[test]
+    fn pump_frames_aborts_empty_segment_when_failure_flag_is_set() {
+        if !nsh_media::ffmpeg_installed() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("seg.mp4");
+        let mut config = EncoderConfig::new(&output, FrameSize::new(64, 64), Fps::new(30, 1), 146, Codec::H264);
+        config.hardware = Hardware::Software;
+        config.backend = Backend::Ffmpeg;
+        config.input = FrameLayout::Yuv420p;
+        config.frames_before = false;
+        config.frames_after = true;
+        config.faststart = false;
+        let encoder = Encoder::spawn(config).expect("spawn encoder");
+        let writer = OrderedWriter::new(encoder, 4).expect("ordered writer");
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        let (events, _ev_rx) = mpsc::channel();
+        let failures = FailureSlot::default();
+        failures.failed.store(true, Ordering::Release);
+        let result = pump_frames(
+            writer,
+            rx,
+            false,
+            0,
+            146,
+            events,
+            Cancel::new(),
+            &failures,
+            false,
+            Arc::new(Profiler::default()),
+        );
+        assert!(matches!(result, Ok(false)), "expected aborted empty segment, got {result:?}");
     }
 
     #[test]
@@ -6976,6 +7812,40 @@ mod plane_tests {
         assert_eq!(segment_frame_counts(Segments::Auto, 18_000, 30.0, hd).unwrap().len(), 128);
         assert!(segment_frame_counts(Segments::Count(0), 10, 30.0, hd).is_err());
         assert!(segment_frame_counts(Segments::Count(129), 1000, 30.0, hd).is_err());
+    }
+
+    #[test]
+    fn auto_nvenc_segments_caps_uncached_auto_runs_at_three_engines() {
+        let hd = FrameSize::new(1920, 1080);
+        assert_eq!(auto_nvenc_segments(0), 1);
+        assert_eq!(auto_nvenc_segments(60), 1);
+        assert_eq!(auto_nvenc_segments(89), 1);
+        assert_eq!(auto_nvenc_segments(90), 2);
+        assert_eq!(auto_nvenc_segments(239), 2);
+        assert_eq!(auto_nvenc_segments(240), 3);
+        assert_eq!(auto_nvenc_segments(1753), 3);
+
+        let ep02 = effective_segments(Segments::Auto, 1753, false, true);
+        assert_eq!(ep02, Segments::Count(3));
+        assert_eq!(segment_frame_counts(ep02, 1753, 30.0, hd).unwrap(), vec![585, 584, 584]);
+
+        assert_eq!(effective_segments(Segments::Auto, 1753, true, true), Segments::Auto);
+        assert_eq!(effective_segments(Segments::Auto, 1753, false, false), Segments::Auto);
+        assert_eq!(effective_segments(Segments::Count(6), 1753, false, true), Segments::Count(6));
+        assert_eq!(effective_segments(Segments::Off, 1753, false, true), Segments::Off);
+    }
+
+    #[test]
+    fn unsegmented_scheduler_uses_consecutive_frame_chunks_and_scales_down_on_short_clips() {
+        assert_eq!(scheduler_chunk_size(8, &[1753]), 8);
+        assert_eq!(scheduler_chunk_size(8, &[10]), 1);
+        assert_eq!(scheduler_chunk_size(4, &[400]), 8);
+
+        assert_eq!(unsegmented_scheduler_limits(8, &[1753]), (64, 64, 8));
+        assert_eq!(unsegmented_scheduler_limits(4, &[400]), (32, 32, 8));
+        assert_eq!(unsegmented_scheduler_limits(8, &[10]), (8, 24, 1));
+        assert_eq!(unsegmented_scheduler_limits(1, &[100]), (8, 8, 8));
+        assert_eq!(unsegmented_scheduler_limits(64, &[1753]), (64, 192, 8));
     }
 
     #[test]
@@ -7142,57 +8012,66 @@ mod plane_tests {
         let sw_video = video_mode(Hardware::Software, Backend::Ffmpeg, false);
         let auto_video = video_mode(Hardware::Auto, Backend::Auto, false);
         let vt_video = video_mode(Hardware::VideoToolbox, Backend::Ffmpeg, false);
+        let nvenc_video = video_mode(Hardware::Nvenc, Backend::Ffmpeg, false);
         let native_video = video_mode(Hardware::Auto, Backend::Native, false);
         let null_video = video_mode(Hardware::Software, Backend::Ffmpeg, true);
         let sequence =
             Mode::Sequence { dir: PathBuf::from("frames"), format: ImageFormat::Png, every: 1, pattern: None };
         let still = Mode::Still { path: PathBuf::from("still.png"), format: ImageFormat::Png, crop: None, scope: None };
 
-        for (cores, expected) in [(1, 1), (2, 2), (4, 4), (8, 4), (16, 4), (32, 4)] {
-            assert_eq!(default_concurrency_for(Renderer::Gpu, &sw_video, cores), expected);
-            assert_eq!(default_concurrency_for(Renderer::Gpu, &sequence, cores), expected);
+        for (cores, expected) in [(1, 1), (2, 2), (4, 4), (8, 4), (16, 4), (32, 4), (48, 4)] {
+            assert_eq!(default_concurrency_for(Renderer::Gpu, &sw_video, cores, false), expected);
+            assert_eq!(default_concurrency_for(Renderer::Gpu, &sequence, cores, false), expected);
+        }
+
+        for (cores, expected) in [(1, 1), (2, 2), (4, 4), (8, 4), (12, 4), (16, 6), (24, 6), (32, 8), (48, 8)] {
+            assert_eq!(auto_gpu_concurrency(cores, true), expected);
+            assert_eq!(default_concurrency_for(Renderer::Gpu, &sw_video, cores, true), expected);
         }
 
         for (cores, expected) in [(1, 1), (2, 1), (4, 3), (8, 6), (12, 9), (16, 12), (24, 12), (32, 12)] {
             for mode in [&sw_video, &auto_video] {
-                assert_eq!(default_concurrency_for(Renderer::Cpu, mode, cores), expected);
-                assert_eq!(default_concurrency_for(Renderer::Auto, mode, cores), expected);
+                assert_eq!(default_concurrency_for(Renderer::Cpu, mode, cores, false), expected);
+                assert_eq!(default_concurrency_for(Renderer::Auto, mode, cores, false), expected);
             }
         }
 
         for (cores, expected) in [(1, 1), (2, 1), (4, 2), (8, 6), (16, 14), (18, 16), (32, 16)] {
-            for mode in [&vt_video, &native_video, &null_video, &sequence] {
-                assert_eq!(default_concurrency_for(Renderer::Cpu, mode, cores), expected);
-                assert_eq!(default_concurrency_for(Renderer::Auto, mode, cores), expected);
+            for mode in [&vt_video, &nvenc_video, &native_video, &null_video, &sequence] {
+                assert_eq!(default_concurrency_for(Renderer::Cpu, mode, cores, false), expected);
+                assert_eq!(default_concurrency_for(Renderer::Auto, mode, cores, false), expected);
             }
         }
 
-        assert_eq!(default_concurrency_for(Renderer::Cpu, &still, 16), 1);
-        assert_eq!(default_concurrency_for(Renderer::Auto, &still, 16), 1);
+        assert_eq!(default_concurrency_for(Renderer::Cpu, &still, 16, false), 1);
+        assert_eq!(default_concurrency_for(Renderer::Auto, &still, 16, false), 1);
     }
 
     #[test]
     fn gpu_concurrency_caps_auto_without_changing_explicit_concurrency() {
         for cores in [1, 2, 4, 8, 16, 32] {
-            assert_eq!(gpu_concurrency_for(Renderer::Cpu, None, 12, cores), 0);
-            assert_eq!(gpu_concurrency_for(Renderer::Cpu, Some(8), 8, cores), 0);
+            assert_eq!(gpu_concurrency_for(Renderer::Cpu, None, 12, cores, false), 0);
+            assert_eq!(gpu_concurrency_for(Renderer::Cpu, Some(8), 8, cores, true), 0);
         }
-        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 1, 1), 1);
-        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 1, 2), 1);
-        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 3, 4), 3);
-        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 6, 8), 4);
-        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 12, 16), 4);
-        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 16, 32), 4);
-        assert_eq!(gpu_concurrency_for(Renderer::Auto, Some(8), 8, 16), 8);
-        assert_eq!(gpu_concurrency_for(Renderer::Auto, Some(2), 2, 16), 2);
-        assert_eq!(gpu_concurrency_for(Renderer::Gpu, Some(8), 8, 16), 8);
-        assert_eq!(gpu_concurrency_for(Renderer::Gpu, None, 4, 16), 4);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 1, 1, false), 1);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 1, 2, false), 1);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 3, 4, false), 3);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 6, 8, false), 4);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 12, 16, false), 4);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 16, 32, false), 4);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 12, 16, true), 6);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 16, 48, true), 8);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, Some(8), 8, 16, false), 8);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, Some(2), 2, 16, false), 2);
+        assert_eq!(gpu_concurrency_for(Renderer::Gpu, Some(8), 8, 16, false), 8);
+        assert_eq!(gpu_concurrency_for(Renderer::Gpu, None, 4, 16, false), 4);
+        assert_eq!(gpu_concurrency_for(Renderer::Gpu, None, 8, 48, true), 8);
     }
 
     #[test]
     fn segment_queue_keeps_gpu_tasks_on_gpu_workers() {
         let (pump, _jobs) = mpsc::sync_channel(4);
-        let sink = Arc::new(Sink::Pump(pump));
+        let sink = Arc::new(Sink::pump(pump));
         let queue = ChunkScheduler::new(1, 2, 1, 2, 4);
         let failures = FailureSlot::default();
         let cancel = Cancel::new();
@@ -8474,14 +9353,25 @@ mount(() => <Composition id="det" width={128} height={64} fps={30} durationInFra
         let (second, guard_second) = scheduler.try_pop(1).unwrap();
         assert_eq!([first, second], [0, 1]);
         scheduler.push(0, 3, false, &failures, &cancel).unwrap();
+        struct CloseOnDrop<'a>(&'a ChunkScheduler<u32>);
+        impl Drop for CloseOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.close();
+            }
+        }
         let (tx, rx) = mpsc::channel();
         thread::scope(|scope| {
+            let _close = CloseOnDrop(&scheduler);
             let idle = Arc::clone(&scheduler);
             let waiter = Arc::clone(&scheduler);
             scope.spawn(move || {
                 let _ = idle.pop_matching_ordered(0, |&f| f == u32::MAX, Some(|&f: &u32| f));
             });
-            thread::sleep(Duration::from_millis(20));
+            let wait_deadline = Instant::now() + Duration::from_secs(2);
+            while scheduler.state.lock().unwrap_or_else(PoisonError::into_inner).idle_workers < 1 {
+                assert!(Instant::now() < wait_deadline, "idle worker did not park");
+                thread::yield_now();
+            }
             scope.spawn(move || {
                 let (frame, _guard) = waiter.pop_matching_ordered(1, |_| true, Some(|&f: &u32| f)).unwrap();
                 tx.send(frame).unwrap();
@@ -8492,7 +9382,6 @@ mount(() => <Composition id="det" width={128} height={64} fps={30} durationInFra
             drop(guard_second);
             let (last, _guard_last) = scheduler.try_pop(0).expect("drain remaining frame");
             assert_eq!(last, 3);
-            scheduler.close();
         });
     }
 

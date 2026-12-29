@@ -9,7 +9,8 @@ use std::{
 };
 
 use nsh_core::{
-    Color, Edges, EventKind, EventPayload, JsonValue, MountBatch, MountItem, Point, Points, Size, TextEngine,
+    Color, Edges, EventKind, EventPayload, JsonValue, MountBatch, MountItem, NodeId, Point, Points, Size, TextEngine,
+    ViewKind,
     animation::{Animator, Finished},
     platform::{ColorScheme, Locale, TimeZone},
     shader::{Shader, ShaderLayer, UniformValue},
@@ -19,6 +20,7 @@ use nsh_engine::{EngineConfig, EngineControl, EnvironmentPins, HostChannel, Loca
 use nsh_media::{
     Compress, Duck, Effects, EqBand, EqKind, LoopCurve, MAX_PLAYBACK_RATE, MIN_PLAYBACK_RATE, Reverb, USER_LOG_TARGET,
 };
+use rustc_hash::FxHashSet;
 use serde_json::{Value, json};
 
 use crate::{
@@ -378,6 +380,9 @@ pub struct Driver<M: TextEngine + 'static> {
     sub_offset: f64,
     steps: u32,
     typeset_layouts: u64,
+    live_texts: FxHashSet<NodeId>,
+    #[cfg(test)]
+    work_counts_calls: u64,
     settling: Arc<SettleState>,
 }
 
@@ -593,6 +598,9 @@ impl<M: TextEngine + 'static> Driver<M> {
             sub_offset: 0.0,
             steps: 0,
             typeset_layouts: 0,
+            live_texts: FxHashSet::default(),
+            #[cfg(test)]
+            work_counts_calls: 0,
             settling: Arc::default(),
         };
         driver.settle()?;
@@ -980,6 +988,9 @@ impl<M: TextEngine + 'static> Driver<M> {
 
     // why: nsh-core keeps a text's lines while its box rounds to the same pixels, so they would depend on the frames before.
     fn typeset_afresh(&mut self) -> Result<(), Error> {
+        if self.kit.is_audio_pass() || self.live_texts.is_empty() {
+            return Ok(());
+        }
         for _ in 0..MAX_TYPESET_ROUNDS {
             let before = self.work_counts()?;
             if before.layouts == self.typeset_layouts {
@@ -999,11 +1010,20 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     fn work_counts(&mut self) -> Result<nsh_core::WorkCounts, Error> {
+        #[cfg(test)]
+        {
+            self.work_counts_calls += 1;
+        }
         let counts = Arc::new(Mutex::new(None));
         let answer = Arc::clone(&counts);
         self.control.work_counts(move |work| *lock(&answer) = Some(work));
         self.engine.pump();
         lock(&counts).take().ok_or_else(|| Error::engine("the engine stopped before it could count its work"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn work_counts_calls(&self) -> u64 {
+        self.work_counts_calls
     }
 
     fn advance_to(&mut self, position: f64) -> Result<(), Error> {
@@ -1117,10 +1137,20 @@ impl<M: TextEngine + 'static> Driver<M> {
     fn drain(&mut self) -> Result<(), Error> {
         if self.sink.has_batches.swap(false, Ordering::AcqRel) {
             let mut batches = std::mem::take(&mut *lock(&self.sink.batches));
-            if self.options.track_animations {
-                for batch in &batches {
-                    for item in &batch.items {
+            for batch in &batches {
+                for item in &batch.items {
+                    if self.options.track_animations {
                         self.animator.apply(item);
+                    }
+                    match item {
+                        MountItem::Create { id, kind: ViewKind::Text | ViewKind::Input }
+                        | MountItem::Text { id, .. } => {
+                            self.live_texts.insert(*id);
+                        }
+                        MountItem::Delete { id } => {
+                            self.live_texts.remove(id);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1859,5 +1889,94 @@ mod tests {
             let error = audio(patch.clone()).expect_err("a bad envelope is rejected");
             assert!(error.contains(needle), "{patch}: {error}");
         }
+    }
+
+    #[test]
+    fn typeset_afresh_skips_work_counts_without_text_and_during_audio_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("nsh.json"), "{}").unwrap();
+        let no_text = dir.path().join("no-text.tsx");
+        std::fs::write(
+            &no_text,
+            r##"
+import { Canvas, mount, View } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "supermotion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill>
+      <View style={{ width: 64, height: 64, opacity: 0.5 + frame() * 0.05 }} />
+      <Canvas
+        style={{ width: 64, height: 64 }}
+        draw={(cx) => {
+          cx.fillStyle = "#ffffff";
+          cx.fillRect(0, 0, frame() + 1, 10);
+        }}
+      />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="plain" width={64} height={64} fps={30} durationInFrames={6} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&no_text).unwrap();
+        let mut driver = Driver::start(&bundle, Size::new(Points(64.0), Points(64.0)), 1.0, nsh_core::ApproxTextEngine)
+            .expect("start driver");
+        for frame in 0..6 {
+            driver.step(frame).expect("step frame");
+        }
+        assert_eq!(driver.work_counts_calls(), 0, "text-free composition must skip work_counts() on every frame");
+
+        let with_text = dir.path().join("with-text.tsx");
+        std::fs::write(
+            &with_text,
+            r##"
+import { mount, Text } from "nsh";
+import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "supermotion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill>
+      <Sequence from={3} durationInFrames={3}>
+        <Text style={{ fontSize: 16 }}>{() => `f${frame()}`}</Text>
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="text" width={64} height={64} fps={30} durationInFrames={6} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let text_bundle = crate::bundle::compile(&with_text).unwrap();
+
+        let mut audio_driver =
+            Driver::start(&text_bundle, Size::new(Points(64.0), Points(64.0)), 1.0, nsh_core::ApproxTextEngine)
+                .expect("start audio driver");
+        audio_driver.set_audio_pass(true).expect("enable audio pass");
+        for frame in 0..6 {
+            audio_driver.step(frame).expect("audio step");
+        }
+        assert_eq!(
+            audio_driver.work_counts_calls(),
+            0,
+            "audio pass must skip work_counts() even when Text nodes mount"
+        );
+
+        let mut normal_driver =
+            Driver::start(&text_bundle, Size::new(Points(64.0), Points(64.0)), 1.0, nsh_core::ApproxTextEngine)
+                .expect("start normal driver");
+        for frame in 0..3 {
+            normal_driver.step(frame).expect("step before sequence");
+        }
+        assert_eq!(normal_driver.work_counts_calls(), 0, "frames before Text mounts skip work_counts()");
+        for frame in 3..6 {
+            normal_driver.step(frame).expect("step during text sequence");
+        }
+        assert!(normal_driver.work_counts_calls() > 0, "frames with mounted Text run typeset_afresh()");
     }
 }

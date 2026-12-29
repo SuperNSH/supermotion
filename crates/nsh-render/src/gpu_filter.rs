@@ -4,7 +4,10 @@ use rustc_hash::FxHashMap;
 
 use nsh_scene::display::LayerFilter;
 
-use crate::{gpu::SHARED_TEXTURE_USAGES, gpu_context::SharedGpuContext};
+use crate::{
+    gpu::SHARED_TEXTURE_USAGES,
+    gpu_context::{QueueSync, SharedGpuContext},
+};
 
 const WG_X: u32 = 16;
 const WG_Y: u32 = 8;
@@ -97,6 +100,10 @@ impl FilterAtlas {
     pub(crate) fn src_texture(&self) -> &wgpu::Texture {
         &self.textures[0]
     }
+
+    pub(crate) fn textures(&self) -> &[wgpu::Texture; 3] {
+        &self.textures
+    }
 }
 
 pub(crate) struct FilterTile {
@@ -138,9 +145,12 @@ fn shader_source(use_immediates: bool, use_f16: bool) -> Cow<'static, str> {
     Cow::Owned(out)
 }
 
-fn pipelines(device: &wgpu::Device, backend: wgpu::Backend) -> &'static Pipelines {
+fn pipelines(shared: &SharedGpuContext) -> &'static Pipelines {
     static PIPELINES: OnceLock<Pipelines> = OnceLock::new();
     PIPELINES.get_or_init(|| {
+        let device = shared.device();
+        let backend = shared.backend();
+        let cache = shared.wgpu_pipeline_cache();
         let use_immediates = supports_immediates(device, backend);
         let use_f16 = supports_f16(device);
         let source = shader_source(use_immediates, use_f16);
@@ -206,7 +216,7 @@ fn pipelines(device: &wgpu::Device, backend: wgpu::Backend) -> &'static Pipeline
                 module: &module,
                 entry_point: Some(name),
                 compilation_options: Default::default(),
-                cache: None,
+                cache,
             })
         };
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -217,7 +227,7 @@ fn pipelines(device: &wgpu::Device, backend: wgpu::Backend) -> &'static Pipeline
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Pipelines {
+        let built = Pipelines {
             use_immediates,
             layout,
             sampler,
@@ -231,7 +241,9 @@ fn pipelines(device: &wgpu::Device, backend: wgpu::Backend) -> &'static Pipeline
             ds_v_composite: make("ds_v_composite"),
             color_matrix: make("color_matrix"),
             copy_tiles: make("copy_tiles"),
-        }
+        };
+        shared.save_wgpu_pipeline_cache();
+        built
     })
 }
 
@@ -290,11 +302,12 @@ pub(crate) fn prepare_atlas<'a>(
     shared: &SharedGpuContext,
     held: &'a mut Option<FilterAtlas>,
     needed: (u32, u32),
-) -> &'a mut FilterAtlas {
+) -> (&'a mut FilterAtlas, Option<QueueSync>) {
     let device = shared.device();
     let max_side = max_atlas_side(device);
     let (alloc_w, alloc_h) = clamp_atlas_size(needed, max_side);
     let grows = held.as_ref().is_none_or(|a| a.size.0 < alloc_w || a.size.1 < alloc_h);
+    let mut clear_sync = None;
     if grows {
         let size = (
             held.as_ref().map_or(alloc_w, |a| a.size.0.max(alloc_w)).min(max_side),
@@ -333,7 +346,8 @@ pub(crate) fn prepare_atlas<'a>(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        shared.queue().submit([clear_enc.finish()]);
+        let (_, signal) = shared.submit_wgpu(clear_enc.finish(), &mut Vec::new(), true);
+        clear_sync = signal;
         let info_full = DispatchInfo {
             inv_src_w: 1.0 / size.0 as f32,
             inv_src_h: 1.0 / size.1 as f32,
@@ -368,7 +382,7 @@ pub(crate) fn prepare_atlas<'a>(
             groups: FxHashMap::default(),
         });
     }
-    held.as_mut().expect("atlas allocated")
+    (held.as_mut().expect("atlas allocated"), clear_sync)
 }
 
 fn downscale_factor(sigma_x: f32, sigma_y: f32) -> u32 {
@@ -633,24 +647,31 @@ fn zero_job() -> TileJob {
 }
 
 #[cfg(test)]
-pub(crate) fn run(shared: &SharedGpuContext, atlas: &mut FilterAtlas, tiles: &[FilterTile]) -> wgpu::Texture {
-    run_with_layout(shared, atlas, tiles).0
+pub(crate) fn run(
+    shared: &SharedGpuContext,
+    atlas: &mut FilterAtlas,
+    tiles: &[FilterTile],
+    waits: &mut Vec<QueueSync>,
+) -> wgpu::Texture {
+    run_with_layout(shared, atlas, tiles, waits, false).0
 }
 
 pub(crate) fn run_with_layout(
     shared: &SharedGpuContext,
     atlas: &mut FilterAtlas,
     tiles: &[FilterTile],
-) -> (wgpu::Texture, crate::gpu_lane::ImageLayout) {
+    waits: &mut Vec<QueueSync>,
+    signal_for_skia: bool,
+) -> (wgpu::Texture, [Option<crate::gpu_lane::ImageLayout>; 3], Option<QueueSync>) {
     let device = shared.device();
     let queue = shared.queue();
-    let pipes = pipelines(device, shared.backend());
+    let pipes = pipelines(shared);
 
     let mut mats: Vec<[f32; 4]> = Vec::new();
     let tile_ops: Vec<Vec<Op>> = tiles.iter().map(|tile| compile_ops(&tile.filters, tile.scale, &mut mats)).collect();
     let max_steps = tile_ops.iter().map(Vec::len).max().unwrap_or(0);
     if max_steps == 0 {
-        return (atlas.textures[0].clone(), crate::gpu_lane::ImageLayout::ColorAttachment);
+        return (atlas.textures[0].clone(), [None; 3], None);
     }
 
     let mut slot = vec![0usize; tiles.len()];
@@ -1390,9 +1411,22 @@ pub(crate) fn run_with_layout(
             pass.dispatch_workgroups(wg_x, wg_y, d.job_count);
         }
     }
-    queue.submit([encoder.finish()]);
+    let mut touched: [Option<crate::gpu_lane::ImageLayout>; 3] = [None; 3];
+    for d in &dispatches {
+        if let TexRef::Full(i) = d.src {
+            touched[i] = Some(crate::gpu_lane::ImageLayout::ShaderReadOnly);
+        }
+        if let TexRef::Full(i) = d.aux {
+            touched[i] = Some(crate::gpu_lane::ImageLayout::ShaderReadOnly);
+        }
+        if let TexRef::Full(i) = d.dst {
+            touched[i] = Some(crate::gpu_lane::ImageLayout::General);
+        }
+    }
+    let (_, signal) = shared.submit_wgpu(encoder.finish(), waits, signal_for_skia);
     // why: wgpu leaves storage-written compute outputs in VK_IMAGE_LAYOUT_GENERAL; Skia must borrow and restore that layout.
-    (atlas.textures[final_slot].clone(), crate::gpu_lane::ImageLayout::General)
+    touched[final_slot] = Some(crate::gpu_lane::ImageLayout::General);
+    (atlas.textures[final_slot].clone(), touched, signal)
 }
 
 #[cfg(test)]
@@ -1428,7 +1462,7 @@ mod tests {
             },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
-        let sub = shared.queue().submit([enc.finish()]);
+        let (sub, _) = shared.submit_wgpu(enc.finish(), &mut Vec::new(), false);
         let (tx, rx) = std::sync::mpsc::channel();
         buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -1482,7 +1516,6 @@ mod tests {
             return;
         };
         let shared = lane.shared();
-        let _queue = shared.lock_queue();
         let (w, h) = (192u32, 160u32);
         let cm1 =
             [1.08, 0.0, 0.0, 0.0, 0.0, 0.0, 1.08, 0.0, 0.0, 0.0, 0.0, 0.0, 1.08, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
@@ -1526,15 +1559,29 @@ mod tests {
         };
         let mut held = None;
         for (name, filters) in cases {
-            let atlas = prepare_atlas(shared, &mut held, (w, h));
+            let (atlas, clear_sync) = prepare_atlas(shared, &mut held, (w, h));
             let src = atlas.src_texture().clone();
+            if let Some(sync) = clear_sync {
+                lane.set_texture_layout(&src, crate::gpu_lane::ImageLayout::ColorAttachment);
+                lane.push_skia_wait(sync);
+            } else if !shared.is_multi_queue() {
+                lane.recycle(&src);
+            }
             let mut surf = lane.texture_surface(&src).expect("surf");
             surf.canvas().clear(Color::TRANSPARENT);
             draw_shape(surf.canvas());
-            assert!(lane.hand_back(&mut surf));
+            assert!(lane.hand_back(&mut surf, &src));
             drop(surf);
             let tile = FilterTile { x: 0, y: 0, w, h, scale: (1.0, 1.0), filters: filters.clone() };
-            let out_tex = run(shared, held.as_mut().expect("atlas"), &[tile]);
+            let mut waits = lane.take_wgpu_waits();
+            let atlas = held.as_mut().expect("atlas");
+            let (out_tex, touched, _) = run_with_layout(shared, atlas, &[tile], &mut waits, false);
+            let textures = atlas.textures().clone();
+            for (tex, layout) in textures.iter().zip(touched) {
+                if let Some(layout) = layout {
+                    lane.set_texture_layout(tex, layout);
+                }
+            }
             let got = read_tex(shared, &out_tex, w, h);
             let expected = skia_ref(w as i32, h as i32, filters, draw_shape);
             let db = psnr(&got, &expected);
@@ -1549,16 +1596,18 @@ mod tests {
             return;
         };
         let shared = lane.shared();
-        let _queue = shared.lock_queue();
         let mut held = None;
-        let atlas = prepare_atlas(shared, &mut held, (128, 64));
+        let (atlas, clear_sync) = prepare_atlas(shared, &mut held, (128, 64));
+        if let Some(sync) = clear_sync {
+            lane.push_skia_wait(sync);
+        }
         let src = atlas.src_texture().clone();
         let mut surf = lane.texture_surface(&src).expect("surf");
         surf.canvas().clear(Color::TRANSPARENT);
         let mut red = SkPaint::default();
         red.set_color(Color::from_argb(255, 255, 0, 0));
         surf.canvas().draw_rect(SkRect::from_xywh(0.0, 0.0, 64.0, 64.0), &red);
-        assert!(lane.hand_back(&mut surf));
+        assert!(lane.hand_back(&mut surf, &src));
         drop(surf);
         let tiles = [
             FilterTile {
@@ -1578,7 +1627,8 @@ mod tests {
                 filters: vec![LayerFilter::Blur { sigma: 10.0 }],
             },
         ];
-        let out_tex = run(shared, held.as_mut().expect("atlas"), &tiles);
+        let mut waits = lane.take_wgpu_waits();
+        let out_tex = run(shared, held.as_mut().expect("atlas"), &tiles, &mut waits);
         let pixels = read_tex(shared, &out_tex, 128, 64);
         for y in 0..64usize {
             for x in 64..128usize {
@@ -1595,7 +1645,6 @@ mod tests {
             return;
         };
         let shared = lane.shared();
-        let _queue = shared.lock_queue();
         let filters = vec![
             LayerFilter::Blur { sigma: 10.0 },
             LayerFilter::DropShadow { offset_x: -12.5, offset_y: 18.0, sigma: 11.0, color: Rgba::new(0, 0, 0, 170) },
@@ -1608,15 +1657,19 @@ mod tests {
         };
         let mut render_with_alloc = |alloc: (u32, u32)| {
             let mut held = None;
-            let atlas = prepare_atlas(shared, &mut held, alloc);
+            let (atlas, clear_sync) = prepare_atlas(shared, &mut held, alloc);
+            if let Some(sync) = clear_sync {
+                lane.push_skia_wait(sync);
+            }
             let src = atlas.src_texture().clone();
             let mut surf = lane.texture_surface(&src).expect("surf");
             surf.canvas().clear(Color::TRANSPARENT);
             draw_shape(surf.canvas());
-            assert!(lane.hand_back(&mut surf));
+            assert!(lane.hand_back(&mut surf, &src));
             drop(surf);
             let tile = FilterTile { x: 0, y: 0, w: 192, h: 160, scale: (1.0, 1.0), filters: filters.clone() };
-            let out_tex = run(shared, held.as_mut().expect("atlas"), &[tile]);
+            let mut waits = lane.take_wgpu_waits();
+            let out_tex = run(shared, held.as_mut().expect("atlas"), &[tile], &mut waits);
             read_tex(shared, &out_tex, 192, 160)
         };
         let small = render_with_alloc((192, 160));

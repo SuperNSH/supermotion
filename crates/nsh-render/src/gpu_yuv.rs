@@ -1,10 +1,12 @@
+#[cfg(any(target_os = "linux", test))]
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock, atomic::AtomicU8};
 
-use crate::gpu_context::SharedGpuContext;
+use crate::gpu_context::{QueueSync, SharedGpuContext};
 
 const WORKGROUP_X: u32 = 16;
 const WORKGROUP_Y: u32 = 4;
-const BLOCK_WIDTH: u32 = 8;
+pub(crate) const BLOCK_WIDTH: u32 = 8;
 const MAX_CACHED_GROUPS: usize = 16;
 
 struct Converter {
@@ -18,12 +20,19 @@ struct BiplanarConverter {
     layout: wgpu::BindGroupLayout,
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) struct ExternalYuv {
+    frame: wgpu::Buffer,
+    params: (u32, u32, u32),
+}
+
 pub(crate) struct YuvBuffers {
     size: (u32, u32),
     planar: Option<bool>,
     planes: wgpu::Buffer,
-    readback: wgpu::Buffer,
-    map_state: Arc<AtomicU8>,
+    readback: [wgpu::Buffer; 2],
+    map_state: [Arc<AtomicU8>; 2],
+    slot: usize,
     frame: wgpu::Buffer,
     groups: Vec<(wgpu::Texture, wgpu::BindGroup)>,
 }
@@ -86,9 +95,10 @@ fn shader_module(device: &wgpu::Device) -> &'static wgpu::ShaderModule {
     })
 }
 
-fn converter(device: &wgpu::Device) -> &'static Converter {
+fn converter(shared: &SharedGpuContext) -> &'static Converter {
     static CONVERTER: OnceLock<Converter> = OnceLock::new();
     CONVERTER.get_or_init(|| {
+        let device = shared.device();
         let module = shader_module(device);
         let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
             binding,
@@ -136,16 +146,18 @@ fn converter(device: &wgpu::Device) -> &'static Converter {
             module,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            cache: None,
+            cache: shared.wgpu_pipeline_cache(),
         });
+        shared.save_wgpu_pipeline_cache();
         Converter { pipeline, layout }
     })
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn biplanar_converter(device: &wgpu::Device) -> &'static BiplanarConverter {
+fn biplanar_converter(shared: &SharedGpuContext) -> &'static BiplanarConverter {
     static CONVERTER: OnceLock<BiplanarConverter> = OnceLock::new();
     CONVERTER.get_or_init(|| {
+        let device = shared.device();
         let module = shader_module(device);
         let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
             binding,
@@ -184,8 +196,9 @@ fn biplanar_converter(device: &wgpu::Device) -> &'static BiplanarConverter {
             module,
             entry_point: Some("main_biplanar"),
             compilation_options: Default::default(),
-            cache: None,
+            cache: shared.wgpu_pipeline_cache(),
         });
+        shared.save_wgpu_pipeline_cache();
         BiplanarConverter { pipeline, layout }
     })
 }
@@ -213,7 +226,7 @@ pub(crate) fn encode_biplanar(
         return Err(format!("plane_uv must be rg8unorm {uv_w}x{uv_h}"));
     }
     let device = shared.device();
-    let converter = biplanar_converter(device);
+    let converter = biplanar_converter(shared);
     let src_view = src.create_view(&Default::default());
     let y_view = plane_y.create_view(&Default::default());
     let uv_view = plane_uv.create_view(&Default::default());
@@ -249,8 +262,15 @@ fn buffers<'a>(device: &wgpu::Device, held: &'a mut Option<YuvBuffers>, size: (u
             size,
             planar: None,
             planes: buffer("nsh yuv planes", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC),
-            readback: buffer("nsh yuv readback", wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ),
-            map_state: Arc::new(AtomicU8::new(crate::gpu_lane::MAP_PENDING)),
+            readback: [
+                buffer("nsh yuv readback 0", wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ),
+                buffer("nsh yuv readback 1", wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ),
+            ],
+            map_state: [
+                Arc::new(AtomicU8::new(crate::gpu_lane::MAP_PENDING)),
+                Arc::new(AtomicU8::new(crate::gpu_lane::MAP_PENDING)),
+            ],
+            slot: 0,
             frame: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("nsh yuv frame"),
                 size: 16,
@@ -268,6 +288,7 @@ pub(crate) fn convert(
     held: &mut Option<YuvBuffers>,
     texture: &wgpu::Texture,
     planar: bool,
+    waits: &mut Vec<QueueSync>,
     out: &mut [u8],
 ) -> Result<(), String> {
     let (width, height) = (texture.width(), texture.height());
@@ -275,8 +296,10 @@ pub(crate) fn convert(
     if !fits(width, height) || out.len() as u64 != u64::from(width) * u64::from(height) * 3 / 2 {
         return Err(format!("a {width}x{height} frame does not fit a {} byte 4:2:0 buffer", out.len()));
     }
-    let converter = converter(device);
+    let converter = converter(shared);
     let buffers = buffers(device, held, (width, height));
+    let slot = buffers.slot;
+    buffers.slot = (slot + 1) % 2;
     if buffers.planar != Some(planar) {
         let words = [width, height, u32::from(planar), 0];
         queue.write_buffer(&buffers.frame, 0, bytemuck::cast_slice(&words));
@@ -292,17 +315,80 @@ pub(crate) fn convert(
         let blocks = (width / BLOCK_WIDTH, height / 2);
         pass.dispatch_workgroups(blocks.0.div_ceil(WORKGROUP_X), blocks.1.div_ceil(WORKGROUP_Y), 1);
     }
-    encoder.copy_buffer_to_buffer(&buffers.planes, 0, &buffers.readback, 0, None);
-    let submission = queue.submit([encoder.finish()]);
-    let read =
-        crate::gpu_lane::read_mapped(device, &buffers.readback, &buffers.map_state, submission, "the YUV frame", out);
+    encoder.copy_buffer_to_buffer(&buffers.planes, 0, &buffers.readback[slot], 0, None);
+    let (submission, _) = shared.submit_wgpu(encoder.finish(), waits, false);
+    let read = crate::gpu_lane::read_mapped(
+        device,
+        &buffers.readback[slot],
+        &buffers.map_state[slot],
+        submission,
+        "the YUV frame",
+        out,
+    );
     // why: a failed read can leave the readback mapped, and the next frame's copy into a mapped buffer is invalid.
     if read.is_err() {
         *held = None;
     } else {
-        buffers.readback.unmap();
+        buffers.readback[slot].unmap();
     }
     read
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn encode_to_external_nv12(
+    shared: &SharedGpuContext,
+    held: &mut Option<ExternalYuv>,
+    texture: &wgpu::Texture,
+    dst: &wgpu::Buffer,
+    pitch: u32,
+    waits: &mut Vec<QueueSync>,
+) -> Result<(wgpu::SubmissionIndex, Arc<AtomicBool>), String> {
+    let (width, height) = (texture.width(), texture.height());
+    if !fits(width, height) || pitch < width || !pitch.is_multiple_of(BLOCK_WIDTH) {
+        return Err(format!("a {width}x{height} frame with pitch {pitch} does not fit external NV12"));
+    }
+    let required = u64::from(pitch) * u64::from(height) * 3 / 2;
+    if dst.size() < required {
+        return Err(format!("external NV12 buffer is {} bytes, need at least {required}", dst.size()));
+    }
+    let (device, queue) = (shared.device(), shared.queue());
+    let converter = converter(shared);
+    let state = held.get_or_insert_with(|| ExternalYuv {
+        frame: device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nsh yuv ext frame"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }),
+        params: (0, 0, 0),
+    });
+    if state.params != (width, height, pitch) {
+        let words = [width, height, 0, pitch];
+        queue.write_buffer(&state.frame, 0, bytemuck::cast_slice(&words));
+        state.params = (width, height, pitch);
+    }
+    let view = texture.create_view(&Default::default());
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("nsh yuv ext"),
+        layout: &converter.layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 1, resource: dst.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: state.frame.as_entire_binding() },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh yuv ext") });
+    {
+        let mut pass = encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("nsh yuv ext"), timestamp_writes: None });
+        pass.set_pipeline(&converter.pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        let blocks = (width / BLOCK_WIDTH, height / 2);
+        pass.dispatch_workgroups(blocks.0.div_ceil(WORKGROUP_X), blocks.1.div_ceil(WORKGROUP_Y), 1);
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    let submission = shared.submit_wgpu_tracked(encoder.finish(), waits, Arc::clone(&done));
+    Ok((submission, done))
 }
 
 #[cfg(test)]
@@ -344,11 +430,11 @@ mod tests {
         let mut held = None;
         let len = (width * height * 3 / 2) as usize;
         let (mut planar_a, mut planar_b, mut nv12) = (vec![0u8; len], vec![0u8; len], vec![0u8; len]);
-        convert(shared, &mut held, &tex, true, &mut planar_a).expect("planar 1");
-        convert(shared, &mut held, &tex, true, &mut planar_b).expect("planar 2");
+        convert(shared, &mut held, &tex, true, &mut Vec::new(), &mut planar_a).expect("planar 1");
+        convert(shared, &mut held, &tex, true, &mut Vec::new(), &mut planar_b).expect("planar 2");
         assert_eq!(planar_a, planar_b);
         assert_eq!(held.as_ref().expect("buffers").groups.len(), 1, "reused texture reuses cached bind group");
-        convert(shared, &mut held, &tex, false, &mut nv12).expect("nv12");
+        convert(shared, &mut held, &tex, false, &mut Vec::new(), &mut nv12).expect("nv12");
         assert_eq!(held.as_ref().expect("buffers").groups.len(), 1);
         let y_len = (width * height) as usize;
         let uv_len = y_len / 4;
@@ -403,7 +489,7 @@ mod tests {
         );
         let mut held = None;
         let mut packed = vec![0u8; (width * height * 3 / 2) as usize];
-        convert(shared, &mut held, &tex, false, &mut packed).expect("packed nv12");
+        convert(shared, &mut held, &tex, false, &mut Vec::new(), &mut packed).expect("packed nv12");
 
         let make_plane = |label, format, w, h| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -486,6 +572,97 @@ mod tests {
             let expected = &packed[y_len + row * width as usize..y_len + (row + 1) * width as usize];
             let actual = &uv_data[row * uv_padded as usize..row * uv_padded as usize + width as usize];
             assert_eq!(actual, expected, "UV mismatch at row {row}");
+        }
+    }
+
+    #[test]
+    fn external_nv12_pitch_matches_packed_nv12_bit_for_bit_and_preserves_padding() {
+        let Ok(shared) = SharedGpuContext::get() else {
+            return;
+        };
+        let device = shared.device();
+        let queue = shared.queue();
+        let mut ext_held = None;
+        for (width, height, pitch) in [(16u32, 8u32, 256u32), (24u32, 10u32, 256u32)] {
+            let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    rgba.extend_from_slice(&[
+                        ((x * 23 + y * 5) & 255) as u8,
+                        ((y * 41 + x * 3) & 255) as u8,
+                        ((x * 11 + y * 19) & 255) as u8,
+                        255,
+                    ]);
+                }
+            }
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("yuv ext src"),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: SHARED_TEXTURE_USAGES,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                tex.as_image_copy(),
+                &rgba,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            );
+            let mut packed_held = None;
+            let mut packed = vec![0u8; (width * height * 3 / 2) as usize];
+            convert(shared, &mut packed_held, &tex, false, &mut Vec::new(), &mut packed).expect("packed nv12");
+
+            let ext_bytes = (u64::from(pitch) * u64::from(height) * 3 / 2) as usize;
+            let dst = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("yuv ext dst"),
+                size: ext_bytes as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let sentinel = vec![0xA5u8; ext_bytes];
+            queue.write_buffer(&dst, 0, &sentinel);
+
+            let (sub, done) =
+                encode_to_external_nv12(shared, &mut ext_held, &tex, &dst, pitch, &mut Vec::new()).expect("ext nv12");
+            shared.wait_submission(sub).expect("wait submission");
+
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("yuv ext readback"),
+                size: ext_bytes as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("yuv ext readback") });
+            encoder.copy_buffer_to_buffer(&dst, 0, &readback, 0, None);
+            let copy_sub = queue.submit([encoder.finish()]);
+            let (tx, rx) = mpsc::channel();
+            readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            shared.wait_submission(copy_sub).expect("wait readback");
+            assert!(done.load(std::sync::atomic::Ordering::Acquire));
+            rx.recv().unwrap().unwrap();
+            let actual = readback.slice(..).get_mapped_range().unwrap();
+
+            let w = width as usize;
+            let h = height as usize;
+            let p = pitch as usize;
+            let y_len = w * h;
+            let ext_y_len = p * h;
+            for row in 0..h {
+                assert_eq!(&actual[row * p..row * p + w], &packed[row * w..(row + 1) * w], "Y row {row}");
+                assert!(actual[row * p + w..(row + 1) * p].iter().all(|&b| b == 0xA5), "Y padding row {row}");
+            }
+            for row in 0..h / 2 {
+                let ext_start = ext_y_len + row * p;
+                let packed_start = y_len + row * w;
+                assert_eq!(&actual[ext_start..ext_start + w], &packed[packed_start..packed_start + w], "UV row {row}");
+                assert!(actual[ext_start + w..ext_start + p].iter().all(|&b| b == 0xA5), "UV padding row {row}");
+            }
         }
     }
 }

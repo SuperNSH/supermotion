@@ -2,7 +2,7 @@ struct Frame {
     width: u32,
     height: u32,
     planar: u32,
-    pad: u32,
+    pitch: u32,
 }
 
 @group(0) @binding(0) var picture: texture_2d<f32>;
@@ -39,6 +39,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (x >= frame.width || y >= frame.height) {
         return;
     }
+    let stride = select(frame.width, frame.pitch, frame.pitch > 0u);
     let ix = i32(x);
     let iy0 = i32(y);
     let iy1 = iy0 + 1;
@@ -52,7 +53,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let c6 = rgb(ix + 6, iy0);
     let c7 = rgb(ix + 7, iy0);
 
-    let word0 = (y * frame.width + x) >> 2u;
+    let word0 = (y * stride + x) >> 2u;
     planes[word0] = pack(luma(c0), luma(c1), luma(c2), luma(c3));
     planes[word0 + 1u] = pack(luma(c4), luma(c5), luma(c6), luma(c7));
 
@@ -74,7 +75,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let d6 = rgb(ix + 6, iy1);
     let d7 = rgb(ix + 7, iy1);
 
-    let word1 = ((y + 1u) * frame.width + x) >> 2u;
+    let word1 = ((y + 1u) * stride + x) >> 2u;
     planes[word1] = pack(luma(d0), luma(d1), luma(d2), luma(d3));
     planes[word1 + 1u] = pack(luma(d4), luma(d5), luma(d6), luma(d7));
 
@@ -96,13 +97,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let r2 = u32((sr2 + 2) / 4);
     let r3 = u32((sr3 + 2) / 4);
 
-    let luma_bytes = frame.width * frame.height;
+    let luma_bytes = stride * frame.height;
     if (frame.planar == 1u) {
-        let at = (y >> 1u) * (frame.width >> 1u) + (x >> 1u);
+        let at = (y >> 1u) * (stride >> 1u) + (x >> 1u);
         planes[(luma_bytes + at) >> 2u] = pack(b0, b1, b2, b3);
         planes[(luma_bytes + (luma_bytes >> 2u) + at) >> 2u] = pack(r0, r1, r2, r3);
     } else {
-        let at = (luma_bytes + (y >> 1u) * frame.width + x) >> 2u;
+        let at = (luma_bytes + (y >> 1u) * stride + x) >> 2u;
         planes[at] = pack(b0, r0, b1, r1);
         planes[at + 1u] = pack(b2, r2, b3, r3);
     }

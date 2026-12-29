@@ -7,7 +7,7 @@ const MAX_ENTRIES: usize = 32;
 const MAX_BYTES: usize = 64 << 20;
 pub(crate) const MAX_SIDE: i32 = 2048;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Placement {
     pub(crate) scale: (u32, u32),
     pub(crate) phase: (u32, u32),
@@ -36,6 +36,21 @@ impl Entry {
     }
 }
 
+fn matches_layer(
+    entry_placement: Placement,
+    entry_filters: &[LayerFilter],
+    entry_items: &[DisplayItem],
+    placement: Placement,
+    filters: &[LayerFilter],
+    items: &[DisplayItem],
+    same: &impl Fn(&DisplayItem, &DisplayItem) -> bool,
+) -> bool {
+    entry_placement == placement
+        && entry_filters == filters
+        && entry_items.len() == items.len()
+        && entry_items.iter().zip(items).all(|(a, b)| same(a, b))
+}
+
 #[derive(Default)]
 pub(crate) struct LayerCache {
     entries: Vec<Entry>,
@@ -55,15 +70,15 @@ impl LayerCache {
     ) -> Option<&Cached> {
         self.tick += 1;
         let tick = self.tick;
-        let entry = self.entries.iter_mut().find(|entry| {
-            entry.placement == placement
-                && entry.filters == filters
-                && entry.items.len() == items.len()
-                && entry.items.iter().zip(items).all(|(a, b)| same(a, b))
+        let index = self.entries.iter().position(|entry| {
+            matches_layer(entry.placement, &entry.filters, &entry.items, placement, filters, items, &same)
         })?;
-        entry.used = tick;
+        self.entries[index].used = tick;
+        if index != 0 {
+            self.entries.swap(0, index);
+        }
         self.hits += 1;
-        Some(&entry.cached)
+        Some(&self.entries[0].cached)
     }
 
     pub(crate) fn insert(
@@ -165,19 +180,16 @@ impl SharedLayerCache {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.tick += 1;
         let tick = inner.tick;
-        let found = inner
-            .entries
-            .iter_mut()
-            .find(|entry| {
-                entry.placement == placement
-                    && entry.filters == filters
-                    && entry.items.len() == items.len()
-                    && entry.items.iter().zip(items).all(|(a, b)| same(a, b))
-            })
-            .map(|entry| {
-                entry.used = tick;
-                entry.cached.clone()
-            });
+        let index = inner.entries.iter().position(|entry| {
+            matches_layer(entry.placement, &entry.filters, &entry.items, placement, filters, items, &same)
+        });
+        let found = index.map(|index| {
+            inner.entries[index].used = tick;
+            if index != 0 {
+                inner.entries.swap(0, index);
+            }
+            inner.entries[0].cached.clone()
+        });
         if found.is_some() {
             inner.hits += 1;
         } else {
@@ -197,13 +209,13 @@ impl SharedLayerCache {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.tick += 1;
         let tick = inner.tick;
-        if let Some(existing) = inner.entries.iter_mut().find(|entry| {
-            entry.placement == placement
-                && entry.filters == filters
-                && entry.items.len() == items.len()
-                && entry.items.iter().zip(items).all(|(a, b)| same(a, b))
+        if let Some(index) = inner.entries.iter().position(|entry| {
+            matches_layer(entry.placement, &entry.filters, &entry.items, placement, filters, items, &same)
         }) {
-            existing.used = tick;
+            inner.entries[index].used = tick;
+            if index != 0 {
+                inner.entries.swap(0, index);
+            }
             if let SharedPixels::Gpu { texture, .. } = cached.pixels {
                 inner.retired.push(texture);
             }
@@ -398,5 +410,35 @@ mod tests {
         cache.clear();
         assert_eq!(cache.retired_len(), MAX_ENTRIES);
         assert_eq!(cache.take_retired().len(), MAX_ENTRIES);
+    }
+
+    #[test]
+    fn layer_caches_promote_hits_to_front_while_preserving_lru_eviction() {
+        let filters = [LayerFilter::Blur { sigma: 4.0 }];
+        let items = [DisplayItem::Save];
+
+        let mut local = LayerCache::default();
+        for index in 0..4u32 {
+            local.insert(placement(index), &filters, &items, cached(4));
+        }
+        assert_eq!(local.entries[0].placement, placement(0));
+        assert!(local.get(placement(3), &filters, &items, |_, _| true).is_some());
+        assert_eq!(local.entries[0].placement, placement(3));
+        assert!(local.get(placement(1), &filters, &items, |_, _| true).is_some());
+        assert_eq!(local.entries[0].placement, placement(1));
+        for index in 4..MAX_ENTRIES as u32 {
+            local.insert(placement(index), &filters, &items, cached(4));
+        }
+        local.insert(placement(99), &filters, &items, cached(4));
+        assert!(local.get(placement(0), &filters, &items, |_, _| true).is_none());
+        assert!(local.get(placement(3), &filters, &items, |_, _| true).is_some());
+        assert!(local.get(placement(1), &filters, &items, |_, _| true).is_some());
+
+        let shared = SharedLayerCache::default();
+        for index in 0..4u32 {
+            shared.insert(placement(index), &filters, &items, shared_cpu_cached(4, index as u8), |_, _| true);
+        }
+        assert!(shared.get(placement(3), &filters, &items, |_, _| true).is_some());
+        assert_eq!(shared.inner.lock().unwrap_or_else(PoisonError::into_inner).entries[0].placement, placement(3));
     }
 }

@@ -12,7 +12,7 @@ use nsh_core::{
 };
 use nsh_scene::display::ShaderItem;
 
-use crate::gpu_context::SharedGpuContext;
+use crate::gpu_context::{QueueSync, SharedGpuContext};
 
 // why: nsh-engine renders a larger shader frame at a lower scale past this side; painted frames match it.
 pub const MAX_SIDE: u32 = 4096;
@@ -38,6 +38,54 @@ pub enum RenderedFrame {
 }
 
 const MAX_PIPELINES: usize = 64;
+const MAX_LINEAR_TARGETS: usize = 2;
+
+pub(crate) struct ShaderScratch {
+    builtins: wgpu::Buffer,
+    uniforms: FxHashMap<u32, wgpu::Buffer>,
+    linear_targets: Vec<wgpu::Texture>,
+}
+
+impl ShaderScratch {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let builtins = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nsh shader builtins"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self { builtins, uniforms: FxHashMap::default(), linear_targets: Vec::new() }
+    }
+
+    fn uniform_buffer(&mut self, device: &wgpu::Device, size: u32) -> &wgpu::Buffer {
+        self.uniforms.entry(size).or_insert_with(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nsh shader uniforms"),
+                size: u64::from(size),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        })
+    }
+
+    fn linear_target(&mut self, device: &wgpu::Device, slot: usize, (width, height): (u32, u32)) -> &wgpu::Texture {
+        let slot = slot.min(MAX_LINEAR_TARGETS - 1);
+        let needs_alloc =
+            self.linear_targets.get(slot).is_none_or(|tex| (tex.width(), tex.height()) != (width, height));
+        if needs_alloc {
+            let tex = make_linear_target_on(device, width, height);
+            if slot < self.linear_targets.len() {
+                self.linear_targets[slot] = tex;
+            } else {
+                while self.linear_targets.len() < slot {
+                    self.linear_targets.push(make_linear_target_on(device, width, height));
+                }
+                self.linear_targets.push(tex);
+            }
+        }
+        &self.linear_targets[slot]
+    }
+}
 
 struct PipelineCache<T> {
     map: FxHashMap<u64, T>,
@@ -144,6 +192,60 @@ impl Gpu {
         validate_uniforms(item)?;
         let device = self.open()?;
         self.render_on(device, item, inputs, resident)
+    }
+
+    pub(crate) fn render_for_lane(
+        &self,
+        item: &ShaderItem,
+        inputs: &[(ShaderInput, &RenderedFrame)],
+        target: wgpu::Texture,
+        scratch: &mut ShaderScratch,
+        waits: &mut Vec<QueueSync>,
+    ) -> Result<(RenderedFrame, Option<QueueSync>), String> {
+        validate_uniforms(item)?;
+        let device = self.open()?;
+        let index = layout_index(&item.shader);
+        let (width, height) = frame_size(item);
+        let limit = device.device.limits().max_texture_dimension_2d;
+        if width > limit || height > limit {
+            return Err(format!(
+                "a shader frame of {width}x{height} is larger than the device's {limit} pixels a side"
+            ));
+        }
+        let pipeline = self.pipeline(device, &item.shader)?;
+
+        let builtins_bytes = builtins_bytes(item);
+        device.queue.write_buffer(&scratch.builtins, 0, &builtins_bytes);
+        let uniform_size = item.shader.uniform_size();
+        let has_uniforms = uniform_size > 0;
+        if has_uniforms {
+            let uniform_buffer = scratch.uniform_buffer(&device.device, uniform_size);
+            device.queue.write_buffer(uniform_buffer, 0, bytemuck::cast_slice(&item.words));
+        }
+
+        let mut encoder = device.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let linear_prepass = needs_linear_prepass(item.shader.wgsl());
+        let mut linear_slot = 0usize;
+        let mut uploaded: [Option<wgpu::TextureView>; 4] = [None, None, None, None];
+        for (input, frame) in inputs {
+            let view = input_view(device, frame)?;
+            let view = if linear_prepass && matches!(input, ShaderInput::Content | ShaderInput::To) {
+                let linear_tex = scratch.linear_target(&device.device, linear_slot, frame_dimensions(frame));
+                linear_slot += 1;
+                record_linear_prepass_into(device, &mut encoder, &view, linear_tex)
+            } else {
+                view
+            };
+            uploaded[input.index()] = Some(view);
+        }
+        let views: [&wgpu::TextureView; 4] = std::array::from_fn(|i| uploaded[i].as_ref().unwrap_or(&device.empty));
+        let uniform_ref = has_uniforms.then(|| scratch.uniforms.get(&uniform_size).expect("uniform buffer inserted"));
+        let group = make_bind_group(device, index, &scratch.builtins, uniform_ref, views);
+        let target_view = target.create_view(&Default::default());
+
+        record_pass(&mut encoder, &target_view, &pipeline, &group);
+        let (_, signal) = device.shared.submit_wgpu(encoder.finish(), waits, true);
+        Ok((RenderedFrame::GpuTexture { texture: target, width, height, premultiplied: true }, signal))
     }
 
     pub fn render_chain(
@@ -296,12 +398,13 @@ impl Gpu {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: device.shared.wgpu_pipeline_cache(),
         });
         let pipeline = match pollster::block_on(scope.pop()) {
             Some(error) => return Err(format!("the GPU refused the shader: {error}")),
             None => Arc::new(pipeline),
         };
+        device.shared.save_wgpu_pipeline_cache();
         self.pipelines.write().unwrap_or_else(PoisonError::into_inner).insert(key, Arc::clone(&pipeline));
         Ok(pipeline)
     }
@@ -320,8 +423,21 @@ fn backend_order() -> Vec<wgpu::Backends> {
     }
 }
 
-fn takes(info: &wgpu::AdapterInfo, last_entry: bool) -> bool {
-    last_entry || info.device_type != wgpu::DeviceType::Cpu
+fn adapter_rank(device_type: wgpu::DeviceType) -> u8 {
+    match device_type {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::VirtualGpu => 2,
+        wgpu::DeviceType::Other => 3,
+        wgpu::DeviceType::Cpu => 4,
+    }
+}
+
+fn order_adapter_indices(device_types: &[wgpu::DeviceType], last_entry: bool) -> Vec<usize> {
+    let mut indices: Vec<usize> =
+        (0..device_types.len()).filter(|&i| last_entry || device_types[i] != wgpu::DeviceType::Cpu).collect();
+    indices.sort_by_key(|&i| adapter_rank(device_types[i]));
+    indices
 }
 
 // why: DX12 sizes its descriptor heap from max_non_sampler_bindings when the device opens.
@@ -329,41 +445,140 @@ pub(crate) fn device_limits(adapter: wgpu::Limits) -> wgpu::Limits {
     wgpu::Limits { max_non_sampler_bindings: adapter.max_non_sampler_bindings.min(65_536), ..adapter }
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const MAX_VULKAN_QUEUES: usize = 16;
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+static QUEUE_PRIORITIES: [f32; MAX_VULKAN_QUEUES] = [1.0; MAX_VULKAN_QUEUES];
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn open_vulkan_multi_queue(
+    adapter: &wgpu::Adapter,
+    desc: &wgpu::DeviceDescriptor<'static>,
+) -> Option<Result<(wgpu::Device, wgpu::Queue, u32), String>> {
+    // SAFETY: reads adapter Vulkan handles and opens a logical device with extra queues on family 0.
+    let hal_adapter = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }?;
+    let instance = hal_adapter.shared_instance().raw_instance();
+    let phd = hal_adapter.raw_physical_device();
+    // SAFETY: queries queue family properties of the live physical device from its instance.
+    let families = unsafe { instance.get_physical_device_queue_family_properties(phd) };
+    let available = families.first().map_or(0, |family| family.queue_count) as usize;
+    let queue_count = available.min(MAX_VULKAN_QUEUES);
+    if queue_count < 2 {
+        return None;
+    }
+    let priorities = &QUEUE_PRIORITIES[..queue_count];
+    let callback: Box<wgpu::hal::vulkan::CreateDeviceCallback<'static>> = Box::new(move |args| {
+        if let Some(info) = args.queue_create_infos.first_mut() {
+            *info = ash::vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(info.queue_family_index)
+                .queue_priorities(priorities);
+        }
+    });
+    // SAFETY: requests only the features and limits in `desc` and raises family 0 queue count within `available`.
+    let open = unsafe {
+        hal_adapter.open_with_callback(
+            desc.required_features,
+            &desc.required_limits,
+            &desc.memory_hints,
+            Some(callback),
+        )
+    };
+    drop(hal_adapter);
+    let open = match open {
+        Ok(open) => open,
+        Err(error) => return Some(Err(error.to_string())),
+    };
+    // SAFETY: `open` was created directly from `adapter` with `desc`'s features and limits.
+    let created = unsafe { adapter.create_device_from_hal::<wgpu::hal::api::Vulkan>(open, desc) };
+    Some(created.map(|(device, queue)| (device, queue, queue_count as u32)).map_err(|error| error.to_string()))
+}
+
+pub(crate) fn open_shared_device(
+    no_adapter: &str,
+    request: impl Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
+) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue, u32), String> {
+    open_device_inner(no_adapter, request, true)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn open_device(
     no_adapter: &str,
     request: impl Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
 ) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
+    let (adapter, device, queue, _) = open_device_inner(no_adapter, request, false)?;
+    Ok((adapter, device, queue))
+}
+
+fn open_device_inner(
+    no_adapter: &str,
+    request: impl Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
+    multi_queue: bool,
+) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue, u32), String> {
+    crate::vulkan_icd::prepare_vulkan_icd();
     let order = backend_order();
     let mut last = no_adapter.to_owned();
-    let mut opened = None;
     for (i, &backends) in order.iter().enumerate() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
             flags: wgpu::InstanceFlags::DISCARD_HAL_LABELS.with_env(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        })) {
-            Ok(adapter) => adapter,
-            Err(e) => {
-                last = format!("{no_adapter} ({e})");
-                continue;
+        let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+        let infos: Vec<wgpu::AdapterInfo> = adapters.iter().map(wgpu::Adapter::get_info).collect();
+        let device_types: Vec<wgpu::DeviceType> = infos.iter().map(|info| info.device_type).collect();
+        let ranked = order_adapter_indices(&device_types, i + 1 == order.len());
+        if ranked.is_empty() {
+            if adapters.is_empty() && last == no_adapter {
+                last = format!("{no_adapter} (no adapter on {backends:?})");
             }
-        };
-        if !takes(&adapter.get_info(), i + 1 == order.len()) {
             continue;
         }
-        match pollster::block_on(adapter.request_device(&request(&adapter))) {
-            Ok((device, queue)) => {
-                opened = Some((adapter, device, queue));
-                break;
+        for index in ranked {
+            let adapter = &adapters[index];
+            let info = &infos[index];
+            let desc = request(adapter);
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            if multi_queue && info.backend == wgpu::Backend::Vulkan {
+                match open_vulkan_multi_queue(adapter, &desc) {
+                    Some(Ok((device, queue, queue_count))) => {
+                        log::info!(
+                            "selected GPU adapter: {} ({:?}, {:?}, {queue_count} Vulkan queues)",
+                            info.name,
+                            info.device_type,
+                            info.backend
+                        );
+                        return Ok((adapter.clone(), device, queue, queue_count));
+                    }
+                    Some(Err(error)) => {
+                        log::warn!(
+                            "multi-queue Vulkan open failed for {}, falling back to single queue: {error}",
+                            info.name
+                        );
+                    }
+                    None => {}
+                }
             }
-            Err(e) => last = format!("{no_adapter} ({e})"),
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            let _ = multi_queue;
+            match pollster::block_on(adapter.request_device(&desc)) {
+                Ok((device, queue)) => {
+                    log::info!("selected GPU adapter: {} ({:?}, {:?})", info.name, info.device_type, info.backend);
+                    return Ok((adapter.clone(), device, queue, 1));
+                }
+                Err(e) => {
+                    log::warn!(
+                        "GPU adapter failed to open: {} ({:?}, {:?}): {e}",
+                        info.name,
+                        info.device_type,
+                        info.backend
+                    );
+                    last = format!("{no_adapter} ({e})");
+                }
+            }
         }
     }
-    opened.ok_or(last)
+    Err(last)
 }
 
 fn read_back(
@@ -539,8 +754,9 @@ fn open_shader_device() -> Result<Device, String> {
             })],
         }),
         multiview_mask: None,
-        cache: None,
+        cache: shared.wgpu_pipeline_cache(),
     });
+    shared.save_wgpu_pipeline_cache();
     let empty = empty_texture.create_view(&Default::default());
     Ok(Device {
         shared,
@@ -631,8 +847,8 @@ fn frame_dimensions(frame: &RenderedFrame) -> (u32, u32) {
     }
 }
 
-fn make_linear_target(device: &Device, width: u32, height: u32) -> wgpu::Texture {
-    device.device.create_texture(&wgpu::TextureDescriptor {
+fn make_linear_target_on(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
         label: Some("nsh shader linear frame"),
         size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: 1,
@@ -644,13 +860,12 @@ fn make_linear_target(device: &Device, width: u32, height: u32) -> wgpu::Texture
     })
 }
 
-fn record_linear_prepass(
+fn record_linear_prepass_into(
     device: &Device,
     encoder: &mut wgpu::CommandEncoder,
     src_view: &wgpu::TextureView,
-    (width, height): (u32, u32),
+    linear_tex: &wgpu::Texture,
 ) -> wgpu::TextureView {
-    let linear_tex = make_linear_target(device, width, height);
     let linear_view = linear_tex.create_view(&Default::default());
     let group = device.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("nsh shader linear prepass"),
@@ -661,8 +876,18 @@ fn record_linear_prepass(
     linear_view
 }
 
-fn make_target(device: &Device, width: u32, height: u32) -> wgpu::Texture {
-    device.device.create_texture(&wgpu::TextureDescriptor {
+fn record_linear_prepass(
+    device: &Device,
+    encoder: &mut wgpu::CommandEncoder,
+    src_view: &wgpu::TextureView,
+    (width, height): (u32, u32),
+) -> wgpu::TextureView {
+    let linear_tex = make_linear_target_on(&device.device, width, height);
+    record_linear_prepass_into(device, encoder, src_view, &linear_tex)
+}
+
+pub(crate) fn make_shader_target(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
         label: Some("nsh shader frame"),
         size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: 1,
@@ -672,6 +897,10 @@ fn make_target(device: &Device, width: u32, height: u32) -> wgpu::Texture {
         usage: SHARED_TEXTURE_USAGES,
         view_formats: &[],
     })
+}
+
+fn make_target(device: &Device, width: u32, height: u32) -> wgpu::Texture {
+    make_shader_target(&device.device, width, height)
 }
 
 fn make_bind_group(
@@ -824,6 +1053,30 @@ fn builtins_bytes(item: &ShaderItem) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adapter_rank_prefers_discrete_over_integrated_virtual_other_and_cpu() {
+        assert!(adapter_rank(wgpu::DeviceType::DiscreteGpu) < adapter_rank(wgpu::DeviceType::IntegratedGpu));
+        assert!(adapter_rank(wgpu::DeviceType::IntegratedGpu) < adapter_rank(wgpu::DeviceType::VirtualGpu));
+        assert!(adapter_rank(wgpu::DeviceType::VirtualGpu) < adapter_rank(wgpu::DeviceType::Other));
+        assert!(adapter_rank(wgpu::DeviceType::Other) < adapter_rank(wgpu::DeviceType::Cpu));
+    }
+
+    #[test]
+    fn order_adapter_indices_ranks_hardware_ahead_of_cpu_and_preserves_ties() {
+        let types = [
+            wgpu::DeviceType::Cpu,
+            wgpu::DeviceType::VirtualGpu,
+            wgpu::DeviceType::DiscreteGpu,
+            wgpu::DeviceType::IntegratedGpu,
+            wgpu::DeviceType::DiscreteGpu,
+            wgpu::DeviceType::Other,
+        ];
+        assert_eq!(order_adapter_indices(&types, false), vec![2, 4, 3, 1, 5]);
+        assert_eq!(order_adapter_indices(&types, true), vec![2, 4, 3, 1, 5, 0]);
+        assert_eq!(order_adapter_indices(&[wgpu::DeviceType::Cpu], false), Vec::<usize>::new());
+        assert_eq!(order_adapter_indices(&[wgpu::DeviceType::Cpu], true), vec![0]);
+    }
 
     #[test]
     fn the_device_asks_for_the_adapters_limits_with_bindings_capped() {

@@ -11,6 +11,15 @@ use nsh_media::USER_LOG_TARGET;
 
 const APP_TARGET: &str = "js";
 
+const ENGINE_LOG_TARGETS: [&str; 2] = ["nsh_render", "nsh_media"];
+
+fn is_engine_warning(target: &str, level: Level) -> bool {
+    level <= Level::Warn
+        && ENGINE_LOG_TARGETS
+            .iter()
+            .any(|prefix| target == *prefix || target.strip_prefix(prefix).is_some_and(|rest| rest.starts_with("::")))
+}
+
 const UNCAUGHT: &str = "error: uncaught exception: ";
 
 const RECENT_LINES: usize = 200;
@@ -164,7 +173,8 @@ pub(crate) fn print_to_stderr() {
 
 impl Log for AppLog {
     fn enabled(&self, metadata: &Metadata) -> bool {
-        matches!(metadata.target(), APP_TARGET | USER_LOG_TARGET) && metadata.level() <= Level::Info
+        (matches!(metadata.target(), APP_TARGET | USER_LOG_TARGET) && metadata.level() <= Level::Info)
+            || is_engine_warning(metadata.target(), metadata.level())
     }
 
     fn log(&self, record: &Record) {
@@ -251,5 +261,24 @@ mod tests {
         assert_eq!(total, RECENT_LINES as u64 + 5);
         assert_eq!(lines.len(), RECENT_LINES);
         assert_eq!(lines.last().map(String::as_str), Some("line 204"));
+    }
+
+    #[test]
+    fn engine_warnings_are_enabled_for_nsh_render_and_nsh_media_only() {
+        let enabled = |target: &str, level: Level| {
+            let metadata = Metadata::builder().target(target).level(level).build();
+            APP_LOG.enabled(&metadata)
+        };
+        assert!(enabled("nsh_render", Level::Warn));
+        assert!(enabled("nsh_render::vulkan_icd", Level::Warn));
+        assert!(enabled("nsh_render::gpu", Level::Error));
+        assert!(enabled("nsh_media", Level::Warn));
+        assert!(enabled("nsh_media::ffmpeg", Level::Warn));
+        assert!(!enabled("nsh_render::gpu", Level::Info));
+        assert!(!enabled("nsh_media::ffmpeg", Level::Info));
+        assert!(!enabled("nsh_render_extra", Level::Warn));
+        assert!(!enabled("wgpu_core", Level::Warn));
+        assert!(enabled(APP_TARGET, Level::Info));
+        assert!(enabled(USER_LOG_TARGET, Level::Info));
     }
 }

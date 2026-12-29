@@ -230,7 +230,7 @@ frames at 1 and 4 painter threads and from a later start frame.
 | `--crf N` | codec default | Quality for x264, x265, VP9 and AV1. VideoToolbox ignores it (see Limits). |
 | `--bitrate 12M` | - | Bitrate; wins over `--crf`. `12M`, `8000k` or bps. |
 | `--renderer` | `auto` | `auto`, `cpu` or `gpu`: which Skia painter draws the frames (see Limits). |
-| `--hardware` | `auto` | `auto`, `software`, `videotoolbox` (ffmpeg on macOS). `auto` takes x264 for H.264 on 8 or more cores, where it is faster, and VideoToolbox for HEVC and on smaller Macs. The native Windows and Linux encoders take `auto` and `software`. `hevc-alpha` takes `auto` or `videotoolbox` only. |
+| `--hardware` | `auto` | `auto`, `software`, `videotoolbox` (ffmpeg on macOS), `nvenc` (ffmpeg on Linux for H.264, HEVC and AV1). `auto` uses NVENC on Linux when available, x264 for H.264 on macOS with 8 or more cores, and VideoToolbox for HEVC and smaller Macs. The native Windows and Linux encoders take `auto` and `software`. `hevc-alpha` takes `auto` or `videotoolbox` only. |
 | `--encoder` | `auto` | `auto` uses ffmpeg when it is installed, else the native encoder if `FFMPEG` is unset, the codec has one on this platform and `--hardware` is `auto` (otherwise the render fails and asks for ffmpeg). `ffmpeg` and `native` (macOS: H.264, HEVC, ProRes 422 HQ and 4444, and HEVC with alpha to `.mov`; Windows: H.264, HEVC; Linux: H.264, HEVC, VP9); `null` (hidden) drains frames without invoking an encoder to benchmark render throughput. |
 | `--frames SPAN` | whole | Render only these frames, both ends included: `A-B` (frames), `1.5s..4s` (seconds), `10%..50%` (percent), `90..` (to the end) or `..end` (from the start). See `skills/supermotion/reference/api.md`. |
 | `--timeout SECONDS` | `30` | How long a `delayRender` may hold a frame, and a `calculateMetadata` may take to resolve, before the render fails. |
@@ -246,7 +246,7 @@ frames at 1 and 4 painter threads and from a later start frame.
 | `--motion-blur N` | off | Average N sub-frames per frame, 1–64. Overrides the composition's `motionBlur`. |
 | `--shutter DEG` | `180` | Shutter angle for `--motion-blur`: above 0, at most 360. Needs `--motion-blur`. |
 | `--subtitles LANG=FILE` | - | A subtitle track viewers can switch on: a three-letter language code and an SRT or VTT file, such as `eng=en.srt`. Repeat it for more languages. `.mp4`, `.mov`, `.webm`, `.mkv`; needs ffmpeg; not with `--frames` or `hevc-alpha`. |
-| `--segments N\|auto` | off | Encode N segments concurrently via ffmpeg and join with stream copy (software H.264, HEVC, VP9, AV1). |
+| `--segments N\|auto` | off | Encode N segments concurrently via ffmpeg and join with stream copy (H.264, HEVC, VP9, AV1; software, VideoToolbox or NVENC). |
 | `--preset`, `--tune`, `--gop`, `--max-rate`, `--pixel-format`, `--audio-bitrate`, `--loop-count`, `--muted`, `--system-fonts` | codec defaults / off | Fine-grained encoder tuning, pixel formats, looping, muted video and installed fallback fonts. See `skills/supermotion/reference/review.md`. |
 | `--allow-network` | off | Downloads `http(s)` media (images, clips, sounds, animated images, font files and kit file reads) and Google Fonts into the content cache, once per URL. Also on `still`, `frames`, `strip`, `check`, `bench`, `preview`, `batch`, `timeline`, `inspect`, `compositions` and `audio analyze\|at`. See `skills/supermotion/reference/review.md`. |
 | `--allow-private-network` | off | Lets remote sources reach private, loopback and link-local addresses. Needs `--allow-network`. |

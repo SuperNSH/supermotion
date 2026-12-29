@@ -21,6 +21,9 @@ supermotion-3d = { path = "../supermotion-3d" }
 symphonia.workspace = true
 tempfile.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",

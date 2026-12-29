@@ -75,7 +75,7 @@ Always pass **`--renderer gpu`** when a GPU is available (Skia Ganesh Metal/Vulk
 |---|---|---|
 | `--renderer` | render, still, frames, strip, check, bench | `auto`, `gpu` (recommended on GPU machines), `cpu` |
 | `--encoder` | render | `auto`, `ffmpeg`, `native` (AVFoundation on macOS, Media Foundation on Windows, GStreamer on Linux) |
-| `--hardware` | render | `auto`, `software`, `videotoolbox`, etc. (needs ffmpeg; VideoToolbox ignores `--crf`) |
+| `--hardware` | render | `auto`, `software`, `videotoolbox` (macOS), `nvenc` (Linux: H.264, HEVC, AV1) (needs ffmpeg; VideoToolbox ignores `--crf`) |
 | `--codec` | render | `h264`, `hevc`, `hevc-alpha`, `prores-proxy`, `prores-lt`, `prores-422`, `prores-hq` (`prores`), `prores4444`, `vp9`, `av1`, `webp`, `apng`, `gif` |
 | `--crf` / `--preset` / `--tune` | render | Quality (`18` default), software speed (`ultrafast..veryslow`), tune (`film`, `animation`, `grain`, `stillimage`, `fastdecode`, `zerolatency`) |
 | `--gop` / `--max-rate` | render | Keyframe interval; VBV max bitrate (`12M`, `8000k`) |
@@ -83,7 +83,7 @@ Always pass **`--renderer gpu`** when a GPU is available (Skia Ganesh Metal/Vulk
 | `--audio-bitrate` / `--muted` | render | Audio bitrate (`192k` for AAC/Opus/MP3); `--muted` drops audio |
 | `--subtitles LANG=FILE` | render | A switchable subtitle track from an SRT or VTT file, repeatable; see `reference/audio-captions.md` |
 | `--loop-count` | render | `0..65535` plays for GIF/WebP/APNG (`0` = infinite loop) |
-| `--segments` | render | `N` (`2..128`) or `auto` for parallel software ffmpeg segment encoding; add `--cache [DIR]` to reuse segments whose inputs have not changed |
+| `--segments` | render | `N` (`2..128`) or `auto` for parallel ffmpeg segment encoding (software, VideoToolbox, or NVENC); add `--cache [DIR]` to reuse segments whose inputs have not changed |
 | `--draft` / `--size` / `--scale` | render, still, frames | `--draft` = half-size + fastest preset; `--size 720p\|1080p\|4k\|WxH` (conflicts with `--scale`) |
 | `--every` / `--image-format` / `--frame-pattern` | frames | Every Nth frame; `png\|jpeg\|webp`; e.g. `shot-%04d.png` |
 | `--crop` | still, strip | `x,y,w,h` in composition pixels |

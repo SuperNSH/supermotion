@@ -46,6 +46,7 @@ pub struct GpuViews {
 struct RenderView {
     renderer: Box<dyn GpuRenderer>,
     prepared: bool,
+    needs_validation: bool,
     made_at: f64,
     pixels: (u32, u32),
     scale: f32,
@@ -55,7 +56,16 @@ struct RenderView {
 
 impl RenderView {
     fn new(renderer: Box<dyn GpuRenderer>, made_at: f64) -> Self {
-        Self { renderer, prepared: false, made_at, pixels: (0, 0), scale: 1.0, dirty: true, frame: None }
+        Self {
+            renderer,
+            prepared: false,
+            needs_validation: true,
+            made_at,
+            pixels: (0, 0),
+            scale: 1.0,
+            dirty: true,
+            frame: None,
+        }
     }
 }
 
@@ -122,6 +132,7 @@ impl GpuViews {
             view.pixels = pixels;
             view.scale = scale;
             view.dirty = true;
+            view.needs_validation = true;
         }
         if !has_area(pixels) {
             view.frame = None;
@@ -143,7 +154,7 @@ impl GpuViews {
                 validated(device, id, || view.renderer.prepare(&GpuContext::new(device, queue)))?;
                 view.prepared = true;
             }
-            validated(device, id, || {
+            let mut render_frame = || {
                 let texture = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("nsh GPU view frame"),
                     size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -184,7 +195,14 @@ impl GpuViews {
                     queue.on_submitted_work_done(move || done.into_iter().for_each(|callback| callback()));
                 }
                 (texture, events)
-            })
+            };
+            let result = if should_validate_render(view.needs_validation) {
+                validated(device, id, render_frame)?
+            } else {
+                render_frame()
+            };
+            view.needs_validation = false;
+            Ok(result)
         });
         let (texture, events) = match drawn {
             Ok(result) => result?,
@@ -235,6 +253,10 @@ fn catch_renderer<T>(work: impl FnOnce() -> T) -> Result<T, String> {
             .or_else(|| payload.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "no message".to_owned())
     })
+}
+
+fn should_validate_render(needs_validation: bool) -> bool {
+    cfg!(debug_assertions) || needs_validation
 }
 
 fn validated<T>(device: &wgpu::Device, id: u32, work: impl FnOnce() -> T) -> Result<T, RenderError> {
@@ -579,6 +601,27 @@ mod tests {
         let ((w, h), scale) = frame_pixels(size(px(8192.0), px(100.0)), 1.0);
         assert_eq!(w, MAX_SIDE);
         assert!(h < 100 && scale < 1.0, "{w}x{h} at {scale}");
+    }
+
+    #[test]
+    fn a_views_render_validation_clears_after_first_draw_and_rearms_on_resize() {
+        if let Err(error) = SharedGpuContext::get() {
+            if cfg!(target_os = "macos") {
+                panic!("a Mac has a Metal device: {error}");
+            }
+            return;
+        }
+        let mut views = views_with(wgpu::Color::GREEN, true);
+        assert!(views.views.get(&1).expect("view").needs_validation);
+        let at = size(px(32.0), px(32.0));
+        views.draw(1, at, 1.0, 0.0).expect("first draw");
+        assert!(!views.views.get(&1).expect("view").needs_validation);
+        views.draw(1, at, 1.0, 0.1).expect("steady-state draw");
+        assert!(!views.views.get(&1).expect("view").needs_validation);
+        views.draw(1, size(px(0.0), px(32.0)), 1.0, 0.2).expect("resized to empty");
+        assert!(views.views.get(&1).expect("view").needs_validation);
+        views.draw(1, size(px(48.0), px(32.0)), 1.0, 0.3).expect("resized draw");
+        assert!(!views.views.get(&1).expect("view").needs_validation);
     }
 
     #[test]

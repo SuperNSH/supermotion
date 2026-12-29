@@ -24,6 +24,7 @@ mod shader_cache;
 mod svg_cost;
 mod svg_motion;
 mod text;
+mod vulkan_icd;
 
 pub use canvas::rasterize_svg;
 pub use data_uri::decode_data_uri;
@@ -31,7 +32,9 @@ pub use emoji::emoji_font_advice;
 pub use error::{RenderError, code};
 pub use fonts::{DEFAULT_FONT_FAMILY, FontRegistry, SERIF_FONT_FAMILY, TextOutline, bundled_font_files};
 pub use gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame};
-pub use gpu_context::{NO_GANESH, QueueGuard, SharedGpuContext};
+#[cfg(target_os = "linux")]
+pub use gpu_context::VulkanExternalBuffer;
+pub use gpu_context::{GpuAdapterInfo, NO_GANESH, QueueGuard, SharedGpuContext};
 pub use gpu_view::{GPU_VIEW_FRAME, GpuViewTextures, GpuViews};
 pub use images::{ImageStore, StillSvg};
 pub use lottie::{
@@ -44,3 +47,4 @@ pub use path_tools::{OffsetJoin, PathBoolean, Subpath, combine_paths, offset_pat
 pub use skia_safe::Image as SkiaImage;
 pub use svg_motion::{MOVED_SVG, MovingSvg, is_animated as is_animated_svg};
 pub use text::{ShapedBox, ShapedLine, ShapedText, SkiaPrepared, SkiaTextEngine, TextArea, TextShape, TextShaper};
+pub use vulkan_icd::prepare_vulkan_icd;

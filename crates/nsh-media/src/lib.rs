@@ -16,6 +16,8 @@ mod loudness;
 mod master;
 mod mix;
 mod mp4;
+#[cfg(any(target_os = "linux", test))]
+mod nvenc_direct;
 mod pcm;
 mod picture;
 mod planes;
@@ -55,6 +57,11 @@ pub use frame::{BufferPool, Frame, FrameLayout};
 #[cfg(target_os = "linux")]
 pub use gstreamer::GStreamerEncoder;
 pub use mp4::splice_mp4;
+#[cfg(target_os = "linux")]
+pub use nvenc_direct::{
+    ExternalMemorySlotSpec, NvencCancel, NvencDirectEncoder, NvencPixelBuffer, NvencPixelPool, nvenc_direct_probe,
+    nvenc_direct_supports_config, nvenc_pitch,
+};
 pub use pcm::{MAX_DECODE_SECONDS, Pcm, decode_mono};
 pub use picture::{Picture, View};
 pub use probe::{MediaInfo, ProbeInfo, ffprobe_binary, media_info, probe};

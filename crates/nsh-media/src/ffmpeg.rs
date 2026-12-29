@@ -394,6 +394,18 @@ impl Preset {
             Self::VerySlow => 0,
         }
     }
+
+    fn nvenc(self) -> &'static str {
+        match self {
+            Self::UltraFast => "p1",
+            Self::SuperFast => "p2",
+            Self::VeryFast | Self::Faster => "p3",
+            Self::Fast => "p4",
+            Self::Medium => "p5",
+            Self::Slow => "p6",
+            Self::Slower | Self::VerySlow => "p7",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -425,6 +437,7 @@ pub enum Hardware {
     Auto,
     Software,
     VideoToolbox,
+    Nvenc,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -739,7 +752,7 @@ impl EncoderConfig {
             return Err(MediaError::invalid_config("WAV is uncompressed; --audio-bitrate does not apply"));
         }
         match self.codec {
-            Codec::Av1 if av1_encoder().is_none() => {
+            Codec::Av1 if av1_encoder().is_none() && self.resolved_hardware()? != Hardware::Nvenc => {
                 return Err(MediaError::invalid_config(
                     "this ffmpeg has no AV1 encoder: AV1 needs libsvtav1 or libaom-av1; install an ffmpeg built with one, or point FFMPEG at one that has it",
                 ));
@@ -932,16 +945,48 @@ impl EncoderConfig {
             || self.pix_fmt.is_some()
     }
 
+    fn nvenc_incompatible_option(&self) -> Option<&'static str> {
+        nvenc_encoder(self.codec)?;
+        if self.tune.is_some_and(|tune| tune != Tune::ZeroLatency) {
+            Some("--tune (other than zerolatency)")
+        } else if self.pix_fmt.is_some_and(|format| !nvenc_supports_pix_fmt(self.codec, format)) {
+            Some("--pixel-format")
+        } else if self.bitrate.is_none() && self.crf == Some(0) {
+            Some("--crf 0")
+        } else {
+            None
+        }
+    }
+
     fn hardware_request(&self) -> Result<Hardware, MediaError> {
-        if !self.needs_software() {
-            return Ok(self.hardware);
+        match self.hardware {
+            Hardware::Software => Ok(Hardware::Software),
+            Hardware::VideoToolbox => {
+                if self.needs_software() {
+                    Err(MediaError::invalid_config(
+                        "--preset, --tune, --gop, --max-rate and --pixel-format need the software encoder; use --hardware software",
+                    ))
+                } else {
+                    Ok(Hardware::VideoToolbox)
+                }
+            }
+            Hardware::Nvenc => match self.nvenc_incompatible_option() {
+                Some(option) if option != "--crf 0" => Err(MediaError::invalid_config(format!(
+                    "{option} is not supported by NVENC for {}; use --hardware software",
+                    self.codec
+                ))),
+                _ => Ok(Hardware::Nvenc),
+            },
+            Hardware::Auto => {
+                if cfg!(target_os = "linux") {
+                    if self.nvenc_incompatible_option().is_some() { Ok(Hardware::Software) } else { Ok(Hardware::Auto) }
+                } else if self.needs_software() {
+                    Ok(Hardware::Software)
+                } else {
+                    Ok(Hardware::Auto)
+                }
+            }
         }
-        if self.hardware == Hardware::VideoToolbox {
-            return Err(MediaError::invalid_config(
-                "--preset, --tune, --gop, --max-rate and --pixel-format need the software encoder; use --hardware software",
-            ));
-        }
-        Ok(Hardware::Software)
     }
 
     fn filtergraph(&self, measured: Option<LoudnessMeasure>) -> Result<Option<String>, MediaError> {
@@ -949,7 +994,14 @@ impl EncoderConfig {
             return Ok(None);
         }
         let normalize = self.normalize_filter(measured)?;
-        Ok(Some(audio_graph(&self.audio, &stream_shapes(&self.audio), self.duration_s(), 1, normalize.as_deref())))
+        Ok(Some(audio_graph_inner(
+            &self.audio,
+            &stream_shapes(&self.audio),
+            self.duration_s(),
+            1,
+            normalize.as_deref(),
+            false,
+        )))
     }
 
     fn effective_hardware(&self) -> Result<Hardware, MediaError> {
@@ -957,7 +1009,37 @@ impl EncoderConfig {
     }
 
     fn resolved_hardware(&self) -> Result<Hardware, MediaError> {
-        resolve_hardware(self.codec, self.hardware_request()?)
+        let hardware = resolve_hardware(self.codec, self.hardware_request()?)?;
+        if hardware != Hardware::Nvenc {
+            return Ok(hardware);
+        }
+        let Some(encoder) = nvenc_encoder(self.codec) else {
+            return Ok(Hardware::Software);
+        };
+        if !nvenc_supports_size(self.codec, self.size) {
+            if self.hardware == Hardware::Nvenc {
+                let ((min_w, min_h), (max_w, max_h)) = nvenc_size_limits(self.codec);
+                return Err(MediaError::invalid_config(format!(
+                    "{encoder} supports {min_w}x{min_h}..={max_w}x{max_h}, got {}; use --hardware software",
+                    self.size
+                )));
+            }
+            log::warn!(
+                target: USER_LOG_TARGET,
+                "NVENC skipped for {encoder}: frame size {} is outside hardware limits; using software encoder",
+                self.size
+            );
+            return Ok(Hardware::Software);
+        }
+        let pix_fmt = out_pix_fmt(self.codec, self.resolved_pix_fmt(), self.input, Hardware::Nvenc);
+        if pix_fmt == "nv12" {
+            return Ok(Hardware::Nvenc);
+        }
+        if self.hardware == Hardware::Nvenc {
+            ensure_nvenc_available(encoder, pix_fmt)?;
+            return Ok(Hardware::Nvenc);
+        }
+        Ok(if nvenc_usable(encoder, pix_fmt) { Hardware::Nvenc } else { Hardware::Software })
     }
 
     fn ensure_software_encoder(&self) -> Result<(), MediaError> {
@@ -979,12 +1061,14 @@ impl EncoderConfig {
 
     fn push_codec_args(&self, args: &mut Vec<OsString>, hardware: Hardware) {
         let videotoolbox = hardware == Hardware::VideoToolbox;
+        let nvenc = hardware == Hardware::Nvenc;
         match self.codec {
             Codec::H264 if videotoolbox => {
                 pair(args, "-c:v", "h264_videotoolbox");
                 pair(args, "-b:v", self.videotoolbox_bitrate());
                 self.push_videotoolbox_args(args);
             }
+            Codec::H264 if nvenc => self.push_nvenc_args(args, "h264_nvenc"),
             Codec::H264 => {
                 pair(args, "-c:v", "libx264");
                 pair(args, "-preset", self.preset_or(Preset::VeryFast).name());
@@ -999,6 +1083,7 @@ impl EncoderConfig {
                 self.push_videotoolbox_args(args);
                 pair(args, "-tag:v", "hvc1");
             }
+            Codec::Hevc if nvenc => self.push_nvenc_args(args, "hevc_nvenc"),
             Codec::Hevc => {
                 pair(args, "-c:v", "libx265");
                 pair(args, "-preset", self.preset_or(Preset::VeryFast).name());
@@ -1038,6 +1123,7 @@ impl EncoderConfig {
                 self.push_gop(args);
                 self.push_rate_args(args);
             }
+            Codec::Av1 if nvenc => self.push_nvenc_args(args, "av1_nvenc"),
             Codec::Av1 => {
                 match av1_encoder() {
                     Some("libaom-av1") => {
@@ -1124,6 +1210,120 @@ impl EncoderConfig {
             pair(args, "-frames_after", "1");
         }
     }
+
+    fn nvenc_is_hq(&self) -> bool {
+        let lossless = self.bitrate.is_none() && self.crf == Some(0);
+        let zero_latency = self.tune == Some(Tune::ZeroLatency);
+        let draft = self.draft && self.preset.is_none();
+        !(zero_latency || lossless || draft)
+    }
+
+    fn push_nvenc_args(&self, args: &mut Vec<OsString>, encoder: &'static str) {
+        let capabilities = if self.nvenc_is_hq() {
+            let pix_fmt = out_pix_fmt(self.codec, self.resolved_pix_fmt(), self.input, Hardware::Nvenc);
+            nvenc_capabilities(encoder, pix_fmt)
+        } else {
+            NvencCapabilities::default()
+        };
+        self.push_nvenc_args_with(args, encoder, capabilities);
+    }
+
+    fn push_nvenc_args_with(&self, args: &mut Vec<OsString>, encoder: &str, capabilities: NvencCapabilities) {
+        pair(args, "-c:v", encoder);
+        pair(args, "-preset", self.preset_or(Preset::VerySlow).nvenc());
+        let lossless = self.bitrate.is_none() && self.crf == Some(0);
+        let hq = self.nvenc_is_hq();
+        let allow_b_ref_middle = capabilities.b_frames && self.gop.is_none_or(|gop| gop > NVENC_B_FRAMES);
+        let tune = if self.tune == Some(Tune::ZeroLatency) {
+            "ull"
+        } else if lossless {
+            "lossless"
+        } else if self.draft && self.preset.is_none() {
+            "ll"
+        } else if matches!(self.codec, Codec::Hevc | Codec::Av1) && capabilities.uhq && allow_b_ref_middle {
+            "uhq"
+        } else {
+            "hq"
+        };
+        pair(args, "-tune", tune);
+        if hq {
+            pair(args, "-multipass", "fullres");
+            pair(args, "-spatial-aq", "1");
+            pair(args, "-aq-strength", NVENC_AQ_STRENGTH.to_string());
+            if self.gop != Some(1) {
+                let lookahead = self.gop.map_or(NVENC_RC_LOOKAHEAD, |gop| gop.min(NVENC_RC_LOOKAHEAD));
+                pair(args, "-rc-lookahead", lookahead.to_string());
+            }
+            if capabilities.b_frames && self.gop.is_none_or(|gop| gop > 1) {
+                let b_frames = self.gop.map_or(NVENC_B_FRAMES, |gop| (gop - 1).min(NVENC_B_FRAMES));
+                pair(args, "-bf", b_frames.to_string());
+                if b_frames == NVENC_B_FRAMES {
+                    pair(args, "-b_ref_mode", "middle");
+                }
+            }
+        }
+        self.push_gop(args);
+        if let Some(rate) = self.max_rate {
+            pair(args, "-maxrate", rate.to_string());
+            pair(args, "-bufsize", (rate * 2).to_string());
+        }
+        if let Some(bitrate) = self.bitrate {
+            pair(args, "-rc", "vbr");
+            pair(args, "-b:v", bitrate.to_string());
+        } else if lossless {
+            pair(args, "-rc", "constqp");
+            pair(args, "-qp", "0");
+        } else if let Some(crf) = self.crf.or_else(|| self.codec.default_crf()) {
+            // why: nvenc ignores -crf and treats -cq 0 as automatic quality rather than lossless.
+            pair(args, "-rc", "vbr");
+            pair(args, "-cq", nvenc_cq(self.codec, crf).to_string());
+            pair(args, "-b:v", "0");
+        }
+        if self.codec == Codec::Hevc {
+            if self.resolved_pix_fmt() == PixelFormat::Yuv420p10le {
+                pair(args, "-profile:v", "main10");
+            }
+            pair(args, "-tag:v", "hvc1");
+        }
+    }
+}
+
+const NVENC_H264_CQ_OFFSET: u8 = 6;
+const NVENC_HEVC_CQ_OFFSET: u8 = 6;
+// why: ffmpeg 6.1 caps av1_nvenc -cq at 51 and rejects values above 51.
+const NVENC_MAX_CQ: u8 = 51;
+const NVENC_AQ_STRENGTH: u8 = 8;
+const NVENC_RC_LOOKAHEAD: u32 = 32;
+const NVENC_B_FRAMES: u32 = 4;
+
+fn nvenc_cq(codec: Codec, crf: u8) -> u8 {
+    match codec {
+        Codec::H264 => crf.saturating_add(NVENC_H264_CQ_OFFSET).clamp(1, NVENC_MAX_CQ),
+        Codec::Hevc => crf.saturating_add(NVENC_HEVC_CQ_OFFSET).clamp(1, NVENC_MAX_CQ),
+        // why: av1_nvenc -cq is non-linear against CRF on Blackwell; linear offsets oversize low CRFs.
+        Codec::Av1 => {
+            if crf <= 18 {
+                (u16::from(crf) * 29 / 18).clamp(1, u16::from(NVENC_MAX_CQ)) as u8
+            } else {
+                (29 + (u16::from(crf - 18) * 22 / 45)).min(u16::from(NVENC_MAX_CQ)) as u8
+            }
+        }
+        _ => crf.clamp(1, NVENC_MAX_CQ),
+    }
+}
+
+fn nvenc_size_limits(codec: Codec) -> ((u32, u32), (u32, u32)) {
+    match codec {
+        Codec::H264 => ((145, 49), (4096, 4096)),
+        Codec::Hevc => ((129, 129), (8192, 8192)),
+        Codec::Av1 => ((128, 128), (8192, 8192)),
+        _ => ((0, 0), (0, 0)),
+    }
+}
+
+fn nvenc_supports_size(codec: Codec, size: FrameSize) -> bool {
+    let ((min_w, min_h), (max_w, max_h)) = nvenc_size_limits(codec);
+    max_w > 0 && size.width >= min_w && size.height >= min_h && size.width <= max_w && size.height <= max_h
 }
 
 fn push_prores(args: &mut Vec<OsString>, profile: &str, hardware: Hardware) {
@@ -1173,9 +1373,20 @@ fn requested_hardware(codec: Codec, hardware: Hardware) -> Result<Hardware, Medi
             }
             Ok(Hardware::VideoToolbox)
         }
+        Hardware::Nvenc => {
+            if !cfg!(target_os = "linux") {
+                return Err(MediaError::invalid_config("NVENC is only available on Linux"));
+            }
+            if nvenc_encoder(codec).is_none() {
+                return Err(MediaError::invalid_config(format!("NVENC cannot encode {codec}; use software")));
+            }
+            Ok(Hardware::Nvenc)
+        }
         Hardware::Auto => {
             if cfg!(target_os = "macos") && videotoolbox_encoder(codec).is_some() {
                 Ok(Hardware::VideoToolbox)
+            } else if cfg!(target_os = "linux") && nvenc_encoder(codec).is_some() {
+                Ok(Hardware::Nvenc)
             } else {
                 Ok(Hardware::Software)
             }
@@ -1243,14 +1454,29 @@ pub fn resolve_hardware(codec: Codec, requested: Hardware) -> Result<Hardware, M
             _ => Ok(hardware),
         };
     }
-    if requested != Hardware::Auto || hardware != Hardware::VideoToolbox {
+    if requested != Hardware::Auto {
+        if hardware == Hardware::Nvenc
+            && let Some(encoder) = nvenc_encoder(codec)
+        {
+            ensure_nvenc_available(encoder, "nv12")?;
+        }
         return Ok(hardware);
     }
-    let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    if codec == Codec::H264 && cores >= X264_OUTRUNS_HARDWARE_CORES {
-        return Ok(Hardware::Software);
+    match hardware {
+        Hardware::VideoToolbox => {
+            let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+            if codec == Codec::H264 && cores >= X264_OUTRUNS_HARDWARE_CORES {
+                return Ok(Hardware::Software);
+            }
+            Ok(choose_auto_hardware(videotoolbox_encoder(codec), ffmpeg_encoders()))
+        }
+        Hardware::Nvenc => {
+            Ok(choose_auto_hardware_with(nvenc_encoder(codec), ffmpeg_encoders(), Hardware::Nvenc, |encoder| {
+                nvenc_usable(encoder, "nv12")
+            }))
+        }
+        Hardware::Auto | Hardware::Software => Ok(Hardware::Software),
     }
-    Ok(choose_auto_hardware(videotoolbox_encoder(codec), ffmpeg_encoders()))
 }
 
 fn videotoolbox_encoder(codec: Codec) -> Option<&'static str> {
@@ -1264,11 +1490,268 @@ fn videotoolbox_encoder(codec: Codec) -> Option<&'static str> {
     }
 }
 
+fn nvenc_encoder(codec: Codec) -> Option<&'static str> {
+    match codec {
+        Codec::H264 => Some("h264_nvenc"),
+        Codec::Hevc => Some("hevc_nvenc"),
+        Codec::Av1 => Some("av1_nvenc"),
+        Codec::HevcAlpha
+        | Codec::ProRes422
+        | Codec::ProRes422Standard
+        | Codec::ProResLt
+        | Codec::ProResProxy
+        | Codec::ProRes4444
+        | Codec::Vp9
+        | Codec::WebpAnim
+        | Codec::Apng
+        | Codec::Gif => None,
+    }
+}
+
+fn nvenc_supports_pix_fmt(codec: Codec, pix_fmt: PixelFormat) -> bool {
+    match codec {
+        Codec::H264 => matches!(pix_fmt, PixelFormat::Yuv420p | PixelFormat::Yuv444p),
+        Codec::Hevc => matches!(pix_fmt, PixelFormat::Yuv420p | PixelFormat::Yuv420p10le | PixelFormat::Yuv444p),
+        Codec::Av1 => matches!(pix_fmt, PixelFormat::Yuv420p | PixelFormat::Yuv420p10le),
+        _ => false,
+    }
+}
+
 fn choose_auto_hardware(encoder: Option<&str>, listed: Option<&HashSet<String>>) -> Hardware {
+    choose_auto_hardware_with(encoder, listed, Hardware::VideoToolbox, |_| true)
+}
+
+fn choose_auto_hardware_with<'a>(
+    encoder: Option<&'a str>,
+    listed: Option<&HashSet<String>>,
+    selected: Hardware,
+    probe: impl FnOnce(&'a str) -> bool,
+) -> Hardware {
     match (encoder, listed) {
-        (Some(name), Some(encoders)) if encoders.contains(name) => Hardware::VideoToolbox,
+        (Some(name), Some(encoders)) if encoders.contains(name) && probe(name) => selected,
         _ => Hardware::Software,
     }
+}
+
+fn ensure_nvenc_available(encoder: &'static str, pix_fmt: &'static str) -> Result<(), MediaError> {
+    if let Some(listed) = ffmpeg_encoders()
+        && !listed.contains(encoder)
+    {
+        return Err(MediaError::invalid_config(format!(
+            "this ffmpeg has no {encoder} encoder; install an ffmpeg built with NVENC or use --hardware software"
+        )));
+    }
+    if !nvenc_usable(encoder, pix_fmt) {
+        return Err(MediaError::invalid_config(format!(
+            "{encoder} ({pix_fmt}) failed its runtime probe; check NVIDIA drivers, GPU codec support and ffmpeg build, or use --hardware software"
+        )));
+    }
+    Ok(())
+}
+
+// why: h264_nvenc, hevc_nvenc and av1_nvenc reject frames smaller than 145-256 px on various GPUs.
+const NVENC_PROBE_SIZE: u32 = 256;
+const NVENC_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn nvenc_probe_frame_bytes(pix_fmt: &str) -> usize {
+    let pixels = (NVENC_PROBE_SIZE as usize) * (NVENC_PROBE_SIZE as usize);
+    match pix_fmt {
+        "p010le" | "yuv444p" => pixels * 3,
+        _ => pixels * 3 / 2,
+    }
+}
+
+fn nvenc_probe_args(encoder: &str, pix_fmt: &str) -> Vec<OsString> {
+    let mut args = Vec::new();
+    for name in ["-hide_banner", "-loglevel", "error"] {
+        flag(&mut args, name);
+    }
+    pair(&mut args, "-f", "rawvideo");
+    pair(&mut args, "-pix_fmt", pix_fmt);
+    pair(&mut args, "-s", format!("{NVENC_PROBE_SIZE}x{NVENC_PROBE_SIZE}"));
+    pair(&mut args, "-r", "1");
+    pair(&mut args, "-i", "pipe:0");
+    pair(&mut args, "-frames:v", "1");
+    pair(&mut args, "-c:v", encoder);
+    pair(&mut args, "-preset", Preset::Fast.nvenc());
+    pair(&mut args, "-tune", "hq");
+    pair(&mut args, "-rc", "vbr");
+    pair(&mut args, "-cq", "23");
+    pair(&mut args, "-b:v", "0");
+    pair(&mut args, "-f", "null");
+    args.push(OsString::from("-"));
+    args
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NvencCapabilities {
+    b_frames: bool,
+    uhq: bool,
+}
+
+fn nvenc_supports_uhq_encoder(encoder: &str) -> bool {
+    matches!(encoder, "hevc_nvenc" | "av1_nvenc")
+}
+
+fn nvenc_capability_probe_args(encoder: &str, pix_fmt: &str, tune: &str) -> Vec<OsString> {
+    let mut args = Vec::new();
+    for name in ["-hide_banner", "-loglevel", "error"] {
+        flag(&mut args, name);
+    }
+    pair(&mut args, "-f", "rawvideo");
+    pair(&mut args, "-pix_fmt", pix_fmt);
+    pair(&mut args, "-s", format!("{NVENC_PROBE_SIZE}x{NVENC_PROBE_SIZE}"));
+    pair(&mut args, "-r", "1");
+    pair(&mut args, "-i", "pipe:0");
+    pair(&mut args, "-frames:v", "1");
+    pair(&mut args, "-c:v", encoder);
+    pair(&mut args, "-preset", Preset::VerySlow.nvenc());
+    pair(&mut args, "-tune", tune);
+    pair(&mut args, "-multipass", "fullres");
+    pair(&mut args, "-spatial-aq", "1");
+    pair(&mut args, "-aq-strength", NVENC_AQ_STRENGTH.to_string());
+    pair(&mut args, "-rc-lookahead", NVENC_RC_LOOKAHEAD.to_string());
+    pair(&mut args, "-bf", NVENC_B_FRAMES.to_string());
+    pair(&mut args, "-b_ref_mode", "middle");
+    pair(&mut args, "-rc", "vbr");
+    pair(&mut args, "-cq", "23");
+    pair(&mut args, "-b:v", "0");
+    if encoder == "hevc_nvenc" && pix_fmt == "p010le" {
+        pair(&mut args, "-profile:v", "main10");
+    }
+    pair(&mut args, "-f", "null");
+    args.push(OsString::from("-"));
+    args
+}
+
+fn run_nvenc_probe(binary: &str, args: &[OsString], pix_fmt: &str) -> Result<(), String> {
+    let mut command = Command::new(binary);
+    command.args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("stdin was not piped".to_owned());
+    };
+    let stderr_handle = child.stderr.take().and_then(|pipe| {
+        thread::Builder::new().name("nsh-media-nvenc-probe-err".into()).spawn(move || read_stderr(pipe)).ok()
+    });
+    let frame_len = nvenc_probe_frame_bytes(pix_fmt);
+    let writer = thread::Builder::new().name("nsh-media-nvenc-probe".into()).spawn(move || {
+        let frame = vec![0u8; frame_len];
+        let _ = stdin.write_all(&frame);
+    });
+    let process = FfmpegProcess::new(child);
+    let status = process.wait(Some(NVENC_PROBE_TIMEOUT));
+    if let Ok(handle) = writer {
+        let _ = handle.join();
+    }
+    let stderr = stderr_handle.and_then(|handle| handle.join().ok()).unwrap_or_default();
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => {
+            let tail = stderr_tail(&stderr);
+            if tail.is_empty() { Err(status.to_string()) } else { Err(tail) }
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn probe_nvenc_with(binary: &str, encoder: &str, pix_fmt: &str) -> Result<(), String> {
+    let args = nvenc_probe_args(encoder, pix_fmt);
+    run_nvenc_probe(binary, &args, pix_fmt)
+}
+
+fn probe_nvenc_capabilities_with(binary: &str, encoder: &str, pix_fmt: &str) -> NvencCapabilities {
+    if nvenc_supports_uhq_encoder(encoder)
+        && run_nvenc_probe(binary, &nvenc_capability_probe_args(encoder, pix_fmt, "uhq"), pix_fmt).is_ok()
+    {
+        return NvencCapabilities { b_frames: true, uhq: true };
+    }
+    let b_frames = run_nvenc_probe(binary, &nvenc_capability_probe_args(encoder, pix_fmt, "hq"), pix_fmt).is_ok();
+    NvencCapabilities { b_frames, uhq: false }
+}
+
+type NvencProbeKey = (String, &'static str, &'static str);
+
+fn nvenc_capabilities(encoder: &'static str, pix_fmt: &'static str) -> NvencCapabilities {
+    if !cfg!(target_os = "linux") {
+        return NvencCapabilities::default();
+    }
+    static CACHE: OnceLock<Mutex<HashMap<NvencProbeKey, NvencCapabilities>>> = OnceLock::new();
+    let binary = ffmpeg_binary();
+    let key = (binary.clone(), encoder, pix_fmt);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
+        return cached;
+    }
+    let capabilities = probe_nvenc_capabilities_with(&binary, encoder, pix_fmt);
+    cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, capabilities);
+    capabilities
+}
+
+fn nvenc_usable(encoder: &'static str, pix_fmt: &'static str) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<NvencProbeKey, bool>>> = OnceLock::new();
+    let binary = ffmpeg_binary();
+    let key = (binary.clone(), encoder, pix_fmt);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
+        return cached;
+    }
+    let result = probe_nvenc_with(&binary, encoder, pix_fmt);
+    let usable = result.is_ok();
+    if let Err(detail) = result {
+        let hint = nvenc_failure_hint(&detail).map_or_else(String::new, |text| format!(" ({text})"));
+        log::warn!(
+            target: USER_LOG_TARGET,
+            "NVENC probe for {encoder} ({pix_fmt}) failed: {detail}{hint}; falling back to software encoder"
+        );
+    }
+    cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, usable);
+    usable
+}
+
+fn nvenc_failure_hint(stderr: &str) -> Option<&'static str> {
+    const HINTS: &[(&str, &str)] = &[
+        (
+            "Cannot load libnvidia-encode.so.1",
+            "ensure NVIDIA video encode libraries are installed and NVIDIA_DRIVER_CAPABILITIES includes video",
+        ),
+        (
+            "No capable devices found",
+            "no NVENC-capable GPU detected (A100, H100 and H200 have no NVENC); use --hardware software",
+        ),
+        (
+            "Driver does not support the required nvenc API version",
+            "update the NVIDIA driver for this ffmpeg NVENC build, or use --hardware software",
+        ),
+        (
+            "The minimum required Nvidia driver for nvenc is",
+            "update the NVIDIA driver for this ffmpeg NVENC build, or use --hardware software",
+        ),
+        (
+            "OpenEncodeSessionEx failed",
+            "NVENC session limit or initialization failed; reduce concurrent encodes or use --hardware software",
+        ),
+        (
+            "10 bit encode not supported",
+            "this GPU does not support 10-bit NVENC; drop --pixel-format yuv420p10le or use --hardware software",
+        ),
+        (
+            "YUV444P not supported",
+            "this GPU does not support 4:4:4 NVENC; drop --pixel-format yuv444p or use --hardware software",
+        ),
+        (
+            "Frame Dimension less than the minimum supported value",
+            "frame size is below NVENC minimums (145x49 H.264, 129x129 HEVC, 128x128 AV1); use --hardware software",
+        ),
+        ("out of memory", "GPU memory exhausted during NVENC encode; use --hardware software"),
+    ];
+    HINTS.iter().find(|(needle, _)| stderr.contains(needle)).map(|(_, hint)| *hint)
 }
 
 #[derive(Clone, Debug)]
@@ -1569,7 +2052,13 @@ impl FfmpegEncoder {
         if refused_the_encoder && let Err(missing) = self.config.ensure_software_encoder() {
             return missing;
         }
-        MediaError::ffmpeg_failed(status.to_string(), stderr_tail(stderr))
+        let tail = stderr_tail(stderr);
+        let detail = match nvenc_failure_hint(stderr) {
+            Some(hint) if tail.is_empty() => hint.to_owned(),
+            Some(hint) => format!("{tail}\nhint: {hint}"),
+            None => tail,
+        };
+        MediaError::ffmpeg_failed(status.to_string(), detail)
     }
 
     fn take_stderr(&mut self) -> String {
@@ -1704,7 +2193,8 @@ pub fn encode_segment_audio(
         _ => None,
     };
     let binary = ffmpeg_binary();
-    let filter = AudioFilter::new(audio_graph(audio, &stream_shapes(audio), duration_s, 0, normalize.as_deref()))?;
+    let filter =
+        AudioFilter::new(audio_graph_inner(audio, &stream_shapes(audio), duration_s, 0, normalize.as_deref(), false))?;
     let mut args = Vec::new();
     for name in ["-hide_banner", "-loglevel", "error", "-y"] {
         flag(&mut args, name);
@@ -1878,6 +2368,14 @@ fn out_pix_fmt(codec: Codec, pix_fmt: PixelFormat, input: FrameLayout, hardware:
             _ => {}
         }
     }
+    if hardware == Hardware::Nvenc {
+        // why: nvenc accepts nv12 for 8-bit 4:2:0 and p010le for 10-bit 4:2:0 without extra swscale conversion.
+        match (input, pix_fmt) {
+            (FrameLayout::Nv12 | FrameLayout::Rgba, PixelFormat::Yuv420p) => return "nv12",
+            (_, PixelFormat::Yuv420p10le) => return "p010le",
+            _ => {}
+        }
+    }
     pix_fmt.as_str()
 }
 
@@ -1891,7 +2389,7 @@ fn video_filter(codec: Codec, out_pix_fmt: &str, input: FrameLayout, hardware: H
     const TAGS: &str = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
     match input {
         FrameLayout::Yuv420p => return TAGS.to_owned(),
-        FrameLayout::Nv12 if hardware == Hardware::VideoToolbox && out_pix_fmt == "nv12" => {
+        FrameLayout::Nv12 if matches!(hardware, Hardware::VideoToolbox | Hardware::Nvenc) && out_pix_fmt == "nv12" => {
             return TAGS.to_owned();
         }
         FrameLayout::Nv12 => return format!("{TAGS},format={out_pix_fmt}"),
@@ -1919,6 +2417,7 @@ fn reserved_moov_size(frames: u64, has_audio: bool, duration_s: f64) -> u64 {
     base.saturating_add(video).saturating_add(audio)
 }
 
+#[cfg(test)]
 fn audio_graph(
     audio: &[AudioInput],
     shapes: &[StreamShape],
@@ -2464,7 +2963,7 @@ pub fn encode_audio(
         _ => None,
     };
     let binary = ffmpeg_binary();
-    let mix = audio_graph(audio, &stream_shapes(audio), duration_s, 0, normalize.as_deref());
+    let mix = audio_graph_inner(audio, &stream_shapes(audio), duration_s, 0, normalize.as_deref(), false);
     let graph =
         if normalize.is_none() { mix.replace("[aout]", &format!("{}[aout]", silence_until(duration_s))) } else { mix };
     let filter = AudioFilter::new(graph)?;
@@ -3057,6 +3556,15 @@ mod tests {
     fn a_short_mix_is_measured_with_silence_after_it() {
         assert_eq!(loudness_measure_filter(-14.0, 0.0), "loudnorm=I=-14.00:TP=-1.50:LRA=11.00:print_format=json");
         assert!(loudness_measure_filter(-14.0, SHORT_MIX_PAD_S).starts_with("apad=pad_dur=1.00,loudnorm=I=-14.00"));
+    }
+
+    #[test]
+    fn loudness_apply_graph_runs_the_master_limiter_once_before_volume() {
+        let measured = LoudnessMeasure { integrated_lufs: -24.0, true_peak_dbtp: -20.0 };
+        let filter = loudness_apply_filter(-14.0, measured);
+        let graph = audio_graph_inner(&[AudioInput::new("/tmp/a.wav")], &[], f64::INFINITY, 1, Some(&filter), false);
+        assert_eq!(graph.matches("alimiter=").count(), 1, "{graph}");
+        assert!(graph.ends_with(&format!("[mix]{MASTER_LIMITER},volume=10.00dB:precision=double[aout]")), "{graph}");
     }
 
     #[test]
@@ -3727,6 +4235,454 @@ mod tests {
         cfg.subtitles = vec!["eng=/tmp/en.srt".parse().expect("valid subtitle")];
         let error = cfg.validate().expect_err("gif does not support subtitle tracks");
         assert!(error.to_string().contains("subtitle tracks"), "{error}");
+    }
+
+    #[test]
+    fn nvenc_encoder_maps_h264_hevc_and_av1_only() {
+        assert_eq!(nvenc_encoder(Codec::H264), Some("h264_nvenc"));
+        assert_eq!(nvenc_encoder(Codec::Hevc), Some("hevc_nvenc"));
+        assert_eq!(nvenc_encoder(Codec::Av1), Some("av1_nvenc"));
+        for unsupported in [
+            Codec::HevcAlpha,
+            Codec::ProRes422,
+            Codec::ProRes422Standard,
+            Codec::ProResLt,
+            Codec::ProResProxy,
+            Codec::ProRes4444,
+            Codec::Vp9,
+            Codec::WebpAnim,
+            Codec::Apng,
+            Codec::Gif,
+        ] {
+            assert_eq!(nvenc_encoder(unsupported), None, "{unsupported}");
+        }
+    }
+
+    #[test]
+    fn nvenc_presets_map_to_p1_through_p7() {
+        let cases = [
+            (Preset::UltraFast, "p1"),
+            (Preset::SuperFast, "p2"),
+            (Preset::VeryFast, "p3"),
+            (Preset::Faster, "p3"),
+            (Preset::Fast, "p4"),
+            (Preset::Medium, "p5"),
+            (Preset::Slow, "p6"),
+            (Preset::Slower, "p7"),
+            (Preset::VerySlow, "p7"),
+        ];
+        for (preset, expected) in cases {
+            assert_eq!(preset.nvenc(), expected, "{preset:?}");
+        }
+    }
+
+    #[test]
+    fn nvenc_codec_args_map_quality_presets_tune_gop_and_tags() {
+        let hq_only = NvencCapabilities { b_frames: false, uhq: false };
+        let with_bframes = NvencCapabilities { b_frames: true, uhq: false };
+        let with_uhq = NvencCapabilities { b_frames: true, uhq: true };
+
+        let h264 = config(Codec::H264, "out.mp4");
+        let h264_args = args_of(&h264, |config, out| config.push_nvenc_args_with(out, "h264_nvenc", with_bframes));
+        assert!(has_pair(&h264_args, "-c:v", "h264_nvenc"), "{h264_args:?}");
+        assert!(has_pair(&h264_args, "-preset", "p7"), "{h264_args:?}");
+        assert!(has_pair(&h264_args, "-tune", "hq"), "{h264_args:?}");
+        assert!(has_pair(&h264_args, "-multipass", "fullres"), "{h264_args:?}");
+        assert!(has_pair(&h264_args, "-spatial-aq", "1"), "{h264_args:?}");
+        assert!(has_pair(&h264_args, "-aq-strength", "8"), "{h264_args:?}");
+        assert!(has_pair(&h264_args, "-rc-lookahead", "32"), "{h264_args:?}");
+        assert!(has_pair(&h264_args, "-bf", "4"), "{h264_args:?}");
+        assert!(has_pair(&h264_args, "-b_ref_mode", "middle"), "{h264_args:?}");
+        assert!(has_pair(&h264_args, "-rc", "vbr"), "{h264_args:?}");
+        assert!(has_pair(&h264_args, "-cq", "24"), "{h264_args:?}");
+        assert!(has_pair(&h264_args, "-b:v", "0"), "{h264_args:?}");
+        assert!(!h264_args.iter().any(|arg| arg == "-crf"), "{h264_args:?}");
+        assert!(!h264_args.iter().any(|arg| arg == "-tag:v"), "{h264_args:?}");
+
+        let h264_no_bf = args_of(&h264, |config, out| config.push_nvenc_args_with(out, "h264_nvenc", hq_only));
+        assert!(has_pair(&h264_no_bf, "-preset", "p7"), "{h264_no_bf:?}");
+        assert!(has_pair(&h264_no_bf, "-multipass", "fullres"), "{h264_no_bf:?}");
+        assert!(has_pair(&h264_no_bf, "-rc-lookahead", "32"), "{h264_no_bf:?}");
+        assert!(!h264_no_bf.iter().any(|arg| arg == "-bf" || arg == "-b_ref_mode"), "{h264_no_bf:?}");
+
+        let h264_uhq = args_of(&h264, |config, out| config.push_nvenc_args_with(out, "h264_nvenc", with_uhq));
+        assert!(has_pair(&h264_uhq, "-tune", "hq"), "{h264_uhq:?}");
+
+        let mut hevc = config(Codec::Hevc, "out.mp4");
+        hevc.preset = Some(Preset::Slow);
+        hevc.gop = Some(60);
+        hevc.max_rate = Some(6_000_000);
+        let hevc_args = args_of(&hevc, |config, out| config.push_nvenc_args_with(out, "hevc_nvenc", with_bframes));
+        assert!(has_pair(&hevc_args, "-c:v", "hevc_nvenc"), "{hevc_args:?}");
+        assert!(has_pair(&hevc_args, "-preset", "p6"), "{hevc_args:?}");
+        assert!(has_pair(&hevc_args, "-tune", "hq"), "{hevc_args:?}");
+        assert!(has_pair(&hevc_args, "-multipass", "fullres"), "{hevc_args:?}");
+        assert!(has_pair(&hevc_args, "-spatial-aq", "1"), "{hevc_args:?}");
+        assert!(has_pair(&hevc_args, "-aq-strength", "8"), "{hevc_args:?}");
+        assert!(has_pair(&hevc_args, "-rc-lookahead", "32"), "{hevc_args:?}");
+        assert!(has_pair(&hevc_args, "-bf", "4"), "{hevc_args:?}");
+        assert!(has_pair(&hevc_args, "-b_ref_mode", "middle"), "{hevc_args:?}");
+        assert!(has_pair(&hevc_args, "-g", "60"), "{hevc_args:?}");
+        assert!(has_pair(&hevc_args, "-maxrate", "6000000"), "{hevc_args:?}");
+        assert!(has_pair(&hevc_args, "-bufsize", "12000000"), "{hevc_args:?}");
+        assert!(has_pair(&hevc_args, "-cq", "24"), "{hevc_args:?}");
+        assert!(has_pair(&hevc_args, "-tag:v", "hvc1"), "{hevc_args:?}");
+
+        let hevc_uhq_args = args_of(&hevc, |config, out| config.push_nvenc_args_with(out, "hevc_nvenc", with_uhq));
+        assert!(has_pair(&hevc_uhq_args, "-tune", "uhq"), "{hevc_uhq_args:?}");
+
+        let mut av1 = config(Codec::Av1, "out.mp4");
+        av1.crf = Some(63);
+        let av1_args = args_of(&av1, |config, out| config.push_nvenc_args_with(out, "av1_nvenc", with_uhq));
+        assert!(has_pair(&av1_args, "-c:v", "av1_nvenc"), "{av1_args:?}");
+        assert!(has_pair(&av1_args, "-preset", "p7"), "{av1_args:?}");
+        assert!(has_pair(&av1_args, "-tune", "uhq"), "{av1_args:?}");
+        assert!(has_pair(&av1_args, "-cq", "51"), "{av1_args:?}");
+        assert!(!av1_args.iter().any(|arg| arg == "-tag:v"), "{av1_args:?}");
+
+        let av1_fallback = args_of(&av1, |config, out| config.push_nvenc_args_with(out, "av1_nvenc", with_bframes));
+        assert!(has_pair(&av1_fallback, "-tune", "hq"), "{av1_fallback:?}");
+        assert!(has_pair(&av1_fallback, "-bf", "4"), "{av1_fallback:?}");
+        assert!(has_pair(&av1_fallback, "-b_ref_mode", "middle"), "{av1_fallback:?}");
+
+        let mut bitrate = config(Codec::H264, "out.mp4");
+        bitrate.bitrate = Some(8_000_000);
+        let bitrate_args = args_of(&bitrate, |config, out| config.push_codec_args(out, Hardware::Nvenc));
+        assert!(has_pair(&bitrate_args, "-preset", "p7"), "{bitrate_args:?}");
+        assert!(has_pair(&bitrate_args, "-multipass", "fullres"), "{bitrate_args:?}");
+        assert!(has_pair(&bitrate_args, "-rc", "vbr"), "{bitrate_args:?}");
+        assert!(has_pair(&bitrate_args, "-b:v", "8000000"), "{bitrate_args:?}");
+        assert!(!bitrate_args.iter().any(|arg| arg == "-cq"), "{bitrate_args:?}");
+
+        let mut hevc_10bit = config(Codec::Hevc, "out.mp4");
+        hevc_10bit.pix_fmt = Some(PixelFormat::Yuv420p10le);
+        let hevc_10bit_args = args_of(&hevc_10bit, |config, out| config.push_codec_args(out, Hardware::Nvenc));
+        assert!(has_pair(&hevc_10bit_args, "-profile:v", "main10"), "{hevc_10bit_args:?}");
+        assert!(has_pair(&hevc_10bit_args, "-tag:v", "hvc1"), "{hevc_10bit_args:?}");
+
+        let mut av1_10bit = config(Codec::Av1, "out.mp4");
+        av1_10bit.pix_fmt = Some(PixelFormat::Yuv420p10le);
+        let av1_10bit_args = args_of(&av1_10bit, |config, out| config.push_codec_args(out, Hardware::Nvenc));
+        assert!(!av1_10bit_args.iter().any(|arg| arg == "-profile:v"), "{av1_10bit_args:?}");
+        assert!(!av1_10bit_args.iter().any(|arg| arg == "-tag:v"), "{av1_10bit_args:?}");
+    }
+
+    #[test]
+    fn nvenc_non_hq_modes_disable_multipass_aq_lookahead_and_bframes() {
+        let caps = NvencCapabilities { b_frames: true, uhq: true };
+        let hq_only_flags = ["-multipass", "-spatial-aq", "-aq-strength", "-rc-lookahead", "-bf", "-b_ref_mode"];
+
+        let mut draft = config(Codec::Hevc, "out.mp4");
+        draft.draft = true;
+        let draft_args = args_of(&draft, |config, out| config.push_nvenc_args_with(out, "hevc_nvenc", caps));
+        assert!(has_pair(&draft_args, "-preset", "p1"), "{draft_args:?}");
+        assert!(has_pair(&draft_args, "-tune", "ll"), "{draft_args:?}");
+        for flag in hq_only_flags {
+            assert!(!draft_args.iter().any(|arg| arg == flag), "draft emitted {flag}: {draft_args:?}");
+        }
+
+        let mut ull = config(Codec::Hevc, "out.mp4");
+        ull.tune = Some(Tune::ZeroLatency);
+        let ull_args = args_of(&ull, |config, out| config.push_nvenc_args_with(out, "hevc_nvenc", caps));
+        assert!(has_pair(&ull_args, "-tune", "ull"), "{ull_args:?}");
+        for flag in hq_only_flags {
+            assert!(!ull_args.iter().any(|arg| arg == flag), "ull emitted {flag}: {ull_args:?}");
+        }
+
+        let mut lossless = config(Codec::H264, "out.mp4");
+        lossless.crf = Some(0);
+        let lossless_args = args_of(&lossless, |config, out| config.push_nvenc_args_with(out, "h264_nvenc", caps));
+        assert!(has_pair(&lossless_args, "-tune", "lossless"), "{lossless_args:?}");
+        assert!(has_pair(&lossless_args, "-rc", "constqp"), "{lossless_args:?}");
+        assert!(has_pair(&lossless_args, "-qp", "0"), "{lossless_args:?}");
+        assert!(!lossless_args.iter().any(|arg| arg == "-cq"), "{lossless_args:?}");
+        for flag in hq_only_flags {
+            assert!(!lossless_args.iter().any(|arg| arg == flag), "lossless emitted {flag}: {lossless_args:?}");
+        }
+    }
+
+    #[test]
+    fn nvenc_gop_constrains_bframes_lookahead_and_uhq() {
+        let caps = NvencCapabilities { b_frames: true, uhq: true };
+
+        let mut intra = config(Codec::Hevc, "out.mp4");
+        intra.gop = Some(1);
+        let intra_args = args_of(&intra, |config, out| config.push_nvenc_args_with(out, "hevc_nvenc", caps));
+        assert!(has_pair(&intra_args, "-g", "1"), "{intra_args:?}");
+        assert!(has_pair(&intra_args, "-tune", "hq"), "{intra_args:?}");
+        assert!(has_pair(&intra_args, "-multipass", "fullres"), "{intra_args:?}");
+        assert!(has_pair(&intra_args, "-spatial-aq", "1"), "{intra_args:?}");
+        assert!(has_pair(&intra_args, "-aq-strength", "8"), "{intra_args:?}");
+        assert!(!intra_args.iter().any(|arg| arg == "-rc-lookahead"), "{intra_args:?}");
+        assert!(!intra_args.iter().any(|arg| arg == "-bf" || arg == "-b_ref_mode"), "{intra_args:?}");
+
+        let mut tiny_gop = config(Codec::Hevc, "out.mp4");
+        tiny_gop.gop = Some(3);
+        let tiny_args = args_of(&tiny_gop, |config, out| config.push_nvenc_args_with(out, "hevc_nvenc", caps));
+        assert!(has_pair(&tiny_args, "-tune", "hq"), "{tiny_args:?}");
+        assert!(has_pair(&tiny_args, "-rc-lookahead", "3"), "{tiny_args:?}");
+        assert!(has_pair(&tiny_args, "-bf", "2"), "{tiny_args:?}");
+        assert!(!tiny_args.iter().any(|arg| arg == "-b_ref_mode"), "{tiny_args:?}");
+
+        let mut medium_gop = config(Codec::Hevc, "out.mp4");
+        medium_gop.gop = Some(16);
+        let medium_args = args_of(&medium_gop, |config, out| config.push_nvenc_args_with(out, "hevc_nvenc", caps));
+        assert!(has_pair(&medium_args, "-tune", "uhq"), "{medium_args:?}");
+        assert!(has_pair(&medium_args, "-rc-lookahead", "16"), "{medium_args:?}");
+        assert!(has_pair(&medium_args, "-bf", "4"), "{medium_args:?}");
+        assert!(has_pair(&medium_args, "-b_ref_mode", "middle"), "{medium_args:?}");
+    }
+
+    #[test]
+    fn nvenc_cq_calibrates_per_codec_and_clamps_to_51() {
+        assert_eq!(nvenc_cq(Codec::H264, 0), 6);
+        assert_eq!(nvenc_cq(Codec::H264, 17), 23);
+        assert_eq!(nvenc_cq(Codec::H264, 18), 24);
+        assert_eq!(nvenc_cq(Codec::H264, 51), 51);
+        assert_eq!(nvenc_cq(Codec::H264, 63), 51);
+
+        assert_eq!(nvenc_cq(Codec::Hevc, 0), 6);
+        assert_eq!(nvenc_cq(Codec::Hevc, 17), 23);
+        assert_eq!(nvenc_cq(Codec::Hevc, 18), 24);
+        assert_eq!(nvenc_cq(Codec::Hevc, 51), 51);
+        assert_eq!(nvenc_cq(Codec::Hevc, 63), 51);
+
+        assert_eq!(nvenc_cq(Codec::Av1, 0), 1);
+        assert_eq!(nvenc_cq(Codec::Av1, 1), 1);
+        assert_eq!(nvenc_cq(Codec::Av1, 17), 27);
+        assert_eq!(nvenc_cq(Codec::Av1, 18), 29);
+        assert_eq!(nvenc_cq(Codec::Av1, 32), 35);
+        assert_eq!(nvenc_cq(Codec::Av1, 51), 45);
+        assert_eq!(nvenc_cq(Codec::Av1, 63), 51);
+
+        for (codec, encoder) in [(Codec::H264, "h264_nvenc"), (Codec::Hevc, "hevc_nvenc"), (Codec::Av1, "av1_nvenc")] {
+            let mut lossless = config(codec, "out.mp4");
+            lossless.crf = Some(0);
+            let args = args_of(&lossless, |config, out| {
+                config.push_nvenc_args_with(out, encoder, NvencCapabilities::default())
+            });
+            assert!(has_pair(&args, "-tune", "lossless"), "{codec}: {args:?}");
+            assert!(has_pair(&args, "-rc", "constqp"), "{codec}: {args:?}");
+            assert!(has_pair(&args, "-qp", "0"), "{codec}: {args:?}");
+            assert!(!args.iter().any(|arg| arg == "-cq"), "{codec}: {args:?}");
+        }
+    }
+
+    #[test]
+    fn nvenc_pixel_formats_and_filters_avoid_redundant_conversions() {
+        let tags = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+        let p010_filter = "scale=out_color_matrix=bt709:out_range=tv,format=p010le,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+        assert_eq!(out_pix_fmt(Codec::H264, PixelFormat::Yuv420p, FrameLayout::Rgba, Hardware::Nvenc), "nv12");
+        assert_eq!(out_pix_fmt(Codec::H264, PixelFormat::Yuv420p, FrameLayout::Nv12, Hardware::Nvenc), "nv12");
+        assert_eq!(out_pix_fmt(Codec::H264, PixelFormat::Yuv420p, FrameLayout::Yuv420p, Hardware::Nvenc), "yuv420p");
+        assert_eq!(out_pix_fmt(Codec::Hevc, PixelFormat::Yuv420p10le, FrameLayout::Rgba, Hardware::Nvenc), "p010le");
+        assert_eq!(out_pix_fmt(Codec::Av1, PixelFormat::Yuv420p10le, FrameLayout::Rgba, Hardware::Nvenc), "p010le");
+        assert_eq!(out_pix_fmt(Codec::Hevc, PixelFormat::Yuv444p, FrameLayout::Rgba, Hardware::Nvenc), "yuv444p");
+        assert_eq!(video_filter(Codec::H264, "nv12", FrameLayout::Nv12, Hardware::Nvenc), tags);
+        assert_eq!(video_filter(Codec::H264, "yuv420p", FrameLayout::Yuv420p, Hardware::Nvenc), tags);
+        assert_eq!(video_filter(Codec::Hevc, "p010le", FrameLayout::Rgba, Hardware::Nvenc), p010_filter);
+        assert_eq!(video_filter(Codec::Av1, "p010le", FrameLayout::Rgba, Hardware::Nvenc), p010_filter);
+        assert_eq!(color_range_for("nv12"), "tv");
+        assert_eq!(color_range_for("p010le"), "tv");
+        assert!(nvenc_supports_pix_fmt(Codec::H264, PixelFormat::Yuv420p));
+        assert!(nvenc_supports_pix_fmt(Codec::H264, PixelFormat::Yuv444p));
+        assert!(!nvenc_supports_pix_fmt(Codec::H264, PixelFormat::Yuv420p10le));
+        assert!(!nvenc_supports_pix_fmt(Codec::H264, PixelFormat::Yuv422p10le));
+        assert!(nvenc_supports_pix_fmt(Codec::Hevc, PixelFormat::Yuv420p10le));
+        assert!(!nvenc_supports_pix_fmt(Codec::Hevc, PixelFormat::Yuv422p10le));
+        assert!(nvenc_supports_pix_fmt(Codec::Av1, PixelFormat::Yuv420p10le));
+        assert!(!nvenc_supports_pix_fmt(Codec::Av1, PixelFormat::Yuv444p));
+    }
+
+    #[test]
+    fn nvenc_auto_selection_requires_listing_and_passing_probe() {
+        let mut encoders = HashSet::from(["libx264".to_string()]);
+        assert_eq!(
+            choose_auto_hardware_with(Some("h264_nvenc"), Some(&encoders), Hardware::Nvenc, |_| true),
+            Hardware::Software
+        );
+        encoders.insert("h264_nvenc".to_string());
+        assert_eq!(
+            choose_auto_hardware_with(Some("h264_nvenc"), Some(&encoders), Hardware::Nvenc, |_| false),
+            Hardware::Software
+        );
+        assert_eq!(
+            choose_auto_hardware_with(Some("h264_nvenc"), Some(&encoders), Hardware::Nvenc, |_| true),
+            Hardware::Nvenc
+        );
+        assert_eq!(choose_auto_hardware_with(None, Some(&encoders), Hardware::Nvenc, |_| true), Hardware::Software);
+        assert_eq!(choose_auto_hardware_with(Some("h264_nvenc"), None, Hardware::Nvenc, |_| true), Hardware::Software);
+    }
+
+    #[test]
+    fn nvenc_probe_builds_a_256px_single_frame_command() {
+        let args = strings(nvenc_probe_args("h264_nvenc", "nv12"));
+        assert!(has_pair(&args, "-pix_fmt", "nv12"), "{args:?}");
+        assert!(has_pair(&args, "-s", "256x256"), "{args:?}");
+        assert!(has_pair(&args, "-frames:v", "1"), "{args:?}");
+        assert!(has_pair(&args, "-c:v", "h264_nvenc"), "{args:?}");
+        assert!(has_pair(&args, "-preset", "p4"), "{args:?}");
+        assert!(has_pair(&args, "-tune", "hq"), "{args:?}");
+        assert!(has_pair(&args, "-rc", "vbr"), "{args:?}");
+        assert!(has_pair(&args, "-cq", "23"), "{args:?}");
+        assert!(has_pair(&args, "-b:v", "0"), "{args:?}");
+        assert!(has_pair(&args, "-f", "null"), "{args:?}");
+        assert_eq!(args.last().map(String::as_str), Some("-"));
+        assert_eq!(nvenc_probe_frame_bytes("nv12"), 256 * 256 * 3 / 2);
+        assert_eq!(nvenc_probe_frame_bytes("yuv420p"), 256 * 256 * 3 / 2);
+        assert_eq!(nvenc_probe_frame_bytes("p010le"), 256 * 256 * 3);
+        assert_eq!(nvenc_probe_frame_bytes("yuv444p"), 256 * 256 * 3);
+
+        let cap_args = strings(nvenc_capability_probe_args("hevc_nvenc", "p010le", "uhq"));
+        assert!(has_pair(&cap_args, "-pix_fmt", "p010le"), "{cap_args:?}");
+        assert!(has_pair(&cap_args, "-c:v", "hevc_nvenc"), "{cap_args:?}");
+        assert!(has_pair(&cap_args, "-preset", "p7"), "{cap_args:?}");
+        assert!(has_pair(&cap_args, "-tune", "uhq"), "{cap_args:?}");
+        assert!(has_pair(&cap_args, "-multipass", "fullres"), "{cap_args:?}");
+        assert!(has_pair(&cap_args, "-spatial-aq", "1"), "{cap_args:?}");
+        assert!(has_pair(&cap_args, "-aq-strength", "8"), "{cap_args:?}");
+        assert!(has_pair(&cap_args, "-rc-lookahead", "32"), "{cap_args:?}");
+        assert!(has_pair(&cap_args, "-bf", "4"), "{cap_args:?}");
+        assert!(has_pair(&cap_args, "-b_ref_mode", "middle"), "{cap_args:?}");
+        assert!(has_pair(&cap_args, "-profile:v", "main10"), "{cap_args:?}");
+        assert!(has_pair(&cap_args, "-f", "null"), "{cap_args:?}");
+
+        let av1_cap_args = strings(nvenc_capability_probe_args("av1_nvenc", "p010le", "hq"));
+        assert!(has_pair(&av1_cap_args, "-pix_fmt", "p010le"), "{av1_cap_args:?}");
+        assert!(!av1_cap_args.iter().any(|arg| arg == "-profile:v"), "{av1_cap_args:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvenc_probe_handles_missing_and_failing_binaries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(probe_nvenc_with("/nonexistent/nsh-media/ffmpeg", "h264_nvenc", "nv12").is_err());
+        assert!(probe_nvenc_with("false", "h264_nvenc", "nv12").is_err());
+        assert!(probe_nvenc_with("true", "h264_nvenc", "nv12").is_ok());
+
+        assert_eq!(
+            probe_nvenc_capabilities_with("/nonexistent/nsh-media/ffmpeg", "hevc_nvenc", "nv12"),
+            NvencCapabilities { b_frames: false, uhq: false }
+        );
+        assert_eq!(
+            probe_nvenc_capabilities_with("false", "hevc_nvenc", "nv12"),
+            NvencCapabilities { b_frames: false, uhq: false }
+        );
+        assert_eq!(
+            probe_nvenc_capabilities_with("true", "h264_nvenc", "nv12"),
+            NvencCapabilities { b_frames: true, uhq: false }
+        );
+        assert_eq!(
+            probe_nvenc_capabilities_with("true", "hevc_nvenc", "nv12"),
+            NvencCapabilities { b_frames: true, uhq: true }
+        );
+        assert_eq!(
+            probe_nvenc_capabilities_with("true", "av1_nvenc", "p010le"),
+            NvencCapabilities { b_frames: true, uhq: true }
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reject_uhq = dir.path().join("fake-ffmpeg-no-uhq.sh");
+        std::fs::write(
+            &reject_uhq,
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"uhq\" ]; then exit 1; fi\ndone\nexit 0\n",
+        )
+        .expect("write fake ffmpeg");
+        let mut perms = std::fs::metadata(&reject_uhq).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&reject_uhq, perms).expect("chmod");
+        let script = reject_uhq.to_str().expect("utf8 path");
+        assert_eq!(
+            probe_nvenc_capabilities_with(script, "hevc_nvenc", "nv12"),
+            NvencCapabilities { b_frames: true, uhq: false }
+        );
+        assert_eq!(
+            probe_nvenc_capabilities_with(script, "av1_nvenc", "p010le"),
+            NvencCapabilities { b_frames: true, uhq: false }
+        );
+    }
+
+    #[test]
+    fn nvenc_size_limits_and_failure_hints_match_hardware_constraints() {
+        assert!(nvenc_supports_size(Codec::H264, FrameSize::new(145, 49)));
+        assert!(!nvenc_supports_size(Codec::H264, FrameSize::new(144, 49)));
+        assert!(nvenc_supports_size(Codec::H264, FrameSize::new(4096, 4096)));
+        assert!(!nvenc_supports_size(Codec::H264, FrameSize::new(4098, 2160)));
+        assert!(nvenc_supports_size(Codec::Hevc, FrameSize::new(129, 129)));
+        assert!(!nvenc_supports_size(Codec::Hevc, FrameSize::new(128, 129)));
+        assert!(nvenc_supports_size(Codec::Hevc, FrameSize::new(8192, 8192)));
+        assert!(nvenc_supports_size(Codec::Av1, FrameSize::new(128, 128)));
+        assert!(!nvenc_supports_size(Codec::Av1, FrameSize::new(126, 128)));
+        assert!(nvenc_supports_size(Codec::Av1, FrameSize::new(8192, 8192)));
+        assert!(!nvenc_supports_size(Codec::Vp9, FrameSize::new(1920, 1080)));
+
+        assert!(
+            nvenc_failure_hint("Cannot load libnvidia-encode.so.1")
+                .is_some_and(|hint| hint.contains("NVIDIA_DRIVER_CAPABILITIES"))
+        );
+        assert!(nvenc_failure_hint("No capable devices found").is_some_and(|hint| hint.contains("A100")));
+        assert!(
+            nvenc_failure_hint("Driver does not support the required nvenc API version")
+                .is_some_and(|hint| hint.contains("driver"))
+        );
+        assert!(
+            nvenc_failure_hint("The minimum required Nvidia driver for nvenc is 550.0")
+                .is_some_and(|hint| hint.contains("driver"))
+        );
+        assert!(
+            nvenc_failure_hint("OpenEncodeSessionEx failed: out of memory")
+                .is_some_and(|hint| hint.contains("session"))
+        );
+        assert!(nvenc_failure_hint("10 bit encode not supported").is_some_and(|hint| hint.contains("yuv420p10le")));
+        assert!(nvenc_failure_hint("YUV444P not supported").is_some_and(|hint| hint.contains("yuv444p")));
+        assert!(
+            nvenc_failure_hint("Frame Dimension less than the minimum supported value")
+                .is_some_and(|hint| hint.contains("145x49"))
+        );
+        assert!(nvenc_failure_hint("CUDA out of memory").is_some_and(|hint| hint.contains("GPU memory")));
+        assert_eq!(nvenc_failure_hint("unrelated encoder error"), None);
+    }
+
+    #[test]
+    fn nvenc_hardware_request_allows_supported_knobs_and_rejects_unsupported_ones() {
+        let mut ok = config(Codec::H264, "out.mp4");
+        ok.hardware = Hardware::Nvenc;
+        ok.preset = Some(Preset::Fast);
+        ok.gop = Some(60);
+        ok.max_rate = Some(4_000_000);
+        ok.tune = Some(Tune::ZeroLatency);
+        assert_eq!(ok.hardware_request().unwrap(), Hardware::Nvenc);
+
+        let mut hevc_10bit = config(Codec::Hevc, "out.mp4");
+        hevc_10bit.hardware = Hardware::Nvenc;
+        hevc_10bit.pix_fmt = Some(PixelFormat::Yuv420p10le);
+        assert_eq!(hevc_10bit.hardware_request().unwrap(), Hardware::Nvenc);
+
+        let mut av1_10bit = config(Codec::Av1, "out.mp4");
+        av1_10bit.hardware = Hardware::Nvenc;
+        av1_10bit.pix_fmt = Some(PixelFormat::Yuv420p10le);
+        assert_eq!(av1_10bit.hardware_request().unwrap(), Hardware::Nvenc);
+
+        let mut h264_10bit = config(Codec::H264, "out.mp4");
+        h264_10bit.hardware = Hardware::Nvenc;
+        h264_10bit.pix_fmt = Some(PixelFormat::Yuv420p10le);
+        assert!(h264_10bit.hardware_request().unwrap_err().to_string().contains("--pixel-format"));
+
+        let mut bad_tune = config(Codec::H264, "out.mp4");
+        bad_tune.hardware = Hardware::Nvenc;
+        bad_tune.tune = Some(Tune::Animation);
+        assert!(bad_tune.hardware_request().unwrap_err().to_string().contains("--tune"));
+
+        let mut vp9 = config(Codec::Vp9, "out.webm");
+        vp9.hardware = Hardware::Nvenc;
+        vp9.pix_fmt = Some(PixelFormat::Yuv420p10le);
+        assert_eq!(vp9.hardware_request().unwrap(), Hardware::Nvenc);
+        assert!(vp9.effective_hardware().is_err());
+
+        if !cfg!(target_os = "linux") {
+            assert!(ok.validate().unwrap_err().to_string().contains("NVENC is only available on Linux"));
+        }
     }
 }
 

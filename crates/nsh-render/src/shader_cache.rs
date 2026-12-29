@@ -18,10 +18,14 @@ use skia_safe::{
 pub(crate) const SKIA_VERSION: &str = "m158.4";
 pub(crate) const MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_WGPU_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 const MAGIC: &[u8; 4] = b"SMSK";
+const WGPU_MAGIC: &[u8; 4] = b"SMWG";
 const FORMAT_VERSION: u32 = 1;
 const HEADER_LEN: usize = 20;
+const WGPU_HEADER_LEN: usize = 16;
+const WGPU_CACHE_FILENAME: &str = "pipeline_cache.bin";
 const CRC32_POLY: u32 = 0xedb8_8320;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_OFFSET_ALT: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -55,6 +59,10 @@ fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
         crc = CRC_TABLE[idx] ^ (crc >> 8);
     }
     crc
+}
+
+fn crc32_bytes(data: &[u8]) -> u32 {
+    !crc32_update(0xffff_ffff, data)
 }
 
 fn crc32_pair(key: &[u8], data: &[u8]) -> u32 {
@@ -129,31 +137,46 @@ impl CacheNamespace {
     }
 }
 
-fn platform_cache_dir() -> Option<PathBuf> {
+#[cfg(target_os = "linux")]
+const MISSING_CACHE_DIR_REASON: &str = "neither an absolute XDG_CACHE_HOME nor HOME is set";
+#[cfg(target_os = "macos")]
+const MISSING_CACHE_DIR_REASON: &str = "HOME is not set";
+#[cfg(target_os = "windows")]
+const MISSING_CACHE_DIR_REASON: &str = "LOCALAPPDATA is not set";
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+const MISSING_CACHE_DIR_REASON: &str = "platform cache directory is unsupported";
+
+fn platform_cache_root() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".cache")))
-            .map(|p| p.join("supermotion").join("skia"))
+            .map(|p| p.join("supermotion"))
     }
     #[cfg(target_os = "macos")]
     {
         std::env::var_os("HOME")
             .filter(|h| !h.is_empty())
-            .map(|h| PathBuf::from(h).join("Library").join("Caches").join("supermotion").join("skia"))
+            .map(|h| PathBuf::from(h).join("Library").join("Caches").join("supermotion"))
     }
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("LOCALAPPDATA")
-            .filter(|p| !p.is_empty())
-            .map(|p| PathBuf::from(p).join("supermotion").join("skia"))
+        std::env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty()).map(|p| PathBuf::from(p).join("supermotion"))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         None
     }
+}
+
+fn platform_cache_dir() -> Option<PathBuf> {
+    platform_cache_root().map(|p| p.join("skia"))
+}
+
+fn platform_wgpu_cache_dir() -> Option<PathBuf> {
+    platform_cache_root().map(|p| p.join("wgpu"))
 }
 
 struct EntryMeta {
@@ -330,7 +353,6 @@ impl DiskShaderCache {
         let hash = hash_key(key_bytes);
         let name = format!("{hash:032x}.bin");
         let path = self.dir.join(&name);
-        let mut index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
         let bytes = fs::read(&path).ok()?;
         match decode_entry(&bytes, key_bytes) {
             Ok(data) => {
@@ -338,8 +360,13 @@ impl DiskShaderCache {
                 Some(Data::new_copy(data))
             }
             Err(DecodeError::Corrupt) => {
-                let _ = fs::remove_file(&path);
-                index.remove(&name);
+                let mut index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Ok(current) = fs::read(&path)
+                    && matches!(decode_entry(&current, key_bytes), Err(DecodeError::Corrupt))
+                {
+                    let _ = fs::remove_file(&path);
+                    index.remove(&name);
+                }
                 None
             }
             Err(DecodeError::KeyMismatch) => None,
@@ -365,7 +392,6 @@ impl DiskShaderCache {
         let tmp_path = self.dir.join(format!("{hash:032x}.{}.{seq}.tmp", std::process::id()));
         let final_path = self.dir.join(&name);
 
-        let mut index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
         if fs::create_dir_all(&self.dir).is_err() {
             return;
         }
@@ -381,9 +407,12 @@ impl DiskShaderCache {
             let _ = fs::remove_file(&tmp_path);
             return;
         }
-        let mtime = fs::metadata(&final_path).and_then(|m| m.modified()).unwrap_or_else(|_| SystemTime::now());
-        index.record(name, encoded_len, mtime);
-        index.evict_over_limit(&self.dir, self.max_total_bytes);
+        let mut index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Ok(meta) = fs::metadata(&final_path) {
+            let mtime = meta.modified().unwrap_or_else(|_| SystemTime::now());
+            index.record(name, meta.len(), mtime);
+            index.evict_over_limit(&self.dir, self.max_total_bytes);
+        }
         self.stores.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -410,9 +439,152 @@ impl PersistentCache for SharedDiskCache {
 }
 
 pub(crate) fn open_persistent_cache(namespace: &CacheNamespace) -> Option<PersistentCacheHandle> {
-    let base_dir = platform_cache_dir()?;
+    let Some(base_dir) = platform_cache_dir() else {
+        log::warn!("disk shader cache disabled: {MISSING_CACHE_DIR_REASON}");
+        return None;
+    };
     let cache = DiskShaderCache::open(&base_dir, namespace)?;
     Some(PersistentCacheHandle::new(SharedDiskCache(cache)))
+}
+
+fn encode_wgpu_blob(data: &[u8]) -> Option<Vec<u8>> {
+    let data_len = u32::try_from(data.len()).ok()?;
+    let total_len = WGPU_HEADER_LEN.checked_add(data.len())?;
+    let crc = crc32_bytes(data);
+    let mut buf = Vec::with_capacity(total_len);
+    buf.extend_from_slice(WGPU_MAGIC);
+    buf.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    buf.extend_from_slice(&data_len.to_le_bytes());
+    buf.extend_from_slice(&crc.to_le_bytes());
+    buf.extend_from_slice(data);
+    Some(buf)
+}
+
+fn decode_wgpu_blob(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < WGPU_HEADER_LEN || &bytes[0..4] != WGPU_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if version != FORMAT_VERSION {
+        return None;
+    }
+    let data_len = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    let expected_crc = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+    if bytes.len() != WGPU_HEADER_LEN.checked_add(data_len)? {
+        return None;
+    }
+    let payload = &bytes[WGPU_HEADER_LEN..];
+    (crc32_bytes(payload) == expected_crc).then_some(payload)
+}
+
+pub(crate) struct WgpuCacheFile {
+    dir: PathBuf,
+    path: PathBuf,
+    max_bytes: usize,
+    seq: AtomicU64,
+}
+
+impl WgpuCacheFile {
+    pub(crate) fn open(base_dir: &Path, namespace: &CacheNamespace) -> Option<Self> {
+        Self::with_max_bytes(base_dir, namespace, MAX_WGPU_CACHE_BYTES)
+    }
+
+    pub(crate) fn with_max_bytes(base_dir: &Path, namespace: &CacheNamespace, max_bytes: usize) -> Option<Self> {
+        let dir = base_dir.join(namespace.dir_name());
+        fs::create_dir_all(&dir).ok()?;
+        let path = dir.join(WGPU_CACHE_FILENAME);
+        Some(Self { dir, path, max_bytes, seq: AtomicU64::new(0) })
+    }
+
+    pub(crate) fn load(&self) -> Option<Vec<u8>> {
+        let bytes = fs::read(&self.path).ok()?;
+        match decode_wgpu_blob(&bytes) {
+            Some(payload) => Some(payload.to_vec()),
+            None => {
+                let _ = fs::remove_file(&self.path);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn save(&self, data: &[u8]) -> bool {
+        if data.is_empty() || data.len() > self.max_bytes {
+            return false;
+        }
+        let Some(encoded) = encode_wgpu_blob(data) else {
+            return false;
+        };
+        if fs::create_dir_all(&self.dir).is_err() {
+            return false;
+        }
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self.dir.join(format!("pipeline_cache.{}.{seq}.tmp", std::process::id()));
+        let written = (|| -> std::io::Result<()> {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(&encoded)?;
+            file.flush()?;
+            drop(file);
+            fs::rename(&tmp_path, &self.path)?;
+            Ok(())
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return false;
+        }
+        true
+    }
+}
+
+pub(crate) struct WgpuPipelineCache {
+    cache: wgpu::PipelineCache,
+    store: WgpuCacheFile,
+    save_lock: Mutex<()>,
+    saved_hash: AtomicU64,
+}
+
+impl WgpuPipelineCache {
+    pub(crate) fn open(device: &wgpu::Device, namespace: &CacheNamespace) -> Option<Self> {
+        if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            return None;
+        }
+        let Some(base_dir) = platform_wgpu_cache_dir() else {
+            log::warn!("wgpu pipeline cache disabled: {MISSING_CACHE_DIR_REASON}");
+            return None;
+        };
+        let store = WgpuCacheFile::open(&base_dir, namespace)?;
+        let initial = store.load();
+        let initial_hash = initial.as_deref().map_or(0, |bytes| fnv1a_64(FNV_OFFSET, bytes.iter().copied()));
+        // SAFETY: `device` has PIPELINE_CACHE enabled, `initial` was validated by CRC32, and `fallback: true` ignores driver mismatches.
+        let cache = unsafe {
+            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: Some("nsh wgpu pipeline cache"),
+                data: initial.as_deref(),
+                fallback: true,
+            })
+        };
+        Some(Self { cache, store, save_lock: Mutex::new(()), saved_hash: AtomicU64::new(initial_hash) })
+    }
+
+    pub(crate) fn cache(&self) -> &wgpu::PipelineCache {
+        &self.cache
+    }
+
+    pub(crate) fn save(&self) {
+        let _guard = self.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(data) = self.cache.get_data() else {
+            return;
+        };
+        if data.is_empty() {
+            return;
+        }
+        let hash = fnv1a_64(FNV_OFFSET, data.iter().copied());
+        if hash == self.saved_hash.load(Ordering::Acquire) {
+            return;
+        }
+        if self.store.save(&data) {
+            self.saved_hash.store(hash, Ordering::Release);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -531,6 +703,29 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_stores_and_loads_stay_consistent() {
+        let temp = TempDir::new("concurrent");
+        let ns = CacheNamespace::with_parts(SKIA_VERSION, "vulkan", 64, "concurrent");
+        let cache = DiskShaderCache::with_limits(&temp.0, &ns, MAX_TOTAL_BYTES, MAX_ENTRY_BYTES).unwrap();
+        std::thread::scope(|scope| {
+            for t in 0..4u8 {
+                let cache = Arc::clone(&cache);
+                scope.spawn(move || {
+                    for i in 0..16u8 {
+                        let key = Data::new_copy(&[t, i]);
+                        let value = Data::new_copy(&[t, i, 1, 2, 3, 4]);
+                        cache.store(&key, &value, "concurrent");
+                        let loaded = cache.load(&key).expect("stored entry");
+                        assert_eq!(loaded.as_bytes(), value.as_bytes());
+                    }
+                });
+            }
+        });
+        assert_eq!(cache.stats().stores, 64);
+        assert_eq!(cache.stats().hits, 64);
+    }
+
+    #[test]
     fn namespace_isolation_produces_distinct_dir_names() {
         let base = CacheNamespace::with_parts(SKIA_VERSION, "vulkan", 64, "dev-a");
         let others = [
@@ -543,5 +738,73 @@ mod tests {
         for other in others {
             assert_ne!(base_dir, other.dir_name());
         }
+    }
+
+    #[test]
+    fn wgpu_cache_file_round_trip_persists_across_reopen() {
+        let temp = TempDir::new("wgpu-round-trip");
+        let ns = CacheNamespace::with_parts(SKIA_VERSION, "vulkan", 64, "nvidia:blackwell");
+        let store = WgpuCacheFile::open(&temp.0, &ns).unwrap();
+        assert!(store.load().is_none());
+        let payload = b"vulkan-pipeline-cache-blob-v1";
+        assert!(store.save(payload));
+        assert_eq!(store.load().as_deref(), Some(&payload[..]));
+        drop(store);
+
+        let reopened = WgpuCacheFile::open(&temp.0, &ns).unwrap();
+        assert_eq!(reopened.load().as_deref(), Some(&payload[..]));
+    }
+
+    #[test]
+    fn wgpu_cache_file_corrupt_data_is_deleted_and_returns_none() {
+        let temp = TempDir::new("wgpu-corrupt");
+        let ns = CacheNamespace::with_parts(SKIA_VERSION, "vulkan", 64, "nvidia:corrupt");
+        let store = WgpuCacheFile::open(&temp.0, &ns).unwrap();
+        let payload = b"valid-pipeline-cache-bytes";
+        let cases: &[fn(&mut Vec<u8>)] = &[
+            |buf| buf.truncate(WGPU_HEADER_LEN - 1),
+            |buf| buf[0] ^= 0xff,
+            |buf| buf[4] = 99,
+            |buf| {
+                let len = buf.len() - 1;
+                buf.truncate(len);
+            },
+            |buf| {
+                let last = buf.len() - 1;
+                buf[last] ^= 0x01;
+            },
+        ];
+        for corrupt in cases {
+            assert!(store.save(payload));
+            let mut raw = fs::read(&store.path).unwrap();
+            corrupt(&mut raw);
+            fs::write(&store.path, raw).unwrap();
+            assert!(store.load().is_none());
+            assert!(!store.path.exists());
+        }
+    }
+
+    #[test]
+    fn wgpu_cache_file_atomic_write_leaves_no_temp_files_and_overwrites_cleanly() {
+        let temp = TempDir::new("wgpu-atomic");
+        let ns = CacheNamespace::with_parts(SKIA_VERSION, "vulkan", 64, "nvidia:atomic");
+        let store = WgpuCacheFile::open(&temp.0, &ns).unwrap();
+        assert!(store.save(b"first-generation"));
+        assert!(store.save(b"second-generation-larger-blob"));
+        assert_eq!(store.load().as_deref(), Some(&b"second-generation-larger-blob"[..]));
+        let entries: Vec<String> =
+            fs::read_dir(&store.dir).unwrap().flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+        assert_eq!(entries, vec![WGPU_CACHE_FILENAME.to_owned()]);
+    }
+
+    #[test]
+    fn wgpu_cache_file_exceeding_max_bytes_or_empty_is_skipped() {
+        let temp = TempDir::new("wgpu-limits");
+        let ns = CacheNamespace::with_parts(SKIA_VERSION, "vulkan", 64, "nvidia:limits");
+        let store = WgpuCacheFile::with_max_bytes(&temp.0, &ns, 8).unwrap();
+        assert!(!store.save(&[]));
+        assert!(!store.save(&[5u8; 9]));
+        assert!(store.load().is_none());
+        assert!(!store.path.exists());
     }
 }

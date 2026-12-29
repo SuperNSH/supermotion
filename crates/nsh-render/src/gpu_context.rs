@@ -1,3 +1,7 @@
+#[cfg(target_os = "linux")]
+use std::os::fd::{FromRawFd, OwnedFd};
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     cell::Cell,
     ops::{Deref, DerefMut},
@@ -10,9 +14,56 @@ use skia_safe::{
     surfaces::raster_n32_premul,
 };
 
-use crate::gpu::{NO_ADAPTER, device_limits, open_device};
+use crate::{
+    gpu::{NO_ADAPTER, device_limits, open_shared_device},
+    shader_cache::WgpuPipelineCache,
+};
 
 pub const NO_GANESH: &str = "the GPU renderer needs a Metal or Vulkan device";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuAdapterInfo {
+    pub name: String,
+    pub device_type: &'static str,
+    pub backend: &'static str,
+    pub is_cpu: bool,
+}
+
+impl GpuAdapterInfo {
+    pub fn from_wgpu(info: &wgpu::AdapterInfo) -> Self {
+        Self::from_parts(info.name.clone(), info.device_type, info.backend)
+    }
+
+    fn from_parts(name: String, device_type: wgpu::DeviceType, backend: wgpu::Backend) -> Self {
+        Self {
+            name,
+            device_type: device_type_name(device_type),
+            backend: backend_name(backend),
+            is_cpu: device_type == wgpu::DeviceType::Cpu,
+        }
+    }
+}
+
+fn device_type_name(kind: wgpu::DeviceType) -> &'static str {
+    match kind {
+        wgpu::DeviceType::DiscreteGpu => "discrete",
+        wgpu::DeviceType::IntegratedGpu => "integrated",
+        wgpu::DeviceType::VirtualGpu => "virtual",
+        wgpu::DeviceType::Cpu => "cpu",
+        wgpu::DeviceType::Other => "other",
+    }
+}
+
+fn backend_name(backend: wgpu::Backend) -> &'static str {
+    match backend {
+        wgpu::Backend::Vulkan => "vulkan",
+        wgpu::Backend::Metal => "metal",
+        wgpu::Backend::Dx12 => "dx12",
+        wgpu::Backend::Gl => "gl",
+        wgpu::Backend::BrowserWebGpu => "webgpu",
+        wgpu::Backend::Noop => "noop",
+    }
+}
 
 pub struct SharedGpuContext {
     adapter: wgpu::Adapter,
@@ -21,20 +72,64 @@ pub struct SharedGpuContext {
     backend: wgpu::Backend,
     native: Option<Native>,
     persistent_cache: Option<PersistentCacheHandle>,
+    wgpu_pipeline_cache: Option<WgpuPipelineCache>,
     queue_lock: Mutex<()>,
+}
+
+#[cfg(target_os = "linux")]
+pub struct VulkanExternalBuffer {
+    buffer: wgpu::Buffer,
+    pitch: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl VulkanExternalBuffer {
+    pub fn wgpu_buffer(&self) -> &wgpu::Buffer {
+        &self.buffer
+    }
+
+    pub fn pitch(&self) -> u32 {
+        self.pitch
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QueueSync(ash::vk::Semaphore);
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QueueSync;
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl QueueSync {
+    pub(crate) fn to_skia_semaphore(self) -> skia_safe::gpu::BackendSemaphore {
+        use ash::vk::Handle;
+        // SAFETY: the handle is a live Vulkan binary semaphore on the shared VkDevice.
+        unsafe { skia_safe::gpu::ganesh::vk::backend_semaphores::make_vk(self.0.as_raw() as _) }
+    }
 }
 
 thread_local! {
     static HOLDS_QUEUE: Cell<bool> = const { Cell::new(false) };
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    static HOLDS_GANESH_QUEUE: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 pub struct QueueGuard<'a> {
     lock: Option<MutexGuard<'a, ()>>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    prev_ganesh_slot: Option<Option<usize>>,
 }
 
 impl Drop for QueueGuard<'_> {
     fn drop(&mut self) {
         if self.lock.is_some() {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            if let Some(prev) = self.prev_ganesh_slot {
+                HOLDS_GANESH_QUEUE.set(prev);
+                return;
+            }
             HOLDS_QUEUE.set(false);
         }
     }
@@ -43,6 +138,26 @@ impl Drop for QueueGuard<'_> {
 pub struct GaneshContext<'a> {
     shared: &'a SharedGpuContext,
     context: DirectContext,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    queue_index: usize,
+}
+
+impl<'a> GaneshContext<'a> {
+    pub(crate) fn lock_queue(&self) -> QueueGuard<'a> {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            self.shared.lock_ganesh_queue(self.queue_index)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            self.shared.lock_queue()
+        }
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+    pub(crate) fn queue_index(&self) -> usize {
+        self.queue_index
+    }
 }
 
 impl Deref for GaneshContext<'_> {
@@ -61,9 +176,16 @@ impl DerefMut for GaneshContext<'_> {
 
 impl Drop for GaneshContext<'_> {
     fn drop(&mut self) {
-        // why: Skia submits to the VkQueue and waits on it when a context closes, and NVIDIA loses the device if another thread submits meanwhile.
-        let _queue = self.shared.lock_queue();
+        // why: Skia submits to its VkQueue and waits on it when a context closes, and NVIDIA loses the device if another thread submits meanwhile.
+        let _queue = self.lock_queue();
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if self.context.has_new_vk_pipeline_cache_data() {
+            self.context.store_vk_pipeline_cache_data_with_max_size(crate::shader_cache::MAX_ENTRY_BYTES);
+        }
         self.context.release_resources_and_abandon();
+        drop(_queue);
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        self.shared.release_ganesh_queue(self.queue_index);
     }
 }
 
@@ -74,27 +196,53 @@ impl SharedGpuContext {
     }
 
     fn open() -> Result<Self, String> {
-        let (adapter, device, queue) = open_device(NO_ADAPTER, |adapter| wgpu::DeviceDescriptor {
-            label: Some("nsh-render shared"),
-            // why: GPU views share this device, and NSH's renderers expect every stable feature; experimental ones need an opt-in.
-            required_features: adapter.features() - wgpu::Features::all_experimental_mask(),
-            required_limits: device_limits(adapter.limits()),
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-            ..Default::default()
+        let opt_in_ray_query = std::env::var_os("SUPERMOTION_RAY_QUERY").is_some_and(|v| v == "1");
+        let (adapter, device, queue, queue_count) = open_shared_device(NO_ADAPTER, |adapter| {
+            let mut required_features = adapter.features() - wgpu::Features::all_experimental_mask();
+            let enable_ray_query =
+                opt_in_ray_query && adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+            let experimental_features = if enable_ray_query {
+                required_features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+                // SAFETY: SUPERMOTION_RAY_QUERY=1 explicitly opts into wgpu's experimental ray query feature.
+                unsafe { wgpu::ExperimentalFeatures::enabled() }
+            } else {
+                wgpu::ExperimentalFeatures::disabled()
+            };
+            wgpu::DeviceDescriptor {
+                label: Some("nsh-render shared"),
+                // why: GPU views share this device, and NSH's renderers expect every stable feature; experimental ones need an opt-in.
+                required_features,
+                required_limits: device_limits(adapter.limits()),
+                experimental_features,
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                ..Default::default()
+            }
         })?;
         // why: wgpu panics on an error no scope catches; each user of the device reads its own errors from its scope.
         device.on_uncaptured_error(Arc::new(|error: wgpu::Error| log::warn!("wgpu uncaptured error: {error}")));
         let backend = adapter.get_info().backend;
-        let native = Native::of(&device, &queue);
-        let persistent_cache = native
-            .as_ref()
-            .and_then(Native::cache_namespace)
-            .and_then(|namespace| crate::shader_cache::open_persistent_cache(&namespace));
-        Ok(Self { adapter, device, queue, backend, native, persistent_cache, queue_lock: Mutex::new(()) })
+        let native = Native::of(&device, &queue, queue_count);
+        let namespace = native.as_ref().and_then(Native::cache_namespace);
+        let persistent_cache = namespace.as_ref().and_then(crate::shader_cache::open_persistent_cache);
+        let wgpu_pipeline_cache = namespace.as_ref().and_then(|ns| WgpuPipelineCache::open(&device, ns));
+        Ok(Self {
+            adapter,
+            device,
+            queue,
+            backend,
+            native,
+            persistent_cache,
+            wgpu_pipeline_cache,
+            queue_lock: Mutex::new(()),
+        })
     }
 
     pub fn adapter(&self) -> &wgpu::Adapter {
         &self.adapter
+    }
+
+    pub fn adapter_info(&self) -> GpuAdapterInfo {
+        GpuAdapterInfo::from_wgpu(&self.adapter.get_info())
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -109,24 +257,461 @@ impl SharedGpuContext {
         self.backend
     }
 
+    pub fn wgpu_pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.wgpu_pipeline_cache.as_ref().map(WgpuPipelineCache::cache)
+    }
+
+    pub(crate) fn save_wgpu_pipeline_cache(&self) {
+        if let Some(cache) = &self.wgpu_pipeline_cache {
+            cache.save();
+        }
+    }
+
     pub fn ganesh_available(&self) -> Result<(), String> {
         static PROBE: OnceLock<Result<(), String>> = OnceLock::new();
         PROBE.get_or_init(|| self.direct_context().map(drop)).clone()
     }
 
     pub fn direct_context(&self) -> Result<GaneshContext<'_>, String> {
-        let native = self.native.as_ref().ok_or_else(|| format!("{NO_GANESH}, not {:?}", self.backend))?;
-        Ok(GaneshContext { shared: self, context: native.direct_context(self.persistent_cache.as_ref())? })
+        self.direct_context_with_cache(self.persistent_cache.as_ref())
     }
 
-    // why: vkQueueSubmit needs external synchronization, and Skia and wgpu submit to the same VkQueue.
+    fn direct_context_with_cache(
+        &self,
+        persistent_cache: Option<&PersistentCacheHandle>,
+    ) -> Result<GaneshContext<'_>, String> {
+        let native = self.native.as_ref().ok_or_else(|| format!("{NO_GANESH}, not {:?}", self.backend))?;
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            let (context, queue_index) = native.direct_context(persistent_cache)?;
+            Ok(GaneshContext { shared: self, context, queue_index })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            Ok(GaneshContext { shared: self, context: native.direct_context(persistent_cache)? })
+        }
+    }
+
+    pub(crate) fn is_multi_queue(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            self.native.as_ref().is_some_and(|native| native.pool.queues.len() > 1)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            false
+        }
+    }
+
+    // why: vkQueueSubmit needs external synchronization, and wgpu's VkQueue[0] is shared across threads.
     pub fn lock_queue(&self) -> QueueGuard<'_> {
         if self.backend != wgpu::Backend::Vulkan || HOLDS_QUEUE.get() {
-            return QueueGuard { lock: None };
+            return QueueGuard {
+                lock: None,
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                prev_ganesh_slot: None,
+            };
         }
         let lock = self.queue_lock.lock().unwrap_or_else(PoisonError::into_inner);
         HOLDS_QUEUE.set(true);
-        QueueGuard { lock: Some(lock) }
+        QueueGuard {
+            lock: Some(lock),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            prev_ganesh_slot: None,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn lock_ganesh_queue(&self, queue_index: usize) -> QueueGuard<'_> {
+        if self.backend != wgpu::Backend::Vulkan {
+            return QueueGuard { lock: None, prev_ganesh_slot: None };
+        }
+        if queue_index == 0 {
+            return self.lock_queue();
+        }
+        if HOLDS_GANESH_QUEUE.get() == Some(queue_index) {
+            return QueueGuard { lock: None, prev_ganesh_slot: None };
+        }
+        let Some(native) = &self.native else {
+            return self.lock_queue();
+        };
+        let Some(slot_lock) = native.pool.locks.get(queue_index) else {
+            return self.lock_queue();
+        };
+        let lock = slot_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let prev = HOLDS_GANESH_QUEUE.replace(Some(queue_index));
+        QueueGuard { lock: Some(lock), prev_ganesh_slot: Some(prev) }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn release_ganesh_queue(&self, queue_index: usize) {
+        if let Some(native) = &self.native {
+            native.pool.release_skia_slot(queue_index);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn acquire_skia_signal_sync(&self) -> Option<QueueSync> {
+        if !self.is_multi_queue() {
+            return None;
+        }
+        let native = self.native.as_ref()?;
+        if let Some(sem) = native.pool.free_semaphores.lock().unwrap_or_else(PoisonError::into_inner).pop() {
+            return Some(QueueSync(sem));
+        }
+        self.create_wgpu_signal_sync()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[allow(dead_code)]
+    pub(crate) fn acquire_skia_signal_sync(&self) -> Option<QueueSync> {
+        None
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn recycle_unused_sync(&self, sync: QueueSync) {
+        if let Some(native) = &self.native {
+            native.pool.free_semaphores.lock().unwrap_or_else(PoisonError::into_inner).push(sync.0);
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[allow(dead_code)]
+    pub(crate) fn recycle_unused_sync(&self, _sync: QueueSync) {}
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn destroy_sync(&self, sync: QueueSync) {
+        if let Some(native) = &self.native {
+            // SAFETY: caller verified the semaphore is idle or never submitted before destruction.
+            unsafe { native.device.destroy_semaphore(sync.0, None) };
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[allow(dead_code)]
+    pub(crate) fn destroy_sync(&self, _sync: QueueSync) {}
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn create_wgpu_signal_sync(&self) -> Option<QueueSync> {
+        let native = self.native.as_ref()?;
+        let info = ash::vk::SemaphoreCreateInfo::default();
+        // SAFETY: creating a plain binary semaphore on the live shared VkDevice.
+        unsafe { native.device.create_semaphore(&info, None) }.ok().map(QueueSync)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn submit_wgpu(
+        &self,
+        commands: wgpu::CommandBuffer,
+        waits: &mut Vec<QueueSync>,
+        signal_for_skia: bool,
+    ) -> (wgpu::SubmissionIndex, Option<QueueSync>) {
+        self.submit_wgpu_inner(commands, waits, signal_for_skia, None)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(crate) fn submit_wgpu_tracked(
+        &self,
+        commands: wgpu::CommandBuffer,
+        waits: &mut Vec<QueueSync>,
+        done: Arc<AtomicBool>,
+    ) -> wgpu::SubmissionIndex {
+        self.submit_wgpu_inner(commands, waits, false, Some(done)).0
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn submit_wgpu_inner(
+        &self,
+        commands: wgpu::CommandBuffer,
+        waits: &mut Vec<QueueSync>,
+        signal_for_skia: bool,
+        done: Option<Arc<AtomicBool>>,
+    ) -> (wgpu::SubmissionIndex, Option<QueueSync>) {
+        if !self.is_multi_queue() {
+            waits.clear();
+            let _queue = self.lock_queue();
+            let submission = self.queue.submit([commands]);
+            if let Some(done) = done {
+                self.queue.on_submitted_work_done(move || {
+                    done.store(true, Ordering::Release);
+                });
+            }
+            return (submission, None);
+        }
+        let pending_waits = std::mem::take(waits);
+        let signal = if signal_for_skia { self.create_wgpu_signal_sync() } else { None };
+        let _queue = self.lock_queue();
+        let mut staged = false;
+        // SAFETY: only stages semaphores on wgpu's VkQueue[0] while `lock_queue` serializes access.
+        if let Some(hq) = unsafe { self.queue.as_hal::<wgpu::hal::api::Vulkan>() } {
+            for sync in &pending_waits {
+                hq.add_wait_semaphore(sync.0, None, ash::vk::PipelineStageFlags::ALL_COMMANDS);
+            }
+            if let Some(sig) = signal {
+                hq.add_signal_semaphore(sig.0, None);
+            }
+            staged = true;
+        }
+        let submission = self.queue.submit([commands]);
+        if !staged {
+            waits.extend(pending_waits);
+            if let Some(sig) = signal {
+                self.destroy_sync(sig);
+            }
+            if let Some(done) = done {
+                self.queue.on_submitted_work_done(move || {
+                    done.store(true, Ordering::Release);
+                });
+            }
+            return (submission, None);
+        }
+        let mut consumed_waits = Vec::new();
+        let mut signal_out = None;
+        // SAFETY: removes any unconsumed semaphores from wgpu's VkQueue[0] while `lock_queue` is held.
+        if let Some(hq) = unsafe { self.queue.as_hal::<wgpu::hal::api::Vulkan>() } {
+            for sync in pending_waits {
+                if hq.remove_wait_semaphore(sync.0) {
+                    waits.push(sync);
+                } else {
+                    consumed_waits.push(sync.0);
+                }
+            }
+            if let Some(sig) = signal {
+                if hq.remove_signal_semaphore(sig.0) {
+                    self.destroy_sync(sig);
+                } else {
+                    signal_out = Some(sig);
+                }
+            }
+        }
+        if !consumed_waits.is_empty()
+            && let Some(native) = &self.native
+        {
+            let pool = Arc::clone(&native.pool.free_semaphores);
+            self.queue.on_submitted_work_done(move || {
+                pool.lock().unwrap_or_else(PoisonError::into_inner).extend(consumed_waits);
+                if let Some(done) = done {
+                    done.store(true, Ordering::Release);
+                }
+            });
+        } else if let Some(done) = done {
+            self.queue.on_submitted_work_done(move || {
+                done.store(true, Ordering::Release);
+            });
+        }
+        (submission, signal_out)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub(crate) fn submit_wgpu(
+        &self,
+        commands: wgpu::CommandBuffer,
+        waits: &mut Vec<QueueSync>,
+        _signal_for_skia: bool,
+    ) -> (wgpu::SubmissionIndex, Option<QueueSync>) {
+        waits.clear();
+        let _queue = self.lock_queue();
+        (self.queue.submit([commands]), None)
+    }
+
+    #[cfg(all(test, not(any(target_os = "linux", target_os = "windows"))))]
+    pub(crate) fn submit_wgpu_tracked(
+        &self,
+        commands: wgpu::CommandBuffer,
+        waits: &mut Vec<QueueSync>,
+        done: Arc<AtomicBool>,
+    ) -> wgpu::SubmissionIndex {
+        waits.clear();
+        let _queue = self.lock_queue();
+        let submission = self.queue.submit([commands]);
+        self.queue.on_submitted_work_done(move || {
+            done.store(true, Ordering::Release);
+        });
+        submission
+    }
+
+    pub fn wait_submission(&self, submission: wgpu::SubmissionIndex) -> Result<(), String> {
+        self.device
+            .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
+            .map(|_| ())
+            .map_err(|error| format!("waiting for GPU submission: {error}"))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn vulkan_device_uuid(&self) -> Option<[u8; 16]> {
+        if self.backend != wgpu::Backend::Vulkan {
+            return None;
+        }
+        let native = self.native.as_ref()?;
+        if native.instance_api_version < ash::vk::API_VERSION_1_1 {
+            return None;
+        }
+        // SAFETY: queries core Vulkan 1.0 properties of the live physical device from its owning instance.
+        let props1 = unsafe { native.instance.get_physical_device_properties(native.physical) };
+        if props1.api_version < ash::vk::API_VERSION_1_1 {
+            return None;
+        }
+        let mut id_props = ash::vk::PhysicalDeviceIDProperties::default();
+        let mut props2 = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut id_props);
+        // SAFETY: both instance and physical device support Vulkan >= 1.1 and `id_props` lives through the call.
+        unsafe { native.instance.get_physical_device_properties2(native.physical, &mut props2) };
+        Some(id_props.device_uuid)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn supports_vulkan_external_memory_fd(&self) -> bool {
+        self.backend == wgpu::Backend::Vulkan
+            && self.device.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD)
+            && self.native.as_ref().is_some_and(|native| native.instance_api_version >= ash::vk::API_VERSION_1_1)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn alloc_external_nv12_buffer(
+        &self,
+        width: u32,
+        height: u32,
+        pitch: u32,
+    ) -> Result<(VulkanExternalBuffer, OwnedFd, u64), String> {
+        if !self.supports_vulkan_external_memory_fd() {
+            return Err("Vulkan external memory fd is not supported on this device".to_owned());
+        }
+        let native = self.native.as_ref().ok_or_else(|| "no native Vulkan device handle".to_owned())?;
+        if width == 0 || height == 0 || !height.is_multiple_of(2) || pitch < width {
+            return Err(format!("invalid external NV12 geometry {width}x{height} pitch {pitch}"));
+        }
+        let byte_size = u64::from(pitch)
+            .checked_mul(u64::from(height))
+            .and_then(|luma| luma.checked_mul(3))
+            .map(|scaled| scaled / 2)
+            .ok_or_else(|| format!("external NV12 buffer size overflow for {width}x{height} pitch {pitch}"))?;
+        let mut external_info = ash::vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        let create_info = ash::vk::BufferCreateInfo::default()
+            .size(byte_size)
+            .usage(
+                ash::vk::BufferUsageFlags::STORAGE_BUFFER
+                    | ash::vk::BufferUsageFlags::TRANSFER_SRC
+                    | ash::vk::BufferUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(ash::vk::SharingMode::EXCLUSIVE)
+            .push_next(&mut external_info);
+        // SAFETY: `native.device` is live and `external_info` outlives `create_buffer`.
+        let vk_buffer = unsafe { native.device.create_buffer(&create_info, None) }
+            .map_err(|error| format!("vkCreateBuffer for external NV12 failed: {error}"))?;
+        // SAFETY: `vk_buffer` was just created on `native.device`.
+        let req = unsafe { native.device.get_buffer_memory_requirements(vk_buffer) };
+        // SAFETY: queries memory properties of the live physical device from its owning instance.
+        let mem_props = unsafe { native.instance.get_physical_device_memory_properties(native.physical) };
+        let memory_type_index = (0..mem_props.memory_type_count).find(|&i| {
+            (req.memory_type_bits & (1u32 << i)) != 0
+                && mem_props.memory_types[i as usize]
+                    .property_flags
+                    .contains(ash::vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        });
+        let Some(memory_type_index) = memory_type_index else {
+            // SAFETY: destroys the unbound buffer when no suitable memory type exists.
+            unsafe { native.device.destroy_buffer(vk_buffer, None) };
+            return Err("no DEVICE_LOCAL Vulkan memory type supports external NV12 export".to_owned());
+        };
+        let mut export_info = ash::vk::ExportMemoryAllocateInfo::default()
+            .handle_types(ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        // why: NVIDIA drivers require dedicated allocation for reliable OPAQUE_FD import into CUDA.
+        let mut dedicated_info = ash::vk::MemoryDedicatedAllocateInfo::default().buffer(vk_buffer);
+        let alloc_info = ash::vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(memory_type_index)
+            .push_next(&mut export_info)
+            .push_next(&mut dedicated_info);
+        // SAFETY: `native.device` is live; `export_info` and `dedicated_info` outlive `allocate_memory`.
+        let vk_memory = match unsafe { native.device.allocate_memory(&alloc_info, None) } {
+            Ok(memory) => memory,
+            Err(error) => {
+                // SAFETY: destroys `vk_buffer` because memory allocation failed before binding.
+                unsafe { native.device.destroy_buffer(vk_buffer, None) };
+                return Err(format!("vkAllocateMemory for external NV12 failed: {error}"));
+            }
+        };
+        // SAFETY: `vk_memory` matches `req.size` and `req.memory_type_bits` for `vk_buffer`.
+        if let Err(error) = unsafe { native.device.bind_buffer_memory(vk_buffer, vk_memory, 0) } {
+            // SAFETY: cleans up buffer and memory on bind failure.
+            unsafe {
+                native.device.destroy_buffer(vk_buffer, None);
+                native.device.free_memory(vk_memory, None);
+            }
+            return Err(format!("vkBindBufferMemory for external NV12 failed: {error}"));
+        }
+        let ext_fd = ash::khr::external_memory_fd::Device::new(&native.instance, &native.device);
+        let get_fd_info = ash::vk::MemoryGetFdInfoKHR::default()
+            .memory(vk_memory)
+            .handle_type(ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        // SAFETY: `vk_memory` was allocated with `OPAQUE_FD` exportability on `native.device`.
+        let raw_fd = match unsafe { ext_fd.get_memory_fd(&get_fd_info) } {
+            Ok(fd) if fd >= 0 => fd,
+            Ok(fd) => {
+                // SAFETY: cleans up buffer and memory when driver returns an invalid fd.
+                unsafe {
+                    native.device.destroy_buffer(vk_buffer, None);
+                    native.device.free_memory(vk_memory, None);
+                }
+                return Err(format!("vkGetMemoryFdKHR returned invalid fd {fd}"));
+            }
+            Err(error) => {
+                // SAFETY: cleans up buffer and memory on fd export failure.
+                unsafe {
+                    native.device.destroy_buffer(vk_buffer, None);
+                    native.device.free_memory(vk_memory, None);
+                }
+                return Err(format!("vkGetMemoryFdKHR failed: {error}"));
+            }
+        };
+        // SAFETY: `vkGetMemoryFdKHR` returned a freshly owned non-negative POSIX fd.
+        let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let drop_device = native.device.clone();
+        let drop_callback: wgpu::hal::DropCallback = Box::new(move || {
+            // SAFETY: runs only after wgpu finishes using the buffer and releases the HAL wrapper.
+            unsafe {
+                drop_device.destroy_buffer(vk_buffer, None);
+                drop_device.free_memory(vk_memory, None);
+            }
+        });
+        // SAFETY: `vk_buffer` is bound for `byte_size` bytes, never mapped by wgpu, and destroyed only in `drop_callback`.
+        let hal_buf = unsafe { wgpu::hal::vulkan::Buffer::from_raw_externally_owned(vk_buffer, drop_callback) };
+        let desc = wgpu::BufferDescriptor {
+            label: Some("nsh external nv12"),
+            size: byte_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        };
+        // SAFETY: `hal_buf` was created on this Vulkan device with matching size and usage flags.
+        let buffer = unsafe { self.device.create_buffer_from_hal::<wgpu::hal::api::Vulkan>(hal_buf, &desc) };
+        Ok((VulkanExternalBuffer { buffer, pitch }, owned_fd, req.size))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn signal_from_wgpu(&self) -> Option<QueueSync> {
+        if !self.is_multi_queue() {
+            return None;
+        }
+        let native = self.native.as_ref()?;
+        let sync = self.create_wgpu_signal_sync()?;
+        let _queue = self.lock_queue();
+        let info = ash::vk::SubmitInfo::default().signal_semaphores(std::slice::from_ref(&sync.0));
+        // SAFETY: `lock_queue` externally synchronizes VkQueue[0], and a signal-only submit happens after all prior submits on VkQueue[0].
+        let submitted = unsafe { native.device.queue_submit(native.pool.queues[0], &[info], ash::vk::Fence::null()) };
+        drop(_queue);
+        match submitted {
+            Ok(()) => Some(sync),
+            Err(_) => {
+                self.destroy_sync(sync);
+                None
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub(crate) fn signal_from_wgpu(&self) -> Option<QueueSync> {
+        None
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -183,7 +768,7 @@ pub(crate) struct Native {
 
 #[cfg(target_os = "macos")]
 impl Native {
-    fn of(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+    fn of(device: &wgpu::Device, queue: &wgpu::Queue, _queue_count: u32) -> Option<Self> {
         use objc2::Message;
         // SAFETY: the handles are only read and retained; wgpu keeps using them as before.
         let device = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?.raw_device().clone();
@@ -211,28 +796,75 @@ impl Native {
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+struct QueuePool {
+    queues: Vec<ash::vk::Queue>,
+    locks: Vec<Mutex<()>>,
+    users: Mutex<Vec<usize>>,
+    free_semaphores: Arc<Mutex<Vec<ash::vk::Semaphore>>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl QueuePool {
+    fn new(device: &ash::Device, primary: ash::vk::Queue, family: u32, count: u32) -> Self {
+        let count = count.max(1) as usize;
+        let mut queues = Vec::with_capacity(count);
+        queues.push(primary);
+        for index in 1..count {
+            // SAFETY: logical device was created with `count` queues on `family`.
+            queues.push(unsafe { device.get_device_queue(family, index as u32) });
+        }
+        let locks = (0..count).map(|_| Mutex::new(())).collect();
+        let users = Mutex::new(vec![0; count]);
+        Self { queues, locks, users, free_semaphores: Arc::new(Mutex::new(Vec::new())) }
+    }
+
+    fn acquire_skia_slot(&self) -> usize {
+        if self.queues.len() <= 1 {
+            return 0;
+        }
+        let mut users = self.users.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = (1..self.queues.len()).min_by_key(|&i| users[i]).unwrap_or(0);
+        users[slot] += 1;
+        slot
+    }
+
+    fn release_skia_slot(&self, slot: usize) {
+        if slot > 0 && slot < self.queues.len() {
+            let mut users = self.users.lock().unwrap_or_else(PoisonError::into_inner);
+            users[slot] = users[slot].saturating_sub(1);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) struct Native {
     entry: ash::Entry,
     instance: ash::Instance,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    instance_api_version: u32,
     physical: ash::vk::PhysicalDevice,
     device: ash::Device,
-    queue: ash::vk::Queue,
+    pool: QueuePool,
     family: u32,
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 impl Native {
-    fn of(device: &wgpu::Device, _queue: &wgpu::Queue) -> Option<Self> {
+    fn of(device: &wgpu::Device, _queue: &wgpu::Queue, queue_count: u32) -> Option<Self> {
         // SAFETY: the handles are only read and cloned; wgpu keeps owning them for the process's life.
         let hal = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
         let shared = hal.shared_instance();
+        let raw_device = hal.raw_device().clone();
+        let family = hal.queue_family_index();
+        let pool = QueuePool::new(&raw_device, hal.raw_queue(), family, queue_count);
         Some(Self {
             entry: shared.entry().clone(),
             instance: shared.raw_instance().clone(),
+            instance_api_version: shared.instance_api_version(),
             physical: hal.raw_physical_device(),
-            device: hal.raw_device().clone(),
-            queue: hal.raw_queue(),
-            family: hal.queue_family_index(),
+            device: raw_device,
+            pool,
+            family,
         })
     }
 
@@ -240,9 +872,14 @@ impl Native {
         Some(crate::shader_cache::CacheNamespace::vulkan(&self.instance, self.physical))
     }
 
-    fn direct_context(&self, persistent_cache: Option<&PersistentCacheHandle>) -> Result<DirectContext, String> {
+    fn direct_context(
+        &self,
+        persistent_cache: Option<&PersistentCacheHandle>,
+    ) -> Result<(DirectContext, usize), String> {
         use ash::vk::Handle;
         use skia_safe::gpu::{direct_contexts, vk};
+        let slot = self.pool.acquire_skia_slot();
+        let queue = self.pool.queues[slot];
         let entry = self.entry.clone();
         let instance = self.instance.clone();
         let get_proc = move |of: vk::GetProcOf| -> vk::GetProcResult {
@@ -265,7 +902,7 @@ impl Native {
                 self.instance.handle().as_raw() as usize as _,
                 self.physical.as_raw() as usize as _,
                 self.device.handle().as_raw() as usize as _,
-                (self.queue.as_raw() as usize as _, self.family as usize),
+                (queue.as_raw() as usize as _, self.family as usize),
                 &get_proc,
                 // why: passing None lets Skia query vkEnumerateInstanceVersion above wgpu's instance version and reject the device.
                 Some(vk::Version::new(1, 1, 0)),
@@ -273,8 +910,13 @@ impl Native {
             .build()
         };
         let options = context_options(persistent_cache);
-        direct_contexts::make_vulkan(&backend, Some(&options))
-            .ok_or_else(|| "Skia refused the Vulkan device".to_owned())
+        match direct_contexts::make_vulkan(&backend, Some(&options)) {
+            Some(context) => Ok((context, slot)),
+            None => {
+                self.pool.release_skia_slot(slot);
+                Err("Skia refused the Vulkan device".to_owned())
+            }
+        }
     }
 }
 
@@ -283,7 +925,7 @@ pub(crate) struct Native;
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 impl Native {
-    fn of(_device: &wgpu::Device, _queue: &wgpu::Queue) -> Option<Self> {
+    fn of(_device: &wgpu::Device, _queue: &wgpu::Queue, _queue_count: u32) -> Option<Self> {
         None
     }
 
@@ -327,7 +969,7 @@ mod tests {
             }
         };
         assert!(ganesh);
-        let _queue = shared.lock_queue();
+        let _queue = context.lock_queue();
         let info = ImageInfo::new((8, 8), ColorType::RGBA8888, AlphaType::Premul, None);
         let mut surface =
             gpu::surfaces::render_target(&mut context, gpu::Budgeted::Yes, &info, None, None, None, None, None)
@@ -364,6 +1006,40 @@ mod tests {
         assert!(options.disable_distance_field_paths);
         assert_eq!(options.min_distance_field_font_size, 128.0);
         assert_eq!(options.glyphs_as_paths_font_size, 128.0);
+    }
+
+    #[test]
+    fn adapter_info_maps_device_types_and_backends() {
+        let discrete =
+            GpuAdapterInfo::from_parts("Tesla T4".to_owned(), wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Vulkan);
+        assert_eq!(
+            discrete,
+            GpuAdapterInfo { name: "Tesla T4".to_owned(), device_type: "discrete", backend: "vulkan", is_cpu: false }
+        );
+        let cpu = GpuAdapterInfo::from_parts(
+            "llvmpipe (LLVM 15.0.7, 256 bits)".to_owned(),
+            wgpu::DeviceType::Cpu,
+            wgpu::Backend::Vulkan,
+        );
+        assert_eq!(cpu.device_type, "cpu");
+        assert!(cpu.is_cpu);
+        assert_eq!(
+            GpuAdapterInfo::from_parts("Apple M3".to_owned(), wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Metal)
+                .device_type,
+            "integrated"
+        );
+        assert_eq!(
+            GpuAdapterInfo::from_parts("VirtIO".to_owned(), wgpu::DeviceType::VirtualGpu, wgpu::Backend::Vulkan)
+                .device_type,
+            "virtual"
+        );
+        assert_eq!(
+            GpuAdapterInfo::from_parts("Unknown".to_owned(), wgpu::DeviceType::Other, wgpu::Backend::Gl).device_type,
+            "other"
+        );
+        let live = shared().adapter_info();
+        assert!(!live.name.is_empty());
+        assert_eq!(live.backend, backend_name(shared().backend()));
     }
 
     #[test]
@@ -428,13 +1104,12 @@ mod tests {
         let cache = DiskShaderCache::with_limits(&temp.0, &namespace, MAX_TOTAL_BYTES, MAX_ENTRY_BYTES).unwrap();
 
         let handle1 = PersistentCacheHandle::new(SharedDiskCache(Arc::clone(&cache)));
-        let raw1 = match native.direct_context(Some(&handle1)) {
+        let mut ctx1 = match shared.direct_context_with_cache(Some(&handle1)) {
             Ok(context) => context,
             Err(_) => return,
         };
-        let mut ctx1 = GaneshContext { shared, context: raw1 };
         {
-            let _queue = shared.lock_queue();
+            let _queue = ctx1.lock_queue();
             draw_shaded_scene(&mut ctx1);
         }
         drop(ctx1);
@@ -443,10 +1118,9 @@ mod tests {
         assert!(after_first.stores > 0, "expected stores > 0 after first context, got {after_first:?}");
 
         let handle2 = PersistentCacheHandle::new(SharedDiskCache(Arc::clone(&cache)));
-        let raw2 = native.direct_context(Some(&handle2)).expect("second Ganesh context");
-        let mut ctx2 = GaneshContext { shared, context: raw2 };
+        let mut ctx2 = shared.direct_context_with_cache(Some(&handle2)).expect("second Ganesh context");
         {
-            let _queue = shared.lock_queue();
+            let _queue = ctx2.lock_queue();
             draw_shaded_scene(&mut ctx2);
         }
         drop(ctx2);
@@ -454,5 +1128,17 @@ mod tests {
         let after_second = cache.stats();
         assert!(after_second.loads > after_first.loads, "expected loads to increase, got {after_second:?}");
         assert!(after_second.hits > 0, "expected cache hit on second context, got {after_second:?}");
+    }
+
+    #[test]
+    fn wgpu_pipeline_cache_matches_device_feature() {
+        let shared = shared();
+        let expected = shared.device().features().contains(wgpu::Features::PIPELINE_CACHE)
+            && shared.native.as_ref().and_then(Native::cache_namespace).is_some();
+        if !expected {
+            assert!(shared.wgpu_pipeline_cache().is_none());
+        } else {
+            assert!(shared.wgpu_pipeline_cache().is_some());
+        }
     }
 }

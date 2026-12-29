@@ -104,6 +104,48 @@ path_hint() {
     esac
 }
 
+sudo_prefix=""
+if [ "$(id -u)" -ne 0 ]; then
+    sudo_prefix="sudo "
+fi
+apt_install="${sudo_prefix}DEBIAN_FRONTEND=noninteractive apt-get install -y"
+
+has_lib() {
+    lib=$1
+    shift
+    if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -qF "$lib"; then
+        return 0
+    fi
+    for candidate in "$@"; do
+        if [ -e "$candidate" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+has_vulkan_icd() {
+    for icd_dir in /usr/share/vulkan/icd.d /etc/vulkan/icd.d /usr/local/share/vulkan/icd.d; do
+        if [ -d "$icd_dir" ]; then
+            for manifest in "$icd_dir"/*.json; do
+                if [ -f "$manifest" ]; then
+                    return 0
+                fi
+            done
+        fi
+    done
+    return 1
+}
+
+has_nvidia_device() {
+    for dev in /dev/nvidia[0-9]* /dev/nvidiactl; do
+        if [ -e "$dev" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 library_hints() {
     if [ "$os" != Linux ] || ! command -v ldd >/dev/null 2>&1; then
         return 0
@@ -113,35 +155,112 @@ library_hints() {
         say "supermotion needs shared libraries that are not installed:"
         printf '%s\n' "$missing" | sed 's/^/  /'
         packages=""
-        case "$missing" in *libfontconfig*) packages="libfontconfig1" ;; esac
+        case "$missing" in *libfontconfig*) packages="${packages} libfontconfig1" ;; esac
         case "$missing" in *libfreetype*) packages="${packages} libfreetype6" ;; esac
         if [ -n "$packages" ] && command -v apt-get >/dev/null 2>&1; then
-            say "  Debian or Ubuntu: sudo apt install${packages}"
+            say "  Debian or Ubuntu: ${apt_install}${packages}"
         elif [ -n "$packages" ]; then
             say "  install the fontconfig and freetype libraries with your package manager"
         fi
     fi
+    if ! has_lib "libvulkan.so.1" \
+        /usr/lib/x86_64-linux-gnu/libvulkan.so.1 \
+        /usr/lib/aarch64-linux-gnu/libvulkan.so.1 \
+        /usr/lib64/libvulkan.so.1 \
+        /usr/lib/libvulkan.so.1 \
+        /lib/x86_64-linux-gnu/libvulkan.so.1 \
+        /lib/aarch64-linux-gnu/libvulkan.so.1 \
+        /lib64/libvulkan.so.1 \
+        /usr/local/lib/libvulkan.so.1; then
+        say "libvulkan.so.1: not found. Install the Vulkan loader for GPU and Vulkan rendering:"
+        if command -v apt-get >/dev/null 2>&1; then
+            say "  Debian or Ubuntu: ${apt_install} libvulkan1"
+        elif command -v dnf >/dev/null 2>&1; then
+            say "  ${sudo_prefix}dnf install vulkan-loader"
+        elif command -v pacman >/dev/null 2>&1; then
+            say "  ${sudo_prefix}pacman -S vulkan-icd-loader"
+        fi
+    fi
+    if ! has_vulkan_icd && [ -z "${VK_ICD_FILENAMES:-}" ] && [ -z "${VK_DRIVER_FILES:-}" ]; then
+        say "vulkan icd: no ICD manifest found in /usr/share/vulkan/icd.d (install mesa-vulkan-drivers for software Vulkan, or your GPU driver's Vulkan ICD)"
+        if command -v apt-get >/dev/null 2>&1; then
+            say "  Debian or Ubuntu: ${apt_install} mesa-vulkan-drivers"
+        fi
+    fi
+    if has_nvidia_device && ! has_lib "libEGL_nvidia.so.0" \
+        /usr/lib64-nvidia/libEGL_nvidia.so.0 \
+        /usr/local/nvidia/lib64/libEGL_nvidia.so.0 \
+        /usr/local/nvidia/lib/libEGL_nvidia.so.0 \
+        /usr/lib/x86_64-linux-gnu/nvidia/libEGL_nvidia.so.0 \
+        /usr/lib/x86_64-linux-gnu/nvidia/current/libEGL_nvidia.so.0 \
+        /usr/lib/x86_64-linux-gnu/libEGL_nvidia.so.0 \
+        /usr/lib/aarch64-linux-gnu/libEGL_nvidia.so.0 \
+        /usr/local/lib/libEGL_nvidia.so.0 \
+        /lib/x86_64-linux-gnu/libEGL_nvidia.so.0 \
+        /lib64/libEGL_nvidia.so.0 \
+        /usr/lib64/libEGL_nvidia.so.0 \
+        /usr/lib/libEGL_nvidia.so.0 \
+        /run/opengl-driver/lib/libEGL_nvidia.so.0; then
+        # why: headless Linux NVIDIA drivers return NULL for vkCreateInstance via libGLX_nvidia.so.0, whereas libEGL_nvidia.so.0 exposes the GPU.
+        say "nvidia egl: /dev/nvidia* is present but libEGL_nvidia.so.0 was not found; headless GPU Vulkan rendering needs the NVIDIA EGL library"
+    fi
 }
 
 tool_hints() {
-    if [ -n "${FFMPEG:-}" ] || command -v ffmpeg >/dev/null 2>&1; then
+    ffmpeg_bin=${FFMPEG:-ffmpeg}
+    if command -v "$ffmpeg_bin" >/dev/null 2>&1; then
         say "ffmpeg: found"
+        ffmpeg_ver=$("$ffmpeg_bin" -version 2>/dev/null | awk 'NR == 1 { print $3 }' || true)
+        ffmpeg_ver=${ffmpeg_ver#n}
+        ffmpeg_ver=${ffmpeg_ver#N}
+        case "$ffmpeg_ver" in
+            [0-9]*.[0-9]*)
+                major=${ffmpeg_ver%%.*}
+                rest=${ffmpeg_ver#*.}
+                minor=${rest%%[^0-9]*}
+                if [ -n "$major" ] && [ -n "$minor" ]; then
+                    if [ "$major" -lt 5 ] || { [ "$major" -eq 5 ] && [ "$minor" -lt 1 ]; }; then
+                        say "warning: ffmpeg $ffmpeg_ver is older than 5.1; <Video> clips need ffmpeg 5.1 or newer"
+                    fi
+                fi
+                ;;
+        esac
     else
-        say "ffmpeg: not found. Install it for inspect, <Video> clips and --encoder ffmpeg. <Video> needs ffmpeg 5.1 or newer, and Ubuntu 22.04 ships 4.4, which is too old; check with ffmpeg -version:"
+        if [ -n "${FFMPEG:-}" ]; then
+            say "ffmpeg: FFMPEG='$FFMPEG' was not found or is not executable. Install ffmpeg 5.1 or newer for inspect, <Video> clips and --encoder ffmpeg:"
+        else
+            say "ffmpeg: not found. Install it for inspect, <Video> clips and --encoder ffmpeg. <Video> needs ffmpeg 5.1 or newer, and Ubuntu 22.04 ships 4.4, which is too old; check with ffmpeg -version:"
+        fi
         case "$os" in
             Darwin) say "  brew install ffmpeg" ;;
             *)
                 if command -v apt-get >/dev/null 2>&1; then
-                    say "  sudo apt install ffmpeg"
+                    say "  ${apt_install} ffmpeg"
                 elif command -v dnf >/dev/null 2>&1; then
-                    say "  sudo dnf install ffmpeg"
+                    say "  ${sudo_prefix}dnf install ffmpeg"
                 elif command -v pacman >/dev/null 2>&1; then
-                    say "  sudo pacman -S ffmpeg"
+                    say "  ${sudo_prefix}pacman -S ffmpeg"
                 else
                     say "  install ffmpeg with your distribution's package manager"
                 fi
                 ;;
         esac
+    fi
+    if [ "$os" = Linux ]; then
+        if command -v espeak-ng >/dev/null 2>&1; then
+            say "espeak-ng: found"
+        else
+            say "espeak-ng: not found. Install it for local speech synthesis:"
+            if command -v apt-get >/dev/null 2>&1; then
+                say "  ${apt_install} espeak-ng"
+            elif command -v dnf >/dev/null 2>&1; then
+                say "  ${sudo_prefix}dnf install espeak-ng"
+            elif command -v pacman >/dev/null 2>&1; then
+                say "  ${sudo_prefix}pacman -S espeak-ng"
+            else
+                say "  install espeak-ng with your distribution's package manager"
+            fi
+        fi
     fi
     if [ -n "${NSH:-}" ] || command -v nsh >/dev/null 2>&1; then
         say "nsh: found"
@@ -153,8 +272,15 @@ tool_hints() {
 main() {
     base=${SUPERMOTION_BASE_URL:-https://github.com/SuperNSH/supermotion}
     base=${base%/}
-    install_dir=${SUPERMOTION_INSTALL_DIR:-$HOME/.local/bin}
+    if [ -n "${SUPERMOTION_INSTALL_DIR:-}" ]; then
+        install_dir=$SUPERMOTION_INSTALL_DIR
+    elif [ "$(id -u)" -eq 0 ] && [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; then
+        install_dir=/usr/local/bin
+    else
+        install_dir=$HOME/.local/bin
+    fi
     detect_target
+    command -v tar >/dev/null 2>&1 || fail "tar is needed to extract the release archive"
     release_version
     archive="supermotion-$version-$target.tar.gz"
     url="$base/releases/download/$tag/$archive"
