@@ -136,6 +136,7 @@ Before writing a component, effect or 3D setting by hand, search for it in plain
 | `ERR_MOTION_COMPOSITION` | Missing `mount(() => <Composition ... />)` or duplicate `id` | Mount one composition per unique `id` |
 | `ERR_MOTION_BUNDLE` | Lowercase HTML tag (`<div>`), `className`, missing import or export, or TSX syntax error | Use `View`/`Text`/`Img`, write `class`, and fix the reported line |
 | `ERR_MOTION_ENGINE` | Component threw while rendering a frame (bad prop, sound rate, etc.) | Fix the element named in the error |
+| `ERR_MOTION_SLOW_CPU` | Path tracing or caustics on the CPU without opt-in | Use `--renderer gpu`, or pass `--allow-slow-cpu` (`SUPERMOTION_ALLOW_SLOW_CPU=1`, MCP `allow_slow_cpu: true`) |
 | `ERR_MEDIA_IO` / `ERR_MEDIA_FFMPEG_FAILED` | Missing output folder or missing `ffmpeg` | Run `mkdir -p` first; install `ffmpeg` or set `FFMPEG` |
 | `remote media needs --allow-network` | Unflagged `http(s)` media or font URL | Pass `--allow-network` or import the file locally |
 

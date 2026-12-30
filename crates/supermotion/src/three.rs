@@ -5,7 +5,7 @@ use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
     Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError, RwLock, Weak,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use glam::{Mat4, Vec2};
@@ -63,7 +63,6 @@ static RENDERER: OnceLock<Result<Arc<GpuRenderer>, String>> = OnceLock::new();
 #[derive(Default)]
 struct GpuPictures {
     held: FxHashMap<usize, (Weak<Pixels>, Arc<GpuPicture>)>,
-    prune_at: usize,
 }
 
 type Lists = FxHashMap<String, Arc<[f64]>>;
@@ -231,41 +230,69 @@ fn snapshot_named_canvases(list: &DisplayList) -> Result<(Option<Arc<CanvasSnaps
     Ok((Some(Arc::new(map)), Some(hasher.finalize().to_hex().to_string())))
 }
 
+type ParsedScenes = Result<Arc<[Arc<Scene>]>, String>;
+
 struct LazyScene {
     stored: StoredScene,
     assets: Arc<SceneAssets>,
     canvases: Option<Arc<CanvasSnapshot>>,
-    parsed_cpu: OnceLock<Result<Arc<[Arc<Scene>]>, String>>,
-    parsed_gpu: OnceLock<Result<Arc<[Arc<Scene>]>, String>>,
+    parsed_cpu: Mutex<Option<ParsedScenes>>,
+    parsed_gpu: Mutex<Option<ParsedScenes>>,
+    cpu_is_done: AtomicBool,
 }
 
 impl LazyScene {
     fn new(stored: StoredScene, assets: Arc<SceneAssets>, canvases: Option<Arc<CanvasSnapshot>>) -> Self {
-        Self { stored, assets, canvases, parsed_cpu: OnceLock::new(), parsed_gpu: OnceLock::new() }
+        Self {
+            stored,
+            assets,
+            canvases,
+            parsed_cpu: Mutex::default(),
+            parsed_gpu: Mutex::default(),
+            cpu_is_done: AtomicBool::new(false),
+        }
     }
 
     fn get(&self, gpu: Option<&SharedGpuContext>) -> Result<Arc<[Arc<Scene>]>, String> {
-        let cell = if gpu.is_some() { &self.parsed_gpu } else { &self.parsed_cpu };
-        cell.get_or_init(|| parse_stored(&self.stored, &self.assets, self.canvases.as_deref(), gpu)).clone()
+        let parse = || parse_stored(&self.stored, &self.assets, self.canvases.as_deref(), gpu);
+        if gpu.is_some() {
+            return self.parsed_gpu.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(parse).clone();
+        }
+        self.parsed_cpu.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(parse).clone()
+    }
+
+    // why: decoded textures inside a parsed scene cost tens of MB each while caches retain the rendered picture.
+    fn forget_cpu(&self) {
+        self.cpu_is_done.store(true, Ordering::Release);
+        *self.parsed_cpu.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     fn get_traced(&self) -> Result<Arc<[Arc<Scene>]>, String> {
-        if let Some(Ok(scenes)) = self.parsed_gpu.get()
-            && traced(scenes)
-        {
-            return Ok(scenes.clone());
+        let on_gpu = || match self.held_gpu() {
+            Some(Ok(scenes)) if traced(&scenes) => Some(scenes),
+            _ => None,
+        };
+        if let Some(scenes) = on_gpu() {
+            return Ok(scenes);
         }
-        self.get(None).or_else(|error| match self.parsed_gpu.get() {
-            Some(Ok(scenes)) if traced(scenes) => Ok(scenes.clone()),
-            _ => Err(error),
-        })
+        self.get(None).or_else(|error| on_gpu().ok_or(error))
     }
 
     fn get_prepared_gpu(&self) -> Result<Arc<[Arc<Scene>]>, String> {
-        self.parsed_gpu
-            .get()
+        self.held_gpu()
             .ok_or_else(|| "Scene3D: GPU scene was not prepared before paint; call prepare_list first".to_owned())?
-            .clone()
+    }
+
+    fn held_gpu(&self) -> Option<Result<Arc<[Arc<Scene>]>, String>> {
+        self.parsed_gpu.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    // why: a path-traced scene stays on GPU because the CPU fallback path reads it via get_traced.
+    fn forget_gpu(&self) {
+        let mut held = self.parsed_gpu.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(&*held, Some(Ok(scenes)) if !traced(scenes)) {
+            *held = None;
+        }
     }
 }
 
@@ -321,9 +348,7 @@ impl GpuPicture {
 
 const HIGH_RES_3D_PIXELS: u64 = 1280 * 720;
 const FULL_HD_3D_PIXELS: u64 = 1920 * 1080;
-const UHD_3D_PIXELS: u64 = 3840 * 2160;
 const MULTI_FRAME_3D_THRESHOLD: u32 = 10;
-const HEAVY_VOLUME_STEPS: u32 = 64;
 const HEAVY_3D_MOTION_BLUR_SAMPLES: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -433,95 +458,81 @@ fn analyze_scene_value(
         Some(Value::String(name)) => name == "color",
         _ => false,
     };
-    if is_color
-        && let Some(quality) = fields.get("quality").and_then(Value::as_object)
-        && quality.get("mode").and_then(Value::as_str) == Some("path")
-    {
-        let samples = quality.get("samples").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(64);
-        let bounces = quality.get("bounces").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(4);
-        let denoise = quality.get("denoise").and_then(Value::as_bool).unwrap_or(false);
+    if is_color && let Some(quality) = fields.get("quality").and_then(Value::as_object) {
+        let mode_path = quality.get("mode").and_then(Value::as_str) == Some("path");
         let caustics = quality.get("caustics").and_then(Value::as_bool).unwrap_or(false);
-        let label = if denoise {
-            format!("path tracing ({samples} samples, {bounces} bounces, denoise)")
-        } else {
-            format!("path tracing ({samples} samples, {bounces} bounces)")
-        };
-        collector.has_path_tracing = true;
-        collector.record(label, size);
+        if mode_path {
+            let samples =
+                quality.get("samples").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(64);
+            let bounces =
+                quality.get("bounces").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(4);
+            let denoise = quality.get("denoise").and_then(Value::as_bool).unwrap_or(false);
+            let label = if denoise {
+                format!("path tracing ({samples} samples, {bounces} bounces, denoise)")
+            } else {
+                format!("path tracing ({samples} samples, {bounces} bounces)")
+            };
+            collector.has_path_tracing = true;
+            collector.record(label, size);
+        }
         if caustics {
+            collector.has_path_tracing = true;
             collector.record("caustics (photon mapping)".to_owned(), size);
         }
     }
 
     let pixels = u64::from(size.0) * u64::from(size.1);
-    let scene_mb_samples = fields
-        .get("motionBlur")
-        .and_then(Value::as_object)
-        .map_or(1, |mb| {
-            let samples = mb.get("samples").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(4);
-            let shutter = mb.get("shutterAngle").and_then(Value::as_f64).unwrap_or(180.0);
-            if samples > 1 && shutter > 0.0 { samples } else { 1 }
-        });
+    let scene_mb_samples = fields.get("motionBlur").and_then(Value::as_object).map_or(1, |mb| {
+        let samples = mb.get("samples").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(4);
+        let shutter = mb.get("shutterAngle").and_then(Value::as_f64).unwrap_or(180.0);
+        if samples > 1 && shutter > 0.0 { samples } else { 1 }
+    });
     let subframes = effective_subframes.max(scene_mb_samples);
     let frames = frame_count.max(1);
-    let total_passes = frames.saturating_mul(subframes);
 
-    let mut has_volume = false;
-    let mut max_volume_steps = 0u32;
-    if let Some(objects) = fields.get("objects").and_then(Value::as_array) {
-        for object in objects {
-            if object.get("kind").and_then(Value::as_str) == Some("volume") {
-                has_volume = true;
-                let steps =
-                    object.get("steps").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(64);
-                max_volume_steps = max_volume_steps.max(steps);
+    if frames >= MULTI_FRAME_3D_THRESHOLD && pixels >= HIGH_RES_3D_PIXELS {
+        let mut has_volume = false;
+        let mut max_volume_steps = 0u32;
+        if let Some(objects) = fields.get("objects").and_then(Value::as_array) {
+            for object in objects {
+                if object.get("kind").and_then(Value::as_str) == Some("volume") {
+                    has_volume = true;
+                    let steps =
+                        object.get("steps").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(64);
+                    max_volume_steps = max_volume_steps.max(steps);
+                }
             }
         }
-    }
+        if has_volume {
+            collector.record(format!("Volume3D ({max_volume_steps} steps)"), size);
+        }
 
-    let has_dof = is_color
-        && fields.get("dof").and_then(Value::as_object).is_some_and(|dof| {
-            let aperture = dof.get("aperture").and_then(Value::as_f64).unwrap_or(1.0);
-            let max_blur = dof.get("maxBlur").and_then(Value::as_f64).unwrap_or(0.02);
-            aperture > 0.0 && max_blur > 0.0
+        let has_dof = is_color
+            && fields.get("dof").and_then(Value::as_object).is_some_and(|dof| {
+                let aperture = dof.get("aperture").and_then(Value::as_f64).unwrap_or(1.0);
+                let max_blur = dof.get("maxBlur").and_then(Value::as_f64).unwrap_or(0.02);
+                aperture > 0.0 && max_blur > 0.0
+            });
+        let has_ssao = is_color
+            && match fields.get("ssao") {
+                Some(Value::Bool(true)) => true,
+                Some(Value::Object(ssao)) => ssao.get("intensity").and_then(Value::as_f64).unwrap_or(1.0) > 0.0,
+                _ => false,
+            };
+        let post = is_color.then(|| fields.get("post").and_then(Value::as_object)).flatten();
+        let has_gtao = post.is_some_and(|post| post.get("gtao").and_then(Value::as_bool).unwrap_or(false));
+        let has_ssr = post.is_some_and(|post| {
+            post.get("ssr")
+                .and_then(Value::as_object)
+                .is_some_and(|ssr| ssr.get("strength").and_then(Value::as_f64).unwrap_or(0.0) > 0.0)
         });
-    let has_ssao = is_color
-        && match fields.get("ssao") {
-            Some(Value::Bool(true)) => true,
-            Some(Value::Object(ssao)) => ssao.get("intensity").and_then(Value::as_f64).unwrap_or(1.0) > 0.0,
-            _ => false,
-        };
-    let post = is_color.then(|| fields.get("post").and_then(Value::as_object)).flatten();
-    let has_gtao = post.is_some_and(|post| post.get("gtao").and_then(Value::as_bool).unwrap_or(false));
-    let has_ssr = post.is_some_and(|post| {
-        post.get("ssr")
-            .and_then(Value::as_object)
-            .is_some_and(|ssr| ssr.get("strength").and_then(Value::as_f64).unwrap_or(0.0) > 0.0)
-    });
-    let has_god_rays = is_color
-        && fields.get("godRays").and_then(Value::as_object).is_some_and(|rays| {
-            let intensity = rays.get("intensity").and_then(Value::as_f64).unwrap_or(1.0);
-            let samples = rays.get("samples").and_then(Value::as_u64).unwrap_or(64);
-            intensity > 0.0 && samples > 0
-        });
+        let has_god_rays = is_color
+            && fields.get("godRays").and_then(Value::as_object).is_some_and(|rays| {
+                let intensity = rays.get("intensity").and_then(Value::as_f64).unwrap_or(1.0);
+                let samples = rays.get("samples").and_then(Value::as_u64).unwrap_or(64);
+                intensity > 0.0 && samples > 0
+            });
 
-    if has_volume
-        && pixels >= HIGH_RES_3D_PIXELS
-        && (pixels >= FULL_HD_3D_PIXELS || total_passes >= 2 || max_volume_steps >= HEAVY_VOLUME_STEPS)
-    {
-        collector.record(format!("Volume3D ({max_volume_steps} steps)"), size);
-    }
-
-    let heavy_pass_count = usize::from(has_dof)
-        + usize::from(has_ssao || has_gtao)
-        + usize::from(has_ssr)
-        + usize::from(has_god_rays);
-    if heavy_pass_count > 0
-        && pixels >= HIGH_RES_3D_PIXELS
-        && (pixels >= UHD_3D_PIXELS
-            || total_passes >= MULTI_FRAME_3D_THRESHOLD
-            || (pixels >= FULL_HD_3D_PIXELS && heavy_pass_count >= 2))
-    {
         if has_dof {
             collector.record("depth of field (dof)".to_owned(), size);
         }
@@ -536,13 +547,10 @@ fn analyze_scene_value(
         if has_god_rays {
             collector.record("god rays".to_owned(), size);
         }
-    }
 
-    if pixels >= FULL_HD_3D_PIXELS
-        && subframes >= HEAVY_3D_MOTION_BLUR_SAMPLES
-        && frames >= MULTI_FRAME_3D_THRESHOLD
-    {
-        collector.record(format!("3D motion blur ({subframes}x subframes)"), size);
+        if pixels >= FULL_HD_3D_PIXELS && subframes >= HEAVY_3D_MOTION_BLUR_SAMPLES {
+            collector.record(format!("3D motion blur ({subframes}x subframes)"), size);
+        }
     }
 
     for (key, child) in fields {
@@ -565,12 +573,20 @@ fn walk_nested_scenes(
     match value {
         Value::Object(fields) => {
             if let Some(nested) = fields.get("scene") {
-                let width = fields.get("width").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+                let width =
+                    fields.get("width").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
                 let height =
                     fields.get("height").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
                 match nested {
                     Value::Object(_) => {
-                        analyze_scene_value(nested, (width, height), frame_count, effective_subframes, depth, collector);
+                        analyze_scene_value(
+                            nested,
+                            (width, height),
+                            frame_count,
+                            effective_subframes,
+                            depth,
+                            collector,
+                        );
                     }
                     Value::String(text) if text.starts_with('{') => {
                         analyze_scene_json(text, (width, height), frame_count, effective_subframes, depth, collector);
@@ -802,6 +818,14 @@ pub(crate) fn prepare_list(list: &DisplayList, gpu: Option<&SharedGpuContext>) -
 }
 
 fn prepare_picture(picture: &GpuPicture, pixels: &Pixels, gpu: Option<&SharedGpuContext>) -> Result<(), String> {
+    // why: a picture that is already drawn needs its scene no more, and a held one comes back here every frame.
+    let is_drawn = match gpu {
+        Some(_) => matches!(picture.texture.get(), Some(Ok(_))),
+        None => picture.scene.cpu_is_done.load(Ordering::Acquire),
+    };
+    if is_drawn {
+        return Ok(());
+    }
     let scenes = picture.scene.get(gpu)?;
     if let Some((_, name)) = &picture.shared {
         output_index(&scenes, name)?;
@@ -831,14 +855,18 @@ fn render_on_gpu(picture: &GpuPicture, shared: &SharedGpuContext) -> Result<wgpu
     }
     // why: TextureSource::texture runs inside Painter's Vulkan queue lock, so parsing must happen earlier in prepare_list.
     let scenes = picture.scene.get_prepared_gpu()?;
-    encode_on_gpu(shared, |renderer| {
+    let drawn = encode_on_gpu(shared, |renderer| {
         let image = if scenes.len() == 1 {
             renderer.encode_and_submit(&scenes[0], picture.width, picture.height)
         } else {
             renderer.encode_and_submit_scenes(&refs(&scenes), picture.width, picture.height)
         };
         image.map(|image| image.texture)
-    })
+    });
+    if drawn.is_ok() {
+        picture.scene.forget_gpu();
+    }
+    drawn
 }
 
 fn encode_on_gpu<T>(
@@ -867,10 +895,8 @@ fn hold_for_gpu(
     shared: Option<(Arc<SharedDraw>, Arc<str>)>,
 ) {
     let mut pictures = GPU_PICTURES.lock().unwrap_or_else(PoisonError::into_inner);
-    if pictures.held.len() >= pictures.prune_at {
-        pictures.held.retain(|_, (held, _)| held.strong_count() > 0);
-        pictures.prune_at = (pictures.held.len() * 2).max(FIRST_PRUNE);
-    }
+    // why: a picture holds its scene with every texture in it, so one that is gone must not wait for others to go.
+    pictures.held.retain(|_, (held, _)| held.strong_count() > 0);
     let picture =
         GpuPicture { scene, width: pixels.width, height: pixels.height, window, shared, texture: OnceLock::new() };
     pictures.held.insert(Arc::as_ptr(pixels) as usize, (Arc::downgrade(pixels), Arc::new(picture)));
@@ -1554,11 +1580,13 @@ impl ThreeScenes {
                 let on_cpu = scene.clone();
                 let rgba = PixelBytes::lazy(move || {
                     let scenes = on_cpu.get_traced()?;
-                    counts
+                    let drawn = counts
                         .render(|threads| {
                             supermotion_3d::render_window(&refs(&scenes), (width, height), window, threads)
                         })
-                        .map(|image| image.rgba)
+                        .map(|image| image.rgba);
+                    on_cpu.forget_cpu();
+                    drawn
                 });
                 (scene, window, None, rgba)
             }
@@ -1719,12 +1747,21 @@ fn model_file(assets: &AssetResolver, src: &str, name: &str) -> supermotion_3d::
     Ok(path)
 }
 
+fn in_file<T>(src: &str, result: supermotion_3d::Result<T>) -> supermotion_3d::Result<T> {
+    result.map_err(|error| match src.starts_with("data:") || error.message().contains(src) {
+        true => error,
+        false => supermotion_3d::Error::new(format!("{src}: {error}")),
+    })
+}
+
 fn load_model(assets: &AssetResolver, src: &str) -> supermotion_3d::Result<ModelAsset> {
     static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-    let asset = supermotion_3d::load_model_asset_with(&read(assets, src)?, &mut |name| {
+    let bytes = read(assets, src)?;
+    let loaded = supermotion_3d::load_model_asset_with(&bytes, &mut |name| {
         let path = model_file(assets, src, name)?;
         std::fs::read(&path).map_err(|error| supermotion_3d::Error::new(format!("reading {}: {error}", path.display())))
-    })?;
+    });
+    let asset = in_file(src, loaded)?;
     if !asset.warnings().is_empty() {
         let warning = format!("warning: 3D model {src}: {}", asset.warnings().join("; "));
         if WARNED.lock().unwrap_or_else(PoisonError::into_inner).insert(warning.clone()) {
@@ -1874,7 +1911,7 @@ impl Assets for SharedLoader<'_> {
                 let picture = crate::bake::picture::read(rest).map_err(supermotion_3d::Error::new)?;
                 Texture::from_srgb_rgba8(picture.width, picture.height, &picture.rgba)?
             }
-            None => Texture::from_encoded(&read(&self.assets.assets, src)?)?,
+            None => in_file(src, Texture::from_encoded(&read(&self.assets.assets, src)?))?,
         });
         self.assets.textures.lock().unwrap_or_else(PoisonError::into_inner).insert_bounded(
             src.to_owned(),
@@ -1903,7 +1940,7 @@ impl Assets for SharedLoader<'_> {
         if let Some(map) = self.assets.env_maps.lock().unwrap_or_else(PoisonError::into_inner).get(src) {
             return Ok(map.clone());
         }
-        let map = Arc::new(EnvMap::load(&read(&self.assets.assets, src)?)?);
+        let map = Arc::new(in_file(src, EnvMap::load(&read(&self.assets.assets, src)?))?);
         self.assets.env_maps.lock().unwrap_or_else(PoisonError::into_inner).insert_bounded(
             src.to_owned(),
             map.clone(),
@@ -1933,7 +1970,7 @@ impl Assets for SharedLoader<'_> {
         if let Some(lut) = self.assets.luts.lock().unwrap_or_else(PoisonError::into_inner).get(src) {
             return Ok(lut.clone());
         }
-        let lut = Arc::new(Lut3D::from_bytes(&read(&self.assets.assets, src)?)?);
+        let lut = Arc::new(in_file(src, Lut3D::from_bytes(&read(&self.assets.assets, src)?))?);
         self.assets.luts.lock().unwrap_or_else(PoisonError::into_inner).insert_bounded(
             src.to_owned(),
             lut.clone(),
@@ -2796,6 +2833,13 @@ mount(() => <Composition id="grid" width={64} height={36} fps={10} durationInFra
             .unwrap();
         let error = loader.env_map("broken.hdr").err().map(|error| error.message().to_owned()).unwrap_or_default();
         assert!(error.contains("ends before"), "a truncated map names its cause: {error}");
+        assert!(error.contains("broken.hdr"), "and its file: {error}");
+        std::fs::write(dir.path().join("cut.png"), b"\x89PNG\r\n\x1a\n\0\0").unwrap();
+        let error = loader.texture("cut.png").err().map(|error| error.message().to_owned()).unwrap_or_default();
+        assert!(error.contains("cut.png"), "a cut picture names its file: {error}");
+        std::fs::write(dir.path().join("cut.glb"), b"glTF\x02\0\0\0").unwrap();
+        let error = loader.model("cut.glb").err().map(|error| error.message().to_owned()).unwrap_or_default();
+        assert!(error.contains("cut.glb"), "a cut model names its file: {error}");
     }
 
     #[test]
@@ -2870,6 +2914,19 @@ mount(() => <Composition id="grid" width={64} height={36} fps={10} durationInFra
             let serial = fresh.picture(&fresh_hash, 32, 24).expect("picture").rgba.load().expect("renders").to_vec();
             assert_eq!(outputs[i], serial, "parallel frame {i} matches serial render");
         }
+    }
+
+    #[test]
+    fn a_picture_lets_go_of_its_parsed_scene_once_it_is_drawn() {
+        let (_dir, scenes) = scenes();
+        let picture = |x: f32| {
+            let json = PBR_SCENE.replace("0.4,1.2,4.6", &format!("{x:.2},1.2,4.6"));
+            scenes.picture(&scenes.store(&json).expect("stored"), 32, 24).expect("picture")
+        };
+        let first = picture(0.4);
+        first.rgba.load().expect("renders");
+        let held = super::held_picture(&first).expect("held");
+        assert!(held.scene.parsed_cpu.lock().unwrap().is_none(), "a drawn picture holds no textures");
     }
 
     #[test]
@@ -3429,11 +3486,13 @@ mount(() => <Composition id="grid" width={64} height={36} fps={10} durationInFra
             "{:?}",
             workload.features
         );
-        assert!(
-            workload.features.iter().any(|f| f == "caustics (photon mapping)"),
-            "{:?}",
-            workload.features
-        );
+        assert!(workload.features.iter().any(|f| f == "caustics (photon mapping)"), "{:?}", workload.features);
+
+        let caustics_only = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"none","quality":{"caustics":true},"objects":[]}"#;
+        let list = resolve_single_3d(&scenes, caustics_only, 64, 48);
+        let workload = super::slow_cpu_workload(&[(list, 1)], 1, 1).expect("caustics-only detected");
+        assert!(workload.has_path_tracing);
+        assert_eq!(workload.features, vec!["caustics (photon mapping)"]);
 
         let normal_pass = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"none","output":"normal","quality":{"mode":"path","samples":64},"objects":[]}"#;
         let list = resolve_single_3d(&scenes, normal_pass, 1920, 1080);
@@ -3486,14 +3545,19 @@ mount(() => <Composition id="grid" width={64} height={36} fps={10} durationInFra
     fn slow_cpu_workload_detects_high_res_volumes_and_screen_space_passes() {
         let (_dir, scenes) = scenes();
         let volume_scene = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"studio","objects":[{"kind":"volume","type":"cloud","steps":96}]}"#;
-        let vol_list = resolve_single_3d(&scenes, volume_scene, 1920, 1080);
-        let vol = super::slow_cpu_workload(&[(vol_list, 1)], 1, 1).expect("1080p volume detected");
+        let vol_list = resolve_single_3d(&scenes, volume_scene, 1080, 1920);
+        assert!(super::slow_cpu_workload(&[(vol_list.clone(), 1)], 1, 1).is_none());
+        assert!(super::slow_cpu_workload(&[(vol_list.clone(), 1)], 9, 1).is_none());
+        let vol = super::slow_cpu_workload(&[(vol_list, 1)], 10, 1).expect("multi-frame volume detected");
         assert!(!vol.has_path_tracing);
         assert!(vol.features.iter().any(|f| f == "Volume3D (96 steps)"), "{:?}", vol.features);
 
         let multi_pass = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"studio","ssao":{"radius":0.5,"intensity":1.0},"dof":{"focusDistance":4,"aperture":0.8,"maxBlur":0.04},"post":{"ssr":{"strength":0.5}},"godRays":{"position":[0,3,-20],"intensity":3},"objects":[]}"#;
-        let hd_list = resolve_single_3d(&scenes, multi_pass, 1920, 1080);
-        let hd = super::slow_cpu_workload(&[(hd_list, 1)], 1, 1).expect("1080p combined passes detected");
+        let hd_list = resolve_single_3d(&scenes, multi_pass, 1080, 1920);
+        assert!(super::slow_cpu_workload(&[(hd_list.clone(), 1)], 1, 1).is_none());
+        assert!(super::slow_cpu_workload(&[(hd_list.clone(), 1)], 9, 1).is_none());
+        let hd = super::slow_cpu_workload(&[(hd_list, 1)], 300, 1).expect("multi-frame combined passes detected");
+        assert!(!hd.has_path_tracing);
         for expected in ["depth of field (dof)", "SSAO ambient occlusion", "screen-space reflections (ssr)", "god rays"]
         {
             assert!(hd.features.iter().any(|f| f == expected), "missing {expected} in {:?}", hd.features);
@@ -3503,6 +3567,19 @@ mount(() => <Composition id="grid" width={64} height={36} fps={10} durationInFra
         let ssr_720p_still = resolve_single_3d(&scenes, single_ssr, 1280, 720);
         assert!(super::slow_cpu_workload(&[(ssr_720p_still.clone(), 1)], 1, 1).is_none());
         let ssr_720p_video = super::slow_cpu_workload(&[(ssr_720p_still, 1)], 30, 1).expect("720p multi-frame ssr");
+        assert!(!ssr_720p_video.has_path_tracing);
         assert!(ssr_720p_video.features.iter().any(|f| f == "screen-space reflections (ssr)"));
+
+        let uhd_list = resolve_single_3d(&scenes, multi_pass, 3840, 2160);
+        assert!(super::slow_cpu_workload(&[(uhd_list.clone(), 1)], 1, 1).is_none());
+        assert!(super::slow_cpu_workload(&[(uhd_list.clone(), 1)], 9, 1).is_none());
+        let uhd_video = super::slow_cpu_workload(&[(uhd_list, 1)], 10, 1).expect("uhd video detected");
+        assert!(!uhd_video.has_path_tracing);
+
+        let mb_list = resolve_single_3d(&scenes, multi_pass, 1920, 1080);
+        assert!(super::slow_cpu_workload(&[(mb_list.clone(), 1)], 9, 8).is_none());
+        let mb_video = super::slow_cpu_workload(&[(mb_list, 1)], 10, 4).expect("motion blur video detected");
+        assert!(!mb_video.has_path_tracing);
+        assert!(mb_video.features.iter().any(|f| f == "3D motion blur (4x subframes)"), "{:?}", mb_video.features);
     }
 }

@@ -443,11 +443,8 @@ impl SettleState {
             self.due_present.store(false, Ordering::Release);
             return;
         };
-        let (negative, delta) = if at >= self.base {
-            (false, at.duration_since(self.base))
-        } else {
-            (true, self.base.duration_since(at))
-        };
+        let (negative, delta) =
+            if at >= self.base { (false, at.duration_since(self.base)) } else { (true, self.base.duration_since(at)) };
         let nanos = u64::try_from(delta.as_nanos()).unwrap_or(u64::MAX);
         self.due_negative.store(negative, Ordering::Relaxed);
         self.due_nanos.store(nanos, Ordering::Relaxed);
@@ -1010,12 +1007,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         Ok(FrameOutput { frame, time, batches })
     }
 
-    pub(crate) fn step_at_into(
-        &mut self,
-        frame: u32,
-        offset: f64,
-        out: &mut Vec<MountBatch>,
-    ) -> Result<f64, Error> {
+    pub(crate) fn step_at_into(&mut self, frame: u32, offset: f64, out: &mut Vec<MountBatch>) -> Result<f64, Error> {
         out.clear();
         if self.selected.is_none() {
             self.select(None)?;
@@ -1470,7 +1462,10 @@ impl<M: TextEngine + 'static> Driver<M> {
         {
             crate::app_log::uncaught_reported(message);
             let message = self.symbolicate(message);
-            return Err(Error::engine(format!("the app failed: {message}")));
+            // why: frame 0 is also where an error before any frame shows up, so only a later one says when it happened.
+            let when =
+                if self.frame_now >= 1.0 { format!(" at frame {}", self.frame_now.floor()) } else { String::new() };
+            return Err(Error::engine(format!("the app failed{when}: {message}")));
         }
         if self.has_shared_error.load(Ordering::Acquire) {
             let shared = lock(&self.shared);
@@ -1983,7 +1978,7 @@ fn parse_effects(value: Option<&Value>) -> Result<Option<Effects>, String> {
     }))
 }
 
-const MAX_ENVELOPE_POINTS: usize = 64;
+const MAX_ENVELOPE_POINTS: usize = 1024;
 
 fn positive_u32(data: &Value, key: &str) -> Result<u32, String> {
     let value =
@@ -5020,9 +5015,9 @@ mod tests {
         let clip = audio(json!({ "envelope": [[0, 0], [1.5, 1]], "loop": true })).expect("a playable envelope");
         assert_eq!(clip.envelope, [(0.0, 0.0), (1.5, 1.0)]);
         assert!(clip.looped);
-        let many: Vec<Value> = (0..65).map(|index| json!([f64::from(index) / 100.0, 0.5])).collect();
-        let error = audio(json!({ "envelope": many })).expect_err("65 points are rejected");
-        assert!(error.contains("at most 64"), "{error}");
+        let many: Vec<Value> = (0..1025).map(|index| json!([f64::from(index) / 100.0, 0.5])).collect();
+        let error = audio(json!({ "envelope": many })).expect_err("1025 points are rejected");
+        assert!(error.contains("at most 1024"), "{error}");
         let plain = audio(json!({ "envelope": null })).expect("no envelope");
         assert!(plain.envelope.is_empty() && !plain.looped);
 
@@ -5554,5 +5549,38 @@ mount(() => <Composition id="c" width={160} height={120} fps={30} durationInFram
             let color = timeline::eval_color_spec(5.0, &spec);
             assert_ne!(color, Color::TRANSPARENT);
         }
+    }
+
+    #[test]
+    fn report_errors_includes_frame_number_only_from_frame_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("nsh.json"), "{}").unwrap();
+        let entry = dir.path().join("err.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount, View } from "nsh";
+import { Composition } from "supermotion";
+function Scene() {
+  return <View />;
+}
+mount(() => <Composition id="err" width={64} height={64} fps={30} durationInFrames={60} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        let mut driver =
+            Driver::start(&bundle, Size::new(Points(64.0), Points(64.0)), 1.0, nsh_core::ApproxTextEngine).unwrap();
+        driver.sink.report_error("boom");
+        driver.frame_now = 0.0;
+        let at_zero = driver.report_errors().unwrap_err().to_string();
+        assert!(!at_zero.contains("at frame"), "{at_zero}");
+        assert!(at_zero.contains("the app failed: boom"), "{at_zero}");
+        driver.frame_now = 50.0;
+        let at_fifty = driver.report_errors().unwrap_err().to_string();
+        assert!(at_fifty.contains("the app failed at frame 50: boom"), "{at_fifty}");
+        driver.frame_now = 50.75;
+        let at_subframe = driver.report_errors().unwrap_err().to_string();
+        assert!(at_subframe.contains("the app failed at frame 50: boom"), "{at_subframe}");
     }
 }

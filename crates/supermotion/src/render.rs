@@ -851,6 +851,7 @@ impl StillSession {
                 },
             )?),
         };
+        crate::unknown_props::warn_bundle(&bundle);
         let can_direct_seek = bundle.studio && bundle_can_direct_seek(&bundle);
         let can_parallel_step = bundle.studio && bundle_can_parallel_step(&bundle);
         let answers = KitAnswers::default();
@@ -1885,6 +1886,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
         )?),
     };
     profiler.add_bundle(bundle_started.elapsed());
+    crate::unknown_props::warn_bundle(&bundle);
     let muted = matches!(&config.mode, Mode::Video { encoding, .. } if encoding.muted);
     let silent = matches!(config.mode, Mode::Video { codec: Codec::Gif | Codec::WebpAnim | Codec::Apng, .. });
     let answers = KitAnswers::default();
@@ -4766,14 +4768,8 @@ impl FramePainter {
         if !on_gpu {
             self.cpu_slow_gate.check(&stepped.parts, self.expected_frames, stepped.total)?;
         }
-        let painter = self.painters.get(
-            on_gpu,
-            &self.assets,
-            &self.fonts,
-            &self.gpu,
-            &self.images,
-            Some(&self.shared_caches),
-        )?;
+        let painter =
+            self.painters.get(on_gpu, &self.assets, &self.fonts, &self.gpu, &self.images, Some(&self.shared_caches))?;
         match stepped.parts.as_slice() {
             [(list, _)] => paint_list(
                 painter,
@@ -4873,6 +4869,7 @@ pub(crate) struct CpuSlowGate {
     allow_slow_cpu: bool,
     interactive: bool,
     consented: bool,
+    warned: bool,
 }
 
 impl CpuSlowGate {
@@ -4881,7 +4878,7 @@ impl CpuSlowGate {
     }
 
     fn from_parts(renderer: Renderer, allow_slow_cpu: bool, interactive: bool) -> Self {
-        Self { renderer, allow_slow_cpu, interactive, consented: false }
+        Self { renderer, allow_slow_cpu, interactive, consented: false, warned: false }
     }
 
     pub(crate) fn set_allow_slow_cpu(&mut self, allow: bool) {
@@ -4900,7 +4897,10 @@ impl CpuSlowGate {
         let Some(workload) = crate::three::slow_cpu_workload(parts, frame_count, motion_blur_samples) else {
             return Ok(());
         };
-        let is_tty = self.interactive && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+        let is_tty = workload.has_path_tracing
+            && self.interactive
+            && std::io::stdin().is_terminal()
+            && std::io::stderr().is_terminal();
         if !is_tty {
             let mut empty = std::io::empty();
             let mut sink = std::io::sink();
@@ -4934,11 +4934,17 @@ impl CpuSlowGate {
         } else {
             frame_label
         };
-        let speed_note = if workload.has_path_tracing {
-            "Ray tracing on CPU can drop below 1 fps and turn a short render into hours"
-        } else {
-            "GPU-heavy 3D passes on CPU can drop below 1 fps and take much longer than on a GPU"
-        };
+        if !workload.has_path_tracing {
+            if !self.warned {
+                self.warned = true;
+                log::warn!(
+                    target: USER_LOG_TARGET,
+                    "slow CPU render ({reason}; {size_label}): {features}. Use a GPU (--renderer gpu) for faster renders, or pass --allow-slow-cpu (MCP: allow_slow_cpu: true, env: {ALLOW_SLOW_CPU_ENV}=1) to silence this warning"
+                );
+            }
+            return Ok(());
+        }
+        let speed_note = "Ray tracing on CPU can drop below 1 fps and turn a short render into hours";
         if is_tty {
             let _ = write!(
                 err,
@@ -7297,6 +7303,7 @@ fn render_audio_inner(job: &RenderJob, bundle: Option<Arc<Bundle>>) -> Result<Au
             &CompileOptions { extensions: job.extensions.clone(), fps: job.fps, ..CompileOptions::default() },
         )?),
     };
+    crate::unknown_props::warn_bundle(&bundle);
     let props = props_over_studio(job.studio.as_ref(), job.props.clone());
     let pass = AudioPass {
         answers: KitAnswers::default(),
@@ -7362,15 +7369,47 @@ pub(crate) fn find_composition_meta<'a>(
 }
 
 fn even_scale(width: u32, height: u32, scale: f32) -> f32 {
-    let window = |pixels: u32| {
-        let even = (pixels as f32 * scale / 2.0).round().max(1.0) * 2.0;
-        ((even - 0.5) / pixels as f32, (even + 0.5) / pixels as f32)
+    if width == 0 || height == 0 || !scale.is_finite() || scale <= 0.0 {
+        return scale;
+    }
+    let nearest_even = |pixels: u32| ((pixels as f32 * scale / 2.0).round().max(1.0) as i64) * 2;
+    let midpoint_for = |even_w: i64, even_h: i64| -> Option<f32> {
+        if even_w < 2 || even_h < 2 {
+            return None;
+        }
+        let w = width as f32;
+        let h = height as f32;
+        let low = ((even_w as f32 - 0.5) / w).max((even_h as f32 - 0.5) / h);
+        let high = ((even_w as f32 + 0.5) / w).min((even_h as f32 + 0.5) / h);
+        if low >= high {
+            return None;
+        }
+        let mid = (low + high) / 2.0;
+        let rounded_w = (w * mid).round().max(1.0) as u32;
+        let rounded_h = (h * mid).round().max(1.0) as u32;
+        (rounded_w.is_multiple_of(2) && rounded_h.is_multiple_of(2)).then_some(mid)
     };
-    let (width_low, width_high) = window(width);
-    let (height_low, height_high) = window(height);
-    let low = width_low.max(height_low);
-    let high = width_high.min(height_high);
-    if low < high { (low + high) / 2.0 } else { scale }
+    let ew = nearest_even(width);
+    let eh = nearest_even(height);
+    if let Some(mid) = midpoint_for(ew, eh) {
+        return mid;
+    }
+    let mut best: Option<(f32, f32)> = None;
+    for dw in -4..=4 {
+        for dh in -4..=4 {
+            let (Some(cand_w), Some(cand_h)) = (ew.checked_add(2 * dw), eh.checked_add(2 * dh)) else {
+                continue;
+            };
+            let Some(mid) = midpoint_for(cand_w, cand_h) else {
+                continue;
+            };
+            let dist = (mid - scale).abs();
+            if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+                best = Some((dist, mid));
+            }
+        }
+    }
+    best.map_or(scale, |(_, mid)| mid)
 }
 
 fn sequence_for(dir: &Path, format: ImageFormat, pattern: Option<&str>) -> Result<ImageSequence, Error> {
@@ -8581,12 +8620,80 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
 
     #[test]
     fn a_draft_scale_keeps_both_sides_even() {
-        for (width, height) in [(1080, 1350), (1920, 1080), (1280, 720), (1080, 1920)] {
+        for (width, height) in
+            [(270, 480), (480, 270), (135, 240), (302, 538), (1080, 1350), (1920, 1080), (1280, 720), (1080, 1920)]
+        {
             let scale = even_scale(width, height, 0.5);
             assert_eq!((width as f32 * scale).round() as u32 % 2, 0, "{width}x{height}");
             assert_eq!((height as f32 * scale).round() as u32 % 2, 0, "{width}x{height}");
             assert!((scale - 0.5).abs() < 0.01, "{width}x{height}: {scale}");
         }
+    }
+
+    #[test]
+    fn render_and_still_warn_on_unknown_props() {
+        crate::app_log::print_to_stderr();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("nsh.json"), "{}").unwrap();
+        let entry = dir.path().join("video.tsx");
+        std::fs::write(
+            &entry,
+            r#"import { mount } from "nsh";
+import { Composition, LowerThird } from "supermotion";
+
+function Scene() {
+  return <LowerThird name="Ada" titel="Hi" />;
+}
+
+mount(() => <Composition id="main" width={320} height={180} fps={30} durationInFrames={2} component={Scene} />);
+"#,
+        )
+        .unwrap();
+        let bundle = Arc::new(crate::bundle::compile(&entry).expect("bundle compiles"));
+        let expected = "MOTION_E008 video.tsx:5:33: <LowerThird> has no prop `titel`; did you mean `title`? (props: durationInFrames, name, side, style, theme, title)";
+        assert_eq!(crate::unknown_props::warnings_for_bundle(&bundle), [expected]);
+
+        let mut job = RenderJob::new(&entry, dir.path().join("out.mp4"));
+        job.null_encoder = true;
+        job.renderer = Renderer::Cpu;
+        let summary = render_with_bundle(&job, Arc::clone(&bundle), false, |_| {}).expect("render succeeds");
+        assert!(summary.warnings.iter().any(|warning| warning == expected), "{:?}", summary.warnings);
+
+        let still_warnings = crate::app_log::Warnings::collect();
+        let captures = render_stills(
+            StillSessionConfig {
+                entry,
+                bundle: Some(bundle),
+                composition: None,
+                scale: 1.0,
+                fps: None,
+                props: None,
+                motion_blur: None,
+                system_fonts: false,
+                cancel: Cancel::new(),
+                delay_timeout: DriverOptions::default().delay_timeout,
+                extensions: Extensions::default(),
+                renderer: Renderer::Cpu,
+                allow_software_gpu: false,
+                allow_slow_cpu: false,
+                interactive_cpu_prompt: false,
+                studio: None,
+                initial_frame: None,
+                crop: None,
+            },
+            &[StillTarget {
+                frame: 0,
+                output: dir.path().join("still.png"),
+                format: ImageFormat::Png,
+                crop: None,
+                scope: None,
+                capture_list: false,
+            }],
+        )
+        .expect("render_stills succeeds");
+        assert_eq!(captures.len(), 1);
+        let captured = still_warnings.take();
+        assert!(captured.iter().any(|warning| warning == expected), "{captured:?}");
     }
 
     #[test]
@@ -11182,6 +11289,45 @@ mount(() => <Composition id="session" width={96} height={64} fps={30} durationIn
         let mut err = Vec::new();
         gate.gate_workload(&workload, false, &mut input, &mut err).expect("allow_slow_cpu opts in");
         assert!(err.is_empty());
+    }
+
+    fn sample_heavy_3d_workload() -> crate::three::SlowCpuWorkload {
+        crate::three::SlowCpuWorkload {
+            features: vec!["depth of field (dof)".to_owned(), "SSAO ambient occlusion".to_owned()],
+            max_width: 1080,
+            max_height: 1920,
+            frames: 300,
+            has_path_tracing: false,
+        }
+    }
+
+    #[test]
+    fn cpu_slow_gate_warns_once_and_continues_for_non_pathtraced_videos() {
+        let heavy = sample_heavy_3d_workload();
+        for is_tty in [false, true] {
+            let mut gate = CpuSlowGate::from_parts(Renderer::Cpu, false, is_tty);
+            let mut input = std::io::Cursor::new(b"n\n".as_slice());
+            let mut err = Vec::new();
+            gate.gate_workload(&heavy, is_tty, &mut input, &mut err).expect("must continue without refusing");
+            assert!(gate.warned);
+            assert!(!gate.consented);
+            assert!(err.is_empty(), "must not write interactive prompt for non-pathtraced video");
+            assert_eq!(input.position(), 0, "must not read stdin for non-pathtraced video");
+
+            gate.gate_workload(&heavy, is_tty, &mut input, &mut err).expect("second call stays allowed");
+            assert!(gate.warned);
+            assert!(!gate.consented);
+
+            let path = sample_path_workload();
+            let error = gate.gate_workload(&path, false, &mut input, &mut err).expect_err("path tracing still refused");
+            assert_eq!(error.code(), crate::error::code::SLOW_CPU);
+        }
+
+        let mut opted_in = CpuSlowGate::from_parts(Renderer::Cpu, true, false);
+        let mut input = std::io::Cursor::new(b"".as_slice());
+        let mut err = Vec::new();
+        opted_in.gate_workload(&heavy, false, &mut input, &mut err).expect("allow_slow_cpu silences warning");
+        assert!(!opted_in.warned);
     }
 
     #[test]

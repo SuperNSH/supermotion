@@ -7,6 +7,7 @@ import type { PhysicsBodies, PhysicsRelease } from "./physics";
 import type { Vec3 } from "./three";
 
 export type FractureOptions = {
+  name?: string;
   pieces?: number;
   at?: Vec3;
   spread?: number | Vec3;
@@ -51,9 +52,9 @@ type CutPiece = Omit<FracturePiece, "name" | "neighbors"> & { neighbors: number[
 
 const made = new Map<string, Fracture>();
 
-function named(src: string, cut: CutPiece[]): FracturePiece[] {
+function named(src: string, cut: CutPiece[], prefix: string | undefined): FracturePiece[] {
   const file = src.split(/[\\/]/).pop() ?? src;
-  const stem = file.replace(/\.[^.]*$/, "");
+  const stem = prefix ?? file.replace(/\.[^.]*$/, "");
   const name = (index: number) => `${stem}-${index}`;
   return cut.map((piece, index) => ({ ...piece, name: name(index), neighbors: piece.neighbors.map(name) }));
 }
@@ -69,8 +70,9 @@ export function fracture(src: string, options: FractureOptions = {}): Fracture {
       }
     }
   }
-  const request = { src, ...options };
-  const key = JSON.stringify(request);
+  const { name: prefix, ...cutting } = options;
+  const request = { src, ...cutting };
+  const key = JSON.stringify([prefix, request]);
   const known = made.get(key);
   if (known !== undefined) return known;
   let answer: { pieces: FracturePiece[] } | { error: Error } | undefined;
@@ -78,7 +80,7 @@ export function fracture(src: string, options: FractureOptions = {}): Fracture {
     .then(() => sharedCall<CutPiece[]>("fracture", request))
     .then(
       (cut) => {
-        answer = { pieces: named(src, cut) };
+        answer = { pieces: named(src, cut, prefix) };
       },
       (reason: unknown) => {
         answer = { error: reason instanceof Error ? reason : new Error(String(reason)) };
@@ -86,7 +88,7 @@ export function fracture(src: string, options: FractureOptions = {}): Fracture {
     );
   const pieces = (): FracturePiece[] => {
     if (answer === undefined) {
-      throw new BakePending(`fracture: ${src} is not cut yet; call fracture() at the top of the file`, settled);
+      throw new BakePending(`fracture: ${src} is not cut yet; call fracture() at the top of the file and pass bakes={() => ({ ... })} as a function`, settled);
     }
     if ("error" in answer) throw answer.error;
     return answer.pieces;

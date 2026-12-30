@@ -4331,7 +4331,7 @@
   {
     "name": "Fluid3D.at",
     "kind": "setting",
-    "one_line": "Reads the liquid at this frame, including fractions. Defaults to the composition frame.",
+    "one_line": "Reads the liquid at this frame, including fractions. Defaults to the local frame.",
     "plain": ["pause a splash", "scrub through a pour", "reverse the liquid", "slow down flowing water"],
     "technical": ["fluid sample frame"],
     "related": ["Fluid3D", "physics"],
@@ -4691,7 +4691,7 @@
   {
     "name": "fracture",
     "kind": "function",
-    "one_line": "Cuts a 3D model file into solid pieces with inside faces, ready for physics to knock apart.",
+    "one_line": "Cuts a 3D model file into solid pieces with inside faces, ready for physics to knock apart. Pass name when a bake holds more than one of the same file.",
     "plain": ["demolish a house model", "smash a statue to rubble", "crumble a 3d model", "wrecking ball hits a building", "blow up a model"],
     "technical": ["mesh fracture", "voronoi fracture", "destruction simulation", "rigid body debris"],
     "related": ["Pieces3D", "physics", "shatter", "Mesh.cut"],
@@ -5022,15 +5022,6 @@
     "example": "<Light type=\"directional\" position={[2, 4, 3]} shadowBlurSamples={8} />"
   },
   {
-    "name": "Light.shadowCascades",
-    "kind": "setting",
-    "one_line": "Splits directional shadows into 1 to 4 depth cascades for wide scenes.",
-    "plain": ["crisp distant sun shadows", "cascaded directional shadows", "sharp near and far shadows", "wide terrain shadow cascades"],
-    "technical": ["cascaded shadow maps", "csm"],
-    "related": ["Scene3D.shadows", "Light.shadowNormalBias"],
-    "example": "<Light type=\"directional\" position={[4, 8, 4]} shadowCascades={3} />"
-  },
-  {
     "name": "Light.shadowNormalBias",
     "kind": "setting",
     "one_line": "Offsets shadow lookups along the surface normal to prevent self-shadow acne.",
@@ -5145,7 +5136,7 @@
     "plain": ["colour each segment endpoint", "gradient line segments", "multicolour wireframe segments", "per vertex segment tint"],
     "technical": ["segment vertex colors"],
     "related": ["LineSegments3D", "Line3D.colors"],
-    "example": "<LineSegments3D points={[[0, 0, 0], [1, 0, 0]]} colors={[\"#f00\", \"#00f\"]} />"
+    "example": "<LineSegments3D segments={[[[0, 0, 0], [1, 0, 0]]]} colors={[\"#f00\", \"#00f\"]} />"
   },
   {
     "name": "LineSegments3D.dashOffset",
@@ -5154,7 +5145,7 @@
     "plain": ["shift segment dashes", "animate dashed segments", "marching dashes on segments", "slide dash phase"],
     "technical": ["segment dash offset"],
     "related": ["LineSegments3D.dashSize", "LineSegments3D.gapSize"],
-    "example": "<LineSegments3D points={[[0, 0, 0], [2, 0, 0]]} dashSize={0.2} gapSize={0.1} dashOffset={0.1} />"
+    "example": "<LineSegments3D segments={[[[0, 0, 0], [2, 0, 0]]]} dashSize={0.2} gapSize={0.1} dashOffset={0.1} />"
   },
   {
     "name": "LineSegments3D.dashScale",
@@ -5163,7 +5154,7 @@
     "plain": ["scale segment dashes", "tighter dashes on segments", "wider segment dash pattern", "stretch segment dashes"],
     "technical": ["segment dash scale"],
     "related": ["LineSegments3D.dashSize", "LineSegments3D.gapSize"],
-    "example": "<LineSegments3D points={[[0, 0, 0], [2, 0, 0]]} dashSize={0.2} gapSize={0.1} dashScale={2} />"
+    "example": "<LineSegments3D segments={[[[0, 0, 0], [2, 0, 0]]]} dashSize={0.2} gapSize={0.1} dashScale={2} />"
   },
   {
     "name": "LineSegments3D.dashSize",
@@ -5172,7 +5163,7 @@
     "plain": ["dashed 3d segments", "broken line segments", "dash length on segments", "dotted wireframe segments"],
     "technical": ["segment dash size"],
     "related": ["LineSegments3D.gapSize", "LineSegments3D.dashOffset"],
-    "example": "<LineSegments3D points={[[0, 0, 0], [2, 0, 0]]} dashSize={0.2} gapSize={0.1} />"
+    "example": "<LineSegments3D segments={[[[0, 0, 0], [2, 0, 0]]]} dashSize={0.2} gapSize={0.1} />"
   },
   {
     "name": "LineSegments3D.gapSize",
@@ -5181,7 +5172,7 @@
     "plain": ["gap between segment dashes", "empty gap on segments", "spacing in dashed segments", "segment dash spacing"],
     "technical": ["segment gap size"],
     "related": ["LineSegments3D.dashSize", "LineSegments3D.dashOffset"],
-    "example": "<LineSegments3D points={[[0, 0, 0], [2, 0, 0]]} dashSize={0.2} gapSize={0.1} />"
+    "example": "<LineSegments3D segments={[[[0, 0, 0], [2, 0, 0]]]} dashSize={0.2} gapSize={0.1} />"
   },
   {
     "name": "Emitter3D",
@@ -5696,7 +5687,7 @@
     "plain": ["straight line 3d sampler", "lerp segment curve", "linear 3d path helper", "point along 3d segment"],
     "technical": ["linear 3d curve"],
     "related": ["createCurvePath", "quadraticBezier3"],
-    "example": "const curve = lineCurve3([0, 0, 0], [2, 1, 0]);"
+    "example": "const p = lineCurve3([0, 0, 0], [2, 1, 0], 0.5);"
   },
   {
     "name": "material.alphaMap",
@@ -5858,7 +5849,7 @@
     "plain": ["smooth jagged 3d edges", "post process anti aliasing", "fxaa edge smoothing", "clean aliased 3d outlines"],
     "technical": ["fxaa post pass", "screen space anti aliasing"],
     "related": ["Scene3D.antialias", "Scene3D.post"],
-    "example": "post={{ aa: true }}"
+    "example": "post={{ aa: \"fxaa\" }}"
   },
   {
     "name": "post.anamorphicFlare",
@@ -5867,7 +5858,7 @@
     "plain": ["wide horizontal lens streaks", "sci fi anamorphic glare", "cinema blue streak flare", "horizontal highlight bloom"],
     "technical": ["anamorphic streak flare"],
     "related": ["Scene3D.bloom", "LensFlare3D"],
-    "example": "post={{ anamorphicFlare: 0.6 }}"
+    "example": "post={{ anamorphicFlare: { threshold: 0.7, intensity: 0.6, length: 0.5 } }}"
   },
   {
     "name": "post.glitch",
@@ -5876,7 +5867,7 @@
     "plain": ["digital glitch on 3d", "cyberpunk scanline tear", "vhs jitter on 3d scene", "corrupted signal 3d pass"],
     "technical": ["3d post glitch"],
     "related": ["Fx.glitch", "Scene3D.post"],
-    "example": "post={{ glitch: 0.5 }}"
+    "example": "post={{ glitch: { amount: 0.5 } }}"
   },
   {
     "name": "post.gtao",
@@ -5885,7 +5876,7 @@
     "plain": ["deep contact corner shadows", "ground truth ambient occlusion", "rich crevice shading 3d", "soft contact darkening"],
     "technical": ["gtao", "ground truth ao"],
     "related": ["Scene3D.ssao", "Scene3D.post"],
-    "example": "post={{ gtao: 0.7 }}"
+    "example": "post={{ gtao: true }}"
   },
   {
     "name": "post.halftone",
@@ -5894,7 +5885,7 @@
     "plain": ["comic book dot 3d", "newspaper print dots render", "halftone screen on 3d", "pop art dots 3d"],
     "technical": ["3d halftone screen"],
     "related": ["Fx.halftone", "Scene3D.post"],
-    "example": "post={{ halftone: 0.6 }}"
+    "example": "post={{ halftone: { scale: 6, dotSize: 0.8 } }}"
   },
   {
     "name": "post.outline",
@@ -5903,7 +5894,7 @@
     "plain": ["cel ink outlines on 3d", "cartoon edge lines render", "technical blueprint edges 3d", "ink contour around objects"],
     "technical": ["screen space outline", "edge detection pass"],
     "related": ["Edges3D", "material.toonSteps"],
-    "example": "post={{ outline: 0.8 }}"
+    "example": "post={{ outline: { thickness: 2, threshold: 0.1 } }}"
   },
   {
     "name": "post.sharpen",
@@ -5921,7 +5912,7 @@
     "plain": ["glossy floor reflections", "mirror wet street reflections", "screen space reflection bounce", "shiny surface reflects scene"],
     "technical": ["screen space reflections", "ssr"],
     "related": ["Reflector3D", "material.roughness"],
-    "example": "post={{ ssr: 0.6 }}"
+    "example": "post={{ ssr: { strength: 0.6, maxDistance: 6 } }}"
   },
   {
     "name": "post.tiltShift",
@@ -5930,7 +5921,7 @@
     "plain": ["miniature toy city blur", "diorama tilt shift focus", "blur top and bottom 3d", "tiny scale model look"],
     "technical": ["tilt shift blur", "miniature faking"],
     "related": ["Scene3D.dof", "Scene3D.post"],
-    "example": "post={{ tiltShift: 0.5 }}"
+    "example": "post={{ tiltShift: { focus: 0.5, range: 0.15, blur: 6 } }}"
   },
   {
     "name": "quadraticBezier3",

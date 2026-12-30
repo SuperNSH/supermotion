@@ -261,8 +261,8 @@ fn names_of(object: &Value) -> Vec<String> {
         Value::Array(list) => names.extend(list.iter().filter_map(Value::as_str).map(str::to_owned)),
         _ => {}
     }
-    let watch = &object["watch"];
-    names.extend(watch.as_str().or(watch["name"].as_str()).map(str::to_owned));
+    let watches = object["watch"].as_array().into_iter().flatten();
+    names.extend(watches.filter_map(|watch| watch["name"].as_str()).map(str::to_owned));
     names.extend(object["objectId"].as_u64().map(|id| id.to_string()));
     names
 }
@@ -751,8 +751,10 @@ mount(() => <Composition id="scene" width={{160}} height={{90}} fps={{10}} durat
     fn a_name_comes_from_a_group_a_watch_or_an_object_id() {
         let named = |object: Value| names_of(&object);
         assert_eq!(named(json!({ "lightGroup": ["cast", "kai"], "objectId": 7 })), ["cast", "kai", "7"]);
-        assert_eq!(named(json!({ "watch": "hero" })), ["hero"]);
-        assert_eq!(named(json!({ "watch": { "name": "mayor", "size": 0.02 } })), ["mayor"]);
+        assert_eq!(
+            named(json!({ "watch": [{ "name": "mayor", "size": 0.02 }, { "name": "crowd" }] })),
+            ["mayor", "crowd"]
+        );
         assert!(named(json!({ "kind": "mesh" })).is_empty());
     }
 

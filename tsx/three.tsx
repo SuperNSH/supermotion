@@ -55,6 +55,8 @@ export type ProceduralOptions3D = {
   color?: boolean;
   flipY?: boolean;
   anisotropy?: number;
+  mipmaps?: boolean;
+  maxAnisotropy?: number;
 };
 
 export type TextureSource3D =
@@ -69,6 +71,8 @@ export type TextureSource3D =
       color?: boolean;
       flipY?: boolean;
       anisotropy?: number;
+      mipmaps?: boolean;
+      maxAnisotropy?: number;
     }
   | {
       svg: string;
@@ -83,6 +87,8 @@ export type TextureSource3D =
       color?: boolean;
       flipY?: boolean;
       anisotropy?: number;
+      mipmaps?: boolean;
+      maxAnisotropy?: number;
     }
   | {
       scene: Scene3DDesc | string;
@@ -96,6 +102,8 @@ export type TextureSource3D =
       color?: boolean;
       flipY?: boolean;
       anisotropy?: number;
+      mipmaps?: boolean;
+      maxAnisotropy?: number;
     }
   | {
       canvas: string;
@@ -109,6 +117,8 @@ export type TextureSource3D =
       color?: boolean;
       flipY?: boolean;
       anisotropy?: number;
+      mipmaps?: boolean;
+      maxAnisotropy?: number;
     }
   | ({ procedural: ProceduralKind3D } & ProceduralOptions3D);
 
@@ -341,7 +351,6 @@ export type LightDesc3D = {
   shadowBias?: number;
   shadowNormalBias?: number;
   shadowBlurSamples?: number;
-  shadowCascades?: number;
   shadowBounds?: number;
   penumbra?: number;
   distance?: number;
@@ -794,7 +803,6 @@ export type LightProps = Reactive3D<{
   shadowBias?: number;
   shadowNormalBias?: number;
   shadowBlurSamples?: number;
-  shadowCascades?: number;
   shadowBounds?: number;
   penumbra?: number;
   distance?: number;
@@ -1596,7 +1604,15 @@ function instancesJson(
 function textureSamplerProps(
   component: string,
   prop: string,
-  source: { wrap?: TextureWrap3D; filter?: TextureFilter3D; color?: boolean; flipY?: boolean; anisotropy?: number },
+  source: {
+    wrap?: TextureWrap3D;
+    filter?: TextureFilter3D;
+    color?: boolean;
+    flipY?: boolean;
+    anisotropy?: number;
+    mipmaps?: boolean;
+    maxAnisotropy?: number;
+  },
   out: Record<string, unknown>,
 ): void {
   if (source.wrap !== undefined && source.wrap !== null) {
@@ -1623,6 +1639,20 @@ function textureSamplerProps(
       throw new Error(`${component}: ${prop} anisotropy must be a whole number from 1 to 16, got ${value}`);
     }
     out.anisotropy = value;
+  }
+  if (source.mipmaps !== undefined) {
+    if (typeof source.mipmaps !== "boolean") {
+      throw new Error(`${component}: texture mipmaps must be a boolean`);
+    }
+    out.mipmaps = source.mipmaps;
+  }
+  if (source.maxAnisotropy !== undefined) {
+    const raw: unknown = source.maxAnisotropy;
+    const value = typeof raw === "number" && Number.isFinite(raw) ? wholeNumber(raw) : raw;
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 16) {
+      throw new Error(`${component}: texture maxAnisotropy must be an integer from 1 to 16, got ${String(raw)}`);
+    }
+    out.maxAnisotropy = value;
   }
 }
 
@@ -1812,7 +1842,7 @@ function lightProbeShJson(component: string, sh: unknown): [number, number, numb
 
 function shadowExtraJson(
   component: string,
-  l: { shadowNormalBias?: number; shadowBlurSamples?: number; shadowCascades?: number },
+  l: { shadowNormalBias?: number; shadowBlurSamples?: number },
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (l.shadowNormalBias !== undefined) {
@@ -1827,12 +1857,12 @@ function shadowExtraJson(
     }
     out.shadowBlurSamples = samples;
   }
-  if (l.shadowCascades !== undefined) {
-    const cascades = wholeNumber(finite(component, "shadowCascades", l.shadowCascades));
-    if (!Number.isInteger(cascades) || cascades < 1 || cascades > 4) {
-      throw new Error(`${component}: shadowCascades must be a whole number from 1 to 4, got ${cascades}`);
+  const shadowCascades = (l as { shadowCascades?: unknown }).shadowCascades;
+  if (shadowCascades !== undefined && shadowCascades !== null) {
+    if (shadowCascades !== 1) {
+      throw new Error(`${component}: shadowCascades is not drawn yet; use shadowBounds and shadowMapSize`);
     }
-    out.shadowCascades = cascades;
+    out.shadowCascades = 1;
   }
   return out;
 }
@@ -1950,7 +1980,22 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     if (obj.indices !== undefined) out.indices = obj.indices;
     if (obj.normals !== undefined) out.normals = obj.normals;
     if (obj.uvs !== undefined) out.uvs = obj.uvs;
-    if (obj.colors !== undefined) out.colors = colorListJson(label, "colors", obj.colors);
+    if (obj.colors !== undefined) {
+      const colors = colorListJson(label, "colors", obj.colors);
+      if (colors !== null && obj.kind === "line" && Array.isArray(out.points)) {
+        const expected = out.points.length / 3;
+        if (colors.length !== expected) {
+          throw new Error(`${label}: colors must have ${expected} entries to match points, got ${colors.length}`);
+        }
+      }
+      if (colors !== null && obj.kind === "lineSegments" && Array.isArray(out.segments)) {
+        const expected = out.segments.length / 3;
+        if (colors.length !== expected) {
+          throw new Error(`${label}: colors must have ${expected} entries to match points, got ${colors.length}`);
+        }
+      }
+      out.colors = colors;
+    }
     if (obj.sizes !== undefined) {
       if (!Array.isArray(obj.sizes)) throw new Error(`${label}: sizes must be an array of numbers`);
       out.sizes = obj.sizes.map((s) => {
@@ -2343,9 +2388,7 @@ function materialJson(component: string, material: Material3D | null | undefined
       : unit(component, "material alphaTest", material.alphaTest);
   const alphaMode: unknown =
     material.alphaMode === undefined || material.alphaMode === null
-      ? alphaTest === null
-        ? null
-        : { mask: alphaTest }
+      ? null
       : (() => {
           if (!ALPHA_MODES.includes(material.alphaMode)) {
             throw new Error(`${component}: material alphaMode must be one of ${ALPHA_MODES.join(", ")}, got ${String(material.alphaMode)}`);
@@ -2395,6 +2438,7 @@ function materialJson(component: string, material: Material3D | null | undefined
     emissive: emissive === null ? null : emissive.slice(0, 3),
     opacity: optionalFinite(component, "material opacity", material.opacity),
     alphaMode,
+    alphaTest,
     alphaCutoff,
     wireframe: material.wireframe ?? null,
     flatShading: material.flatShading ?? null,
@@ -2619,6 +2663,12 @@ function postJson(component: string, post: PostFx3D | null | undefined): Record<
     out.aa = post.aa;
   }
   if (post.sharpen !== undefined) out.sharpen = finite(component, "post sharpen", post.sharpen);
+  for (const name of ["outline", "halftone", "glitch", "tiltShift", "anamorphicFlare", "ssr"] as const) {
+    const value: unknown = post[name];
+    if (value !== undefined && (typeof value !== "object" || value === null || Array.isArray(value))) {
+      throw new Error(`${component}: post ${name} must be an object of settings, got ${JSON.stringify(value)}`);
+    }
+  }
   if (post.outline !== undefined) {
     const o: Record<string, unknown> = {};
     if (post.outline.thickness !== undefined) o.thickness = finite(component, "post outline.thickness", post.outline.thickness);
@@ -4026,6 +4076,9 @@ export function Lathe3D(props: Lathe3DProps): null {
     const segmentCount = segments === undefined ? null : integer(component, "segments", segments);
     const phiStart = optionalFinite(component, "phiStart", values.phiStart);
     const sweep = phiLength === undefined ? null : positive(component, "phiLength", phiLength);
+    if (!Array.isArray(values.points)) {
+      throw new Error(`${component}: points must be an array of [radius, y] pairs`);
+    }
     const points = values.points.map((p) => vec2(component, "points", p));
     const colors = colorListJson(component, "colors", values.colors);
     return `"kind":"lathe","component":"Lathe3D","segments":${segmentCount},"phiStart":${phiStart},"phiLength":${sweep},"points":${JSON.stringify(points)},"colors":${JSON.stringify(colors)}`;
@@ -4049,8 +4102,12 @@ export function Ring3D(props: Ring3DProps): null {
 export function Polygon3D(props: Polygon3DProps): null {
   const component = "Polygon3D";
   const values = current(props);
-  const shape: Part = () =>
-    `"kind":"polygon","component":"Polygon3D","points":${JSON.stringify(values.points.map((p) => vec2(component, "points", p)))}`;
+  const shape: Part = () => {
+    if (!Array.isArray(values.points)) {
+      throw new Error(`${component}: points must be an array of [x, y] pairs`);
+    }
+    return `"kind":"polygon","component":"Polygon3D","points":${JSON.stringify(values.points.map((p) => vec2(component, "points", p)))}`;
+  };
   return addObject(component, values, () => localMatrix(component, values), [shape, ...solidParts(component, values)]);
 }
 
@@ -4083,6 +4140,9 @@ export function Tube3D(props: Tube3DProps): null {
     const trim = `${drawPart(component, values.draw)}${values.caps ? `,"caps":true` : ""}`;
     const tubular = tubularSegments === undefined ? null : integer(component, "tubularSegments", tubularSegments);
     const radial = radialSegments === undefined ? null : integer(component, "radialSegments", radialSegments);
+    if (!Array.isArray(values.path)) {
+      throw new Error(`${component}: path must be an array of [x, y, z] points`);
+    }
     const path = values.path.map((p) => vec3(component, "path", p));
     return `"kind":"tube","component":"Tube3D","radius":${radius},"tubularSegments":${tubular},"radialSegments":${radial},"closed":${values.closed ?? false},"path":${JSON.stringify(path)}${trim}`;
   };
@@ -4097,7 +4157,15 @@ export function Extrude3D(props: Extrude3DProps): null {
     const depth = positive(component, "depth", values.depth);
     const bevelSize = optionalFinite(component, "bevelSize", values.bevelSize);
     const bevels = bevelSegments === undefined ? null : integer(component, "bevelSegments", bevelSegments);
-    const contours = values.contours.map((ring) => ring.flatMap((p) => vec2(component, "contours", p)));
+    if (!Array.isArray(values.contours)) {
+      throw new Error(`${component}: contours must be an array of point rings`);
+    }
+    const contours = values.contours.map((ring) => {
+      if (!Array.isArray(ring)) {
+        throw new Error(`${component}: contours must be an array of point rings`);
+      }
+      return ring.flatMap((p) => vec2(component, "contours", p));
+    });
     return `"kind":"extrude","component":"Extrude3D","depth":${depth},"bevelSize":${bevelSize},"bevelSegments":${bevels},"contours":${JSON.stringify(contours)}`;
   };
   return addObject(component, values, () => localMatrix(component, values), [shape, ...solidParts(component, values)]);
@@ -4668,6 +4736,9 @@ export function Surface3D(props: Surface3DProps): null {
   const store = storedList();
   const shape: Part = () => {
     const fn = props.fn;
+    if (typeof fn !== "function") {
+      throw new Error(`${component}: fn must be a function (u, v) => [x, y, z]`);
+    }
     const steps = surfaceSteps(component, values.steps);
     const points = surfacePoints(component, fn, values.u, values.v, steps);
     return `"kind":"surface","component":"Surface3D","columns":${steps + 1},"rows":${steps + 1},"points":${store(JSON.stringify(points))}`;
@@ -4695,8 +4766,9 @@ export function Fluid3D(props: Fluid3DProps): null {
   const component = "Fluid3D";
   const bake = useBake(props.baked);
   const values = current(props);
+  const frame = FrameContext().frame;
   const shape: Part = () => {
-    const points = bake.points(values.of, values.at ?? rootFrame.frame());
+    const points = bake.points(values.of, values.at ?? frame());
     if (points === null) return null;
     return `"kind":"fluid","component":"Fluid3D","positions":${bakedPointsJson(component, points)}`;
   };
@@ -4769,6 +4841,7 @@ function lineExtraJson(
     colors?: ColorInput3D[];
   },
   forceClosed?: boolean,
+  expectedColors?: number,
 ): string {
   let out = "";
   const closed = forceClosed ?? values.closed;
@@ -4778,7 +4851,12 @@ function lineExtraJson(
   if (values.dashScale !== undefined) out += `,"dashScale":${finite(component, "dashScale", values.dashScale)}`;
   if (values.dashOffset !== undefined) out += `,"dashOffset":${finite(component, "dashOffset", values.dashOffset)}`;
   const colors = colorListJson(component, "colors", values.colors);
-  if (colors !== null) out += `,"colors":${JSON.stringify(colors)}`;
+  if (colors !== null) {
+    if (expectedColors !== undefined && colors.length !== expectedColors) {
+      throw new Error(`${component}: colors must have ${expectedColors} entries to match points, got ${colors.length}`);
+    }
+    out += `,"colors":${JSON.stringify(colors)}`;
+  }
   return out;
 }
 
@@ -4788,7 +4866,7 @@ function lineObject(component: string, props: Line3DProps, forceClosed?: boolean
     () => {
       const points = values.points;
       if (!Array.isArray(points) || points.length < 2) throw new Error(`${component}: points needs at least two points`);
-      return `"kind":"line","component":"${component}","points":${JSON.stringify(points.flatMap((point) => vec3(component, "point", point)))}${drawPart(component, values.draw)}${lineExtraJson(component, values, forceClosed)}`;
+      return `"kind":"line","component":"${component}","points":${JSON.stringify(points.flatMap((point) => vec3(component, "point", point)))}${drawPart(component, values.draw)}${lineExtraJson(component, values, forceClosed, points.length)}`;
     },
     () => strokeJson(component, values),
   ]);
@@ -4805,8 +4883,10 @@ export function LineLoop3D(props: Omit<Line3DProps, "closed">): null {
 function lineSegmentsObject(component: string, props: LineSegments3DProps): null {
   const values = current(props);
   return addObject(component, values, () => localMatrix(component, values), [
-    () =>
-      `"kind":"lineSegments","component":"${component}","segments":${JSON.stringify(flattenSegments(component, values.segments))}${lineExtraJson(component, values)}`,
+    () => {
+      const segments = flattenSegments(component, values.segments);
+      return `"kind":"lineSegments","component":"${component}","segments":${JSON.stringify(segments)}${lineExtraJson(component, values, undefined, values.segments.length * 2)}`;
+    },
     () => strokeJson(component, values),
   ]);
 }
@@ -5452,6 +5532,8 @@ export function svgTexture(
     filter?: TextureFilter3D;
     flipY?: boolean;
     anisotropy?: number;
+    mipmaps?: boolean;
+    maxAnisotropy?: number;
   } = {},
 ): TextureSource3D {
   const out: {
@@ -5466,6 +5548,8 @@ export function svgTexture(
     filter?: TextureFilter3D;
     flipY?: boolean;
     anisotropy?: number;
+    mipmaps?: boolean;
+    maxAnisotropy?: number;
   } = {
     svg,
     width,
@@ -5479,6 +5563,8 @@ export function svgTexture(
   if (options.filter !== undefined) out.filter = options.filter;
   if (options.flipY !== undefined) out.flipY = options.flipY;
   if (options.anisotropy !== undefined) out.anisotropy = options.anisotropy;
+  if (options.mipmaps !== undefined) out.mipmaps = options.mipmaps;
+  if (options.maxAnisotropy !== undefined) out.maxAnisotropy = options.maxAnisotropy;
   return out;
 }
 
@@ -5500,6 +5586,8 @@ export function canvasTexture(
     color?: boolean;
     flipY?: boolean;
     anisotropy?: number;
+    mipmaps?: boolean;
+    maxAnisotropy?: number;
   } = {},
 ): TextureSource3D {
   const component = "canvasTexture";
@@ -5523,6 +5611,8 @@ export function canvasTexture(
     color?: boolean;
     flipY?: boolean;
     anisotropy?: number;
+    mipmaps?: boolean;
+    maxAnisotropy?: number;
   } = {
     canvas: name,
     width: w,
@@ -5536,6 +5626,8 @@ export function canvasTexture(
   if (options.color !== undefined) out.color = boolean(component, "color", options.color);
   if (options.flipY !== undefined) out.flipY = options.flipY;
   if (options.anisotropy !== undefined) out.anisotropy = options.anisotropy;
+  if (options.mipmaps !== undefined) out.mipmaps = options.mipmaps;
+  if (options.maxAnisotropy !== undefined) out.maxAnisotropy = options.maxAnisotropy;
   canvasTextures.set(out, { name, width: w, height: h, draw });
   return out;
 }
@@ -5572,6 +5664,8 @@ export function sceneTexture(
     filter?: TextureFilter3D;
     flipY?: boolean;
     anisotropy?: number;
+    mipmaps?: boolean;
+    maxAnisotropy?: number;
   } = {},
 ): TextureSource3D {
   const out: {
@@ -5585,6 +5679,8 @@ export function sceneTexture(
     filter?: TextureFilter3D;
     flipY?: boolean;
     anisotropy?: number;
+    mipmaps?: boolean;
+    maxAnisotropy?: number;
   } = {
     scene: typeof scene === "string" ? scene : (normalizeSceneDesc(scene, { width, height }) as unknown as Scene3DDesc),
     width,
@@ -5597,6 +5693,8 @@ export function sceneTexture(
   if (options.filter !== undefined) out.filter = options.filter;
   if (options.flipY !== undefined) out.flipY = options.flipY;
   if (options.anisotropy !== undefined) out.anisotropy = options.anisotropy;
+  if (options.mipmaps !== undefined) out.mipmaps = options.mipmaps;
+  if (options.maxAnisotropy !== undefined) out.maxAnisotropy = options.maxAnisotropy;
   return out;
 }
 

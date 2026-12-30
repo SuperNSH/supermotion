@@ -570,6 +570,7 @@ does not take is a usage error (exit 2). Other failures exit 1, and an interrupt
 | `ERR_MOTION_CANCELLED` | the render was stopped (Ctrl-C, SIGTERM, SIGHUP or a cancel handle) |
 | `ERR_MOTION_RUNNER` | an app's Rust runner cannot be written, built or started |
 | `ERR_MOTION_BATCH` | one or more rows of a `batch` failed; the rows that rendered are kept |
+| `ERR_MOTION_SLOW_CPU` | path tracing or caustics ran on the CPU without `--allow-slow-cpu`, `SUPERMOTION_ALLOW_SLOW_CPU=1` or MCP `allow_slow_cpu: true` (use `--renderer gpu` when a GPU is available; other stills and runs under 10 frames render directly, and heavy non-pathtraced 3D videos warn once and continue) |
 | `ERR_MEDIA_FFMPEG_NOT_FOUND` | ffmpeg is not found; set `FFMPEG` or put it on `PATH` |
 | `ERR_MEDIA_FFMPEG_FAILED` | ffmpeg exited with an error; the message carries its status and the end of its stderr |
 | `ERR_MEDIA_FFPROBE_NOT_FOUND` | ffprobe is not found; set `FFPROBE` or put it on `PATH` |
@@ -884,7 +885,7 @@ fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/
 - `<AnimatedImage>` plays GIF, WebP and APNG files with their frame delays; import `.apng` files as `./x.apng?url`.
 - HDR clips are tone mapped to 8-bit SDR (`toneMapping="none"` turns it off). There is no HDR output, and HDR stills are
   not tone mapped.
-- `<Video>` needs ffmpeg 5.1 or newer (it passes `-fps_mode`). Each clip is probed once for the times of its frames. A
+- ffmpeg must be 9.1 or newer. An older one is refused before the first frame. Each clip is probed once for the times of its frames. A
   clip whose packets carry no times is timed by decoding it once, which takes as long as a decode of the clip.
 - `<Player>` runs inside an NSH app (`nsh run`) and is never imported by a render; `<Audio>` renders no view of its own,
   while `<Player>` plays audio from `audioSrc` or the preview's pre-mixed `.supermotion/audio/*.wav` track (supporting
