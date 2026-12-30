@@ -29,11 +29,25 @@ pub(super) struct RayState {
     add_group: Option<(wgpu::TextureView, wgpu::BindGroup)>,
 }
 
+fn rays_shader_source(use_immediates: bool) -> std::borrow::Cow<'static, str> {
+    if use_immediates {
+        let rays_src = include_str!("rays.wgsl").replacen(
+            "@group(0) @binding(4) var<uniform> rays: Rays;",
+            "var<immediate> rays: Rays;",
+            1,
+        );
+        std::borrow::Cow::Owned(format!("{}{rays_src}", include_str!("tone.wgsl")))
+    } else {
+        std::borrow::Cow::Borrowed(concat!(include_str!("tone.wgsl"), include_str!("rays.wgsl")))
+    }
+}
+
 pub(super) struct RayPasses {
     layout: wgpu::BindGroupLayout,
     add_layout: wgpu::BindGroupLayout,
     march: wgpu::RenderPipeline,
     add: wgpu::RenderPipeline,
+    linear_sampler: wgpu::Sampler,
     use_immediates: bool,
 }
 
@@ -45,16 +59,7 @@ impl RayPasses {
         cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let use_immediates = max_immediate_size >= RAYS_BYTES as u32;
-        let source = if use_immediates {
-            let rays_src = include_str!("rays.wgsl").replacen(
-                "@group(0) @binding(4) var<uniform> rays: Rays;",
-                "var<immediate> rays: Rays;",
-                1,
-            );
-            std::borrow::Cow::Owned(format!("{}{rays_src}", include_str!("tone.wgsl")))
-        } else {
-            std::borrow::Cow::Borrowed(concat!(include_str!("tone.wgsl"), include_str!("rays.wgsl")))
-        };
+        let source = rays_shader_source(use_immediates);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("supermotion-3d god rays"),
             source: wgpu::ShaderSource::Wgsl(source),
@@ -75,6 +80,7 @@ impl RayPasses {
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         };
+        let sampler = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
         let group_layout = |entries: &[wgpu::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("supermotion-3d god rays"),
@@ -82,11 +88,19 @@ impl RayPasses {
             })
         };
         let layout = if use_immediates {
-            group_layout(&[entry(0, buffer), entry(1, texture)])
+            group_layout(&[entry(0, buffer), entry(1, texture), entry(3, sampler)])
         } else {
-            group_layout(&[entry(0, buffer), entry(1, texture), entry(4, buffer)])
+            group_layout(&[entry(0, buffer), entry(1, texture), entry(3, sampler), entry(4, buffer)])
         };
         let add_layout = group_layout(&[entry(5, texture)]);
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("supermotion-3d god rays linear"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let pipeline = |groups: &[Option<&wgpu::BindGroupLayout>], entry_point, blend, immediate_size| {
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("supermotion-3d god rays"),
@@ -134,7 +148,7 @@ impl RayPasses {
             if use_immediates { RAYS_BYTES as u32 } else { 0 },
         );
         let add = pipeline(&[Some(&add_layout)], "fs_rays_add", Some(over), 0);
-        Self { layout, add_layout, march, add, use_immediates }
+        Self { layout, add_layout, march, add, linear_sampler, use_immediates }
     }
 
     pub(super) fn encode(
@@ -147,6 +161,12 @@ impl RayPasses {
         radiance: &wgpu::TextureView,
         beams: &wgpu::TextureView,
     ) {
+        let strength = f32::from_le_bytes(rays[8..12].try_into().expect("rays strength bytes"));
+        let samples = u32::from_le_bytes(rays[16..20].try_into().expect("rays samples bytes"));
+        let bg_mode = u32::from_le_bytes(tone[16..20].try_into().expect("tone backdrop bytes"));
+        if bg_mode != 2 && !(strength > 0.0 && samples > 0) {
+            return;
+        }
         let tone_buffer = state
             .tone_buffer
             .get_or_insert_with(|| {
@@ -190,6 +210,10 @@ impl RayPasses {
                         &[
                             wgpu::BindGroupEntry { binding: 0, resource: tone_buffer.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                            },
                             wgpu::BindGroupEntry { binding: 4, resource: rays_buffer.as_entire_binding() },
                         ],
                     )
@@ -199,6 +223,10 @@ impl RayPasses {
                         &[
                             wgpu::BindGroupEntry { binding: 0, resource: tone_buffer.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                            },
                         ],
                     )
                 };
@@ -217,8 +245,10 @@ impl RayPasses {
                 built
             }
         };
+        // SAFETY: fullscreen triangle writes every pixel with blend disabled.
+        let march_load = wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() });
         let passes = [
-            (beams, &self.march, &march, Some(env), wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), true),
+            (beams, &self.march, &march, Some(env), march_load, true),
             (radiance, &self.add, &add, None, wgpu::LoadOp::Load, false),
         ];
         for (view, pipeline, group, env, load, is_march) in passes {
@@ -244,6 +274,32 @@ impl RayPasses {
                 pass.set_bind_group(1, env, &[]);
             }
             pass.draw(0..3, 0..1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rays_and_post_shaders_validate_in_naga() {
+        let rays_uniform = rays_shader_source(false);
+        let rays_imm = rays_shader_source(true);
+        let post_imm = include_str!("post.wgsl").replacen(
+            "@group(0) @binding(0) var<uniform> post: PostParams;",
+            "var<immediate> post: PostParams;",
+            1,
+        );
+        for (label, source, caps) in [
+            ("rays.wgsl", rays_uniform.as_ref(), wgpu::naga::valid::Capabilities::empty()),
+            ("rays_imm.wgsl", rays_imm.as_ref(), wgpu::naga::valid::Capabilities::all()),
+            ("post.wgsl", include_str!("post.wgsl"), wgpu::naga::valid::Capabilities::empty()),
+            ("post_imm.wgsl", post_imm.as_str(), wgpu::naga::valid::Capabilities::all()),
+        ] {
+            let module = wgpu::naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{label}: {e}"));
+            let mut validator = wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), caps);
+            validator.validate(&module).unwrap_or_else(|e| panic!("{label} validate: {e}"));
         }
     }
 }

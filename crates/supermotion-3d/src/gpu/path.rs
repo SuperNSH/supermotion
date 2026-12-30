@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec3, Vec4};
@@ -49,12 +49,17 @@ const PARAM_FLAG_DENOISE: u32 = 16;
 
 const WORKGROUP: u32 = 8;
 const STORAGE_BUFFERS: u32 = 8;
-const MAX_ATLAS_DIM: u32 = 4096;
-const GPU_BVH_STACK_CAP: usize = 64;
+const MAX_ATLAS_DIM: u32 = 8192;
+const GPU_BVH_STACK_CAP: usize = 32;
+const GPU_BVH_STACK_CAP_DEEP: usize = 128;
+// why: Rgba32Float requires FLOAT32_FILTERABLE for hardware samplers, whereas Rgba16Float is filterable on all WebGPU backends.
+const PATH_TEX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 // why: Windows TDR resets the GPU if a single compute submission runs past roughly 2 s.
 const MAX_SAMPLES_PER_SUBMIT_TDR: u32 = 16;
 const MAX_ROWS_PER_SUBMIT_TDR: u32 = 64;
-const MAX_SAMPLES_PER_SUBMIT_VULKAN: u32 = 128;
+const MAX_SAMPLES_PER_SUBMIT_VULKAN: u32 = 256;
+const MAX_SAMPLES_PER_SUBMIT_VULKAN_DISCRETE: u32 = 512;
+const MAX_SAMPLES_PER_SUBMIT_VULKAN_RT: u32 = 1024;
 const MAX_SAMPLES_PER_SUBMIT_OTHER: u32 = 64;
 
 const RESOLVE_WGSL: &str = r#"
@@ -509,14 +514,26 @@ struct GpuHemisphere {
     ground: [f32; 4],
 }
 
-fn submit_chunk(backend: wgpu::Backend) -> (u32, u32) {
+fn submit_chunk(backend: wgpu::Backend, device_type: wgpu::DeviceType, use_rt: bool) -> (u32, u32) {
     if cfg!(target_os = "windows") || backend == wgpu::Backend::Dx12 {
         (MAX_SAMPLES_PER_SUBMIT_TDR, MAX_ROWS_PER_SUBMIT_TDR)
     } else if backend == wgpu::Backend::Vulkan {
-        (MAX_SAMPLES_PER_SUBMIT_VULKAN, u32::MAX)
+        let samples = match device_type {
+            wgpu::DeviceType::DiscreteGpu if use_rt => MAX_SAMPLES_PER_SUBMIT_VULKAN_RT,
+            wgpu::DeviceType::DiscreteGpu => MAX_SAMPLES_PER_SUBMIT_VULKAN_DISCRETE,
+            _ => MAX_SAMPLES_PER_SUBMIT_VULKAN,
+        };
+        (samples, u32::MAX)
     } else {
         (MAX_SAMPLES_PER_SUBMIT_OTHER, u32::MAX)
     }
+}
+
+fn deep_bvh_wgsl() -> String {
+    let base = include_str!("path.wgsl");
+    let marker = "const BVH_STACK_CAP: u32 = 32u;";
+    assert!(base.contains(marker), "missing BVH_STACK_CAP in path.wgsl");
+    base.replacen(marker, &format!("const BVH_STACK_CAP: u32 = {GPU_BVH_STACK_CAP_DEEP}u;"), 1)
 }
 
 fn ray_query_supported(device: &wgpu::Device) -> bool {
@@ -552,6 +569,7 @@ pub(crate) fn device_supports(device: &wgpu::Device) -> bool {
         && limits.max_storage_buffer_binding_size >= 16
         && limits.max_bind_groups >= 2
         && limits.max_sampled_textures_per_shader_stage >= 2
+        && limits.max_samplers_per_shader_stage >= 2
 }
 
 pub(crate) fn frame_fits_settings(device: &wgpu::Device, (width, height): (u32, u32), denoise: bool) -> bool {
@@ -624,14 +642,14 @@ fn wrap_code(wrap: TextureWrap) -> u32 {
 
 fn make_tex_slot(
     tex: Option<&Arc<Texture>>,
-    atlas_rects: &HashMap<(usize, [u8; 32], bool), [u32; 4]>,
+    atlas_rects: &HashMap<TexKey, [u32; 4]>,
     extra_scale: f32,
     extra_flag: f32,
 ) -> GpuTexSlot {
     let Some(tex) = tex else {
         return GpuTexSlot::default();
     };
-    let key = (Arc::as_ptr(tex) as usize, tex.pixel_digest(), tex.linear);
+    let key = (Arc::as_ptr(tex) as usize, tex.pixel_digest(), tex.linear, tex.wrap_u, tex.wrap_v);
     let Some(&rect) = atlas_rects.get(&key) else {
         return GpuTexSlot::default();
     };
@@ -649,7 +667,7 @@ fn make_tex_slot(
 fn pack_material(
     material: &Material,
     opaque_blocker: bool,
-    atlas_rects: &HashMap<(usize, [u8; 32], bool), [u32; 4]>,
+    atlas_rects: &HashMap<TexKey, [u32; 4]>,
 ) -> GpuMaterial {
     let mut flags = 0u32;
     if material.double_sided {
@@ -799,7 +817,52 @@ fn pack_lights(lights: &[Light]) -> Result<(Vec<GpuLight>, Vec<GpuHemisphere>, V
     Ok((gpu_lights, hemispheres, ambient))
 }
 
-type TexKey = (usize, [u8; 32], bool);
+type TexKey = (usize, [u8; 32], bool, TextureWrap, TextureWrap);
+
+fn to_f16(value: f32) -> u16 {
+    let value = if value.is_finite() { value.clamp(-65504.0, 65504.0) } else { 0.0 };
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xff) as i32 - 112;
+    let mantissa = bits & 0x7f_ffff;
+    if exponent >= 0x1f {
+        return sign | 0x7bff;
+    }
+    if exponent <= 0 {
+        if exponent < -10 {
+            return sign;
+        }
+        let mantissa = mantissa | 0x80_0000;
+        let shift = 14 - exponent;
+        let kept = mantissa >> shift;
+        let dropped = mantissa & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        let up = dropped > half || (dropped == half && kept & 1 == 1);
+        return sign | (kept + u32::from(up)) as u16;
+    }
+    let kept = (mantissa + 0x0fff + ((mantissa >> 13) & 1)) >> 13;
+    sign | (((exponent as u32) << 10) + kept) as u16
+}
+
+fn vec4_to_f16(v: Vec4) -> [u16; 4] {
+    [to_f16(v.x), to_f16(v.y), to_f16(v.z), to_f16(v.w)]
+}
+
+fn border_index(coord: i32, size: u32, wrap: TextureWrap) -> u32 {
+    if coord < 0 {
+        match wrap {
+            TextureWrap::Repeat => size - 1,
+            TextureWrap::ClampToEdge | TextureWrap::MirroredRepeat => 0,
+        }
+    } else if coord >= size as i32 {
+        match wrap {
+            TextureWrap::Repeat => 0,
+            TextureWrap::ClampToEdge | TextureWrap::MirroredRepeat => size - 1,
+        }
+    } else {
+        coord as u32
+    }
+}
 
 fn collect_textures(materials: &[Material]) -> Vec<(TexKey, Arc<Texture>)> {
     let mut seen: HashMap<TexKey, usize> = HashMap::new();
@@ -810,7 +873,7 @@ fn collect_textures(materials: &[Material]) -> Vec<(TexKey, Arc<Texture>)> {
             if tex.width == 0 || tex.height == 0 {
                 continue;
             }
-            let key = (Arc::as_ptr(tex) as usize, tex.pixel_digest(), tex.linear);
+            let key = (Arc::as_ptr(tex) as usize, tex.pixel_digest(), tex.linear, tex.wrap_u, tex.wrap_v);
             if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(key) {
                 e.insert(list.len());
                 list.push((key, Arc::clone(tex)));
@@ -833,15 +896,15 @@ fn build_atlas(
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba32Float,
+            format: PATH_TEX_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let zero = [0.0f32; 4];
+        let zero = [0u16; 4];
         queue.write_texture(
             tex.as_image_copy(),
             bytemuck::bytes_of(&zero),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(1) },
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(1) },
             wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         );
         return Ok((tex.create_view(&Default::default()), rects));
@@ -854,37 +917,55 @@ fn build_atlas(
     let mut row_h = 0u32;
     let mut atlas_w = 1u32;
     for (key, tex) in &ordered {
-        if tex.width > limit || tex.height > limit {
+        let tile_w = tex.width.saturating_add(2);
+        let tile_h = tex.height.saturating_add(2);
+        if tile_w > limit || tile_h > limit {
             return Err(Error::new(format!(
                 "Scene3D: texture {}x{} exceeds GPU path atlas limit {limit}",
                 tex.width, tex.height
             )));
         }
-        if x + tex.width > limit {
+        if x + tile_w > limit {
             y = y.saturating_add(row_h);
             x = 0;
             row_h = 0;
         }
-        if y + tex.height > limit {
+        if y + tile_h > limit {
             return Err(Error::new(format!("Scene3D: GPU path texture atlas exceeds {limit}x{limit}")));
         }
-        rects.insert(*key, [x, y, tex.width, tex.height]);
-        atlas_w = atlas_w.max(x + tex.width);
-        x += tex.width;
-        row_h = row_h.max(tex.height);
+        rects.insert(*key, [x + 1, y + 1, tex.width, tex.height]);
+        atlas_w = atlas_w.max(x + tile_w);
+        x += tile_w;
+        row_h = row_h.max(tile_h);
     }
     let atlas_h = (y + row_h).max(1);
-    let mut pixels = vec![[0.0f32; 4]; atlas_w as usize * atlas_h as usize];
+    let mut pixels = vec![[0u16; 4]; atlas_w as usize * atlas_h as usize];
+    let aw = atlas_w as usize;
     for (key, tex) in &ordered {
         let [ox, oy, tw, th] = rects[key];
         let texels = tex.texels();
-        for row in 0..th {
-            let src = &texels[(row * tw) as usize..((row + 1) * tw) as usize];
-            let dst_start = ((oy + row) * atlas_w + ox) as usize;
-            for (dst, &val) in pixels[dst_start..dst_start + tw as usize].iter_mut().zip(src) {
-                *dst = val.to_array();
+        let left_src = border_index(-1, tw, tex.wrap_u) as usize;
+        let right_src = border_index(tw as i32, tw, tex.wrap_u) as usize;
+        let tw_u = tw as usize;
+        for row in 0..th as usize {
+            let src = &texels[row * tw_u..(row + 1) * tw_u];
+            let row_base = (oy as usize + row) * aw + ox as usize;
+            pixels[row_base - 1] = vec4_to_f16(src[left_src]);
+            for (dst, &val) in pixels[row_base..row_base + tw_u].iter_mut().zip(src) {
+                *dst = vec4_to_f16(val);
             }
+            pixels[row_base + tw_u] = vec4_to_f16(src[right_src]);
         }
+        let span = tw_u + 2;
+        let x0 = (ox - 1) as usize;
+        let top_src_row = (oy + border_index(-1, th, tex.wrap_v)) as usize;
+        let top_src = top_src_row * aw + x0;
+        let top_dst = (oy - 1) as usize * aw + x0;
+        pixels.copy_within(top_src..top_src + span, top_dst);
+        let bot_src_row = (oy + border_index(th as i32, th, tex.wrap_v)) as usize;
+        let bot_src = bot_src_row * aw + x0;
+        let bot_dst = (oy + th) as usize * aw + x0;
+        pixels.copy_within(bot_src..bot_src + span, bot_dst);
     }
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("supermotion-3d path atlas"),
@@ -892,14 +973,14 @@ fn build_atlas(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba32Float,
+        format: PATH_TEX_FORMAT,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     queue.write_texture(
         tex.as_image_copy(),
         bytemuck::cast_slice(&pixels),
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(atlas_w * 16), rows_per_image: Some(atlas_h) },
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(atlas_w * 8), rows_per_image: Some(atlas_h) },
         wgpu::Extent3d { width: atlas_w, height: atlas_h, depth_or_array_layers: 1 },
     );
     Ok((tex.create_view(&Default::default()), rects))
@@ -913,15 +994,15 @@ fn upload_env_texture(device: &wgpu::Device, queue: &wgpu::Queue, env_map: Optio
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba32Float,
+            format: PATH_TEX_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let zero = [0.0f32; 4];
+        let zero = [0u16; 4];
         queue.write_texture(
             tex.as_image_copy(),
             bytemuck::bytes_of(&zero),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(1) },
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(1) },
             wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         );
         return tex.create_view(&Default::default());
@@ -933,7 +1014,7 @@ fn upload_env_texture(device: &wgpu::Device, queue: &wgpu::Queue, env_map: Optio
         mip_level_count,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba32Float,
+        format: PATH_TEX_FORMAT,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
@@ -941,14 +1022,14 @@ fn upload_env_texture(device: &wgpu::Device, queue: &wgpu::Queue, env_map: Optio
     for (level, (width, height, texels)) in map.levels().enumerate() {
         pixels.clear();
         for &t in texels {
-            pixels.push([t.x, t.y, t.z, 1.0f32]);
+            pixels.push([to_f16(t.x), to_f16(t.y), to_f16(t.z), 0x3c00u16]);
         }
         let mut copy = tex.as_image_copy();
         copy.mip_level = level as u32;
         queue.write_texture(
             copy,
             bytemuck::cast_slice(&pixels),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 16), rows_per_image: Some(height) },
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 8), rows_per_image: Some(height) },
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
     }
@@ -1112,8 +1193,10 @@ struct PathBufferPool {
     mats_hash: Option<[u8; 32]>,
     lights_hash: Option<[u8; 32]>,
     hemi_hash: Option<[u8; 32]>,
-    sw_bvh_state: Option<(AccelKey, bool)>,
+    sw_bvh_state: Option<(AccelKey, bool, usize)>,
     rt_accel_state: Option<AccelKey>,
+    denoise_params_state: Option<(u32, u32, u32)>,
+    resolve_params_state: Option<(u32, u32, u32)>,
 }
 
 impl PathBufferPool {
@@ -1172,6 +1255,8 @@ impl PathBufferPool {
             hemi_hash: None,
             sw_bvh_state: None,
             rt_accel_state: None,
+            denoise_params_state: None,
+            resolve_params_state: None,
         }
     }
 }
@@ -1188,8 +1273,12 @@ pub(crate) struct PathTraceInputs<'a> {
 pub(crate) struct GpuPathTracer {
     layout: wgpu::BindGroupLayout,
     tex_layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
     pipeline: wgpu::ComputePipeline,
+    deep_pipeline: OnceLock<wgpu::ComputePipeline>,
     rt: Option<RtPipeline>,
+    atlas_sampler: wgpu::Sampler,
+    env_sampler: wgpu::Sampler,
     denoise_layout: wgpu::BindGroupLayout,
     denoise_setup: wgpu::ComputePipeline,
     denoise_slope: wgpu::ComputePipeline,
@@ -1204,6 +1293,23 @@ pub(crate) struct GpuPathTracer {
 impl GpuPathTracer {
     pub(crate) fn has_ray_query(&self) -> bool {
         self.rt.is_some()
+    }
+
+    fn deep_pipeline(&self, device: &wgpu::Device) -> &wgpu::ComputePipeline {
+        self.deep_pipeline.get_or_init(|| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("supermotion-3d path tracer deep bvh"),
+                source: wgpu::ShaderSource::Wgsl(deep_bvh_wgsl().into()),
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("supermotion-3d path tracer deep bvh"),
+                layout: Some(&self.pipeline_layout),
+                module: &module,
+                entry_point: Some("cs_trace"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        })
     }
 
     pub(crate) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
@@ -1235,10 +1341,16 @@ impl GpuPathTracer {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
                 view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled: false,
             },
+            count: None,
+        };
+        let sampler_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
             count: None,
         };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1257,7 +1369,25 @@ impl GpuPathTracer {
         });
         let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("supermotion-3d path tracer textures"),
-            entries: &[tex_entry(0), tex_entry(1)],
+            entries: &[tex_entry(0), tex_entry(1), sampler_entry(2), sampler_entry(3)],
+        });
+        let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("supermotion-3d path atlas sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let env_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("supermotion-3d path env sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("supermotion-3d path tracer"),
@@ -1417,8 +1547,12 @@ impl GpuPathTracer {
         Self {
             layout,
             tex_layout,
+            pipeline_layout,
             pipeline,
+            deep_pipeline: OnceLock::new(),
             rt,
+            atlas_sampler,
+            env_sampler,
             denoise_layout,
             denoise_setup,
             denoise_slope,
@@ -1481,6 +1615,14 @@ impl GpuPathTracer {
                     wgpu::BindGroupEntry {
                         binding: 1,
                         resource: wgpu::BindingResource::TextureView(&pool.env.as_ref().expect("env").view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.atlas_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.env_sampler),
                     },
                 ],
             }));
@@ -1631,6 +1773,7 @@ impl GpuPathTracer {
         let mut rt_build_needed = false;
         let mut rt_size_desc = None;
         let has_bvh;
+        let mut bvh_depth = 0usize;
 
         if use_rt {
             has_bvh = true;
@@ -1741,11 +1884,13 @@ impl GpuPathTracer {
                 }));
             }
         } else {
-            let bvh_hit = pool.sw_bvh_state.is_some_and(|(key, _)| key == accel_key)
+            let bvh_hit = pool.sw_bvh_state.is_some_and(|(key, _, _)| key == accel_key)
                 && pool.nodes_buf.is_some()
                 && pool.tris_buf.is_some();
             let (nodes_changed, tris_changed) = if bvh_hit {
-                has_bvh = pool.sw_bvh_state.expect("sw bvh").1;
+                let (_, cached_has_bvh, cached_depth) = pool.sw_bvh_state.expect("sw bvh");
+                has_bvh = cached_has_bvh;
+                bvh_depth = cached_depth;
                 (false, false)
             } else {
                 pool.sw_bvh_state = None;
@@ -1765,12 +1910,13 @@ impl GpuPathTracer {
                         .collect(),
                 );
                 let depth = bvh.max_depth();
-                if depth > GPU_BVH_STACK_CAP {
+                if depth > GPU_BVH_STACK_CAP_DEEP {
                     return Err(Error::new(format!(
-                        "Scene3D: BVH depth {depth} exceeds GPU traversal stack capacity {GPU_BVH_STACK_CAP}"
+                        "Scene3D: BVH depth {depth} exceeds GPU traversal stack capacity {GPU_BVH_STACK_CAP_DEEP}"
                     )));
                 }
                 has_bvh = !bvh.nodes().is_empty();
+                bvh_depth = depth;
                 let bvh_nodes: Vec<GpuBvhNode> = bvh
                     .nodes()
                     .iter()
@@ -1811,7 +1957,7 @@ impl GpuPathTracer {
                     storage_rw,
                     max_storage,
                 )?;
-                pool.sw_bvh_state = Some((accel_key, has_bvh));
+                pool.sw_bvh_state = Some((accel_key, has_bvh, bvh_depth));
                 (nodes_changed, tris_changed)
             };
             if common_changed || nodes_changed || tris_changed || pool.trace_group.is_none() {
@@ -1940,8 +2086,15 @@ impl GpuPathTracer {
             }
         };
 
-        let (max_samples, max_rows) = submit_chunk(device.adapter_info().backend);
-        let pipeline = if use_rt { &self.rt.as_ref().expect("rt pipeline").pipeline } else { &self.pipeline };
+        let adapter_info = device.adapter_info();
+        let (max_samples, max_rows) = submit_chunk(adapter_info.backend, adapter_info.device_type, use_rt);
+        let pipeline = if use_rt {
+            &self.rt.as_ref().expect("rt pipeline").pipeline
+        } else if bvh_depth > GPU_BVH_STACK_CAP {
+            self.deep_pipeline(device)
+        } else {
+            &self.pipeline
+        };
         let group = if use_rt {
             pool.rt_group.as_ref().expect("rt bind group").clone()
         } else {
@@ -2065,9 +2218,13 @@ impl GpuPathTracer {
         let guide_buf = &pool.denoise_guide.as_ref().expect("denoise guide").buffer;
         let meta_buf = &pool.denoise_meta.as_ref().expect("denoise meta").buffer;
 
-        for (i, reach) in [1u32, 2, 4, 8, 16].into_iter().enumerate() {
-            let dp = GpuDenoiseParams { width, height, samples, reach };
-            queue.write_buffer(&pool.denoise_params_bufs[i], 0, bytemuck::bytes_of(&dp));
+        let denoise_key = (width, height, samples);
+        if pool.denoise_params_state != Some(denoise_key) {
+            for (i, reach) in [1u32, 2, 4, 8, 16].into_iter().enumerate() {
+                let dp = GpuDenoiseParams { width, height, samples, reach };
+                queue.write_buffer(&pool.denoise_params_bufs[i], 0, bytemuck::bytes_of(&dp));
+            }
+            pool.denoise_params_state = Some(denoise_key);
         }
 
         let make_group = |pbuf: &wgpu::Buffer, a: &wgpu::Buffer, b: &wgpu::Buffer| {
@@ -2129,8 +2286,12 @@ impl GpuPathTracer {
         let mut guard = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
         let pool = guard.get_or_insert_with(|| PathBufferPool::new(device));
         self.trace_into_pool(pool, device, queue, Some(encoder), inputs)?;
-        let resolve_params = GpuResolveParams { width, height, scale, pad: 0 };
-        queue.write_buffer(&pool.resolve_buf, 0, bytemuck::bytes_of(&resolve_params));
+        let resolve_key = (width, height, scale.to_bits());
+        if pool.resolve_params_state != Some(resolve_key) {
+            let resolve_params = GpuResolveParams { width, height, scale, pad: 0 };
+            queue.write_buffer(&pool.resolve_buf, 0, bytemuck::bytes_of(&resolve_params));
+            pool.resolve_params_state = Some(resolve_key);
+        }
         let resolve_group = pool.resolve_group.get_or_insert_with(|| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("supermotion-3d path resolve"),
@@ -2393,9 +2554,47 @@ mod tests {
     }
 
     #[test]
+    fn adversarial_deep_bvh_exceeds_fast_cap_and_fits_deep_fallback() {
+        let mut triangles = Vec::with_capacity(160);
+        let tri_at = |x: f32| [Vec3::new(x, 0.0, 0.0), Vec3::new(x, 1e-6, 0.0), Vec3::new(x, 0.0, 1e-6)];
+        for _ in 0..128 {
+            triangles.push(tri_at(0.0));
+        }
+        for k in 0..32i32 {
+            triangles.push(tri_at(12.5_f32.powi(k - 18)));
+        }
+        let bvh = Bvh::new(triangles);
+        let depth = bvh.max_depth();
+        assert!(depth > GPU_BVH_STACK_CAP, "expected adversarial BVH depth > {GPU_BVH_STACK_CAP}, got {depth}");
+        assert!(
+            depth <= GPU_BVH_STACK_CAP_DEEP,
+            "adversarial BVH depth {depth} exceeds GPU_BVH_STACK_CAP_DEEP {GPU_BVH_STACK_CAP_DEEP}"
+        );
+    }
+
+    #[test]
+    fn path_tex_helpers_encode_f16_and_wrap_borders_accurately() {
+        assert_eq!(to_f16(0.0), 0x0000);
+        assert_eq!(to_f16(1.0), 0x3c00);
+        assert_eq!(to_f16(0.5), 0x3800);
+        assert_eq!(to_f16(-1.0), 0xbc00);
+        assert_eq!(to_f16(65504.0), 0x7bff);
+        assert_eq!(to_f16(1.0e9), 0x7bff);
+        assert_eq!(to_f16(f32::NAN), 0x0000);
+        assert_eq!(border_index(-1, 8, TextureWrap::Repeat), 7);
+        assert_eq!(border_index(8, 8, TextureWrap::Repeat), 0);
+        assert_eq!(border_index(-1, 8, TextureWrap::ClampToEdge), 0);
+        assert_eq!(border_index(8, 8, TextureWrap::ClampToEdge), 7);
+        assert_eq!(border_index(-1, 8, TextureWrap::MirroredRepeat), 0);
+        assert_eq!(border_index(8, 8, TextureWrap::MirroredRepeat), 7);
+        assert_eq!(border_index(3, 8, TextureWrap::Repeat), 3);
+    }
+
+    #[test]
     fn path_and_ray_query_shaders_validate_in_naga() {
         for (label, source, caps) in [
             ("path.wgsl", include_str!("path.wgsl").to_owned(), wgpu::naga::valid::Capabilities::empty()),
+            ("path_deep.wgsl", deep_bvh_wgsl(), wgpu::naga::valid::Capabilities::empty()),
             ("resolve.wgsl", RESOLVE_WGSL.to_owned(), wgpu::naga::valid::Capabilities::empty()),
             ("denoise.wgsl", DENOISE_WGSL.to_owned(), wgpu::naga::valid::Capabilities::empty()),
             ("path_rt.wgsl", ray_query_wgsl(), wgpu::naga::valid::Capabilities::RAY_QUERY),
@@ -2408,10 +2607,27 @@ mod tests {
 
     #[test]
     fn submit_chunk_throttles_dx12_and_unthrottles_non_windows_backends() {
-        assert_eq!(submit_chunk(wgpu::Backend::Dx12), (MAX_SAMPLES_PER_SUBMIT_TDR, MAX_ROWS_PER_SUBMIT_TDR));
+        assert_eq!(
+            submit_chunk(wgpu::Backend::Dx12, wgpu::DeviceType::DiscreteGpu, false),
+            (MAX_SAMPLES_PER_SUBMIT_TDR, MAX_ROWS_PER_SUBMIT_TDR)
+        );
         if !cfg!(target_os = "windows") {
-            assert_eq!(submit_chunk(wgpu::Backend::Vulkan), (MAX_SAMPLES_PER_SUBMIT_VULKAN, u32::MAX));
-            assert_eq!(submit_chunk(wgpu::Backend::Metal), (MAX_SAMPLES_PER_SUBMIT_OTHER, u32::MAX));
+            assert_eq!(
+                submit_chunk(wgpu::Backend::Vulkan, wgpu::DeviceType::IntegratedGpu, false),
+                (MAX_SAMPLES_PER_SUBMIT_VULKAN, u32::MAX)
+            );
+            assert_eq!(
+                submit_chunk(wgpu::Backend::Vulkan, wgpu::DeviceType::DiscreteGpu, false),
+                (MAX_SAMPLES_PER_SUBMIT_VULKAN_DISCRETE, u32::MAX)
+            );
+            assert_eq!(
+                submit_chunk(wgpu::Backend::Vulkan, wgpu::DeviceType::DiscreteGpu, true),
+                (MAX_SAMPLES_PER_SUBMIT_VULKAN_RT, u32::MAX)
+            );
+            assert_eq!(
+                submit_chunk(wgpu::Backend::Metal, wgpu::DeviceType::IntegratedGpu, false),
+                (MAX_SAMPLES_PER_SUBMIT_OTHER, u32::MAX)
+            );
         }
     }
 

@@ -4,8 +4,8 @@ const EDGE: f32 = 1e-6;
 const SMOOTH_GLASS: f32 = 0.05;
 const ATTENUATION_FLOOR: f32 = 1e-4;
 const MAX_PATH_BOUNCES: u32 = 16u;
-// why: 64 entries halve per-thread local stack on GPU SMs and exceed the SAH+median BVH depth ceiling.
-const BVH_STACK_CAP: u32 = 64u;
+// why: dynamic local arrays spill on NVIDIA SMs, so the default pipeline uses 32 slots and path.rs swaps in 128 for deeper BVHs.
+const BVH_STACK_CAP: u32 = 32u;
 
 const ENV_NONE: u32 = 0u;
 const ENV_STUDIO: u32 = 1u;
@@ -246,6 +246,8 @@ struct GuideSample {
 
 @group(1) @binding(0) var tex_atlas: texture_2d<f32>;
 @group(1) @binding(1) var env_tex: texture_2d<f32>;
+@group(1) @binding(2) var atlas_sampler: sampler;
+@group(1) @binding(3) var env_sampler: sampler;
 
 // why: WGSL core lacks 64-bit integers, so the CPU u64 RNG state is emulated as (low, high) u32 limbs.
 fn u64_add(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
@@ -422,60 +424,16 @@ fn attenuation(mat: Material, thickness: f32) -> vec3<f32> {
     return exp(log(col) * scale);
 }
 
-fn wrap_nearest_coord(coord: f32, size: u32, mode: u32) -> i32 {
-    var u = 0.0;
+fn wrap_unit(coord: f32, mode: u32) -> f32 {
     if (mode == WRAP_REPEAT) {
         let frac = coord - floor(coord);
-        u = select(frac, 0.0, frac >= 1.0);
-    } else if (mode == WRAP_CLAMP) {
-        u = clamp(coord, 0.0, 1.0);
-    } else {
-        let period = coord - floor(coord * 0.5) * 2.0;
-        u = select(2.0 - period, period, period <= 1.0);
-    }
-    return min(i32(floor(u * f32(size))), i32(size) - 1);
-}
-
-fn wrap_linear_coord(coord: f32, size: u32, mode: u32) -> vec3<f32> {
-    let size_i = i32(size);
-    let size_f = f32(size);
-    if (mode == WRAP_REPEAT) {
-        let frac = coord - floor(coord);
-        let u = select(frac, 0.0, frac >= 1.0);
-        let pos = u * size_f - 0.5;
-        let base = floor(pos);
-        let i0 = i32(base);
-        var i0w = i0;
-        if (i0w < 0) {
-            i0w = size_i - 1;
-        } else if (i0w >= size_i) {
-            i0w = 0;
-        }
-        var i1w = i0 + 1;
-        if (i1w < 0) {
-            i1w = size_i - 1;
-        } else if (i1w >= size_i) {
-            i1w = 0;
-        }
-        return vec3<f32>(f32(i0w), f32(i1w), pos - base);
+        return select(frac, 0.0, frac >= 1.0);
     }
     if (mode == WRAP_CLAMP) {
-        let pos = clamp(coord, 0.0, 1.0) * size_f - 0.5;
-        let base = floor(pos);
-        let i0 = i32(base);
-        let max_i = size_i - 1;
-        return vec3<f32>(f32(clamp(i0, 0, max_i)), f32(clamp(i0 + 1, 0, max_i)), pos - base);
+        return clamp(coord, 0.0, 1.0);
     }
-    let period_f = coord - floor(coord * 0.5) * 2.0;
-    let pos = period_f * size_f - 0.5;
-    let base = floor(pos);
-    let i0 = i32(base);
-    let p2 = size_i * 2;
-    let w0 = ((i0 % p2) + p2) % p2;
-    let w1 = (((i0 + 1) % p2) + p2) % p2;
-    let m0 = select(p2 - 1 - w0, w0, w0 < size_i);
-    let m1 = select(p2 - 1 - w1, w1, w1 < size_i);
-    return vec3<f32>(f32(m0), f32(m1), pos - base);
+    let period = coord - floor(coord * 0.5) * 2.0;
+    return clamp(select(2.0 - period, period, period <= 1.0), 0.0, 1.0);
 }
 
 fn transform_uv(slot: TexSlot, uv_in: vec2<f32>) -> vec2<f32> {
@@ -492,27 +450,21 @@ fn transform_uv(slot: TexSlot, uv_in: vec2<f32>) -> vec2<f32> {
 fn sample_tex_slot(slot: TexSlot, uv0: vec2<f32>, uv1: vec2<f32>) -> vec4<f32> {
     let uv_in = select(uv1, uv0, slot.uv_flags.x == 0u);
     let uv = transform_uv(slot, uv_in);
-    let ox = i32(slot.rect_info.x);
-    let oy = i32(slot.rect_info.y);
+    let ox = slot.rect_info.x;
+    let oy = slot.rect_info.y;
     let tw = slot.rect_info.z;
     let th = slot.rect_info.w;
+    let u = wrap_unit(uv.x, slot.uv_flags.y);
+    let v = wrap_unit(uv.y, slot.uv_flags.z);
     let nearest = (slot.uv_flags.w & 1u) != 0u;
     if (nearest) {
-        let tx = wrap_nearest_coord(uv.x, tw, slot.uv_flags.y);
-        let ty = wrap_nearest_coord(uv.y, th, slot.uv_flags.z);
-        return textureLoad(tex_atlas, vec2<i32>(ox + tx, oy + ty), 0);
+        let tx = clamp(i32(floor(u * f32(tw))), 0, i32(tw) - 1);
+        let ty = clamp(i32(floor(v * f32(th))), 0, i32(th) - 1);
+        return textureLoad(tex_atlas, vec2<i32>(i32(ox) + tx, i32(oy) + ty), 0);
     }
-    let wx = wrap_linear_coord(uv.x, tw, slot.uv_flags.y);
-    let wy = wrap_linear_coord(uv.y, th, slot.uv_flags.z);
-    let x0 = ox + i32(wx.x);
-    let x1 = ox + i32(wx.y);
-    let y0 = oy + i32(wy.x);
-    let y1 = oy + i32(wy.y);
-    let c00 = textureLoad(tex_atlas, vec2<i32>(x0, y0), 0);
-    let c10 = textureLoad(tex_atlas, vec2<i32>(x1, y0), 0);
-    let c01 = textureLoad(tex_atlas, vec2<i32>(x0, y1), 0);
-    let c11 = textureLoad(tex_atlas, vec2<i32>(x1, y1), 0);
-    return mix(mix(c00, c10, wx.z), mix(c01, c11, wx.z), wy.z);
+    let atlas_size = vec2<f32>(textureDimensions(tex_atlas));
+    let atlas_uv = (vec2<f32>(f32(ox), f32(oy)) + vec2<f32>(u * f32(tw), v * f32(th))) / atlas_size;
+    return textureSampleLevel(tex_atlas, atlas_sampler, atlas_uv, 0.0);
 }
 
 fn perturb_normal_tri(
@@ -545,43 +497,17 @@ fn perturb_normal_tri(
     return safe_normalize(t * ts.x + b * ts.y + normal * ts.z, normal);
 }
 
-fn sample_env_map_mip(u: f32, v: f32, mip: i32) -> vec3<f32> {
-    let dims = textureDimensions(env_tex, mip);
-    let wx = wrap_linear_coord(u, dims.x, WRAP_REPEAT);
-    let wy = wrap_linear_coord(v, dims.y, WRAP_CLAMP);
-    let x0 = i32(wx.x);
-    let x1 = i32(wx.y);
-    let y0 = i32(wy.x);
-    let y1 = i32(wy.y);
-    let c00 = textureLoad(env_tex, vec2<i32>(x0, y0), mip).xyz;
-    let c10 = textureLoad(env_tex, vec2<i32>(x1, y0), mip).xyz;
-    let c01 = textureLoad(env_tex, vec2<i32>(x0, y1), mip).xyz;
-    let c11 = textureLoad(env_tex, vec2<i32>(x1, y1), mip).xyz;
-    return mix(mix(c00, c10, wx.z), mix(c01, c11, wx.z), wy.z);
-}
-
 fn sample_env_map(direction: vec3<f32>) -> vec3<f32> {
     let u = atan2(direction.z, direction.x) / TAU + 0.5;
     let v = acos(clamp(direction.y, -1.0, 1.0)) / PI;
-    return sample_env_map_mip(u, v, 0);
+    return textureSampleLevel(env_tex, env_sampler, vec2<f32>(u, v), 0.0).xyz;
 }
 
 fn sample_env_map_level(direction: vec3<f32>, level_in: f32) -> vec3<f32> {
     let u = atan2(direction.z, direction.x) / TAU + 0.5;
     let v = acos(clamp(direction.y, -1.0, 1.0)) / PI;
-    let max_level = params.bg_params.w;
-    let level = clamp(level_in, 0.0, max_level);
-    let low = floor(level);
-    let mip_low = i32(low);
-    let color = sample_env_map_mip(u, v, mip_low);
-    if (low >= max_level) {
-        return color;
-    }
-    let frac = level - low;
-    if (frac <= 0.0) {
-        return color;
-    }
-    return mix(color, sample_env_map_mip(u, v, mip_low + 1), frac);
+    let level = clamp(level_in, 0.0, params.bg_params.w);
+    return textureSampleLevel(env_tex, env_sampler, vec2<f32>(u, v), level).xyz;
 }
 
 fn sun_disc_radiance_rough(direction: vec3<f32>, roughness: f32) -> vec3<f32> {
@@ -792,8 +718,7 @@ fn bvh_closest(ray: Ray, near: f32, far: f32) -> Hit {
     if (node_entry(bvh_nodes[0], ray.origin, inverse, near, best_t) < 0.0) {
         return best;
     }
-    var stack_idx: array<u32, BVH_STACK_CAP>;
-    var stack_t: array<f32, BVH_STACK_CAP>;
+    var stack: array<vec2<u32>, BVH_STACK_CAP>;
     var waiting = 0u;
     var cur = 0u;
     loop {
@@ -803,23 +728,16 @@ fn bvh_closest(ray: Ray, near: f32, far: f32) -> Hit {
             let ea = node_entry(bvh_nodes[first], ray.origin, inverse, near, best_t);
             let eb = node_entry(bvh_nodes[first + 1u], ray.origin, inverse, near, best_t);
             if (ea >= 0.0 && eb >= 0.0) {
-                if (ea <= eb) {
-                    if (waiting < BVH_STACK_CAP) {
-                        stack_idx[waiting] = first + 1u;
-                        stack_t[waiting] = eb;
-                        waiting += 1u;
-                    }
-                    cur = first;
-                    continue;
-                } else {
-                    if (waiting < BVH_STACK_CAP) {
-                        stack_idx[waiting] = first;
-                        stack_t[waiting] = ea;
-                        waiting += 1u;
-                    }
-                    cur = first + 1u;
-                    continue;
+                let swap = ea > eb;
+                let near_idx = select(first, first + 1u, swap);
+                let far_idx = select(first + 1u, first, swap);
+                let far_t = select(eb, ea, swap);
+                if (waiting < BVH_STACK_CAP) {
+                    stack[waiting] = vec2<u32>(far_idx, bitcast<u32>(far_t));
+                    waiting += 1u;
                 }
+                cur = near_idx;
+                continue;
             } else if (ea >= 0.0) {
                 cur = first;
                 continue;
@@ -844,8 +762,9 @@ fn bvh_closest(ray: Ray, near: f32, far: f32) -> Hit {
         var has_next = false;
         while (waiting > 0u) {
             waiting -= 1u;
-            if (stack_t[waiting] <= best_t) {
-                cur = stack_idx[waiting];
+            let entry = stack[waiting];
+            if (bitcast<f32>(entry.y) <= best_t) {
+                cur = entry.x;
                 has_next = true;
                 break;
             }

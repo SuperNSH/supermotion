@@ -41,41 +41,29 @@ fn sample_lut(rgb: vec3f) -> vec3f {
     let max_base = i32(size) - 2i;
     let norm = clamp((rgb - post.lut_min.xyz) * post.lut_inv_span.xyz, vec3f(0.0), vec3f(1.0));
     let scaled = norm * (size - 1.0);
-    let x0 = min(i32(floor(scaled.x)), max_base);
-    let y0 = min(i32(floor(scaled.y)), max_base);
-    let z0 = min(i32(floor(scaled.z)), max_base);
-    let fr = scaled.x - f32(x0);
-    let fg = scaled.y - f32(y0);
-    let fb = scaled.z - f32(z0);
-    let c000 = textureLoad(lut_tex, vec3i(x0, y0, z0), 0i).rgb;
-    let c111 = textureLoad(lut_tex, vec3i(x0 + 1i, y0 + 1i, z0 + 1i), 0i).rgb;
-    if fr > fg {
-        if fg > fb {
-            let c100 = textureLoad(lut_tex, vec3i(x0 + 1i, y0, z0), 0i).rgb;
-            let c110 = textureLoad(lut_tex, vec3i(x0 + 1i, y0 + 1i, z0), 0i).rgb;
-            return c000 + fr * (c100 - c000) + fg * (c110 - c100) + fb * (c111 - c110);
-        } else if fr > fb {
-            let c100 = textureLoad(lut_tex, vec3i(x0 + 1i, y0, z0), 0i).rgb;
-            let c101 = textureLoad(lut_tex, vec3i(x0 + 1i, y0, z0 + 1i), 0i).rgb;
-            return c000 + fr * (c100 - c000) + fb * (c101 - c100) + fg * (c111 - c101);
-        } else {
-            let c001 = textureLoad(lut_tex, vec3i(x0, y0, z0 + 1i), 0i).rgb;
-            let c101 = textureLoad(lut_tex, vec3i(x0 + 1i, y0, z0 + 1i), 0i).rgb;
-            return c000 + fb * (c001 - c000) + fr * (c101 - c001) + fg * (c111 - c101);
-        }
-    } else if fb > fg {
-        let c001 = textureLoad(lut_tex, vec3i(x0, y0, z0 + 1i), 0i).rgb;
-        let c011 = textureLoad(lut_tex, vec3i(x0, y0 + 1i, z0 + 1i), 0i).rgb;
-        return c000 + fb * (c001 - c000) + fg * (c011 - c001) + fr * (c111 - c011);
-    } else if fb > fr {
-        let c010 = textureLoad(lut_tex, vec3i(x0, y0 + 1i, z0), 0i).rgb;
-        let c011 = textureLoad(lut_tex, vec3i(x0, y0 + 1i, z0 + 1i), 0i).rgb;
-        return c000 + fg * (c010 - c000) + fb * (c011 - c010) + fr * (c111 - c011);
-    } else {
-        let c010 = textureLoad(lut_tex, vec3i(x0, y0 + 1i, z0), 0i).rgb;
-        let c110 = textureLoad(lut_tex, vec3i(x0 + 1i, y0 + 1i, z0), 0i).rgb;
-        return c000 + fg * (c010 - c000) + fr * (c110 - c010) + fb * (c111 - c110);
-    }
+    let base = min(vec3i(floor(scaled)), vec3i(max_base));
+    let f = scaled - vec3f(base);
+    let rg = f.x > f.y;
+    let gb = f.y > f.z;
+    let rb = f.x > f.z;
+    let bg = f.z > f.y;
+    let br = f.z > f.x;
+    let a_x = select(0i, 1i, rg && rb);
+    let a_y = select(0i, 1i, !rg && !bg);
+    let off_a = vec3i(a_x, a_y, 1i - a_x - a_y);
+    let min_x = select(0i, 1i, !rg && br);
+    let min_y = select(0i, 1i, rg && !gb);
+    let off_b = vec3i(1i - min_x, 1i - min_y, min_x + min_y);
+    let lo_rg = min(f.x, f.y);
+    let hi_rg = max(f.x, f.y);
+    let w0 = max(hi_rg, f.z);
+    let w1 = max(lo_rg, min(hi_rg, f.z));
+    let w2 = min(lo_rg, f.z);
+    let c000 = textureLoad(lut_tex, base, 0i).rgb;
+    let ca = textureLoad(lut_tex, base + off_a, 0i).rgb;
+    let cb = textureLoad(lut_tex, base + off_b, 0i).rgb;
+    let c111 = textureLoad(lut_tex, base + vec3i(1i), 0i).rgb;
+    return c000 + w0 * (ca - c000) + w1 * (cb - ca) + w2 * (c111 - cb);
 }
 
 fn luma709(c: vec3f) -> f32 {
