@@ -1,3 +1,6 @@
+#[cfg(test)]
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::f32::consts::TAU;
 use std::sync::{Arc, OnceLock};
 
@@ -12,15 +15,16 @@ use crate::lens::Bent;
 use crate::parallel;
 use crate::path::{self, Lens, Tracer};
 use crate::raster::{
-    self, DepthRange, Drawing, FocusLens, Overlay, Pass, ReflectorTarget, Screen, TILE, Tile, TileSamples, View,
-    WVertex,
+    self, DepthRange, Drawing, FocusLens, Overlay, Pass, ReflectorTarget, Screen, TILE, Tile, TileBuffers, TileSamples,
+    View, WVertex,
 };
 use crate::rays::Beam;
 use crate::refraction::{Mip, Refraction};
 use crate::scene::{
-    AlphaMode, Blending, Bloom, Camera, DEFAULT_DOF_SAMPLES, Dof, Fog, LensBend, Light, Material, Mesh, Object, Output,
-    OutputColorSpace, PathTrace, PostFx, Scene, ShadowMapType, Ssao, Texture, ToneMapping, check_clip_plane,
-    check_contact_shadows, check_lights, check_points, check_reflector, check_sprite, check_transform, linear_to_srgb,
+    AlphaMode, Blending, Bloom, Camera, DEFAULT_DOF_SAMPLES, Dof, Environment, Fog, LensBend, Light, LightKind,
+    MAX_LIGHTS, Material, Mesh, Object, Output, OutputColorSpace, PathTrace, PostFx, Scene, ShadowMapType, Ssao,
+    Texture, ToneMapping, check_clip_plane, check_contact_shadows, check_lights, check_points, check_reflector,
+    check_sprite, check_transform, linear_to_srgb,
 };
 use crate::shade::Lighting;
 use crate::shadow::{self, CasterPart, Casters, LightShadow};
@@ -328,21 +332,8 @@ fn render_radiance(
         );
         return Ok((radiance, look, active_post.cloned()));
     }
-    let shadows = if scene.shadows {
-        shadows(&scene.lights, &world, &materials, scene.shadow_map_type, threads)?
-    } else {
-        Vec::new()
-    };
-    let mut lighting = Lighting::new(
-        &scene.lights,
-        scene.environment,
-        scene.env_map.clone(),
-        scene.env_intensity,
-        scene.env_rotation,
-        shadows,
-        scene.gobos.clone(),
-    )?;
-    lighting.set_light_probe(scene.light_probe_sh, scene.light_probe_intensity);
+    let acquired_lighting = acquire_lighting(scene, &world, &materials, threads)?;
+    let lighting = acquired_lighting.get();
 
     let mut reflectors: Vec<ReflectorTarget> = Vec::new();
     if !reflector_specs.is_empty() {
@@ -365,7 +356,7 @@ fn render_radiance(
                 screen: &reflect_screen,
                 pass: Pass::All,
                 materials: &materials,
-                lighting: &lighting,
+                lighting,
                 eye: reflect_eye,
                 samples: scene.antialias,
                 fog: active_fog,
@@ -425,7 +416,7 @@ fn render_radiance(
         screen: &screen,
         pass: Pass::All,
         materials: &materials,
-        lighting: &lighting,
+        lighting,
         eye: camera.position,
         samples: scene.antialias,
         fog: scene.fog.filter(Fog::is_active),
@@ -438,7 +429,11 @@ fn render_radiance(
         soft_range: materials.iter().any(|material| material.soft() > 0.0).then_some(range),
     };
     let volumes = volume::prepare(scene, aspect)?;
-    let capture_depth = active_ssao.is_some() || active_ssr.is_some() || active_dof.is_some() || !volumes.1.is_empty();
+    let capture_depth = active_ssao.is_some()
+        || active_ssr.is_some()
+        || active_dof.is_some()
+        || !volumes.1.is_empty()
+        || scene.god_rays.is_some();
     let lens = active_dof.map(|dof| FocusLens { dof, range });
     let layered = lens.filter(|_| screen.is_layered());
     let painted = if screen.is_refractive() {
@@ -464,6 +459,7 @@ fn render_radiance(
     let mut radiance = compose_tiles(&painted.pixels, (width, height));
     let depth = capture_depth.then(|| compose_tiles(&painted.depths, (width, height)));
     if let (Some(ssao), Some(depth)) = (active_ssao, depth.as_deref()) {
+        let half_ssao = ssao_use_half(ssao, projection, &camera, (width, height));
         apply_ssao(
             &mut radiance,
             depth,
@@ -472,6 +468,7 @@ fn render_radiance(
             ssao,
             gtao,
             camera.ortho_height.is_some(),
+            half_ssao,
             threads,
         );
     }
@@ -498,10 +495,12 @@ fn render_radiance(
     if let Some(rays) = scene.god_rays {
         let beam = Beam::new(rays, &camera, view_projection, aspect);
         match (&look.sky, look.background) {
-            (Some(sky), _) => beam.add(&mut radiance, (width, height), threads, |uv| sky.at(uv), true),
+            (Some(sky), _) => {
+                beam.add(&mut radiance, depth.as_deref(), Some(range), (width, height), threads, |uv| sky.at(uv), true);
+            }
             (None, color) => {
                 let color = color.map_or(Vec3::ZERO, |color| color.truncate() * color.w);
-                beam.add(&mut radiance, (width, height), threads, |_| color, false);
+                beam.add(&mut radiance, depth.as_deref(), Some(range), (width, height), threads, |_| color, false);
             }
         }
     }
@@ -1140,6 +1139,345 @@ pub(crate) fn face_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     (b - a).cross(c - a).normalize_or(Vec3::Y)
 }
 
+struct CachedLighting {
+    key: [u8; 32],
+    env_map: Option<Arc<EnvMap>>,
+    gobos: Vec<Arc<Texture>>,
+    lighting: Lighting,
+}
+
+impl CachedLighting {
+    fn matches(&self, key: [u8; 32], env_map: &Option<Arc<EnvMap>>, gobos: &[Arc<Texture>]) -> bool {
+        self.key == key && opt_arc_ptr_eq(&self.env_map, env_map) && arc_slice_ptr_eq(&self.gobos, gobos)
+    }
+}
+
+fn opt_arc_ptr_eq<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+fn arc_slice_ptr_eq<T>(a: &[Arc<T>], b: &[Arc<T>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y))
+}
+
+thread_local! {
+    static SHADOW_CACHE: RefCell<Option<CachedLighting>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static SHADOW_CACHE_STATS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+struct LightingGuard {
+    entry: Option<CachedLighting>,
+}
+
+impl LightingGuard {
+    fn lighting(&self) -> &Lighting {
+        &self.entry.as_ref().expect("lighting guard holds entry").lighting
+    }
+}
+
+impl Drop for LightingGuard {
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            SHADOW_CACHE.with(|cell| {
+                *cell.borrow_mut() = Some(entry);
+            });
+        }
+    }
+}
+
+enum AcquiredLighting {
+    Owned(Lighting),
+    Cached(LightingGuard),
+}
+
+impl AcquiredLighting {
+    fn get(&self) -> &Lighting {
+        match self {
+            Self::Owned(lighting) => lighting,
+            Self::Cached(guard) => guard.lighting(),
+        }
+    }
+}
+
+fn hash_f32(hasher: &mut blake3::Hasher, value: f32) {
+    hasher.update(&value.to_bits().to_le_bytes());
+}
+
+fn hash_vec3(hasher: &mut blake3::Hasher, v: Vec3) {
+    hash_f32(hasher, v.x);
+    hash_f32(hasher, v.y);
+    hash_f32(hasher, v.z);
+}
+
+fn hash_vec4(hasher: &mut blake3::Hasher, v: Vec4) {
+    hash_f32(hasher, v.x);
+    hash_f32(hasher, v.y);
+    hash_f32(hasher, v.z);
+    hash_f32(hasher, v.w);
+}
+
+fn hash_opt_f32(hasher: &mut blake3::Hasher, value: Option<f32>) {
+    match value {
+        None => {
+            hasher.update(&[0]);
+        }
+        Some(v) => {
+            hasher.update(&[1]);
+            hash_f32(hasher, v);
+        }
+    }
+}
+
+fn hash_opt_u32(hasher: &mut blake3::Hasher, value: Option<u32>) {
+    match value {
+        None => {
+            hasher.update(&[0]);
+        }
+        Some(v) => {
+            hasher.update(&[1]);
+            hasher.update(&v.to_le_bytes());
+        }
+    }
+}
+
+fn hash_light(hasher: &mut blake3::Hasher, light: &Light) {
+    let Light {
+        kind,
+        color,
+        intensity,
+        position,
+        target,
+        shadow_map_size,
+        shadow_softness,
+        shadow_strength,
+        shadow_radius,
+        shadow_bias,
+        shadow_normal_bias,
+        shadow_bounds,
+        shadow_samples,
+        shadow_blur_samples,
+        shadow_cascades,
+        penumbra,
+        distance,
+        cast_shadow,
+        gobo,
+    } = *light;
+    match kind {
+        LightKind::Directional => {
+            hasher.update(&[0]);
+        }
+        LightKind::Point => {
+            hasher.update(&[1]);
+        }
+        LightKind::Spot { cone_degrees } => {
+            hasher.update(&[2]);
+            hash_f32(hasher, cone_degrees);
+        }
+        LightKind::Ambient => {
+            hasher.update(&[3]);
+        }
+        LightKind::Hemisphere { ground_color } => {
+            hasher.update(&[4]);
+            hash_vec3(hasher, ground_color);
+        }
+        LightKind::RectArea { width, height } => {
+            hasher.update(&[5]);
+            hash_f32(hasher, width);
+            hash_f32(hasher, height);
+        }
+    }
+    hash_vec3(hasher, color);
+    hash_f32(hasher, intensity);
+    hash_vec3(hasher, position);
+    hash_vec3(hasher, target);
+    hash_opt_u32(hasher, shadow_map_size);
+    hash_f32(hasher, shadow_softness);
+    hash_f32(hasher, shadow_strength);
+    hash_f32(hasher, shadow_radius);
+    hash_opt_f32(hasher, shadow_bias);
+    hash_f32(hasher, shadow_normal_bias);
+    hash_opt_f32(hasher, shadow_bounds);
+    hasher.update(&shadow_samples.to_le_bytes());
+    hasher.update(&shadow_blur_samples.to_le_bytes());
+    hasher.update(&shadow_cascades.to_le_bytes());
+    hash_opt_f32(hasher, penumbra);
+    hash_opt_f32(hasher, distance);
+    hasher.update(&[u8::from(cast_shadow)]);
+    hash_opt_u32(hasher, gobo);
+}
+
+fn shadow_lighting_key(scene: &Scene, world: &World, materials: &[Material]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(MAX_LIGHTS as u64).to_le_bytes());
+    hasher.update(&[u8::from(scene.shadows)]);
+    let map_tag: u8 = match scene.shadow_map_type {
+        ShadowMapType::Basic => 0,
+        ShadowMapType::Pcf => 1,
+        ShadowMapType::PcfSoft => 2,
+        ShadowMapType::Vsm => 3,
+        ShadowMapType::Pcss => 4,
+    };
+    hasher.update(&[map_tag]);
+    let env_tag: u8 = match scene.environment {
+        Environment::Studio => 0,
+        Environment::Sunset => 1,
+        Environment::Night => 2,
+        Environment::None => 3,
+    };
+    hasher.update(&[env_tag]);
+    hash_f32(&mut hasher, scene.env_intensity);
+    hash_f32(&mut hasher, scene.env_rotation);
+    hash_f32(&mut hasher, scene.light_probe_intensity);
+    match &scene.light_probe_sh {
+        None => {
+            hasher.update(&[0]);
+        }
+        Some(sh) => {
+            hasher.update(&[1]);
+            for &coeff in sh {
+                hash_vec3(&mut hasher, coeff);
+            }
+        }
+    }
+    hasher.update(&(scene.clip_planes.len() as u64).to_le_bytes());
+    for &plane in &scene.clip_planes {
+        hash_vec4(&mut hasher, plane);
+    }
+    hasher.update(&(scene.lights.len() as u64).to_le_bytes());
+    for light in &scene.lights {
+        hash_light(&mut hasher, light);
+    }
+    let mut buf = [0u8; 3072];
+    for part in &world.parts {
+        let material = &materials[part.material as usize];
+        let is_catcher = material.shadow_catcher.is_some();
+        if !part.casts_shadow && !is_catcher {
+            continue;
+        }
+        hasher.update(&[u8::from(part.casts_shadow), u8::from(is_catcher)]);
+        hasher.update(&(part.corners.len() as u64).to_le_bytes());
+        hash_vec3(&mut hasher, part.bounds[0]);
+        hash_vec3(&mut hasher, part.bounds[1]);
+        if part.casts_shadow {
+            let planes: Vec<Vec4> = material.every_clip_plane().collect();
+            hasher.update(&(planes.len() as u64).to_le_bytes());
+            for plane in planes {
+                hash_vec4(&mut hasher, plane);
+            }
+        }
+        if part.corners.is_empty() {
+            continue;
+        }
+        let faces = &world.corners[part.corners.clone()];
+        let mut min_v = u32::MAX;
+        let mut max_v = 0u32;
+        for &[a, b, c] in faces {
+            min_v = min_v.min(a).min(b).min(c);
+            max_v = max_v.max(a).max(b).max(c);
+        }
+        let verts = &world.positions[min_v as usize..=max_v as usize];
+        hasher.update(&(verts.len() as u64).to_le_bytes());
+        let mut pos = 0usize;
+        for &v in verts {
+            if pos + 12 > buf.len() {
+                hasher.update(&buf[..pos]);
+                pos = 0;
+            }
+            buf[pos..pos + 4].copy_from_slice(&v.x.to_bits().to_le_bytes());
+            buf[pos + 4..pos + 8].copy_from_slice(&v.y.to_bits().to_le_bytes());
+            buf[pos + 8..pos + 12].copy_from_slice(&v.z.to_bits().to_le_bytes());
+            pos += 12;
+        }
+        if pos > 0 {
+            hasher.update(&buf[..pos]);
+        }
+        pos = 0;
+        for &[a, b, c] in faces {
+            if pos + 12 > buf.len() {
+                hasher.update(&buf[..pos]);
+                pos = 0;
+            }
+            buf[pos..pos + 4].copy_from_slice(&(a - min_v).to_le_bytes());
+            buf[pos + 4..pos + 8].copy_from_slice(&(b - min_v).to_le_bytes());
+            buf[pos + 8..pos + 12].copy_from_slice(&(c - min_v).to_le_bytes());
+            pos += 12;
+        }
+        if pos > 0 {
+            hasher.update(&buf[..pos]);
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn acquire_lighting(
+    scene: &Scene,
+    world: &World,
+    materials: &[Material],
+    threads: usize,
+) -> Result<AcquiredLighting> {
+    let has_shadow = scene.shadows
+        && world.parts.iter().any(|part| part.casts_shadow && !part.corners.is_empty())
+        && scene.lights.iter().any(shadow::casts);
+    if !has_shadow {
+        let mut lighting = Lighting::new(
+            &scene.lights,
+            scene.environment,
+            scene.env_map.clone(),
+            scene.env_intensity,
+            scene.env_rotation,
+            Vec::new(),
+            scene.gobos.clone(),
+        )?;
+        lighting.set_light_probe(scene.light_probe_sh, scene.light_probe_intensity);
+        return Ok(AcquiredLighting::Owned(lighting));
+    }
+    let key = shadow_lighting_key(scene, world, materials);
+    let previous = SHADOW_CACHE.with(|cell| cell.borrow_mut().take());
+    if let Some(cached) = previous {
+        if cached.matches(key, &scene.env_map, &scene.gobos) {
+            #[cfg(test)]
+            SHADOW_CACHE_STATS.with(|stats| {
+                let (builds, hits) = stats.get();
+                stats.set((builds, hits + 1));
+            });
+            return Ok(AcquiredLighting::Cached(LightingGuard { entry: Some(cached) }));
+        }
+        drop(cached);
+    }
+    let built_shadows = shadows(&scene.lights, world, materials, scene.shadow_map_type, threads)?;
+    let mut lighting = Lighting::new(
+        &scene.lights,
+        scene.environment,
+        scene.env_map.clone(),
+        scene.env_intensity,
+        scene.env_rotation,
+        built_shadows,
+        scene.gobos.clone(),
+    )?;
+    lighting.set_light_probe(scene.light_probe_sh, scene.light_probe_intensity);
+    #[cfg(test)]
+    SHADOW_CACHE_STATS.with(|stats| {
+        let (builds, hits) = stats.get();
+        stats.set((builds + 1, hits));
+    });
+    Ok(AcquiredLighting::Cached(LightingGuard {
+        entry: Some(CachedLighting {
+            key,
+            env_map: scene.env_map.clone(),
+            gobos: scene.gobos.clone(),
+            lighting,
+        }),
+    }))
+}
+
 fn shadows(
     lights: &[Light],
     world: &World,
@@ -1178,9 +1516,7 @@ struct Painted {
 }
 
 struct TileScratch {
-    depth: Vec<f32>,
-    color: Vec<[f32; 4]>,
-    focus: Vec<[f32; 4]>,
+    buffers: TileBuffers,
     list: Vec<(i32, u64, u32, u32)>,
 }
 
@@ -1196,13 +1532,17 @@ fn paint(
     let cells = (TILE as usize * samples).pow(2);
     let focused = if drawing.focus.is_some() { cells } else { 0 };
     let scratch = || TileScratch {
-        depth: vec![0.0; cells],
-        color: vec![[0.0; 4]; cells],
-        focus: vec![[0.0; 4]; focused],
+        buffers: TileBuffers {
+            depth: vec![0.0; cells],
+            color: vec![[0.0; 4]; cells],
+            focus: vec![[0.0; 4]; focused],
+            stencil: Vec::new(),
+            opaque_depth: Vec::new(),
+        },
         list: Vec::new(),
     };
     let tiles = parallel::map_with(drawing.screen.tiles(), threads, scratch, |scratch, index| {
-        let TileScratch { depth, color, focus, list } = scratch;
+        let TileScratch { buffers, list } = scratch;
         let tile = tile_rect(index, size.0.div_ceil(TILE), size);
         drawing.screen.gather(index, drawing.pass, list);
         if list.is_empty() && prior.is_none() && !retain {
@@ -1212,16 +1552,17 @@ fn paint(
             let unfocused = if drawing.focus.is_some() { clear.clone() } else { Vec::new() };
             return (clear, TileSamples::default(), depths, unfocused);
         }
-        raster::draw_tile(drawing, tile, list, depth, color, focus, prior.map(|prior| &prior[index]));
+        raster::draw_tile(drawing, tile, list, buffers, prior.map(|prior| &prior[index]));
         let count = (tile.width as usize * samples) * (tile.height as usize * samples);
         let kept = if retain {
-            TileSamples { depth: depth[..count].to_vec(), color: color[..count].to_vec() }
+            TileSamples { depth: buffers.depth[..count].to_vec(), color: buffers.color[..count].to_vec() }
         } else {
             TileSamples::default()
         };
-        let resolved_depth = if capture_depth { resolve_tile_depth(tile, depth, samples) } else { Vec::new() };
-        let resolved_focus = if drawing.focus.is_some() { resolve_tile(tile, focus, samples) } else { Vec::new() };
-        (resolve_tile(tile, color, samples), kept, resolved_depth, resolved_focus)
+        let resolved_depth = if capture_depth { resolve_tile_depth(tile, &buffers.depth, samples) } else { Vec::new() };
+        let resolved_focus =
+            if drawing.focus.is_some() { resolve_tile(tile, &buffers.focus, samples) } else { Vec::new() };
+        (resolve_tile(tile, &buffers.color, samples), kept, resolved_depth, resolved_focus)
     });
     let mut painted = Painted { pixels: Vec::new(), samples: Vec::new(), depths: Vec::new(), focus: Vec::new() };
     for (pixels, kept, depths, focus) in tiles {
@@ -1383,7 +1724,84 @@ fn sample_dof_tap(
     (top.lerp(bottom, fy), nearest)
 }
 
-fn apply_dof(radiance: &[[f32; 4]], focus: &[(f32, f32)], dof: Dof, size: (u32, u32), threads: usize) -> Vec<[f32; 4]> {
+const HALF_EFFECT_MIN_RADIUS_PX: f32 = 4.0;
+
+pub(crate) fn coarse_side(side: u32) -> u32 {
+    side / 2 + 1
+}
+
+pub(crate) fn dof_use_half(dof: Dof, size: (u32, u32)) -> bool {
+    size.0 >= 4 && size.1 >= 4 && dof.max_blur * size.1 as f32 > HALF_EFFECT_MIN_RADIUS_PX
+}
+
+pub(crate) fn ssao_use_half(ssao: Ssao, projection: Mat4, camera: &Camera, size: (u32, u32)) -> bool {
+    if size.0 < 4 || size.1 < 4 {
+        return false;
+    }
+    let p11 = projection.col(1).y.abs();
+    let radius_px = if camera.ortho_height.is_some() {
+        ssao.radius * p11 * size.1 as f32 * 0.5
+    } else {
+        let ref_z = (camera.position - camera.target).length().max(camera.near.max(1e-4));
+        ssao.radius * p11 * size.1 as f32 * 0.5 / ref_z
+    };
+    radius_px > HALF_EFFECT_MIN_RADIUS_PX
+}
+
+fn bilateral_dof_weight(center_z: f32, center_coc: f32, sample_z: f32, sample_coc: f32, wb: f32) -> f32 {
+    let z_rel = (center_z - sample_z).abs() / center_z.max(sample_z).max(1e-4);
+    let coc_rel = (center_coc - sample_coc).abs() / center_coc.max(sample_coc).max(1.0);
+    let z_t = z_rel * 20.0;
+    let c_t = coc_rel * 4.0;
+    wb * (-(z_t * z_t)).exp() * (-(c_t * c_t)).exp()
+}
+
+fn gather_dof_pixel(
+    radiance: &[[f32; 4]],
+    focus: &[(f32, f32)],
+    kernel: &[DofTap],
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+) -> [f32; 4] {
+    let index = y * width + x;
+    let center_col = Vec4::from_array(radiance[index]);
+    let (center_z, center_coc) = focus[index];
+    if center_coc <= 1e-4 {
+        return center_col.to_array();
+    }
+    let cx = x as f32 + 0.5;
+    let cy = y as f32 + 0.5;
+    let depth_edge = 0.05 * center_z.max(1e-4);
+    let mut acc = center_col.max(Vec4::ZERO);
+    let mut total_w = 1.0f32;
+    for &(ox, oy, r) in kernel {
+        let sx = cx + ox * center_coc;
+        let sy = cy + oy * center_coc;
+        let (sample_col, (sample_z, sample_coc)) = sample_dof_tap(radiance, focus, width, height, sx, sy);
+        let sample_col = sample_col.max(Vec4::ZERO);
+        let w = if sample_z < center_z {
+            let depth_blend = smoothstep(0.0, depth_edge, center_z - sample_z);
+            let dist = r * center_coc;
+            let fg_w = smoothstep(0.0, 1.0, sample_coc / dist.max(1.0));
+            1.0 + (fg_w - 1.0) * depth_blend
+        } else {
+            1.0
+        };
+        acc += sample_col * w;
+        total_w += w;
+    }
+    (acc / total_w).to_array()
+}
+
+fn apply_dof_full(
+    radiance: &[[f32; 4]],
+    focus: &[(f32, f32)],
+    dof: Dof,
+    size: (u32, u32),
+    threads: usize,
+) -> Vec<[f32; 4]> {
     let (width, height) = (size.0 as usize, size.1 as usize);
     let custom = custom_dof_taps(dof);
     let kernel = match &custom {
@@ -1397,40 +1815,110 @@ fn apply_dof(radiance: &[[f32; 4]], focus: &[(f32, f32)], dof: Dof, size: (u32, 
             scope.spawn(move || {
                 for (offset, cell) in chunk.iter_mut().enumerate() {
                     let index = band * rows * width + offset;
-                    let (x, y) = (index % width, index / width);
-                    let center_col = Vec4::from_array(radiance[index]);
-                    let (center_z, center_coc) = focus[index];
-                    if center_coc <= 1e-4 {
-                        *cell = center_col.to_array();
-                        continue;
-                    }
-                    let cx = x as f32 + 0.5;
-                    let cy = y as f32 + 0.5;
-                    let mut acc = center_col.max(Vec4::ZERO);
-                    let mut total_w = 1.0f32;
-                    for &(ox, oy, r) in kernel {
-                        let sx = cx + ox * center_coc;
-                        let sy = cy + oy * center_coc;
-                        let (sample_col, (sample_z, sample_coc)) =
-                            sample_dof_tap(radiance, focus, width, height, sx, sy);
-                        let sample_col = sample_col.max(Vec4::ZERO);
-                        let w = if sample_z < center_z {
-                            let depth_blend = smoothstep(0.0, 0.05 * center_z.max(1e-4), center_z - sample_z);
-                            let dist = r * center_coc;
-                            let fg_w = smoothstep(0.0, 1.0, sample_coc / dist.max(1.0));
-                            1.0 + (fg_w - 1.0) * depth_blend
-                        } else {
-                            1.0
-                        };
-                        acc += sample_col * w;
-                        total_w += w;
-                    }
-                    *cell = (acc / total_w).to_array();
+                    *cell = gather_dof_pixel(radiance, focus, kernel, width, height, index % width, index / width);
                 }
             });
         }
     });
     out
+}
+
+fn apply_dof_half(
+    radiance: &[[f32; 4]],
+    focus: &[(f32, f32)],
+    dof: Dof,
+    size: (u32, u32),
+    threads: usize,
+) -> Vec<[f32; 4]> {
+    let (width, height) = (size.0 as usize, size.1 as usize);
+    let custom = custom_dof_taps(dof);
+    let kernel = match &custom {
+        Some(taps) => taps.as_slice(),
+        None => default_dof_taps(),
+    };
+    let gw = coarse_side(size.0) as usize;
+    let gh = coarse_side(size.1) as usize;
+    let mut coarse = vec![[0.0f32; 4]; gw * gh];
+    let coarse_rows = gh.div_ceil(threads.clamp(1, gh));
+    std::thread::scope(|scope| {
+        for (band, chunk) in coarse.chunks_mut(coarse_rows * gw).enumerate() {
+            scope.spawn(move || {
+                let start_gy = band * coarse_rows;
+                for (offset, cell) in chunk.iter_mut().enumerate() {
+                    let gy = start_gy + offset / gw;
+                    let gx = offset % gw;
+                    let sx = (gx * 2).min(width - 1);
+                    let sy = (gy * 2).min(height - 1);
+                    *cell = gather_dof_pixel(radiance, focus, kernel, width, height, sx, sy);
+                }
+            });
+        }
+    });
+    let coarse_ref = &coarse;
+    let mut out = vec![[0.0f32; 4]; radiance.len()];
+    let rows = height.div_ceil(threads.clamp(1, height));
+    std::thread::scope(|scope| {
+        for (band, chunk) in out.chunks_mut(rows * width).enumerate() {
+            scope.spawn(move || {
+                for (offset, cell) in chunk.iter_mut().enumerate() {
+                    let index = band * rows * width + offset;
+                    let (x, y) = (index % width, index / width);
+                    let (center_z, center_coc) = focus[index];
+                    if center_coc <= 1e-4 {
+                        *cell = radiance[index];
+                        continue;
+                    }
+                    let g0x = x / 2;
+                    let g0y = y / 2;
+                    let g1x = (g0x + 1).min(gw - 1);
+                    let g1y = (g0y + 1).min(gh - 1);
+                    let x0 = (g0x * 2).min(width - 1);
+                    let x1 = (g1x * 2).min(width - 1);
+                    let y0 = (g0y * 2).min(height - 1);
+                    let y1 = (g1y * 2).min(height - 1);
+                    if (x == x0 || x == x1) && (y == y0 || y == y1) {
+                        let gx = if x == x0 { g0x } else { g1x };
+                        let gy = if y == y0 { g0y } else { g1y };
+                        *cell = coarse_ref[gy * gw + gx];
+                        continue;
+                    }
+                    if center_coc <= HALF_EFFECT_MIN_RADIUS_PX {
+                        *cell = gather_dof_pixel(radiance, focus, kernel, width, height, x, y);
+                        continue;
+                    }
+                    let tx = if x1 > x0 { (x - x0) as f32 / (x1 - x0) as f32 } else { 0.0 };
+                    let ty = if y1 > y0 { (y - y0) as f32 / (y1 - y0) as f32 } else { 0.0 };
+                    let (z00, c00) = focus[y0 * width + x0];
+                    let (z10, c10) = focus[y0 * width + x1];
+                    let (z01, c01) = focus[y1 * width + x0];
+                    let (z11, c11) = focus[y1 * width + x1];
+                    let w00 = bilateral_dof_weight(center_z, center_coc, z00, c00, (1.0 - tx) * (1.0 - ty));
+                    let w10 = bilateral_dof_weight(center_z, center_coc, z10, c10, tx * (1.0 - ty));
+                    let w01 = bilateral_dof_weight(center_z, center_coc, z01, c01, (1.0 - tx) * ty);
+                    let w11 = bilateral_dof_weight(center_z, center_coc, z11, c11, tx * ty);
+                    let wsum = w00 + w10 + w01 + w11;
+                    if wsum < 0.05 {
+                        *cell = gather_dof_pixel(radiance, focus, kernel, width, height, x, y);
+                    } else {
+                        let acc = Vec4::from_array(coarse_ref[g0y * gw + g0x]) * w00
+                            + Vec4::from_array(coarse_ref[g0y * gw + g1x]) * w10
+                            + Vec4::from_array(coarse_ref[g1y * gw + g0x]) * w01
+                            + Vec4::from_array(coarse_ref[g1y * gw + g1x]) * w11;
+                        *cell = (acc / wsum).to_array();
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+fn apply_dof(radiance: &[[f32; 4]], focus: &[(f32, f32)], dof: Dof, size: (u32, u32), threads: usize) -> Vec<[f32; 4]> {
+    if dof_use_half(dof, size) {
+        apply_dof_half(radiance, focus, dof, size, threads)
+    } else {
+        apply_dof_full(radiance, focus, dof, size, threads)
+    }
 }
 
 struct Look {
@@ -2072,6 +2560,8 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+const SSAO_SPATIAL_WEIGHTS: [f32; 4] = [1.0, 0.778_800_8, 0.367_879_45, 0.105_399_22];
+
 fn apply_ssao(
     radiance: &mut [[f32; 4]],
     depth: &[f32],
@@ -2080,6 +2570,7 @@ fn apply_ssao(
     ssao: Ssao,
     gtao: bool,
     ortho: bool,
+    half: bool,
     threads: usize,
 ) {
     let (width, height) = (size.0 as usize, size.1 as usize);
@@ -2108,155 +2599,213 @@ fn apply_ssao(
         Vec2::new(ndc_x * 0.5 + 0.5, 0.5 - ndc_y * 0.5)
     };
     let load = |px: usize, py: usize| depth[py * width + px];
-
-    let rows = height.div_ceil(threads.clamp(1, height));
-    let mut occ = vec![0.0f32; radiance.len()];
-    std::thread::scope(|scope| {
-        for (band, chunk) in occ.chunks_mut(rows * width).enumerate() {
-            scope.spawn(move || {
-                for (offset, cell) in chunk.iter_mut().enumerate() {
-                    let index = band * rows * width + offset;
-                    let (px, py) = (index % width, index / width);
-                    let dc = load(px, py);
-                    if dc >= 1.0 {
-                        continue;
-                    }
-                    let p = view_pos(px, py, dc);
-
-                    let ok_l = px > 0 && load(px - 1, py) < 1.0;
-                    let ok_r = px + 1 < width && load(px + 1, py) < 1.0;
-                    let dp_dx = match (ok_l, ok_r) {
-                        (true, true) => {
-                            let dl = load(px - 1, py);
-                            let dr = load(px + 1, py);
-                            if (dr - dc).abs() < (dc - dl).abs() {
-                                view_pos(px + 1, py, dr) - p
-                            } else {
-                                p - view_pos(px - 1, py, dl)
-                            }
-                        }
-                        (false, true) => view_pos(px + 1, py, load(px + 1, py)) - p,
-                        (true, false) => p - view_pos(px - 1, py, load(px - 1, py)),
-                        (false, false) => Vec3::new(1e-4, 0.0, 0.0),
-                    };
-
-                    let ok_u = py > 0 && load(px, py - 1) < 1.0;
-                    let ok_d = py + 1 < height && load(px, py + 1) < 1.0;
-                    let dp_dy = match (ok_u, ok_d) {
-                        (true, true) => {
-                            let du = load(px, py - 1);
-                            let dd = load(px, py + 1);
-                            if (du - dc).abs() < (dc - dd).abs() {
-                                view_pos(px, py - 1, du) - p
-                            } else {
-                                p - view_pos(px, py + 1, dd)
-                            }
-                        }
-                        (false, true) => p - view_pos(px, py + 1, load(px, py + 1)),
-                        (true, false) => view_pos(px, py - 1, load(px, py - 1)) - p,
-                        (false, false) => Vec3::new(0.0, 1e-4, 0.0),
-                    };
-
-                    let normal = dp_dx.cross(dp_dy).normalize_or(Vec3::Z);
-                    let noise = (52.982918 * (0.06711056 * px as f32 + 0.00583715 * py as f32).fract()).fract();
-                    if gtao {
-                        let view_dir = if ortho { Vec3::Z } else { (-p).normalize_or(Vec3::Z) };
-                        let proj_scale = if ortho {
-                            p11 * height as f32 * 0.5
-                        } else {
-                            p11 * height as f32 * 0.5 / (-p.z).max(1e-4)
-                        };
-                        let screen_radius = (ssao.radius * proj_scale).clamp(2.0, 64.0);
-                        let max_dist = (ssao.radius * 2.0).max(1e-4);
-                        let mut vis_sum = 0.0f32;
-                        for s in 0..4u32 {
-                            let phi = (noise + s as f32 * 0.25) * std::f32::consts::PI;
-                            let (sin_p, cos_p) = phi.sin_cos();
-                            let slice_n = Vec3::new(cos_p, -sin_p, 0.0).cross(view_dir).normalize_or(Vec3::Y);
-                            let proj_n = normal - slice_n * normal.dot(slice_n);
-                            let proj_n_len = proj_n.length();
-                            if proj_n_len < 1e-5 {
-                                vis_sum += 1.0;
-                                continue;
-                            }
-                            let ortho_dir = view_dir.cross(slice_n).normalize_or(Vec3::X);
-                            let cos_n = (proj_n.dot(view_dir) / proj_n_len).clamp(-1.0, 1.0);
-                            let sign = if proj_n.dot(ortho_dir) >= 0.0 { 1.0 } else { -1.0 };
-                            let n_angle = sign * cos_n.acos();
-                            let (mut h1, mut h2) = (-1.0f32, -1.0f32);
-                            for step in 1..=4u32 {
-                                let step_px = (step as f32 * (screen_radius * 0.25)).max(1.0);
-                                let ox = (cos_p * step_px).round() as isize;
-                                let oy = (sin_p * step_px).round() as isize;
-                                for (dx, dy, slot) in [(ox, oy, &mut h1), (-ox, -oy, &mut h2)] {
-                                    let sx = px as isize + dx;
-                                    let sy = py as isize + dy;
-                                    if sx >= 0 && sx < width as isize && sy >= 0 && sy < height as isize {
-                                        let sd = load(sx as usize, sy as usize);
-                                        if sd < 1.0 {
-                                            let v = view_pos(sx as usize, sy as usize, sd) - p;
-                                            let dist = v.length();
-                                            if dist > 1e-4 && dist < max_dist {
-                                                let ratio = dist / max_dist;
-                                                let falloff = (1.0 - ratio * ratio).clamp(0.0, 1.0);
-                                                let hcos = (v / dist).dot(view_dir) - ssao.bias;
-                                                *slot = (*slot).max(-1.0 + (hcos + 1.0) * falloff);
-                                            }
-                                        }
-                                    }
+    let eval_occ = |px: usize, py: usize| -> f32 {
+        let dc = load(px, py);
+        if dc >= 1.0 {
+            return 0.0;
+        }
+        let p = view_pos(px, py, dc);
+        let ok_l = px > 0 && load(px - 1, py) < 1.0;
+        let ok_r = px + 1 < width && load(px + 1, py) < 1.0;
+        let dp_dx = match (ok_l, ok_r) {
+            (true, true) => {
+                let dl = load(px - 1, py);
+                let dr = load(px + 1, py);
+                if (dr - dc).abs() < (dc - dl).abs() {
+                    view_pos(px + 1, py, dr) - p
+                } else {
+                    p - view_pos(px - 1, py, dl)
+                }
+            }
+            (false, true) => view_pos(px + 1, py, load(px + 1, py)) - p,
+            (true, false) => p - view_pos(px - 1, py, load(px - 1, py)),
+            (false, false) => Vec3::new(1e-4, 0.0, 0.0),
+        };
+        let ok_u = py > 0 && load(px, py - 1) < 1.0;
+        let ok_d = py + 1 < height && load(px, py + 1) < 1.0;
+        let dp_dy = match (ok_u, ok_d) {
+            (true, true) => {
+                let du = load(px, py - 1);
+                let dd = load(px, py + 1);
+                if (du - dc).abs() < (dc - dd).abs() {
+                    view_pos(px, py - 1, du) - p
+                } else {
+                    p - view_pos(px, py + 1, dd)
+                }
+            }
+            (false, true) => p - view_pos(px, py + 1, load(px, py + 1)),
+            (true, false) => view_pos(px, py - 1, load(px, py - 1)) - p,
+            (false, false) => Vec3::new(0.0, 1e-4, 0.0),
+        };
+        let normal = dp_dx.cross(dp_dy).normalize_or(Vec3::Z);
+        let noise = (52.982918 * (0.06711056 * px as f32 + 0.00583715 * py as f32).fract()).fract();
+        if gtao {
+            let view_dir = if ortho { Vec3::Z } else { (-p).normalize_or(Vec3::Z) };
+            let proj_scale = if ortho {
+                p11 * height as f32 * 0.5
+            } else {
+                p11 * height as f32 * 0.5 / (-p.z).max(1e-4)
+            };
+            let screen_radius = (ssao.radius * proj_scale).clamp(2.0, 64.0);
+            let max_dist = (ssao.radius * 2.0).max(1e-4);
+            let mut vis_sum = 0.0f32;
+            for s in 0..4u32 {
+                let phi = (noise + s as f32 * 0.25) * std::f32::consts::PI;
+                let (sin_p, cos_p) = phi.sin_cos();
+                let slice_n = Vec3::new(cos_p, -sin_p, 0.0).cross(view_dir).normalize_or(Vec3::Y);
+                let proj_n = normal - slice_n * normal.dot(slice_n);
+                let proj_n_len = proj_n.length();
+                if proj_n_len < 1e-5 {
+                    vis_sum += 1.0;
+                    continue;
+                }
+                let ortho_dir = view_dir.cross(slice_n).normalize_or(Vec3::X);
+                let cos_n = (proj_n.dot(view_dir) / proj_n_len).clamp(-1.0, 1.0);
+                let sign = if proj_n.dot(ortho_dir) >= 0.0 { 1.0 } else { -1.0 };
+                let n_angle = sign * cos_n.acos();
+                let (mut h1, mut h2) = (-1.0f32, -1.0f32);
+                for step in 1..=4u32 {
+                    let step_px = (step as f32 * (screen_radius * 0.25)).max(1.0);
+                    let ox = (cos_p * step_px).round() as isize;
+                    let oy = (sin_p * step_px).round() as isize;
+                    for (dx, dy, slot) in [(ox, oy, &mut h1), (-ox, -oy, &mut h2)] {
+                        let sx = px as isize + dx;
+                        let sy = py as isize + dy;
+                        if sx >= 0 && sx < width as isize && sy >= 0 && sy < height as isize {
+                            let sd = load(sx as usize, sy as usize);
+                            if sd < 1.0 {
+                                let v = view_pos(sx as usize, sy as usize, sd) - p;
+                                let dist = v.length();
+                                if dist > 1e-4 && dist < max_dist {
+                                    let ratio = dist / max_dist;
+                                    let falloff = (1.0 - ratio * ratio).clamp(0.0, 1.0);
+                                    let hcos = (v / dist).dot(view_dir) - ssao.bias;
+                                    *slot = (*slot).max(-1.0 + (hcos + 1.0) * falloff);
                                 }
                             }
-                            let a1 =
-                                n_angle + (-h2.clamp(-1.0, 1.0).acos() - n_angle).max(-std::f32::consts::FRAC_PI_2);
-                            let a2 = n_angle + (h1.clamp(-1.0, 1.0).acos() - n_angle).min(std::f32::consts::FRAC_PI_2);
-                            let sin_n = n_angle.sin();
-                            let vis1 = 0.25 * (-(2.0 * a1 - n_angle).cos() + cos_n + 2.0 * a1 * sin_n);
-                            let vis2 = 0.25 * (-(2.0 * a2 - n_angle).cos() + cos_n + 2.0 * a2 * sin_n);
-                            vis_sum += proj_n_len * (vis1 + vis2).clamp(0.0, 1.0);
                         }
-                        *cell = (1.0 - (vis_sum * 0.25).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                        continue;
                     }
-                    let (sin_a, cos_a) = (noise * TAU).sin_cos();
-                    let rvec = Vec3::new(cos_a, sin_a, 0.0);
-                    let mut tangent = rvec - normal * normal.dot(rvec);
-                    if tangent.length_squared() < 1e-8 {
-                        let fallback = if normal.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-                        tangent = fallback - normal * normal.dot(fallback);
-                    }
-                    let tangent = tangent.normalize_or(Vec3::X);
-                    let bitangent = normal.cross(tangent);
+                }
+                let a1 = n_angle + (-h2.clamp(-1.0, 1.0).acos() - n_angle).max(-std::f32::consts::FRAC_PI_2);
+                let a2 = n_angle + (h1.clamp(-1.0, 1.0).acos() - n_angle).min(std::f32::consts::FRAC_PI_2);
+                let sin_n = n_angle.sin();
+                let vis1 = 0.25 * (-(2.0 * a1 - n_angle).cos() + cos_n + 2.0 * a1 * sin_n);
+                let vis2 = 0.25 * (-(2.0 * a2 - n_angle).cos() + cos_n + 2.0 * a2 * sin_n);
+                vis_sum += proj_n_len * (vis1 + vis2).clamp(0.0, 1.0);
+            }
+            return (1.0 - (vis_sum * 0.25).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        }
+        let (sin_a, cos_a) = (noise * TAU).sin_cos();
+        let rvec = Vec3::new(cos_a, sin_a, 0.0);
+        let mut tangent = rvec - normal * normal.dot(rvec);
+        if tangent.length_squared() < 1e-8 {
+            let fallback = if normal.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+            tangent = fallback - normal * normal.dot(fallback);
+        }
+        let tangent = tangent.normalize_or(Vec3::X);
+        let bitangent = normal.cross(tangent);
+        let mut occlusion = 0.0f32;
+        for k in SSAO_KERNEL {
+            let sample_pos = p + (tangent * k.x + bitangent * k.y + normal * k.z) * ssao.radius;
+            if !ortho && sample_pos.z >= -1e-4 {
+                continue;
+            }
+            let suv = project_uv(sample_pos);
+            if suv.x < 0.0 || suv.x >= 1.0 || suv.y < 0.0 || suv.y >= 1.0 {
+                continue;
+            }
+            let sx = (suv.x * width as f32).floor().clamp(0.0, (width - 1) as f32) as usize;
+            let sy = (suv.y * height as f32).floor().clamp(0.0, (height - 1) as f32) as usize;
+            let sd = load(sx, sy);
+            if sd >= 1.0 {
+                continue;
+            }
+            let sz = view_z(sd);
+            if sz >= sample_pos.z + ssao.bias {
+                let range_check = smoothstep(0.0, 1.0, ssao.radius / (p.z - sz).abs().max(1e-4));
+                occlusion += range_check;
+            }
+        }
+        (occlusion / 16.0).clamp(0.0, 1.0)
+    };
 
-                    let mut occlusion = 0.0f32;
-                    for k in SSAO_KERNEL {
-                        let sample_pos = p + (tangent * k.x + bitangent * k.y + normal * k.z) * ssao.radius;
-                        if !ortho && sample_pos.z >= -1e-4 {
-                            continue;
-                        }
-                        let suv = project_uv(sample_pos);
-                        if suv.x < 0.0 || suv.x >= 1.0 || suv.y < 0.0 || suv.y >= 1.0 {
-                            continue;
-                        }
-                        let sx = (suv.x * width as f32).floor().clamp(0.0, (width - 1) as f32) as usize;
-                        let sy = (suv.y * height as f32).floor().clamp(0.0, (height - 1) as f32) as usize;
-                        let sd = load(sx, sy);
-                        if sd >= 1.0 {
-                            continue;
-                        }
-                        let sz = view_z(sd);
-                        if sz >= sample_pos.z + ssao.bias {
-                            let range_check = smoothstep(0.0, 1.0, ssao.radius / (p.z - sz).abs().max(1e-4));
-                            occlusion += range_check;
-                        }
+    let rows = height.div_ceil(threads.clamp(1, height));
+    let inv_scale = 1.0 / (ssao.radius * 0.5).max(1e-4);
+    let eval_ref = &eval_occ;
+    if !half {
+        let mut occ = vec![0.0f32; radiance.len()];
+        std::thread::scope(|scope| {
+            for (band, chunk) in occ.chunks_mut(rows * width).enumerate() {
+                scope.spawn(move || {
+                    for (offset, cell) in chunk.iter_mut().enumerate() {
+                        let index = band * rows * width + offset;
+                        *cell = eval_ref(index % width, index / width);
                     }
-                    *cell = (occlusion / 16.0).clamp(0.0, 1.0);
+                });
+            }
+        });
+        let occ_ref = &occ;
+        std::thread::scope(|scope| {
+            for (band, chunk) in radiance.chunks_mut(rows * width).enumerate() {
+                scope.spawn(move || {
+                    for (offset, pixel) in chunk.iter_mut().enumerate() {
+                        let index = band * rows * width + offset;
+                        let (px, py) = (index % width, index / width);
+                        let dc = load(px, py);
+                        if dc >= 1.0 {
+                            continue;
+                        }
+                        let vzc = view_z(dc);
+                        let mut sum = 0.0f32;
+                        let mut wsum = 0.0f32;
+                        for dy in -1..=1isize {
+                            let ny = (py as isize + dy).clamp(0, height as isize - 1) as usize;
+                            for dx in -1..=1isize {
+                                let nx = (px as isize + dx).clamp(0, width as isize - 1) as usize;
+                                let dn = load(nx, ny);
+                                if dn < 1.0 {
+                                    let vzn = view_z(dn);
+                                    let diff = (vzc - vzn).abs() * inv_scale;
+                                    let weight = (-2.0 * diff * diff).exp();
+                                    sum += occ_ref[ny * width + nx] * weight;
+                                    wsum += weight;
+                                }
+                            }
+                        }
+                        let blurred = sum / wsum.max(1e-4);
+                        let ao = (1.0 - blurred * ssao.intensity).clamp(0.0, 1.0);
+                        pixel[0] *= ao;
+                        pixel[1] *= ao;
+                        pixel[2] *= ao;
+                    }
+                });
+            }
+        });
+        return;
+    }
+
+    let gw = coarse_side(size.0) as usize;
+    let gh = coarse_side(size.1) as usize;
+    let mut coarse = vec![(0.0f32, f32::NAN); gw * gh];
+    let coarse_rows = gh.div_ceil(threads.clamp(1, gh));
+    std::thread::scope(|scope| {
+        for (band, chunk) in coarse.chunks_mut(coarse_rows * gw).enumerate() {
+            scope.spawn(move || {
+                let start_gy = band * coarse_rows;
+                for (offset, cell) in chunk.iter_mut().enumerate() {
+                    let gy = start_gy + offset / gw;
+                    let gx = offset % gw;
+                    let sx = (gx * 2).min(width - 1);
+                    let sy = (gy * 2).min(height - 1);
+                    let dc = load(sx, sy);
+                    if dc < 1.0 {
+                        *cell = (eval_ref(sx, sy), view_z(dc));
+                    }
                 }
             });
         }
     });
-
-    let inv_scale = 1.0 / (ssao.radius * 0.5).max(1e-4);
-    let occ_ref = &occ;
+    let coarse_ref = &coarse;
     std::thread::scope(|scope| {
         for (band, chunk) in radiance.chunks_mut(rows * width).enumerate() {
             scope.spawn(move || {
@@ -2268,18 +2817,33 @@ fn apply_ssao(
                         continue;
                     }
                     let vzc = view_z(dc);
+                    let gx0 = (px / 2) as isize;
+                    let gy0 = (py / 2) as isize;
+                    let dx_hi = if px & 1 != 0 { 2isize } else { 1 };
+                    let dy_hi = if py & 1 != 0 { 2isize } else { 1 };
                     let mut sum = 0.0f32;
                     let mut wsum = 0.0f32;
-                    for dy in -1..=1isize {
-                        let ny = (py as isize + dy).clamp(0, height as isize - 1) as usize;
-                        for dx in -1..=1isize {
-                            let nx = (px as isize + dx).clamp(0, width as isize - 1) as usize;
-                            let dn = load(nx, ny);
-                            if dn < 1.0 {
-                                let vzn = view_z(dn);
+                    for dy in -1..=dy_hi {
+                        let gy = gy0 + dy;
+                        if gy < 0 || gy >= gh as isize {
+                            continue;
+                        }
+                        let gyu = gy as usize;
+                        let sy = (gyu * 2).min(height - 1);
+                        let wy = SSAO_SPATIAL_WEIGHTS[sy.abs_diff(py).min(3)];
+                        let row = gyu * gw;
+                        for dx in -1..=dx_hi {
+                            let gx = gx0 + dx;
+                            if gx < 0 || gx >= gw as isize {
+                                continue;
+                            }
+                            let gxu = gx as usize;
+                            let (occ_val, vzn) = coarse_ref[row + gxu];
+                            if !vzn.is_nan() {
+                                let sx = (gxu * 2).min(width - 1);
                                 let diff = (vzc - vzn).abs() * inv_scale;
-                                let weight = (-2.0 * diff * diff).exp();
-                                sum += occ_ref[ny * width + nx] * weight;
+                                let weight = (-2.0 * diff * diff).exp() * wy * SSAO_SPATIAL_WEIGHTS[sx.abs_diff(px).min(3)];
+                                sum += occ_val * weight;
                                 wsum += weight;
                             }
                         }
@@ -2660,5 +3224,184 @@ mod tests {
         };
         let (few, many) = (decibels(32), decibels(128));
         assert!(many > few + 8.0, "32 samples {few} dB, 128 samples {many} dB");
+    }
+
+    fn psnr_linear(a: &[[f32; 4]], b: &[[f32; 4]]) -> f64 {
+        let mut mse = 0.0f64;
+        for (pa, pb) in a.iter().zip(b) {
+            for c in 0..3 {
+                let d = f64::from(pa[c].clamp(0.0, 1.0) - pb[c].clamp(0.0, 1.0));
+                mse += d * d;
+            }
+        }
+        mse /= (a.len() * 3) as f64;
+        if mse <= 1e-15 { 120.0 } else { -10.0 * mse.log10() }
+    }
+
+    fn reset_shadow_cache() {
+        SHADOW_CACHE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        SHADOW_CACHE_STATS.with(|stats| stats.set((0, 0)));
+    }
+
+    fn shadow_cache_stats() -> (u64, u64) {
+        SHADOW_CACHE_STATS.with(Cell::get)
+    }
+
+    #[test]
+    fn cpu_shadow_cache_hits_on_camera_move_and_invalidates_on_caster_clip_or_light_change() {
+        reset_shadow_cache();
+        let floor = Arc::new(crate::geometry::primitive("box", &[6.0, 0.2, 6.0]).expect("floor"));
+        let pillar = Arc::new(crate::geometry::primitive("box", &[0.8, 1.6, 0.8]).expect("pillar"));
+        let make_scene = |cam_pos: Vec3, pillar_x: f32, clip: Option<Vec4>, light_x: f32| {
+            let mut scene = Scene::default();
+            scene.shadows = true;
+            scene.antialias = 1;
+            scene.camera.position = cam_pos;
+            scene.camera.target = Vec3::ZERO;
+            scene.lights = vec![Light {
+                position: Vec3::new(light_x, 5.0, 3.0),
+                target: Vec3::ZERO,
+                shadow_map_size: Some(256),
+                ..Light::default()
+            }];
+            let mut pillar_mat = Material { color: Vec4::new(0.8, 0.3, 0.2, 1.0), ..Material::default() };
+            if let Some(plane) = clip {
+                pillar_mat.set_clip_planes(vec![plane]);
+            }
+            scene.objects = vec![
+                Object::Sprite {
+                    position: Vec3::new(-1.5, 1.0, 0.0),
+                    size: Vec2::splat(0.4),
+                    center: Vec2::splat(0.5),
+                    rotation: 0.0,
+                    color: Vec4::new(0.9, 0.9, 0.5, 0.5),
+                    size_attenuation: true,
+                    blending: Blending::Normal,
+                    depth_test: true,
+                    axis_lock_y: false,
+                    texture: None,
+                    matrix: Mat4::IDENTITY,
+                    soft: 0.0,
+                },
+                Object::Mesh {
+                    mesh: floor.clone(),
+                    matrix: Mat4::from_translation(Vec3::new(0.0, -0.1, 0.0)),
+                    material: Material { color: Vec4::new(0.7, 0.7, 0.7, 1.0), cast_shadow: false, ..Material::default() },
+                },
+                Object::Mesh {
+                    mesh: pillar.clone(),
+                    matrix: Mat4::from_translation(Vec3::new(pillar_x, 0.8, 0.0)),
+                    material: pillar_mat,
+                },
+            ];
+            scene
+        };
+
+        let frame_a = make_scene(Vec3::new(0.0, 3.0, 5.0), 0.0, None, 3.0);
+        let img_a_1t = render(&frame_a, 64, 64, 1).expect("frame a 1t");
+        assert_eq!(shadow_cache_stats(), (1, 0));
+
+        let frame_b = make_scene(Vec3::new(2.0, 3.5, 4.5), 0.0, None, 3.0);
+        let img_b_cached = render(&frame_b, 64, 64, 4).expect("frame b cached");
+        assert_eq!(shadow_cache_stats(), (1, 1), "camera move hits shadow cache even with a sprite");
+
+        reset_shadow_cache();
+        let img_b_fresh = render(&frame_b, 64, 64, 1).expect("frame b fresh");
+        assert_eq!(img_b_cached.rgba, img_b_fresh.rgba, "cached 4T matches fresh 1T byte-for-byte");
+        assert_eq!(render(&frame_a, 64, 64, 4).expect("frame a 4t").rgba, img_a_1t.rgba);
+        assert_eq!(shadow_cache_stats(), (1, 1));
+
+        let moved_caster = make_scene(Vec3::new(0.0, 3.0, 5.0), 1.0, None, 3.0);
+        let _ = render(&moved_caster, 64, 64, 2).expect("moved caster");
+        assert_eq!(shadow_cache_stats().0, 2, "moving a caster invalidates shadow cache");
+
+        let clipped_caster = make_scene(Vec3::new(0.0, 3.0, 5.0), 1.0, Some(Vec4::new(0.0, -1.0, 0.0, 0.5)), 3.0);
+        let _ = render(&clipped_caster, 64, 64, 2).expect("clipped caster");
+        assert_eq!(shadow_cache_stats().0, 3, "material clipPlanes invalidates shadow cache");
+
+        let mut scene_clipped = clipped_caster.clone();
+        scene_clipped.clip_planes = vec![Vec4::new(1.0, 0.0, 0.0, 0.0)];
+        let _ = render(&scene_clipped, 64, 64, 2).expect("scene clip");
+        assert_eq!(shadow_cache_stats().0, 4, "scene clipPlanes invalidates shadow cache");
+
+        let moved_light = make_scene(Vec3::new(0.0, 3.0, 5.0), 1.0, None, -3.0);
+        let _ = render(&moved_light, 64, 64, 2).expect("moved light");
+        assert_eq!(shadow_cache_stats().0, 5, "moving a light invalidates shadow cache");
+    }
+
+    #[test]
+    fn half_size_dof_matches_full_size_above_50_db_and_preserves_small_blur() {
+        let size = (160u32, 120u32);
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        let mut radiance = vec![[0.08, 0.10, 0.14, 1.0]; w * h];
+        let mut focus_small = vec![(5.0f32, 0.0f32); w * h];
+        let mut focus_large = vec![(12.0f32, 10.0f32); w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                let u = x as f32 / w as f32;
+                let v = y as f32 / h as f32;
+                let bg = [0.15 + 0.35 * u, 0.2 + 0.25 * v, 0.3 + 0.2 * (1.0 - u), 1.0];
+                let fg = (45..100).contains(&x) && (30..90).contains(&y);
+                radiance[idx] = if fg { [0.85, 0.45, 0.25, 1.0] } else { bg };
+                focus_small[idx] = if fg { (5.0, 0.0) } else { (8.0, 3.0) };
+                focus_large[idx] = if fg { (5.0, 0.0) } else { (14.0, 9.6) };
+            }
+        }
+        let small_dof = Dof { focus_distance: 5.0, aperture: 1.0, max_blur: 0.025, ..Dof::default() };
+        assert!(!dof_use_half(small_dof, size));
+        assert_eq!(
+            apply_dof(&radiance, &focus_small, small_dof, size, 2),
+            apply_dof_full(&radiance, &focus_small, small_dof, size, 2)
+        );
+
+        let large_dof = Dof { focus_distance: 5.0, aperture: 1.5, max_blur: 0.08, ..Dof::default() };
+        assert!(dof_use_half(large_dof, size));
+        let full = apply_dof_full(&radiance, &focus_large, large_dof, size, 1);
+        let half_1t = apply_dof(&radiance, &focus_large, large_dof, size, 1);
+        let half_4t = apply_dof(&radiance, &focus_large, large_dof, size, 4);
+        assert_eq!(half_1t, half_4t, "half-size DOF 1T == 4T");
+        let db = psnr_linear(&full, &half_1t);
+        assert!(db >= 50.0, "half-size DOF PSNR {db:.2} dB < 50 dB");
+    }
+
+    #[test]
+    fn half_size_ssao_and_gtao_match_full_size_above_50_db_and_preserve_small_radius() {
+        let size = (160u32, 120u32);
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        let camera = Camera { position: Vec3::new(0.0, 1.5, 4.0), target: Vec3::ZERO, ..Camera::default() };
+        let proj = camera.projection(size.0 as f32 / size.1 as f32);
+        let base = vec![[0.6, 0.55, 0.5, 1.0]; w * h];
+        let mut depth = vec![1.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                let u = (x as f32 + 0.5) / w as f32;
+                let v = (y as f32 + 0.5) / h as f32;
+                if v > 0.25 {
+                    let floor_d = 0.955 + 0.025 * (1.0 - v);
+                    let box_hit = (0.35..0.65).contains(&u) && (0.35..0.72).contains(&v);
+                    depth[idx] = if box_hit { 0.945 } else { floor_d };
+                }
+            }
+        }
+        let small = Ssao { radius: 0.05, intensity: 1.0, bias: 0.025 };
+        assert!(!ssao_use_half(small, proj, &camera, size));
+        let large = Ssao { radius: 0.6, intensity: 1.0, bias: 0.025 };
+        assert!(ssao_use_half(large, proj, &camera, size));
+
+        for gtao in [false, true] {
+            let mut full = base.clone();
+            apply_ssao(&mut full, &depth, size, proj, large, gtao, false, false, 1);
+            let mut half_1t = base.clone();
+            apply_ssao(&mut half_1t, &depth, size, proj, large, gtao, false, true, 1);
+            let mut half_4t = base.clone();
+            apply_ssao(&mut half_4t, &depth, size, proj, large, gtao, false, true, 4);
+            assert_eq!(half_1t, half_4t, "half-size ssao(gtao={gtao}) 1T == 4T");
+            let db = psnr_linear(&full, &half_1t);
+            assert!(db >= 50.0, "half-size ssao(gtao={gtao}) PSNR {db:.2} dB < 50 dB");
+        }
     }
 }

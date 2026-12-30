@@ -46,6 +46,7 @@ struct DofParams {
 @group(0) @binding(3) var depth_single: texture_depth_2d;
 @group(0) @binding(4) var layers: texture_2d<f32>;
 @group(0) @binding(5) var focus_map: texture_2d<f32>;
+@group(0) @binding(6) var coarse_radiance: texture_2d<f32>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
@@ -104,12 +105,19 @@ fn tap_weight_pre(center_z: f32, center_coc: f32, depth_edge: f32, r: f32, sampl
     return mix(1.0, fg_w, depth_blend);
 }
 
-@fragment
-fn fs_single(@builtin(position) position: vec4f) -> @location(0) vec4f {
+fn bilateral_dof_weight(center_z: f32, center_coc: f32, cz: f32, ccoc: f32, wb: f32) -> f32 {
+    let z_rel = abs(center_z - cz) / max(max(center_z, cz), 1e-4);
+    let coc_rel = abs(center_coc - ccoc) / max(max(center_coc, ccoc), 1.0);
+    let z_t = z_rel * 20.0;
+    let c_t = coc_rel * 4.0;
+    return wb * exp(-(z_t * z_t)) * exp(-(c_t * c_t));
+}
+
+fn gather_single(center_coord: vec2i) -> vec4f {
     let size_i = vec2i(textureDimensions(radiance));
     let max_coord = size_i - vec2i(1);
     let inv_size = vec2f(1.0) / vec2f(size_i);
-    let center_coord = clamp(vec2i(floor(position.xy)), vec2i(0), max_coord);
+    let center_px = vec2f(center_coord) + vec2f(0.5);
     let center_col = textureLoad(radiance, center_coord, 0);
     let near = dof.params0.w;
     let far = dof.params1.x;
@@ -137,7 +145,7 @@ fn fs_single(@builtin(position) position: vec4f) -> @location(0) vec4f {
             disk = DOF_DISK[i];
         }
         let r = disk.z;
-        let sample_px = position.xy + disk.xy * center_coc;
+        let sample_px = center_px + disk.xy * center_coc;
         let sample_col = max(textureSampleLevel(radiance, linear_sampler, sample_px * inv_size, 0.0), vec4f(0.0));
         let p0 = clamp(vec2i(floor(sample_px - vec2f(0.5))), vec2i(0), max_coord);
         let p1 = clamp(p0 + vec2i(1, 1), vec2i(0), max_coord);
@@ -159,19 +167,11 @@ fn fs_single(@builtin(position) position: vec4f) -> @location(0) vec4f {
     return min(acc / total_w, vec4f(65504.0));
 }
 
-@fragment
-fn fs_focus_map(@builtin(position) position: vec4f) -> @location(0) vec2f {
-    let max_coord = vec2i(textureDimensions(depth_single)) - vec2i(1);
-    let coord = clamp(vec2i(floor(position.xy)), vec2i(0), max_coord);
-    return clamp(focus_at_layered(coord), vec2f(0.0), vec2f(65504.0));
-}
-
-@fragment
-fn fs_single_layered(@builtin(position) position: vec4f) -> @location(0) vec4f {
+fn gather_layered(center_coord: vec2i) -> vec4f {
     let size_i = vec2i(textureDimensions(radiance));
     let max_coord = size_i - vec2i(1);
     let inv_size = vec2f(1.0) / vec2f(size_i);
-    let center_coord = clamp(vec2i(floor(position.xy)), vec2i(0), max_coord);
+    let center_px = vec2f(center_coord) + vec2f(0.5);
     let center_col = textureLoad(radiance, center_coord, 0);
     let center = textureLoad(focus_map, center_coord, 0).xy;
     let center_z = center.x;
@@ -192,7 +192,7 @@ fn fs_single_layered(@builtin(position) position: vec4f) -> @location(0) vec4f {
             disk = DOF_DISK[i];
         }
         let r = disk.z;
-        let sample_px = position.xy + disk.xy * center_coc;
+        let sample_px = center_px + disk.xy * center_coc;
         let sample_col = max(textureSampleLevel(radiance, linear_sampler, sample_px * inv_size, 0.0), vec4f(0.0));
         let p0 = clamp(vec2i(floor(sample_px - vec2f(0.5))), vec2i(0), max_coord);
         let p1 = clamp(p0 + vec2i(1, 1), vec2i(0), max_coord);
@@ -210,4 +210,148 @@ fn fs_single_layered(@builtin(position) position: vec4f) -> @location(0) vec4f {
         total_w += w;
     }
     return min(acc / total_w, vec4f(65504.0));
+}
+
+@fragment
+fn fs_single(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let max_coord = vec2i(textureDimensions(radiance)) - vec2i(1);
+    let center_coord = clamp(vec2i(floor(position.xy)), vec2i(0), max_coord);
+    return gather_single(center_coord);
+}
+
+@fragment
+fn fs_focus_map(@builtin(position) position: vec4f) -> @location(0) vec2f {
+    let max_coord = vec2i(textureDimensions(depth_single)) - vec2i(1);
+    let coord = clamp(vec2i(floor(position.xy)), vec2i(0), max_coord);
+    return clamp(focus_at_layered(coord), vec2f(0.0), vec2f(65504.0));
+}
+
+@fragment
+fn fs_single_layered(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let max_coord = vec2i(textureDimensions(radiance)) - vec2i(1);
+    let center_coord = clamp(vec2i(floor(position.xy)), vec2i(0), max_coord);
+    return gather_layered(center_coord);
+}
+
+@fragment
+fn fs_single_coarse(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let max_coord = vec2i(textureDimensions(radiance)) - vec2i(1);
+    let coarse = vec2i(floor(position.xy));
+    let center_coord = min(coarse * 2, max_coord);
+    return gather_single(center_coord);
+}
+
+@fragment
+fn fs_single_layered_coarse(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let max_coord = vec2i(textureDimensions(radiance)) - vec2i(1);
+    let coarse = vec2i(floor(position.xy));
+    let center_coord = min(coarse * 2, max_coord);
+    return gather_layered(center_coord);
+}
+
+@fragment
+fn fs_upsample_single(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let size_i = vec2i(textureDimensions(radiance));
+    let max_coord = size_i - vec2i(1);
+    let center_coord = clamp(vec2i(floor(position.xy)), vec2i(0), max_coord);
+    let near = dof.params0.w;
+    let far = dof.params1.x;
+    let span = far - near;
+    let near_far = near * far;
+    let is_ortho = dof.params1.y > 0.5;
+    let focus_distance = dof.params0.x;
+    let aperture = dof.params0.y;
+    let max_blur_px = dof.params0.z;
+    let center_z = linearize_depth_pre(textureLoad(depth_single, center_coord, 0), near, far, span, near_far, is_ortho);
+    let center_coc = compute_coc_pre(center_z, focus_distance, aperture, max_blur_px);
+    if center_coc <= 1e-4 {
+        return textureLoad(radiance, center_coord, 0);
+    }
+    let gw = size_i.x / 2 + 1;
+    let gh = size_i.y / 2 + 1;
+    let g0x = center_coord.x / 2;
+    let g0y = center_coord.y / 2;
+    let g1x = min(g0x + 1, gw - 1);
+    let g1y = min(g0y + 1, gh - 1);
+    let x0 = min(g0x * 2, max_coord.x);
+    let x1 = min(g1x * 2, max_coord.x);
+    let y0 = min(g0y * 2, max_coord.y);
+    let y1 = min(g1y * 2, max_coord.y);
+    if (center_coord.x == x0 || center_coord.x == x1) && (center_coord.y == y0 || center_coord.y == y1) {
+        let gx = select(g1x, g0x, center_coord.x == x0);
+        let gy = select(g1y, g0y, center_coord.y == y0);
+        return textureLoad(coarse_radiance, vec2i(gx, gy), 0);
+    }
+    if center_coc <= 4.0 {
+        return gather_single(center_coord);
+    }
+    let tx = f32(center_coord.x - x0) / f32(max(x1 - x0, 1));
+    let ty = f32(center_coord.y - y0) / f32(max(y1 - y0, 1));
+    let z00 = linearize_depth_pre(textureLoad(depth_single, vec2i(x0, y0), 0), near, far, span, near_far, is_ortho);
+    let z10 = linearize_depth_pre(textureLoad(depth_single, vec2i(x1, y0), 0), near, far, span, near_far, is_ortho);
+    let z01 = linearize_depth_pre(textureLoad(depth_single, vec2i(x0, y1), 0), near, far, span, near_far, is_ortho);
+    let z11 = linearize_depth_pre(textureLoad(depth_single, vec2i(x1, y1), 0), near, far, span, near_far, is_ortho);
+    let w00 = bilateral_dof_weight(center_z, center_coc, z00, compute_coc_pre(z00, focus_distance, aperture, max_blur_px), (1.0 - tx) * (1.0 - ty));
+    let w10 = bilateral_dof_weight(center_z, center_coc, z10, compute_coc_pre(z10, focus_distance, aperture, max_blur_px), tx * (1.0 - ty));
+    let w01 = bilateral_dof_weight(center_z, center_coc, z01, compute_coc_pre(z01, focus_distance, aperture, max_blur_px), (1.0 - tx) * ty);
+    let w11 = bilateral_dof_weight(center_z, center_coc, z11, compute_coc_pre(z11, focus_distance, aperture, max_blur_px), tx * ty);
+    let wsum = w00 + w10 + w01 + w11;
+    if wsum < 0.05 {
+        return gather_single(center_coord);
+    }
+    let acc = textureLoad(coarse_radiance, vec2i(g0x, g0y), 0) * w00
+        + textureLoad(coarse_radiance, vec2i(g1x, g0y), 0) * w10
+        + textureLoad(coarse_radiance, vec2i(g0x, g1y), 0) * w01
+        + textureLoad(coarse_radiance, vec2i(g1x, g1y), 0) * w11;
+    return min(acc / wsum, vec4f(65504.0));
+}
+
+@fragment
+fn fs_upsample_layered(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let size_i = vec2i(textureDimensions(radiance));
+    let max_coord = size_i - vec2i(1);
+    let center_coord = clamp(vec2i(floor(position.xy)), vec2i(0), max_coord);
+    let center = textureLoad(focus_map, center_coord, 0).xy;
+    let center_z = center.x;
+    let center_coc = center.y;
+    if center_coc <= 1e-4 {
+        return textureLoad(radiance, center_coord, 0);
+    }
+    let gw = size_i.x / 2 + 1;
+    let gh = size_i.y / 2 + 1;
+    let g0x = center_coord.x / 2;
+    let g0y = center_coord.y / 2;
+    let g1x = min(g0x + 1, gw - 1);
+    let g1y = min(g0y + 1, gh - 1);
+    let x0 = min(g0x * 2, max_coord.x);
+    let x1 = min(g1x * 2, max_coord.x);
+    let y0 = min(g0y * 2, max_coord.y);
+    let y1 = min(g1y * 2, max_coord.y);
+    if (center_coord.x == x0 || center_coord.x == x1) && (center_coord.y == y0 || center_coord.y == y1) {
+        let gx = select(g1x, g0x, center_coord.x == x0);
+        let gy = select(g1y, g0y, center_coord.y == y0);
+        return textureLoad(coarse_radiance, vec2i(gx, gy), 0);
+    }
+    if center_coc <= 4.0 {
+        return gather_layered(center_coord);
+    }
+    let tx = f32(center_coord.x - x0) / f32(max(x1 - x0, 1));
+    let ty = f32(center_coord.y - y0) / f32(max(y1 - y0, 1));
+    let f00 = textureLoad(focus_map, vec2i(x0, y0), 0).xy;
+    let f10 = textureLoad(focus_map, vec2i(x1, y0), 0).xy;
+    let f01 = textureLoad(focus_map, vec2i(x0, y1), 0).xy;
+    let f11 = textureLoad(focus_map, vec2i(x1, y1), 0).xy;
+    let w00 = bilateral_dof_weight(center_z, center_coc, f00.x, f00.y, (1.0 - tx) * (1.0 - ty));
+    let w10 = bilateral_dof_weight(center_z, center_coc, f10.x, f10.y, tx * (1.0 - ty));
+    let w01 = bilateral_dof_weight(center_z, center_coc, f01.x, f01.y, (1.0 - tx) * ty);
+    let w11 = bilateral_dof_weight(center_z, center_coc, f11.x, f11.y, tx * ty);
+    let wsum = w00 + w10 + w01 + w11;
+    if wsum < 0.05 {
+        return gather_layered(center_coord);
+    }
+    let acc = textureLoad(coarse_radiance, vec2i(g0x, g0y), 0) * w00
+        + textureLoad(coarse_radiance, vec2i(g1x, g0y), 0) * w10
+        + textureLoad(coarse_radiance, vec2i(g0x, g1y), 0) * w01
+        + textureLoad(coarse_radiance, vec2i(g1x, g1y), 0) * w11;
+    return min(acc / wsum, vec4f(65504.0));
 }

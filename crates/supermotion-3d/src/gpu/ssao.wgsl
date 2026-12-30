@@ -91,10 +91,11 @@ fn normalize_or(value: vec3f, fallback: vec3f) -> vec3f {
 
 @fragment
 fn fs_ssao(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let px = i32(position.x);
-    let py = i32(position.y);
     let w = i32(params.size.x);
     let h = i32(params.size.y);
+    let is_half = params.size.w != 0u;
+    let px = select(i32(position.x), min(i32(position.x) * 2, w - 1), is_half);
+    let py = select(i32(position.y), min(i32(position.y) * 2, h - 1), is_half);
     let dc = load_depth(px, py);
     if dc >= 1.0 {
         return vec4f(0.0, 0.0, 0.0, 1.0);
@@ -261,17 +262,51 @@ fn fs_ssao_blur(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let inv_scale = 1.0 / max(params.settings.x * 0.5, 1e-4);
     var sum = 0.0;
     var wsum = 0.0;
-    for (var dy = -1; dy <= 1; dy++) {
-        let ny = clamp(py + dy, 0, h - 1);
-        for (var dx = -1; dx <= 1; dx++) {
-            let nx = clamp(px + dx, 0, w - 1);
-            let dn = load_depth(nx, ny);
-            if dn < 1.0 {
-                let vzn = view_z(dn);
-                let diff = abs(vzc - vzn) * inv_scale;
-                let weight = exp(-2.0 * diff * diff);
-                sum += textureLoad(occ_tex, vec2i(nx, ny), 0).x * weight;
-                wsum += weight;
+    if params.size.w == 0u {
+        for (var dy = -1; dy <= 1; dy++) {
+            let ny = clamp(py + dy, 0, h - 1);
+            for (var dx = -1; dx <= 1; dx++) {
+                let nx = clamp(px + dx, 0, w - 1);
+                let dn = load_depth(nx, ny);
+                if dn < 1.0 {
+                    let vzn = view_z(dn);
+                    let diff = abs(vzc - vzn) * inv_scale;
+                    let weight = exp(-2.0 * diff * diff);
+                    sum += textureLoad(occ_tex, vec2i(nx, ny), 0).x * weight;
+                    wsum += weight;
+                }
+            }
+        }
+    } else {
+        let gw = w / 2 + 1;
+        let gh = h / 2 + 1;
+        let gx0 = px / 2;
+        let gy0 = py / 2;
+        let dx_hi = select(1, 2, (px & 1) != 0);
+        let dy_hi = select(1, 2, (py & 1) != 0);
+        for (var dy = -1; dy <= dy_hi; dy++) {
+            let gy = gy0 + dy;
+            if gy < 0 || gy >= gh {
+                continue;
+            }
+            let sy = min(gy * 2, h - 1);
+            let dpy = f32(sy - py);
+            for (var dx = -1; dx <= dx_hi; dx++) {
+                let gx = gx0 + dx;
+                if gx < 0 || gx >= gw {
+                    continue;
+                }
+                let sx = min(gx * 2, w - 1);
+                let dn = load_depth(sx, sy);
+                if dn < 1.0 {
+                    let dpx = f32(sx - px);
+                    let vzn = view_z(dn);
+                    let diff = abs(vzc - vzn) * inv_scale;
+                    let spatial = exp(-0.25 * (dpx * dpx + dpy * dpy));
+                    let weight = exp(-2.0 * diff * diff) * spatial;
+                    sum += textureLoad(occ_tex, vec2i(gx, gy), 0).x * weight;
+                    wsum += weight;
+                }
             }
         }
     }

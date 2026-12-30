@@ -5,7 +5,7 @@ use crate::parallel;
 use crate::refraction::{Refraction, refractive_output};
 use crate::render::{compute_coc, linearize_depth, reflector_strength};
 use crate::scene::{
-    AlphaMode, Blending, Dof, Fog, Material, StencilFunc, StencilOp, Texture, TextureFilter, TextureWrap,
+    AlphaMode, Blending, Dof, Fog, Material, StencilFunc, StencilOp, StencilState, Texture, TextureFilter, TextureWrap,
 };
 use crate::shade::{Lighting, Surface};
 use crate::surface_maps::SurfaceMap;
@@ -402,6 +402,15 @@ pub(crate) struct TileSamples {
     pub(crate) color: Vec<[f32; 4]>,
 }
 
+#[derive(Default)]
+pub(crate) struct TileBuffers {
+    pub(crate) depth: Vec<f32>,
+    pub(crate) color: Vec<[f32; 4]>,
+    pub(crate) focus: Vec<[f32; 4]>,
+    pub(crate) stencil: Vec<u8>,
+    pub(crate) opaque_depth: Vec<f32>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DepthRange {
     pub(crate) near: f32,
@@ -410,7 +419,7 @@ pub(crate) struct DepthRange {
 }
 
 impl DepthRange {
-    fn distance(&self, depth: f32) -> f32 {
+    pub(crate) fn distance(&self, depth: f32) -> f32 {
         linearize_depth(depth, self.near, self.far, self.ortho)
     }
 
@@ -488,75 +497,1399 @@ fn apply_stencil_op(op: StencilOp, ref_value: u8, buf: u8, write_mask: u8) -> u8
     (buf & !write_mask) | (next & write_mask)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimdBackend {
+    #[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+    Scalar,
+    #[cfg(target_arch = "x86_64")]
+    Sse41,
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    Neon,
+}
+
+impl SimdBackend {
+    fn detect() -> Self {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            Self::Neon
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                Self::Avx2
+            } else if std::arch::is_x86_feature_detected!("sse4.1") {
+                Self::Sse41
+            } else {
+                Self::Scalar
+            }
+        }
+        #[cfg(not(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")))]
+        {
+            Self::Scalar
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlendKind {
+    Normal,
+    Additive,
+    Multiply,
+}
+
+struct TriSetup {
+    e_ox: [f32; 3],
+    e_oy: [f32; 3],
+    e_sx: [f32; 3],
+    e_sy: [f32; 3],
+    e_closed: [bool; 3],
+    p1: Vec2,
+    p2: Vec2,
+    side0: Vec2,
+    side1: Vec2,
+    inv_area: f32,
+    depth: [f32; 3],
+    poly_bias: f32,
+    heights: Option<[f32; 3]>,
+}
+
+impl TriSetup {
+    fn new(tri: &ScreenTri, poly_bias: f32, wireframe: bool) -> Self {
+        let [_, p1, p2] = tri.pixels;
+        let edges = tri.edges();
+        Self {
+            e_ox: edges.map(|e| e.origin.x),
+            e_oy: edges.map(|e| e.origin.y),
+            e_sx: edges.map(|e| e.step.x),
+            e_sy: edges.map(|e| e.step.y),
+            e_closed: edges.map(|e| e.closed),
+            p1,
+            p2,
+            side0: p2 - p1,
+            side1: tri.pixels[0] - p2,
+            inv_area: tri.inv_area,
+            depth: tri.depth,
+            poly_bias,
+            heights: wireframe.then(|| tri.heights()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RawTangents {
+    raw_t: Vec3,
+    raw_b: Vec3,
+}
+
+struct TriContext<'a> {
+    drawing: &'a Drawing<'a>,
+    tri: &'a ScreenTri,
+    part: &'a Part,
+    material: &'a Material,
+    batch: usize,
+    vertices: Option<[WVertex; 3]>,
+    normal_tangents: Option<Option<RawTangents>>,
+    coat_tangents: Option<Option<RawTangents>>,
+    any_clip: bool,
+    writes_depth: bool,
+    writes_color: bool,
+    depth_test: bool,
+    blend: BlendKind,
+    stencil: Option<StencilState>,
+    lens: Option<FocusLens>,
+    soft: f32,
+    soft_range: Option<DepthRange>,
+    is_transparent: bool,
+}
+
+impl<'a> TriContext<'a> {
+    fn shade(&mut self, weights: [f32; 3], pixel: (u32, u32)) -> Option<Shaded> {
+        let vertices = *self.vertices.get_or_insert_with(|| self.drawing.screen.vertices(self.batch, self.tri));
+        shade_pixel(self, &vertices, weights, pixel)
+    }
+
+    fn normal_basis(&mut self, vertices: &[WVertex; 3], map: &Texture) -> Option<RawTangents> {
+        *self.normal_tangents.get_or_insert_with(|| {
+            let uvs = vertices.map(|vertex| vertex.uv_of(map));
+            raw_tangents(vertices, uvs)
+        })
+    }
+
+    fn coat_basis(&mut self, vertices: &[WVertex; 3], map: &Texture) -> Option<RawTangents> {
+        *self.coat_tangents.get_or_insert_with(|| {
+            let uvs = vertices.map(|vertex| vertex.uv_of(map));
+            raw_tangents(vertices, uvs)
+        })
+    }
+}
+
+struct TileWrite<'a> {
+    depth: &'a mut [f32],
+    color: &'a mut [[f32; 4]],
+    focus: &'a mut [[f32; 4]],
+    stencil: Option<&'a mut [u8]>,
+    opaque_depth: Option<&'a mut [f32]>,
+    stride: usize,
+    first_x: u32,
+    first_y: u32,
+}
+
+#[inline(always)]
+fn stencil_and_depth_lane(ctx: &TriContext, write: &mut TileWrite, slot: usize, z_val: f32) -> bool {
+    if let Some(st) = ctx.stencil
+        && let Some(buf) = write.stencil.as_deref_mut()
+        && !stencil_passes(st.func, st.ref_value as u8, st.read_mask as u8, buf[slot])
+    {
+        buf[slot] = apply_stencil_op(st.fail_op, st.ref_value as u8, buf[slot], st.write_mask as u8);
+        return false;
+    }
+    if ctx.depth_test && z_val >= write.depth[slot] {
+        if let Some(st) = ctx.stencil
+            && let Some(buf) = write.stencil.as_deref_mut()
+        {
+            buf[slot] = apply_stencil_op(st.z_fail_op, st.ref_value as u8, buf[slot], st.write_mask as u8);
+        }
+        return false;
+    }
+    true
+}
+
+#[inline(always)]
+fn apply_stencil_pass(ctx: &TriContext, write: &mut TileWrite, slot: usize) {
+    if let Some(st) = ctx.stencil
+        && let Some(buf) = write.stencil.as_deref_mut()
+    {
+        buf[slot] = apply_stencil_op(st.pass_op, st.ref_value as u8, buf[slot], st.write_mask as u8);
+    }
+}
+
+#[inline(always)]
+fn apply_soft(ctx: &TriContext, write: &TileWrite, slot: usize, z_val: f32, shaded: Shaded) -> Shaded {
+    match ctx.soft_range {
+        None => shaded,
+        Some(range) => {
+            let behind = write.opaque_depth.as_deref().unwrap_or(write.depth)[slot];
+            shaded.faded(range.soft_fade(behind, z_val, ctx.soft))
+        }
+    }
+}
+
+#[inline(always)]
+fn write_depth_lane(ctx: &TriContext, write: &mut TileWrite, slot: usize, z_val: f32) -> usize {
+    if ctx.writes_depth {
+        write.depth[slot] = z_val;
+        if let Some(opaque) = write.opaque_depth.as_deref_mut().filter(|_| !ctx.is_transparent) {
+            opaque[slot] = z_val;
+        }
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+#[inline(always)]
+fn blend_rgba_scalar(src: [f32; 4], below: [f32; 4], blend: BlendKind) -> [f32; 4] {
+    let [red, green, blue, alpha] = src;
+    let behind = 1.0 - alpha;
+    match blend {
+        BlendKind::Normal => {
+            if behind == 0.0 {
+                src
+            } else {
+                [red + below[0] * behind, green + below[1] * behind, blue + below[2] * behind, alpha + below[3] * behind]
+            }
+        }
+        BlendKind::Additive => [red + below[0], green + below[1], blue + below[2], alpha + below[3] * behind],
+        BlendKind::Multiply => [
+            below[0] * (red + behind),
+            below[1] * (green + behind),
+            below[2] * (blue + behind),
+            alpha + below[3] * behind,
+        ],
+    }
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+fn max_depth_scalar(slice: &[f32]) -> f32 {
+    slice.iter().fold(f32::MIN, |farthest, &at| farthest.max(at))
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+fn raster_tri_1x_scalar(
+    ctx: &mut TriContext,
+    setup: &TriSetup,
+    bounds: [u32; 4],
+    write: &mut TileWrite,
+) -> usize {
+    let [x0, y0, x1, y1] = bounds;
+    let mut written = 0usize;
+    let early_z = ctx.depth_test && ctx.stencil.is_none();
+    for py in y0..y1 {
+        let y = py as f32 + 0.5;
+        let row_e = [0, 1, 2].map(|e| (y - setup.e_oy[e]) * setup.e_sx[e]);
+        let row_w0 = (y - setup.p1.y) * setup.side0.x;
+        let row_w1 = (y - setup.p2.y) * setup.side1.x;
+        let row_base = (py - write.first_y) as usize * write.stride;
+        for px in x0..x1 {
+            let x = px as f32 + 0.5;
+            let mut inside = true;
+            for e in 0..3 {
+                let side = row_e[e] - (x - setup.e_ox[e]) * setup.e_sy[e];
+                let outside = if setup.e_closed[e] { side < 0.0 } else { side <= 0.0 };
+                if outside {
+                    inside = false;
+                    break;
+                }
+            }
+            if !inside {
+                continue;
+            }
+            let w0 = (row_w0 - (x - setup.p1.x) * setup.side0.y) * setup.inv_area;
+            let w1 = (row_w1 - (x - setup.p2.x) * setup.side1.y) * setup.inv_area;
+            let w2 = 1.0 - w0 - w1;
+            if let Some([h0, h1, h2]) = setup.heights
+                && w0 * h0 >= 1.0
+                && w1 * h1 >= 1.0
+                && w2 * h2 >= 1.0
+            {
+                continue;
+            }
+            let z_val = w0 * setup.depth[0] + w1 * setup.depth[1] + w2 * setup.depth[2] + setup.poly_bias;
+            let slot = row_base + (px - write.first_x) as usize;
+            if early_z {
+                if z_val >= write.depth[slot] {
+                    continue;
+                }
+            } else if !stencil_and_depth_lane(ctx, write, slot, z_val) {
+                continue;
+            }
+            let Some(shaded) = ctx.shade([w0, w1, w2], (px, py)) else {
+                continue;
+            };
+            apply_stencil_pass(ctx, write, slot);
+            if ctx.writes_color {
+                let faded = apply_soft(ctx, write, slot, z_val, shaded);
+                write.color[slot] = blend_rgba_scalar(faded.color, write.color[slot], ctx.blend);
+                if let Some(lens) = ctx.lens {
+                    write.focus[slot] = lens.cover(write.focus[slot], z_val, faded.cover);
+                }
+            }
+            written += write_depth_lane(ctx, write, slot, z_val);
+        }
+    }
+    written
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+fn raster_tri_msaa_scalar(
+    ctx: &mut TriContext,
+    setup: &TriSetup,
+    bounds: [u32; 4],
+    samples: u32,
+    write: &mut TileWrite,
+) -> usize {
+    let [x0, y0, x1, y1] = bounds;
+    let cells = samples / 2;
+    let scale = 1.0 / samples as f32;
+    let lane_x = [0.5f32, 1.5, 0.5, 1.5];
+    let lane_y = [0.5f32, 0.5, 1.5, 1.5];
+    let slot_steps = [0, 1, write.stride, write.stride + 1];
+    let early_z = ctx.depth_test && ctx.stencil.is_none();
+    let mut written = 0usize;
+    for cy in y0 * cells..y1 * cells {
+        let first_row = cy * 2;
+        let ys = [0, 1, 2, 3].map(|l| (first_row as f32 + lane_y[l]) * scale);
+        let rows_e = [0, 1, 2].map(|e| [0, 1, 2, 3].map(|l| (ys[l] - setup.e_oy[e]) * setup.e_sx[e]));
+        let row0 = [0, 1, 2, 3].map(|l| (ys[l] - setup.p1.y) * setup.side0.x);
+        let row1 = [0, 1, 2, 3].map(|l| (ys[l] - setup.p2.y) * setup.side1.x);
+        let row_base = (first_row - write.first_y) as usize * write.stride;
+        let py = first_row / 2;
+        for cx in x0 * cells..x1 * cells {
+            let first_column = cx * 2;
+            let xs = [0, 1, 2, 3].map(|l| (first_column as f32 + lane_x[l]) * scale);
+            let mut covered = 0u32;
+            for l in 0..4 {
+                let mut inside = true;
+                for e in 0..3 {
+                    let side = rows_e[e][l] - (xs[l] - setup.e_ox[e]) * setup.e_sy[e];
+                    let outside = if setup.e_closed[e] { side < 0.0 } else { side <= 0.0 };
+                    if outside {
+                        inside = false;
+                        break;
+                    }
+                }
+                if inside {
+                    covered |= 1 << l;
+                }
+            }
+            if covered == 0 {
+                continue;
+            }
+            let w0 = [0, 1, 2, 3].map(|l| (row0[l] - (xs[l] - setup.p1.x) * setup.side0.y) * setup.inv_area);
+            let w1 = [0, 1, 2, 3].map(|l| (row1[l] - (xs[l] - setup.p2.x) * setup.side1.y) * setup.inv_area);
+            let w2 = [0, 1, 2, 3].map(|l| 1.0 - w0[l] - w1[l]);
+            if let Some([h0, h1, h2]) = setup.heights {
+                for l in 0..4 {
+                    if w0[l] * h0 >= 1.0 && w1[l] * h1 >= 1.0 && w2[l] * h2 >= 1.0 {
+                        covered &= !(1 << l);
+                    }
+                }
+                if covered == 0 {
+                    continue;
+                }
+            }
+            let z = [0, 1, 2, 3].map(|l| w0[l] * setup.depth[0] + w1[l] * setup.depth[1] + w2[l] * setup.depth[2] + setup.poly_bias);
+            let base = row_base + (first_column - write.first_x) as usize;
+            if early_z {
+                for l in 0..4 {
+                    if covered & (1 << l) != 0 && z[l] >= write.depth[base + slot_steps[l]] {
+                        covered &= !(1 << l);
+                    }
+                }
+            } else {
+                for l in 0..4 {
+                    if covered & (1 << l) != 0 && !stencil_and_depth_lane(ctx, write, base + slot_steps[l], z[l]) {
+                        covered &= !(1 << l);
+                    }
+                }
+            }
+            if covered == 0 {
+                continue;
+            }
+            let weights = if covered == 0b1111 {
+                [(w0[0] + w0[3]) * 0.5, (w1[0] + w1[3]) * 0.5, (w2[0] + w2[3]) * 0.5]
+            } else {
+                let mut centre = Vec2::ZERO;
+                let mut bits = covered;
+                while bits != 0 {
+                    let l = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    centre += Vec2::new(xs[l], ys[l]);
+                }
+                ctx.tri.barycentric(centre / covered.count_ones() as f32)
+            };
+            let Some(shaded) = ctx.shade(weights, (first_column / 2, py)) else {
+                continue;
+            };
+            let mut bits = covered;
+            while bits != 0 {
+                let l = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let slot = base + slot_steps[l];
+                apply_stencil_pass(ctx, write, slot);
+                if ctx.writes_color {
+                    let faded = apply_soft(ctx, write, slot, z[l], shaded);
+                    write.color[slot] = blend_rgba_scalar(faded.color, write.color[slot], ctx.blend);
+                    if let Some(lens) = ctx.lens {
+                        write.focus[slot] = lens.cover(write.focus[slot], z[l], faded.cover);
+                    }
+                }
+                written += write_depth_lane(ctx, write, slot, z[l]);
+            }
+        }
+    }
+    written
+}
+
+#[cfg(target_arch = "x86_64")]
+mod simd_x86 {
+    use std::arch::x86_64::*;
+
+    use glam::Vec2;
+
+    use super::{
+        BlendKind, TileWrite, TriContext, TriSetup, apply_soft, apply_stencil_pass, stencil_and_depth_lane,
+        write_depth_lane,
+    };
+
+    #[target_feature(enable = "sse4.1")]
+    #[inline]
+    fn blend_rgba_sse41(src: [f32; 4], below: [f32; 4], blend: BlendKind) -> [f32; 4] {
+        let behind = 1.0 - src[3];
+        if blend == BlendKind::Normal && behind == 0.0 {
+            return src;
+        }
+        // SAFETY: `src` and `below` each hold 4 contiguous f32 values.
+        let (s, b) = unsafe { (_mm_loadu_ps(src.as_ptr()), _mm_loadu_ps(below.as_ptr())) };
+        let out = match blend {
+            BlendKind::Normal => _mm_add_ps(s, _mm_mul_ps(b, _mm_set1_ps(behind))),
+            BlendKind::Additive => _mm_add_ps(s, _mm_mul_ps(b, _mm_setr_ps(1.0, 1.0, 1.0, behind))),
+            BlendKind::Multiply => {
+                let behind_v = _mm_set1_ps(behind);
+                let rgb = _mm_mul_ps(b, _mm_add_ps(s, behind_v));
+                let alpha = _mm_add_ps(s, _mm_mul_ps(b, behind_v));
+                _mm_blend_ps::<0b1000>(rgb, alpha)
+            }
+        };
+        let mut result = [0.0f32; 4];
+        // SAFETY: `result` holds 4 contiguous f32 values.
+        unsafe { _mm_storeu_ps(result.as_mut_ptr(), out) };
+        result
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn blend_rgba_avx2(src: [f32; 4], below: [f32; 4], blend: BlendKind) -> [f32; 4] {
+        let behind = 1.0 - src[3];
+        if blend == BlendKind::Normal && behind == 0.0 {
+            return src;
+        }
+        // SAFETY: `src` and `below` each hold 4 contiguous f32 values.
+        let (s, b) = unsafe { (_mm_loadu_ps(src.as_ptr()), _mm_loadu_ps(below.as_ptr())) };
+        let out = match blend {
+            BlendKind::Normal => _mm_add_ps(s, _mm_mul_ps(b, _mm_set1_ps(behind))),
+            BlendKind::Additive => _mm_add_ps(s, _mm_mul_ps(b, _mm_setr_ps(1.0, 1.0, 1.0, behind))),
+            BlendKind::Multiply => {
+                let behind_v = _mm_set1_ps(behind);
+                let rgb = _mm_mul_ps(b, _mm_add_ps(s, behind_v));
+                let alpha = _mm_add_ps(s, _mm_mul_ps(b, behind_v));
+                _mm_blend_ps::<0b1000>(rgb, alpha)
+            }
+        };
+        let mut result = [0.0f32; 4];
+        // SAFETY: `result` holds 4 contiguous f32 values.
+        unsafe { _mm_storeu_ps(result.as_mut_ptr(), out) };
+        result
+    }
+
+    #[cfg(test)]
+    #[target_feature(enable = "sse4.1")]
+    pub(super) unsafe fn blend_rgba_sse41_entry(src: [f32; 4], below: [f32; 4], blend: BlendKind) -> [f32; 4] {
+        blend_rgba_sse41(src, below, blend)
+    }
+
+    #[cfg(test)]
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn blend_rgba_avx2_entry(src: [f32; 4], below: [f32; 4], blend: BlendKind) -> [f32; 4] {
+        blend_rgba_avx2(src, below, blend)
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    pub(super) unsafe fn max_depth_sse41(slice: &[f32]) -> f32 {
+        let (chunks, rem) = slice.as_chunks::<4>();
+        let mut acc = _mm_set1_ps(f32::MIN);
+        for chunk in chunks {
+            // SAFETY: `chunk` is a `&[f32; 4]`.
+            acc = _mm_max_ps(acc, unsafe { _mm_loadu_ps(chunk.as_ptr()) });
+        }
+        let mut lanes = [0.0f32; 4];
+        // SAFETY: `lanes` holds 4 contiguous f32 values.
+        unsafe { _mm_storeu_ps(lanes.as_mut_ptr(), acc) };
+        let mut farthest = lanes[0].max(lanes[1]).max(lanes[2].max(lanes[3]));
+        for &at in rem {
+            farthest = farthest.max(at);
+        }
+        farthest
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn max_depth_avx2(slice: &[f32]) -> f32 {
+        let (chunks, rem) = slice.as_chunks::<8>();
+        let mut acc = _mm256_set1_ps(f32::MIN);
+        for chunk in chunks {
+            // SAFETY: `chunk` is a `&[f32; 8]`.
+            acc = _mm256_max_ps(acc, unsafe { _mm256_loadu_ps(chunk.as_ptr()) });
+        }
+        let lo = _mm256_castps256_ps128(acc);
+        let hi = _mm256_extractf128_ps::<1>(acc);
+        let max4 = _mm_max_ps(lo, hi);
+        let mut lanes = [0.0f32; 4];
+        // SAFETY: `lanes` holds 4 contiguous f32 values.
+        unsafe { _mm_storeu_ps(lanes.as_mut_ptr(), max4) };
+        let mut farthest = lanes[0].max(lanes[1]).max(lanes[2].max(lanes[3]));
+        for &at in rem {
+            farthest = farthest.max(at);
+        }
+        farthest
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    pub(super) unsafe fn raster_tri_1x_sse41(
+        ctx: &mut TriContext,
+        setup: &TriSetup,
+        bounds: [u32; 4],
+        write: &mut TileWrite,
+    ) -> usize {
+        let [x0, y0, x1, y1] = bounds;
+        let zero = _mm_setzero_ps();
+        let one = _mm_set1_ps(1.0);
+        let lane_off = _mm_setr_ps(0.5, 1.5, 2.5, 3.5);
+        let ox = [_mm_set1_ps(setup.e_ox[0]), _mm_set1_ps(setup.e_ox[1]), _mm_set1_ps(setup.e_ox[2])];
+        let sy = [_mm_set1_ps(setup.e_sy[0]), _mm_set1_ps(setup.e_sy[1]), _mm_set1_ps(setup.e_sy[2])];
+        let p1x = _mm_set1_ps(setup.p1.x);
+        let p2x = _mm_set1_ps(setup.p2.x);
+        let s0y = _mm_set1_ps(setup.side0.y);
+        let s1y = _mm_set1_ps(setup.side1.y);
+        let inv_area = _mm_set1_ps(setup.inv_area);
+        let d0 = _mm_set1_ps(setup.depth[0]);
+        let d1 = _mm_set1_ps(setup.depth[1]);
+        let d2 = _mm_set1_ps(setup.depth[2]);
+        let poly_bias = _mm_set1_ps(setup.poly_bias);
+        let heights = setup.heights.map(|[h0, h1, h2]| [_mm_set1_ps(h0), _mm_set1_ps(h1), _mm_set1_ps(h2)]);
+        let early_z = ctx.depth_test && ctx.stencil.is_none();
+        let mut written = 0usize;
+        for py in y0..y1 {
+            let y = py as f32 + 0.5;
+            let row_e = [
+                _mm_set1_ps((y - setup.e_oy[0]) * setup.e_sx[0]),
+                _mm_set1_ps((y - setup.e_oy[1]) * setup.e_sx[1]),
+                _mm_set1_ps((y - setup.e_oy[2]) * setup.e_sx[2]),
+            ];
+            let row_w0 = _mm_set1_ps((y - setup.p1.y) * setup.side0.x);
+            let row_w1 = _mm_set1_ps((y - setup.p2.y) * setup.side1.x);
+            let row_base = (py - write.first_y) as usize * write.stride;
+            let mut px = x0;
+            while px < x1 {
+                let rem = (x1 - px).min(4);
+                let valid = (1u32 << rem) - 1;
+                let xs = _mm_add_ps(_mm_set1_ps(px as f32), lane_off);
+                let e0 = _mm_sub_ps(row_e[0], _mm_mul_ps(_mm_sub_ps(xs, ox[0]), sy[0]));
+                let e1 = _mm_sub_ps(row_e[1], _mm_mul_ps(_mm_sub_ps(xs, ox[1]), sy[1]));
+                let e2 = _mm_sub_ps(row_e[2], _mm_mul_ps(_mm_sub_ps(xs, ox[2]), sy[2]));
+                let m0 = if setup.e_closed[0] { _mm_cmpge_ps(e0, zero) } else { _mm_cmpgt_ps(e0, zero) };
+                let m1 = if setup.e_closed[1] { _mm_cmpge_ps(e1, zero) } else { _mm_cmpgt_ps(e1, zero) };
+                let m2 = if setup.e_closed[2] { _mm_cmpge_ps(e2, zero) } else { _mm_cmpgt_ps(e2, zero) };
+                let mut covered = valid & (_mm_movemask_ps(_mm_and_ps(_mm_and_ps(m0, m1), m2)) as u32);
+                if covered == 0 {
+                    px += 4;
+                    continue;
+                }
+                let w0 = _mm_mul_ps(_mm_sub_ps(row_w0, _mm_mul_ps(_mm_sub_ps(xs, p1x), s0y)), inv_area);
+                let w1 = _mm_mul_ps(_mm_sub_ps(row_w1, _mm_mul_ps(_mm_sub_ps(xs, p2x), s1y)), inv_area);
+                let w2 = _mm_sub_ps(_mm_sub_ps(one, w0), w1);
+                if let Some([h0, h1, h2]) = heights {
+                    let inner = _mm_and_ps(
+                        _mm_and_ps(_mm_cmpge_ps(_mm_mul_ps(w0, h0), one), _mm_cmpge_ps(_mm_mul_ps(w1, h1), one)),
+                        _mm_cmpge_ps(_mm_mul_ps(w2, h2), one),
+                    );
+                    covered &= !(_mm_movemask_ps(inner) as u32);
+                    if covered == 0 {
+                        px += 4;
+                        continue;
+                    }
+                }
+                let z = _mm_add_ps(
+                    _mm_add_ps(_mm_add_ps(_mm_mul_ps(w0, d0), _mm_mul_ps(w1, d1)), _mm_mul_ps(w2, d2)),
+                    poly_bias,
+                );
+                let col_base = row_base + (px - write.first_x) as usize;
+                if early_z {
+                    let cur = if rem == 4 {
+                        // SAFETY: `rem == 4` and `px + 4 <= x1 <= tile.x + tile.width` keeps 4 floats in `write.depth`.
+                        unsafe { _mm_loadu_ps(write.depth.as_ptr().add(col_base)) }
+                    } else {
+                        let mut tail = [f32::NEG_INFINITY; 4];
+                        tail[..rem as usize].copy_from_slice(&write.depth[col_base..col_base + rem as usize]);
+                        // SAFETY: `tail` holds 4 contiguous f32 values.
+                        unsafe { _mm_loadu_ps(tail.as_ptr()) }
+                    };
+                    covered &= _mm_movemask_ps(_mm_cmplt_ps(z, cur)) as u32;
+                    if covered == 0 {
+                        px += 4;
+                        continue;
+                    }
+                }
+                let (mut w0_a, mut w1_a, mut w2_a, mut z_a) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+                // SAFETY: each destination array holds 4 contiguous f32 values.
+                unsafe {
+                    _mm_storeu_ps(w0_a.as_mut_ptr(), w0);
+                    _mm_storeu_ps(w1_a.as_mut_ptr(), w1);
+                    _mm_storeu_ps(w2_a.as_mut_ptr(), w2);
+                    _mm_storeu_ps(z_a.as_mut_ptr(), z);
+                }
+                let mut bits = covered;
+                while bits != 0 {
+                    let lane = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let slot = col_base + lane;
+                    if !early_z && !stencil_and_depth_lane(ctx, write, slot, z_a[lane]) {
+                        continue;
+                    }
+                    let Some(shaded) = ctx.shade([w0_a[lane], w1_a[lane], w2_a[lane]], (px + lane as u32, py)) else {
+                        continue;
+                    };
+                    apply_stencil_pass(ctx, write, slot);
+                    if ctx.writes_color {
+                        let faded = apply_soft(ctx, write, slot, z_a[lane], shaded);
+                        write.color[slot] = blend_rgba_sse41(faded.color, write.color[slot], ctx.blend);
+                        if let Some(lens) = ctx.lens {
+                            write.focus[slot] = lens.cover(write.focus[slot], z_a[lane], faded.cover);
+                        }
+                    }
+                    written += write_depth_lane(ctx, write, slot, z_a[lane]);
+                }
+                px += 4;
+            }
+        }
+        written
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn raster_tri_1x_avx2(
+        ctx: &mut TriContext,
+        setup: &TriSetup,
+        bounds: [u32; 4],
+        write: &mut TileWrite,
+    ) -> usize {
+        let [x0, y0, x1, y1] = bounds;
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let lane_off = _mm256_setr_ps(0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5);
+        let ox = [_mm256_set1_ps(setup.e_ox[0]), _mm256_set1_ps(setup.e_ox[1]), _mm256_set1_ps(setup.e_ox[2])];
+        let sy = [_mm256_set1_ps(setup.e_sy[0]), _mm256_set1_ps(setup.e_sy[1]), _mm256_set1_ps(setup.e_sy[2])];
+        let p1x = _mm256_set1_ps(setup.p1.x);
+        let p2x = _mm256_set1_ps(setup.p2.x);
+        let s0y = _mm256_set1_ps(setup.side0.y);
+        let s1y = _mm256_set1_ps(setup.side1.y);
+        let inv_area = _mm256_set1_ps(setup.inv_area);
+        let d0 = _mm256_set1_ps(setup.depth[0]);
+        let d1 = _mm256_set1_ps(setup.depth[1]);
+        let d2 = _mm256_set1_ps(setup.depth[2]);
+        let poly_bias = _mm256_set1_ps(setup.poly_bias);
+        let heights = setup.heights.map(|[h0, h1, h2]| [_mm256_set1_ps(h0), _mm256_set1_ps(h1), _mm256_set1_ps(h2)]);
+        let early_z = ctx.depth_test && ctx.stencil.is_none();
+        let mut written = 0usize;
+        for py in y0..y1 {
+            let y = py as f32 + 0.5;
+            let row_e = [
+                _mm256_set1_ps((y - setup.e_oy[0]) * setup.e_sx[0]),
+                _mm256_set1_ps((y - setup.e_oy[1]) * setup.e_sx[1]),
+                _mm256_set1_ps((y - setup.e_oy[2]) * setup.e_sx[2]),
+            ];
+            let row_w0 = _mm256_set1_ps((y - setup.p1.y) * setup.side0.x);
+            let row_w1 = _mm256_set1_ps((y - setup.p2.y) * setup.side1.x);
+            let row_base = (py - write.first_y) as usize * write.stride;
+            let mut px = x0;
+            while px < x1 {
+                let rem = (x1 - px).min(8);
+                let valid = (1u32 << rem) - 1;
+                let xs = _mm256_add_ps(_mm256_set1_ps(px as f32), lane_off);
+                let e0 = _mm256_sub_ps(row_e[0], _mm256_mul_ps(_mm256_sub_ps(xs, ox[0]), sy[0]));
+                let e1 = _mm256_sub_ps(row_e[1], _mm256_mul_ps(_mm256_sub_ps(xs, ox[1]), sy[1]));
+                let e2 = _mm256_sub_ps(row_e[2], _mm256_mul_ps(_mm256_sub_ps(xs, ox[2]), sy[2]));
+                let m0 = if setup.e_closed[0] {
+                    _mm256_cmp_ps::<_CMP_GE_OQ>(e0, zero)
+                } else {
+                    _mm256_cmp_ps::<_CMP_GT_OQ>(e0, zero)
+                };
+                let m1 = if setup.e_closed[1] {
+                    _mm256_cmp_ps::<_CMP_GE_OQ>(e1, zero)
+                } else {
+                    _mm256_cmp_ps::<_CMP_GT_OQ>(e1, zero)
+                };
+                let m2 = if setup.e_closed[2] {
+                    _mm256_cmp_ps::<_CMP_GE_OQ>(e2, zero)
+                } else {
+                    _mm256_cmp_ps::<_CMP_GT_OQ>(e2, zero)
+                };
+                let mut covered = valid & (_mm256_movemask_ps(_mm256_and_ps(_mm256_and_ps(m0, m1), m2)) as u32);
+                if covered == 0 {
+                    px += 8;
+                    continue;
+                }
+                let w0 = _mm256_mul_ps(_mm256_sub_ps(row_w0, _mm256_mul_ps(_mm256_sub_ps(xs, p1x), s0y)), inv_area);
+                let w1 = _mm256_mul_ps(_mm256_sub_ps(row_w1, _mm256_mul_ps(_mm256_sub_ps(xs, p2x), s1y)), inv_area);
+                let w2 = _mm256_sub_ps(_mm256_sub_ps(one, w0), w1);
+                if let Some([h0, h1, h2]) = heights {
+                    let inner = _mm256_and_ps(
+                        _mm256_and_ps(
+                            _mm256_cmp_ps::<_CMP_GE_OQ>(_mm256_mul_ps(w0, h0), one),
+                            _mm256_cmp_ps::<_CMP_GE_OQ>(_mm256_mul_ps(w1, h1), one),
+                        ),
+                        _mm256_cmp_ps::<_CMP_GE_OQ>(_mm256_mul_ps(w2, h2), one),
+                    );
+                    covered &= !(_mm256_movemask_ps(inner) as u32);
+                    if covered == 0 {
+                        px += 8;
+                        continue;
+                    }
+                }
+                let z = _mm256_add_ps(
+                    _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(w0, d0), _mm256_mul_ps(w1, d1)), _mm256_mul_ps(w2, d2)),
+                    poly_bias,
+                );
+                let col_base = row_base + (px - write.first_x) as usize;
+                if early_z {
+                    let cur = if rem == 8 {
+                        // SAFETY: `rem == 8` and `px + 8 <= x1 <= tile.x + tile.width` keeps 8 floats in `write.depth`.
+                        unsafe { _mm256_loadu_ps(write.depth.as_ptr().add(col_base)) }
+                    } else {
+                        let mut tail = [f32::NEG_INFINITY; 8];
+                        tail[..rem as usize].copy_from_slice(&write.depth[col_base..col_base + rem as usize]);
+                        // SAFETY: `tail` holds 8 contiguous f32 values.
+                        unsafe { _mm256_loadu_ps(tail.as_ptr()) }
+                    };
+                    covered &= _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(z, cur)) as u32;
+                    if covered == 0 {
+                        px += 8;
+                        continue;
+                    }
+                }
+                let (mut w0_a, mut w1_a, mut w2_a, mut z_a) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
+                // SAFETY: each destination array holds 8 contiguous f32 values.
+                unsafe {
+                    _mm256_storeu_ps(w0_a.as_mut_ptr(), w0);
+                    _mm256_storeu_ps(w1_a.as_mut_ptr(), w1);
+                    _mm256_storeu_ps(w2_a.as_mut_ptr(), w2);
+                    _mm256_storeu_ps(z_a.as_mut_ptr(), z);
+                }
+                let mut bits = covered;
+                while bits != 0 {
+                    let lane = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let slot = col_base + lane;
+                    if !early_z && !stencil_and_depth_lane(ctx, write, slot, z_a[lane]) {
+                        continue;
+                    }
+                    let Some(shaded) = ctx.shade([w0_a[lane], w1_a[lane], w2_a[lane]], (px + lane as u32, py)) else {
+                        continue;
+                    };
+                    apply_stencil_pass(ctx, write, slot);
+                    if ctx.writes_color {
+                        let faded = apply_soft(ctx, write, slot, z_a[lane], shaded);
+                        write.color[slot] = blend_rgba_avx2(faded.color, write.color[slot], ctx.blend);
+                        if let Some(lens) = ctx.lens {
+                            write.focus[slot] = lens.cover(write.focus[slot], z_a[lane], faded.cover);
+                        }
+                    }
+                    written += write_depth_lane(ctx, write, slot, z_a[lane]);
+                }
+                px += 8;
+            }
+        }
+        written
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    pub(super) unsafe fn raster_tri_msaa_sse41(
+        ctx: &mut TriContext,
+        setup: &TriSetup,
+        bounds: [u32; 4],
+        samples: u32,
+        write: &mut TileWrite,
+    ) -> usize {
+        raster_tri_msaa_128(ctx, setup, bounds, samples, write)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn raster_tri_msaa_avx2(
+        ctx: &mut TriContext,
+        setup: &TriSetup,
+        bounds: [u32; 4],
+        samples: u32,
+        write: &mut TileWrite,
+    ) -> usize {
+        raster_tri_msaa_128(ctx, setup, bounds, samples, write)
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    #[inline]
+    fn raster_tri_msaa_128(
+        ctx: &mut TriContext,
+        setup: &TriSetup,
+        bounds: [u32; 4],
+        samples: u32,
+        write: &mut TileWrite,
+    ) -> usize {
+        let [x0, y0, x1, y1] = bounds;
+        let cells = samples / 2;
+        let scale_v = _mm_set1_ps(1.0 / samples as f32);
+        let lane_x = _mm_setr_ps(0.5, 1.5, 0.5, 1.5);
+        let lane_y = _mm_setr_ps(0.5, 0.5, 1.5, 1.5);
+        let zero = _mm_setzero_ps();
+        let one = _mm_set1_ps(1.0);
+        let ox = [_mm_set1_ps(setup.e_ox[0]), _mm_set1_ps(setup.e_ox[1]), _mm_set1_ps(setup.e_ox[2])];
+        let oy = [_mm_set1_ps(setup.e_oy[0]), _mm_set1_ps(setup.e_oy[1]), _mm_set1_ps(setup.e_oy[2])];
+        let sx = [_mm_set1_ps(setup.e_sx[0]), _mm_set1_ps(setup.e_sx[1]), _mm_set1_ps(setup.e_sx[2])];
+        let sy = [_mm_set1_ps(setup.e_sy[0]), _mm_set1_ps(setup.e_sy[1]), _mm_set1_ps(setup.e_sy[2])];
+        let p1x = _mm_set1_ps(setup.p1.x);
+        let p1y = _mm_set1_ps(setup.p1.y);
+        let p2x = _mm_set1_ps(setup.p2.x);
+        let p2y = _mm_set1_ps(setup.p2.y);
+        let s0x = _mm_set1_ps(setup.side0.x);
+        let s0y = _mm_set1_ps(setup.side0.y);
+        let s1x = _mm_set1_ps(setup.side1.x);
+        let s1y = _mm_set1_ps(setup.side1.y);
+        let inv_area = _mm_set1_ps(setup.inv_area);
+        let d0 = _mm_set1_ps(setup.depth[0]);
+        let d1 = _mm_set1_ps(setup.depth[1]);
+        let d2 = _mm_set1_ps(setup.depth[2]);
+        let poly_bias = _mm_set1_ps(setup.poly_bias);
+        let heights = setup.heights.map(|[h0, h1, h2]| [_mm_set1_ps(h0), _mm_set1_ps(h1), _mm_set1_ps(h2)]);
+        let slot_steps = [0, 1, write.stride, write.stride + 1];
+        let early_z = ctx.depth_test && ctx.stencil.is_none();
+        let mut written = 0usize;
+        for cy in y0 * cells..y1 * cells {
+            let first_row = cy * 2;
+            let ys = _mm_mul_ps(_mm_add_ps(_mm_set1_ps(first_row as f32), lane_y), scale_v);
+            let rows_e = [
+                _mm_mul_ps(_mm_sub_ps(ys, oy[0]), sx[0]),
+                _mm_mul_ps(_mm_sub_ps(ys, oy[1]), sx[1]),
+                _mm_mul_ps(_mm_sub_ps(ys, oy[2]), sx[2]),
+            ];
+            let row0 = _mm_mul_ps(_mm_sub_ps(ys, p1y), s0x);
+            let row1 = _mm_mul_ps(_mm_sub_ps(ys, p2y), s1x);
+            let mut ys_a = [0.0f32; 4];
+            // SAFETY: `ys_a` holds 4 contiguous f32 values.
+            unsafe { _mm_storeu_ps(ys_a.as_mut_ptr(), ys) };
+            let row_base = (first_row - write.first_y) as usize * write.stride;
+            let py = first_row / 2;
+            for cx in x0 * cells..x1 * cells {
+                let first_column = cx * 2;
+                let xs = _mm_mul_ps(_mm_add_ps(_mm_set1_ps(first_column as f32), lane_x), scale_v);
+                let e0 = _mm_sub_ps(rows_e[0], _mm_mul_ps(_mm_sub_ps(xs, ox[0]), sy[0]));
+                let e1 = _mm_sub_ps(rows_e[1], _mm_mul_ps(_mm_sub_ps(xs, ox[1]), sy[1]));
+                let e2 = _mm_sub_ps(rows_e[2], _mm_mul_ps(_mm_sub_ps(xs, ox[2]), sy[2]));
+                let m0 = if setup.e_closed[0] { _mm_cmpge_ps(e0, zero) } else { _mm_cmpgt_ps(e0, zero) };
+                let m1 = if setup.e_closed[1] { _mm_cmpge_ps(e1, zero) } else { _mm_cmpgt_ps(e1, zero) };
+                let m2 = if setup.e_closed[2] { _mm_cmpge_ps(e2, zero) } else { _mm_cmpgt_ps(e2, zero) };
+                let mut covered = _mm_movemask_ps(_mm_and_ps(_mm_and_ps(m0, m1), m2)) as u32;
+                if covered == 0 {
+                    continue;
+                }
+                let w0 = _mm_mul_ps(_mm_sub_ps(row0, _mm_mul_ps(_mm_sub_ps(xs, p1x), s0y)), inv_area);
+                let w1 = _mm_mul_ps(_mm_sub_ps(row1, _mm_mul_ps(_mm_sub_ps(xs, p2x), s1y)), inv_area);
+                let w2 = _mm_sub_ps(_mm_sub_ps(one, w0), w1);
+                if let Some([h0, h1, h2]) = heights {
+                    let inner = _mm_and_ps(
+                        _mm_and_ps(_mm_cmpge_ps(_mm_mul_ps(w0, h0), one), _mm_cmpge_ps(_mm_mul_ps(w1, h1), one)),
+                        _mm_cmpge_ps(_mm_mul_ps(w2, h2), one),
+                    );
+                    covered &= !(_mm_movemask_ps(inner) as u32);
+                    if covered == 0 {
+                        continue;
+                    }
+                }
+                let z = _mm_add_ps(
+                    _mm_add_ps(_mm_add_ps(_mm_mul_ps(w0, d0), _mm_mul_ps(w1, d1)), _mm_mul_ps(w2, d2)),
+                    poly_bias,
+                );
+                let base = row_base + (first_column - write.first_x) as usize;
+                let mut z_a = [0.0f32; 4];
+                if early_z {
+                    let cur = _mm_setr_ps(
+                        write.depth[base],
+                        write.depth[base + 1],
+                        write.depth[base + write.stride],
+                        write.depth[base + write.stride + 1],
+                    );
+                    covered &= _mm_movemask_ps(_mm_cmplt_ps(z, cur)) as u32;
+                    if covered == 0 {
+                        continue;
+                    }
+                    // SAFETY: `z_a` holds 4 contiguous f32 values.
+                    unsafe { _mm_storeu_ps(z_a.as_mut_ptr(), z) };
+                } else {
+                    // SAFETY: `z_a` holds 4 contiguous f32 values.
+                    unsafe { _mm_storeu_ps(z_a.as_mut_ptr(), z) };
+                    for l in 0..4 {
+                        if covered & (1 << l) != 0 && !stencil_and_depth_lane(ctx, write, base + slot_steps[l], z_a[l]) {
+                            covered &= !(1 << l);
+                        }
+                    }
+                    if covered == 0 {
+                        continue;
+                    }
+                }
+                let weights = if covered == 0b1111 {
+                    let (mut w0_a, mut w1_a, mut w2_a) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+                    // SAFETY: each destination array holds 4 contiguous f32 values.
+                    unsafe {
+                        _mm_storeu_ps(w0_a.as_mut_ptr(), w0);
+                        _mm_storeu_ps(w1_a.as_mut_ptr(), w1);
+                        _mm_storeu_ps(w2_a.as_mut_ptr(), w2);
+                    }
+                    [(w0_a[0] + w0_a[3]) * 0.5, (w1_a[0] + w1_a[3]) * 0.5, (w2_a[0] + w2_a[3]) * 0.5]
+                } else {
+                    let mut xs_a = [0.0f32; 4];
+                    // SAFETY: `xs_a` holds 4 contiguous f32 values.
+                    unsafe { _mm_storeu_ps(xs_a.as_mut_ptr(), xs) };
+                    let mut centre = Vec2::ZERO;
+                    let mut bits = covered;
+                    while bits != 0 {
+                        let l = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        centre += Vec2::new(xs_a[l], ys_a[l]);
+                    }
+                    ctx.tri.barycentric(centre / covered.count_ones() as f32)
+                };
+                let Some(shaded) = ctx.shade(weights, (first_column / 2, py)) else {
+                    continue;
+                };
+                let mut bits = covered;
+                while bits != 0 {
+                    let l = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let slot = base + slot_steps[l];
+                    apply_stencil_pass(ctx, write, slot);
+                    if ctx.writes_color {
+                        let faded = apply_soft(ctx, write, slot, z_a[l], shaded);
+                        write.color[slot] = blend_rgba_sse41(faded.color, write.color[slot], ctx.blend);
+                        if let Some(lens) = ctx.lens {
+                            write.focus[slot] = lens.cover(write.focus[slot], z_a[l], faded.cover);
+                        }
+                    }
+                    written += write_depth_lane(ctx, write, slot, z_a[l]);
+                }
+            }
+        }
+        written
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod simd_neon {
+    use std::arch::aarch64::*;
+
+    use glam::Vec2;
+
+    use super::{
+        BlendKind, TileWrite, TriContext, TriSetup, apply_soft, apply_stencil_pass, stencil_and_depth_lane,
+        write_depth_lane,
+    };
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn mask4(mask: uint32x4_t, weights: uint32x4_t) -> u32 {
+        vaddvq_u32(vandq_u32(mask, weights))
+    }
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn blend_rgba_neon(src: [f32; 4], below: [f32; 4], blend: BlendKind) -> [f32; 4] {
+        let behind = 1.0 - src[3];
+        if blend == BlendKind::Normal && behind == 0.0 {
+            return src;
+        }
+        // SAFETY: `src` and `below` each hold 4 contiguous f32 values.
+        let (s, b) = unsafe { (vld1q_f32(src.as_ptr()), vld1q_f32(below.as_ptr())) };
+        let out = match blend {
+            BlendKind::Normal => vaddq_f32(s, vmulq_f32(b, vdupq_n_f32(behind))),
+            BlendKind::Additive => {
+                let scale = [1.0f32, 1.0, 1.0, behind];
+                // SAFETY: `scale` holds 4 contiguous f32 values.
+                let scale_v = unsafe { vld1q_f32(scale.as_ptr()) };
+                vaddq_f32(s, vmulq_f32(b, scale_v))
+            }
+            BlendKind::Multiply => {
+                let rgb = vmulq_f32(b, vaddq_f32(s, vdupq_n_f32(behind)));
+                vsetq_lane_f32::<3>(src[3] + below[3] * behind, rgb)
+            }
+        };
+        let mut result = [0.0f32; 4];
+        // SAFETY: `result` holds 4 contiguous f32 values.
+        unsafe { vst1q_f32(result.as_mut_ptr(), out) };
+        result
+    }
+
+    #[cfg(test)]
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn blend_rgba_neon_entry(src: [f32; 4], below: [f32; 4], blend: BlendKind) -> [f32; 4] {
+        blend_rgba_neon(src, below, blend)
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn max_depth_neon(slice: &[f32]) -> f32 {
+        let (chunks, rem) = slice.as_chunks::<4>();
+        let mut acc = vdupq_n_f32(f32::MIN);
+        for chunk in chunks {
+            // SAFETY: `chunk` is a `&[f32; 4]`.
+            acc = vmaxq_f32(acc, unsafe { vld1q_f32(chunk.as_ptr()) });
+        }
+        let mut farthest = vmaxvq_f32(acc);
+        for &at in rem {
+            farthest = farthest.max(at);
+        }
+        farthest
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn raster_tri_1x_neon(
+        ctx: &mut TriContext,
+        setup: &TriSetup,
+        bounds: [u32; 4],
+        write: &mut TileWrite,
+    ) -> usize {
+        let [x0, y0, x1, y1] = bounds;
+        let zero = vdupq_n_f32(0.0);
+        let one = vdupq_n_f32(1.0);
+        let lane_off_arr = [0.5f32, 1.5, 2.5, 3.5];
+        let bit_weights_arr = [1u32, 2, 4, 8];
+        // SAFETY: both stack arrays hold 4 contiguous elements.
+        let (lane_off, bit_weights) = unsafe { (vld1q_f32(lane_off_arr.as_ptr()), vld1q_u32(bit_weights_arr.as_ptr())) };
+        let ox = [vdupq_n_f32(setup.e_ox[0]), vdupq_n_f32(setup.e_ox[1]), vdupq_n_f32(setup.e_ox[2])];
+        let sy = [vdupq_n_f32(setup.e_sy[0]), vdupq_n_f32(setup.e_sy[1]), vdupq_n_f32(setup.e_sy[2])];
+        let p1x = vdupq_n_f32(setup.p1.x);
+        let p2x = vdupq_n_f32(setup.p2.x);
+        let s0y = vdupq_n_f32(setup.side0.y);
+        let s1y = vdupq_n_f32(setup.side1.y);
+        let inv_area = vdupq_n_f32(setup.inv_area);
+        let d0 = vdupq_n_f32(setup.depth[0]);
+        let d1 = vdupq_n_f32(setup.depth[1]);
+        let d2 = vdupq_n_f32(setup.depth[2]);
+        let poly_bias = vdupq_n_f32(setup.poly_bias);
+        let heights = setup.heights.map(|[h0, h1, h2]| [vdupq_n_f32(h0), vdupq_n_f32(h1), vdupq_n_f32(h2)]);
+        let early_z = ctx.depth_test && ctx.stencil.is_none();
+        let mut written = 0usize;
+        for py in y0..y1 {
+            let y = py as f32 + 0.5;
+            let row_e = [
+                vdupq_n_f32((y - setup.e_oy[0]) * setup.e_sx[0]),
+                vdupq_n_f32((y - setup.e_oy[1]) * setup.e_sx[1]),
+                vdupq_n_f32((y - setup.e_oy[2]) * setup.e_sx[2]),
+            ];
+            let row_w0 = vdupq_n_f32((y - setup.p1.y) * setup.side0.x);
+            let row_w1 = vdupq_n_f32((y - setup.p2.y) * setup.side1.x);
+            let row_base = (py - write.first_y) as usize * write.stride;
+            let mut px = x0;
+            while px < x1 {
+                let rem = (x1 - px).min(4);
+                let valid = (1u32 << rem) - 1;
+                let xs = vaddq_f32(vdupq_n_f32(px as f32), lane_off);
+                let e0 = vsubq_f32(row_e[0], vmulq_f32(vsubq_f32(xs, ox[0]), sy[0]));
+                let e1 = vsubq_f32(row_e[1], vmulq_f32(vsubq_f32(xs, ox[1]), sy[1]));
+                let e2 = vsubq_f32(row_e[2], vmulq_f32(vsubq_f32(xs, ox[2]), sy[2]));
+                let m0 = if setup.e_closed[0] { vcgeq_f32(e0, zero) } else { vcgtq_f32(e0, zero) };
+                let m1 = if setup.e_closed[1] { vcgeq_f32(e1, zero) } else { vcgtq_f32(e1, zero) };
+                let m2 = if setup.e_closed[2] { vcgeq_f32(e2, zero) } else { vcgtq_f32(e2, zero) };
+                let mut covered = valid & mask4(vandq_u32(vandq_u32(m0, m1), m2), bit_weights);
+                if covered == 0 {
+                    px += 4;
+                    continue;
+                }
+                let w0 = vmulq_f32(vsubq_f32(row_w0, vmulq_f32(vsubq_f32(xs, p1x), s0y)), inv_area);
+                let w1 = vmulq_f32(vsubq_f32(row_w1, vmulq_f32(vsubq_f32(xs, p2x), s1y)), inv_area);
+                let w2 = vsubq_f32(vsubq_f32(one, w0), w1);
+                if let Some([h0, h1, h2]) = heights {
+                    let inner = vandq_u32(
+                        vandq_u32(vcgeq_f32(vmulq_f32(w0, h0), one), vcgeq_f32(vmulq_f32(w1, h1), one)),
+                        vcgeq_f32(vmulq_f32(w2, h2), one),
+                    );
+                    covered &= !mask4(inner, bit_weights);
+                    if covered == 0 {
+                        px += 4;
+                        continue;
+                    }
+                }
+                let z = vaddq_f32(
+                    vaddq_f32(vaddq_f32(vmulq_f32(w0, d0), vmulq_f32(w1, d1)), vmulq_f32(w2, d2)),
+                    poly_bias,
+                );
+                let col_base = row_base + (px - write.first_x) as usize;
+                if early_z {
+                    let cur = if rem == 4 {
+                        // SAFETY: `rem == 4` and `px + 4 <= x1 <= tile.x + tile.width` keeps 4 floats in `write.depth`.
+                        unsafe { vld1q_f32(write.depth.as_ptr().add(col_base)) }
+                    } else {
+                        let mut tail = [f32::NEG_INFINITY; 4];
+                        tail[..rem as usize].copy_from_slice(&write.depth[col_base..col_base + rem as usize]);
+                        // SAFETY: `tail` holds 4 contiguous f32 values.
+                        unsafe { vld1q_f32(tail.as_ptr()) }
+                    };
+                    covered &= mask4(vcltq_f32(z, cur), bit_weights);
+                    if covered == 0 {
+                        px += 4;
+                        continue;
+                    }
+                }
+                let (mut w0_a, mut w1_a, mut w2_a, mut z_a) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+                // SAFETY: each destination array holds 4 contiguous f32 values.
+                unsafe {
+                    vst1q_f32(w0_a.as_mut_ptr(), w0);
+                    vst1q_f32(w1_a.as_mut_ptr(), w1);
+                    vst1q_f32(w2_a.as_mut_ptr(), w2);
+                    vst1q_f32(z_a.as_mut_ptr(), z);
+                }
+                let mut bits = covered;
+                while bits != 0 {
+                    let lane = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let slot = col_base + lane;
+                    if !early_z && !stencil_and_depth_lane(ctx, write, slot, z_a[lane]) {
+                        continue;
+                    }
+                    let Some(shaded) = ctx.shade([w0_a[lane], w1_a[lane], w2_a[lane]], (px + lane as u32, py)) else {
+                        continue;
+                    };
+                    apply_stencil_pass(ctx, write, slot);
+                    if ctx.writes_color {
+                        let faded = apply_soft(ctx, write, slot, z_a[lane], shaded);
+                        write.color[slot] = blend_rgba_neon(faded.color, write.color[slot], ctx.blend);
+                        if let Some(lens) = ctx.lens {
+                            write.focus[slot] = lens.cover(write.focus[slot], z_a[lane], faded.cover);
+                        }
+                    }
+                    written += write_depth_lane(ctx, write, slot, z_a[lane]);
+                }
+                px += 4;
+            }
+        }
+        written
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn raster_tri_msaa_neon(
+        ctx: &mut TriContext,
+        setup: &TriSetup,
+        bounds: [u32; 4],
+        samples: u32,
+        write: &mut TileWrite,
+    ) -> usize {
+        let [x0, y0, x1, y1] = bounds;
+        let cells = samples / 2;
+        let scale_v = vdupq_n_f32(1.0 / samples as f32);
+        let lane_x_arr = [0.5f32, 1.5, 0.5, 1.5];
+        let lane_y_arr = [0.5f32, 0.5, 1.5, 1.5];
+        let bit_weights_arr = [1u32, 2, 4, 8];
+        // SAFETY: all three stack arrays hold 4 contiguous elements.
+        let (lane_x, lane_y, bit_weights) = unsafe {
+            (vld1q_f32(lane_x_arr.as_ptr()), vld1q_f32(lane_y_arr.as_ptr()), vld1q_u32(bit_weights_arr.as_ptr()))
+        };
+        let zero = vdupq_n_f32(0.0);
+        let one = vdupq_n_f32(1.0);
+        let ox = [vdupq_n_f32(setup.e_ox[0]), vdupq_n_f32(setup.e_ox[1]), vdupq_n_f32(setup.e_ox[2])];
+        let oy = [vdupq_n_f32(setup.e_oy[0]), vdupq_n_f32(setup.e_oy[1]), vdupq_n_f32(setup.e_oy[2])];
+        let sx = [vdupq_n_f32(setup.e_sx[0]), vdupq_n_f32(setup.e_sx[1]), vdupq_n_f32(setup.e_sx[2])];
+        let sy = [vdupq_n_f32(setup.e_sy[0]), vdupq_n_f32(setup.e_sy[1]), vdupq_n_f32(setup.e_sy[2])];
+        let p1x = vdupq_n_f32(setup.p1.x);
+        let p1y = vdupq_n_f32(setup.p1.y);
+        let p2x = vdupq_n_f32(setup.p2.x);
+        let p2y = vdupq_n_f32(setup.p2.y);
+        let s0x = vdupq_n_f32(setup.side0.x);
+        let s0y = vdupq_n_f32(setup.side0.y);
+        let s1x = vdupq_n_f32(setup.side1.x);
+        let s1y = vdupq_n_f32(setup.side1.y);
+        let inv_area = vdupq_n_f32(setup.inv_area);
+        let d0 = vdupq_n_f32(setup.depth[0]);
+        let d1 = vdupq_n_f32(setup.depth[1]);
+        let d2 = vdupq_n_f32(setup.depth[2]);
+        let poly_bias = vdupq_n_f32(setup.poly_bias);
+        let heights = setup.heights.map(|[h0, h1, h2]| [vdupq_n_f32(h0), vdupq_n_f32(h1), vdupq_n_f32(h2)]);
+        let slot_steps = [0, 1, write.stride, write.stride + 1];
+        let early_z = ctx.depth_test && ctx.stencil.is_none();
+        let mut written = 0usize;
+        for cy in y0 * cells..y1 * cells {
+            let first_row = cy * 2;
+            let ys = vmulq_f32(vaddq_f32(vdupq_n_f32(first_row as f32), lane_y), scale_v);
+            let rows_e = [
+                vmulq_f32(vsubq_f32(ys, oy[0]), sx[0]),
+                vmulq_f32(vsubq_f32(ys, oy[1]), sx[1]),
+                vmulq_f32(vsubq_f32(ys, oy[2]), sx[2]),
+            ];
+            let row0 = vmulq_f32(vsubq_f32(ys, p1y), s0x);
+            let row1 = vmulq_f32(vsubq_f32(ys, p2y), s1x);
+            let mut ys_a = [0.0f32; 4];
+            // SAFETY: `ys_a` holds 4 contiguous f32 values.
+            unsafe { vst1q_f32(ys_a.as_mut_ptr(), ys) };
+            let row_base = (first_row - write.first_y) as usize * write.stride;
+            let py = first_row / 2;
+            for cx in x0 * cells..x1 * cells {
+                let first_column = cx * 2;
+                let xs = vmulq_f32(vaddq_f32(vdupq_n_f32(first_column as f32), lane_x), scale_v);
+                let e0 = vsubq_f32(rows_e[0], vmulq_f32(vsubq_f32(xs, ox[0]), sy[0]));
+                let e1 = vsubq_f32(rows_e[1], vmulq_f32(vsubq_f32(xs, ox[1]), sy[1]));
+                let e2 = vsubq_f32(rows_e[2], vmulq_f32(vsubq_f32(xs, ox[2]), sy[2]));
+                let m0 = if setup.e_closed[0] { vcgeq_f32(e0, zero) } else { vcgtq_f32(e0, zero) };
+                let m1 = if setup.e_closed[1] { vcgeq_f32(e1, zero) } else { vcgtq_f32(e1, zero) };
+                let m2 = if setup.e_closed[2] { vcgeq_f32(e2, zero) } else { vcgtq_f32(e2, zero) };
+                let mut covered = mask4(vandq_u32(vandq_u32(m0, m1), m2), bit_weights);
+                if covered == 0 {
+                    continue;
+                }
+                let w0 = vmulq_f32(vsubq_f32(row0, vmulq_f32(vsubq_f32(xs, p1x), s0y)), inv_area);
+                let w1 = vmulq_f32(vsubq_f32(row1, vmulq_f32(vsubq_f32(xs, p2x), s1y)), inv_area);
+                let w2 = vsubq_f32(vsubq_f32(one, w0), w1);
+                if let Some([h0, h1, h2]) = heights {
+                    let inner = vandq_u32(
+                        vandq_u32(vcgeq_f32(vmulq_f32(w0, h0), one), vcgeq_f32(vmulq_f32(w1, h1), one)),
+                        vcgeq_f32(vmulq_f32(w2, h2), one),
+                    );
+                    covered &= !mask4(inner, bit_weights);
+                    if covered == 0 {
+                        continue;
+                    }
+                }
+                let z = vaddq_f32(
+                    vaddq_f32(vaddq_f32(vmulq_f32(w0, d0), vmulq_f32(w1, d1)), vmulq_f32(w2, d2)),
+                    poly_bias,
+                );
+                let base = row_base + (first_column - write.first_x) as usize;
+                let mut z_a = [0.0f32; 4];
+                if early_z {
+                    let cur_arr = [
+                        write.depth[base],
+                        write.depth[base + 1],
+                        write.depth[base + write.stride],
+                        write.depth[base + write.stride + 1],
+                    ];
+                    // SAFETY: `cur_arr` holds 4 contiguous f32 values.
+                    let cur = unsafe { vld1q_f32(cur_arr.as_ptr()) };
+                    covered &= mask4(vcltq_f32(z, cur), bit_weights);
+                    if covered == 0 {
+                        continue;
+                    }
+                    // SAFETY: `z_a` holds 4 contiguous f32 values.
+                    unsafe { vst1q_f32(z_a.as_mut_ptr(), z) };
+                } else {
+                    // SAFETY: `z_a` holds 4 contiguous f32 values.
+                    unsafe { vst1q_f32(z_a.as_mut_ptr(), z) };
+                    for l in 0..4 {
+                        if covered & (1 << l) != 0 && !stencil_and_depth_lane(ctx, write, base + slot_steps[l], z_a[l]) {
+                            covered &= !(1 << l);
+                        }
+                    }
+                    if covered == 0 {
+                        continue;
+                    }
+                }
+                let weights = if covered == 0b1111 {
+                    let (mut w0_a, mut w1_a, mut w2_a) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+                    // SAFETY: each destination array holds 4 contiguous f32 values.
+                    unsafe {
+                        vst1q_f32(w0_a.as_mut_ptr(), w0);
+                        vst1q_f32(w1_a.as_mut_ptr(), w1);
+                        vst1q_f32(w2_a.as_mut_ptr(), w2);
+                    }
+                    [(w0_a[0] + w0_a[3]) * 0.5, (w1_a[0] + w1_a[3]) * 0.5, (w2_a[0] + w2_a[3]) * 0.5]
+                } else {
+                    let mut xs_a = [0.0f32; 4];
+                    // SAFETY: `xs_a` holds 4 contiguous f32 values.
+                    unsafe { vst1q_f32(xs_a.as_mut_ptr(), xs) };
+                    let mut centre = Vec2::ZERO;
+                    let mut bits = covered;
+                    while bits != 0 {
+                        let l = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        centre += Vec2::new(xs_a[l], ys_a[l]);
+                    }
+                    ctx.tri.barycentric(centre / covered.count_ones() as f32)
+                };
+                let Some(shaded) = ctx.shade(weights, (first_column / 2, py)) else {
+                    continue;
+                };
+                let mut bits = covered;
+                while bits != 0 {
+                    let l = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let slot = base + slot_steps[l];
+                    apply_stencil_pass(ctx, write, slot);
+                    if ctx.writes_color {
+                        let faded = apply_soft(ctx, write, slot, z_a[l], shaded);
+                        write.color[slot] = blend_rgba_neon(faded.color, write.color[slot], ctx.blend);
+                        if let Some(lens) = ctx.lens {
+                            write.focus[slot] = lens.cover(write.focus[slot], z_a[l], faded.cover);
+                        }
+                    }
+                    written += write_depth_lane(ctx, write, slot, z_a[l]);
+                }
+            }
+        }
+        written
+    }
+}
+
+fn max_depth_slice(slice: &[f32], backend: SimdBackend) -> f32 {
+    match backend {
+        #[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+        SimdBackend::Scalar => max_depth_scalar(slice),
+        #[cfg(target_arch = "x86_64")]
+        SimdBackend::Sse41 => {
+            // SAFETY: `SimdBackend::Sse41` is only constructed when SSE4.1 is detected.
+            unsafe { simd_x86::max_depth_sse41(slice) }
+        }
+        #[cfg(target_arch = "x86_64")]
+        SimdBackend::Avx2 => {
+            // SAFETY: `SimdBackend::Avx2` is only constructed when AVX2 is detected.
+            unsafe { simd_x86::max_depth_avx2(slice) }
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        SimdBackend::Neon => {
+            // SAFETY: `cfg(target_feature = "neon")` guarantees NEON support on this target.
+            unsafe { simd_neon::max_depth_neon(slice) }
+        }
+    }
+}
+
 pub(crate) fn draw_tile(
     drawing: &Drawing,
     tile: Tile,
     list: &[(i32, u64, u32, u32)],
-    depth: &mut [f32],
-    color: &mut [[f32; 4]],
-    focus: &mut [[f32; 4]],
+    buffers: &mut TileBuffers,
     resume: Option<&TileSamples>,
 ) {
+    draw_tile_with(drawing, tile, list, buffers, resume, SimdBackend::detect());
+}
+
+fn draw_tile_with(
+    drawing: &Drawing,
+    tile: Tile,
+    list: &[(i32, u64, u32, u32)],
+    buffers: &mut TileBuffers,
+    resume: Option<&TileSamples>,
+    backend: SimdBackend,
+) {
     let samples = drawing.samples;
-    let cells = if samples == 4 { 2 } else { 1 };
-    let per_cell = samples / cells;
     let stride = (tile.width * samples) as usize;
     let count = stride * (tile.height * samples) as usize;
     match resume {
         Some(saved) => {
-            depth[..count].clone_from_slice(&saved.depth);
-            color[..count].clone_from_slice(&saved.color);
+            buffers.depth[..count].clone_from_slice(&saved.depth);
+            buffers.color[..count].clone_from_slice(&saved.color);
         }
         None => {
-            depth[..count].fill(f32::INFINITY);
-            color[..count].fill([0.0; 4]);
+            buffers.depth[..count].fill(f32::INFINITY);
+            buffers.color[..count].fill([0.0; 4]);
         }
     }
     if drawing.focus.is_some() {
-        focus[..count].fill([0.0; 4]);
+        buffers.focus[..count].fill([0.0; 4]);
     }
     let first_x = tile.x * samples;
     let first_y = tile.y * samples;
-    let lanes = if per_cell == 2 { 0b1111 } else { 1 };
-    let slot_steps = [0, 1, stride, stride + 1];
-    let scale = 1.0 / samples as f32;
-    let lane_x = Vec4::new(0.5, 1.5, 0.5, 1.5);
-    let lane_y = Vec4::new(0.5, 0.5, 1.5, 1.5);
     let mut occlusion = Occlusion::new(stride, samples, resume.is_some());
-    let mut stencil_buf: Option<Vec<u8>> = None;
-    let mut opaque_depth: Option<Vec<f32>> = None;
-    let depth = &mut depth[..count];
+    let mut has_stencil = false;
+    let mut has_opaque_depth = false;
+    let global_clips = !drawing.clip_planes.is_empty() || drawing.reflect_clip.is_some();
     for &(_, _, batch, index) in list {
         let screen = drawing.screen;
         let tri = &screen.batches[batch as usize].triangles[index as usize];
+        let [min_x, min_y, max_x, max_y] = tri.bounds.map(u32::from);
+        let (x0, x1) = (min_x.max(tile.x), max_x.min(tile.x + tile.width));
+        let (y0, y1) = (min_y.max(tile.y), max_y.min(tile.y + tile.height));
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
         let part = &screen.world.parts[tri.part as usize];
         let material = &drawing.materials[part.material as usize];
-        let heights = material.wireframe.then(|| tri.heights());
         let writes_depth = material
             .depth_write()
             .unwrap_or_else(|| !tri.is_transparent() && !matches!(part.overlay, Some(Overlay::Contact(_))));
         let writes_color = material.color_write();
         let stencil = material.stencil();
-        if stencil.is_some() && stencil_buf.is_none() {
-            stencil_buf = Some(vec![0u8; count]);
+        if stencil.is_some() && !has_stencil {
+            buffers.stencil.clear();
+            buffers.stencil.resize(count, 0);
+            has_stencil = true;
         }
-        let additive = material.blending == Blending::Additive;
-        let multiply = material.blending == Blending::Multiply;
-        let lens = drawing.focus.filter(|_| tri.is_transparent() && !additive && !multiply && writes_color);
+        let blend = match material.blending {
+            Blending::Normal => BlendKind::Normal,
+            Blending::Additive => BlendKind::Additive,
+            Blending::Multiply => BlendKind::Multiply,
+        };
+        let is_transparent = tri.is_transparent();
+        let lens = drawing.focus.filter(|_| is_transparent && blend == BlendKind::Normal && writes_color);
         let soft = material.soft();
         let soft_range = drawing.soft_range.filter(|_| soft > 0.0 && material.depth_test);
-        if drawing.soft_range.is_some() && opaque_depth.is_none() && writes_depth && tri.is_transparent() {
-            opaque_depth = Some(depth.to_vec());
+        if drawing.soft_range.is_some() && !has_opaque_depth && writes_depth && is_transparent {
+            buffers.opaque_depth.clear();
+            buffers.opaque_depth.extend_from_slice(&buffers.depth[..count]);
+            has_opaque_depth = true;
         }
-        let mut vertices = None;
-        let [p0, p1, p2] = tri.pixels;
-        let edges = tri.edges();
-        let (side0, side1) = (p2 - p1, p0 - p2);
-        let [min_x, min_y, max_x, max_y] = tri.bounds.map(u32::from);
-        let (x0, x1) = (min_x.max(tile.x), max_x.min(tile.x + tile.width));
-        let (y0, y1) = (min_y.max(tile.y), max_y.min(tile.y + tile.height));
-        let area = [x0 - tile.x, y0 - tile.y, x1 - tile.x, y1 - tile.y];
         let poly_bias = if material.polygon_offset() {
+            let [p0, p1, p2] = tri.pixels;
             let dz1 = tri.depth[1] - tri.depth[0];
             let dz2 = tri.depth[2] - tri.depth[0];
             let dz_dx = (dz1 * (p2.y - p0.y) - dz2 * (p1.y - p0.y)) * tri.inv_area;
@@ -566,132 +1899,101 @@ pub(crate) fn draw_tile(
         } else {
             0.0
         };
-        let nearest = tri.depth[0].min(tri.depth[1]).min(tri.depth[2]) + poly_bias.min(0.0) - DEPTH_SLACK;
-        if material.depth_test && stencil.is_none() && occlusion.hides(area, nearest, depth) {
-            continue;
-        }
-        let mut written = 0;
-        for cy in y0 * cells..y1 * cells {
-            let first_row = cy * per_cell;
-            let ys = (Vec4::splat(first_row as f32) + lane_y) * scale;
-            let rows = edges.map(|edge| (ys - edge.origin.y) * edge.step.x);
-            let (row0, row1) = ((ys - p1.y) * side0.x, (ys - p2.y) * side1.x);
-            for cx in x0 * cells..x1 * cells {
-                let first_column = cx * per_cell;
-                let xs = (Vec4::splat(first_column as f32) + lane_x) * scale;
-                let inside = |edge: usize| {
-                    let Edge { origin, step, closed } = edges[edge];
-                    let side = rows[edge] - (xs - origin.x) * step.y;
-                    if closed { side.cmpge(Vec4::ZERO) } else { side.cmpgt(Vec4::ZERO) }
-                };
-                let mut covered = lanes & (inside(0) & inside(1) & inside(2)).bitmask();
-                if covered == 0 {
-                    continue;
+        let area = [x0 - tile.x, y0 - tile.y, x1 - tile.x, y1 - tile.y];
+        let visible_area = if material.depth_test && stencil.is_none() {
+            let nearest = tri.depth[0].min(tri.depth[1]).min(tri.depth[2]) + poly_bias.min(0.0) - DEPTH_SLACK;
+            let Some(visible) = occlusion.visible_bounds(area, nearest, &buffers.depth[..count], backend) else {
+                continue;
+            };
+            visible
+        } else {
+            area
+        };
+        let bounds = [
+            visible_area[0] + tile.x,
+            visible_area[1] + tile.y,
+            visible_area[2] + tile.x,
+            visible_area[3] + tile.y,
+        ];
+        let setup = TriSetup::new(tri, poly_bias, material.wireframe);
+        let any_clip = global_clips || material.clip_plane.is_some() || !material.clip_planes().is_empty();
+        let mut ctx = TriContext {
+            drawing,
+            tri,
+            part,
+            material,
+            batch: batch as usize,
+            vertices: None,
+            normal_tangents: None,
+            coat_tangents: None,
+            any_clip,
+            writes_depth,
+            writes_color,
+            depth_test: material.depth_test,
+            blend,
+            stencil,
+            lens,
+            soft,
+            soft_range,
+            is_transparent,
+        };
+        let mut write = TileWrite {
+            depth: &mut buffers.depth[..count],
+            color: &mut buffers.color[..count],
+            focus: if drawing.focus.is_some() { &mut buffers.focus[..count] } else { &mut [] },
+            stencil: has_stencil.then(|| &mut buffers.stencil[..count]),
+            opaque_depth: has_opaque_depth.then(|| &mut buffers.opaque_depth[..count]),
+            stride,
+            first_x,
+            first_y,
+        };
+        let written = if samples == 1 {
+            match backend {
+                #[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+                SimdBackend::Scalar => raster_tri_1x_scalar(&mut ctx, &setup, bounds, &mut write),
+                #[cfg(target_arch = "x86_64")]
+                SimdBackend::Sse41 => {
+                    // SAFETY: `SimdBackend::Sse41` is only constructed when SSE4.1 is detected.
+                    unsafe { simd_x86::raster_tri_1x_sse41(&mut ctx, &setup, bounds, &mut write) }
                 }
-                let w0 = (row0 - (xs - p1.x) * side0.y) * tri.inv_area;
-                let w1 = (row1 - (xs - p2.x) * side1.y) * tri.inv_area;
-                let w2 = Vec4::ONE - w0 - w1;
-                if let Some([h0, h1, h2]) = heights {
-                    let inner = (w0 * h0).cmpge(Vec4::ONE) & (w1 * h1).cmpge(Vec4::ONE) & (w2 * h2).cmpge(Vec4::ONE);
-                    covered &= !inner.bitmask();
+                #[cfg(target_arch = "x86_64")]
+                SimdBackend::Avx2 => {
+                    // SAFETY: `SimdBackend::Avx2` is only constructed when AVX2 is detected.
+                    unsafe { simd_x86::raster_tri_1x_avx2(&mut ctx, &setup, bounds, &mut write) }
                 }
-                let z = (w0 * tri.depth[0] + w1 * tri.depth[1] + w2 * tri.depth[2] + Vec4::splat(poly_bias)).to_array();
-                let base = (first_row - first_y) as usize * stride + (first_column - first_x) as usize;
-                let mut centre = Vec2::ZERO;
-                for lane in 0..4 {
-                    if covered & (1 << lane) == 0 {
-                        continue;
-                    }
-                    let slot = base + slot_steps[lane];
-                    if let Some(st) = stencil
-                        && let Some(buf) = stencil_buf.as_mut()
-                        && !stencil_passes(st.func, st.ref_value as u8, st.read_mask as u8, buf[slot])
-                    {
-                        buf[slot] = apply_stencil_op(st.fail_op, st.ref_value as u8, buf[slot], st.write_mask as u8);
-                        covered &= !(1 << lane);
-                        continue;
-                    }
-                    if material.depth_test && z[lane] >= depth[slot] {
-                        if let Some(st) = stencil
-                            && let Some(buf) = stencil_buf.as_mut()
-                        {
-                            buf[slot] =
-                                apply_stencil_op(st.z_fail_op, st.ref_value as u8, buf[slot], st.write_mask as u8);
-                        }
-                        covered &= !(1 << lane);
-                        continue;
-                    }
-                    centre += Vec2::new(xs[lane], ys[lane]);
-                }
-                if covered == 0 {
-                    continue;
-                }
-                let weights = if samples == 1 {
-                    [w0.x, w1.x, w2.x]
-                } else if covered == 0b1111 {
-                    [(w0.x + w0.w) * 0.5, (w1.x + w1.w) * 0.5, (w2.x + w2.w) * 0.5]
-                } else {
-                    tri.barycentric(centre / covered.count_ones() as f32)
-                };
-                let vertices = vertices.get_or_insert_with(|| screen.vertices(batch as usize, tri));
-                let px = first_column / per_cell;
-                let py = first_row / per_cell;
-                let Some(shaded) = shade_pixel(drawing, tri, vertices, part, material, weights, (px, py)) else {
-                    continue;
-                };
-                for lane in 0..4 {
-                    if covered & (1 << lane) == 0 {
-                        continue;
-                    }
-                    let slot = base + slot_steps[lane];
-                    if let Some(st) = stencil
-                        && let Some(buf) = stencil_buf.as_mut()
-                    {
-                        buf[slot] = apply_stencil_op(st.pass_op, st.ref_value as u8, buf[slot], st.write_mask as u8);
-                    }
-                    if writes_color {
-                        let Shaded { color: [red, green, blue, alpha], cover } = match soft_range {
-                            None => shaded,
-                            Some(range) => {
-                                let behind = opaque_depth.as_deref().unwrap_or(depth)[slot];
-                                shaded.faded(range.soft_fade(behind, z[lane], soft))
-                            }
-                        };
-                        let behind = 1.0 - alpha;
-                        let below = color[slot];
-                        color[slot] = if additive {
-                            [red + below[0], green + below[1], blue + below[2], alpha + below[3] * behind]
-                        } else if multiply {
-                            [
-                                below[0] * (red + behind),
-                                below[1] * (green + behind),
-                                below[2] * (blue + behind),
-                                alpha + below[3] * behind,
-                            ]
-                        } else {
-                            [
-                                red + below[0] * behind,
-                                green + below[1] * behind,
-                                blue + below[2] * behind,
-                                alpha + below[3] * behind,
-                            ]
-                        };
-                        if let Some(lens) = lens {
-                            focus[slot] = lens.cover(focus[slot], z[lane], cover);
-                        }
-                    }
-                    if writes_depth {
-                        depth[slot] = z[lane];
-                        if let Some(opaque) = opaque_depth.as_mut().filter(|_| !tri.is_transparent()) {
-                            opaque[slot] = z[lane];
-                        }
-                        written += 1;
-                    }
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                SimdBackend::Neon => {
+                    // SAFETY: `cfg(target_feature = "neon")` guarantees NEON support on this target.
+                    unsafe { simd_neon::raster_tri_1x_neon(&mut ctx, &setup, bounds, &mut write) }
                 }
             }
-        }
+        } else {
+            match backend {
+                #[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+                SimdBackend::Scalar => raster_tri_msaa_scalar(&mut ctx, &setup, bounds, samples, &mut write),
+                #[cfg(target_arch = "x86_64")]
+                SimdBackend::Sse41 => {
+                    // SAFETY: `SimdBackend::Sse41` is only constructed when SSE4.1 is detected.
+                    unsafe { simd_x86::raster_tri_msaa_sse41(&mut ctx, &setup, bounds, samples, &mut write) }
+                }
+                #[cfg(target_arch = "x86_64")]
+                SimdBackend::Avx2 => {
+                    // SAFETY: `SimdBackend::Avx2` is only constructed when AVX2 is detected.
+                    unsafe { simd_x86::raster_tri_msaa_avx2(&mut ctx, &setup, bounds, samples, &mut write) }
+                }
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                SimdBackend::Neon => {
+                    // SAFETY: `cfg(target_feature = "neon")` guarantees NEON support on this target.
+                    unsafe { simd_neon::raster_tri_msaa_neon(&mut ctx, &setup, bounds, samples, &mut write) }
+                }
+            }
+        };
         if written > 0 {
-            occlusion.wrote(area, written);
+            if material.depth_test {
+                occlusion.wrote(visible_area, written);
+            } else {
+                occlusion.invalidate(visible_area);
+            }
         }
     }
 }
@@ -719,22 +2021,62 @@ impl Occlusion {
         (y0..=y1).flat_map(move |y| (x0..=x1).map(move |x| (x, y)))
     }
 
-    fn hides(&mut self, area: [u32; 4], nearest: f32, depth: &[f32]) -> bool {
-        Self::blocks(area).all(|(x, y)| {
-            let slot = y * BLOCKS + x;
-            if self.written[slot] >= self.block * self.block {
-                self.written[slot] = 0;
-                let columns = x * self.block..((x + 1) * self.block).min(self.stride);
-                let rows = depth.chunks_exact(self.stride).skip(y * self.block).take(self.block);
-                self.farthest[slot] =
-                    rows.flat_map(|row| &row[columns.clone()]).fold(f32::MIN, |farthest, &at| farthest.max(at));
+    fn visible_bounds(
+        &mut self,
+        area: [u32; 4],
+        nearest: f32,
+        depth: &[f32],
+        backend: SimdBackend,
+    ) -> Option<[u32; 4]> {
+        let [x0, y0, x1, y1] = area;
+        let [bx0, by0, bx1, by1] =
+            [x0 / BLOCK, y0 / BLOCK, (x1 - 1) / BLOCK, (y1 - 1) / BLOCK].map(|at| at as usize);
+        let mut min_bx = usize::MAX;
+        let mut min_by = usize::MAX;
+        let mut max_bx = 0usize;
+        let mut max_by = 0usize;
+        for by in by0..=by1 {
+            for bx in bx0..=bx1 {
+                let slot = by * BLOCKS + bx;
+                if self.written[slot] >= self.block * self.block {
+                    self.written[slot] = 0;
+                    let col_start = bx * self.block;
+                    let col_end = (col_start + self.block).min(self.stride);
+                    let mut farthest = f32::MIN;
+                    for row in depth.chunks_exact(self.stride).skip(by * self.block).take(self.block) {
+                        farthest = farthest.max(max_depth_slice(&row[col_start..col_end], backend));
+                    }
+                    self.farthest[slot] = farthest;
+                }
+                if nearest < self.farthest[slot] {
+                    min_bx = min_bx.min(bx);
+                    min_by = min_by.min(by);
+                    max_bx = max_bx.max(bx);
+                    max_by = max_by.max(by);
+                }
             }
-            nearest >= self.farthest[slot]
-        })
+        }
+        if min_bx > max_bx {
+            return None;
+        }
+        Some([
+            x0.max((min_bx as u32) * BLOCK),
+            y0.max((min_by as u32) * BLOCK),
+            x1.min(((max_bx + 1) as u32) * BLOCK),
+            y1.min(((max_by + 1) as u32) * BLOCK),
+        ])
     }
 
     fn wrote(&mut self, area: [u32; 4], samples: usize) {
         Self::blocks(area).for_each(|(x, y)| self.written[y * BLOCKS + x] += samples);
+    }
+
+    fn invalidate(&mut self, area: [u32; 4]) {
+        Self::blocks(area).for_each(|(x, y)| {
+            let slot = y * BLOCKS + x;
+            self.farthest[slot] = f32::INFINITY;
+            self.written[slot] = 0;
+        });
     }
 }
 
@@ -757,49 +2099,49 @@ impl From<[f32; 4]> for Shaded {
 }
 
 fn shade_pixel(
-    drawing: &Drawing,
-    tri: &ScreenTri,
+    ctx: &mut TriContext,
     vertices: &[WVertex; 3],
-    part: &Part,
-    material: &Material,
     weights: [f32; 3],
     pixel: (u32, u32),
 ) -> Option<Shaded> {
+    let drawing = ctx.drawing;
+    let tri = ctx.tri;
+    let part = ctx.part;
+    let material = ctx.material;
     let overlay = part.overlay;
-    let perspective = [0, 1, 2].map(|k| weights[k] * tri.inv_w[k]);
-    let total: f32 = perspective.iter().sum();
+    let p0 = weights[0] * tri.inv_w[0];
+    let p1 = weights[1] * tri.inv_w[1];
+    let p2 = weights[2] * tri.inv_w[2];
+    let total = p0 + p1 + p2;
     if total <= 0.0 {
         return None;
     }
-    let lambda = perspective.map(|value| value / total);
-    let mut world = Vec3::ZERO;
-    let mut normal = Vec3::ZERO;
-    let mut uv = Vec2::ZERO;
-    let mut uv1 = Vec2::ZERO;
-    let mut vertex_color = Vec4::ZERO;
-    for (vertex, weight) in vertices.iter().zip(lambda) {
-        world += vertex.world * weight;
-        normal += vertex.normal * weight;
-        uv += vertex.uv * weight;
-        uv1 += vertex.uv1 * weight;
-        vertex_color += vertex.color * weight;
+    let inv_total = 1.0 / total;
+    let (l0, l1, l2) = (p0 * inv_total, p1 * inv_total, p2 * inv_total);
+    let [v0, v1, v2] = *vertices;
+    let world = v0.world * l0 + v1.world * l1 + v2.world * l2;
+    if ctx.any_clip {
+        if let Some(plane) = material.clip_plane
+            && plane.truncate().dot(world) + plane.w < 0.0
+        {
+            return None;
+        }
+        if material.clip_planes().iter().any(|plane| plane.truncate().dot(world) + plane.w < 0.0) {
+            return None;
+        }
+        if drawing.clip_planes.iter().any(|plane| plane.truncate().dot(world) + plane.w < 0.0) {
+            return None;
+        }
+        if let Some(plane) = drawing.reflect_clip
+            && plane.truncate().dot(world) + plane.w < 0.0
+        {
+            return None;
+        }
     }
-    if let Some(plane) = material.clip_plane
-        && plane.truncate().dot(world) + plane.w < 0.0
-    {
-        return None;
-    }
-    if material.clip_planes().iter().any(|plane| plane.truncate().dot(world) + plane.w < 0.0) {
-        return None;
-    }
-    if drawing.clip_planes.iter().any(|plane| plane.truncate().dot(world) + plane.w < 0.0) {
-        return None;
-    }
-    if let Some(plane) = drawing.reflect_clip
-        && plane.truncate().dot(world) + plane.w < 0.0
-    {
-        return None;
-    }
+    let normal = v0.normal * l0 + v1.normal * l1 + v2.normal * l2;
+    let uv = v0.uv * l0 + v1.uv * l1 + v2.uv * l2;
+    let uv1 = v0.uv1 * l0 + v1.uv1 * l1 + v2.uv1 * l2;
+    let vertex_color = v0.color * l0 + v1.color * l1 + v2.color * l2;
     if let Some(Overlay::Contact(index)) = overlay {
         let map = &drawing.contacts[index];
         let alpha = map.darkness(uv) * map.contact.opacity;
@@ -874,9 +2216,9 @@ fn shade_pixel(
             normal = -normal;
         }
         if let Some(normal_map) = material.normal_map.as_ref().filter(|_| !material.wireframe) {
-            let uvs = vertices.map(|vertex| vertex.uv_of(normal_map));
+            let basis = ctx.normal_basis(vertices, normal_map);
             let sample = sample_texture(normal_map, if normal_map.uv_set == 0 { uv } else { uv1 });
-            normal = perturb_normal(vertices, uvs, normal, sample.truncate(), material.normal_scale);
+            normal = apply_normal_map(basis, normal, sample.truncate(), material.normal_scale);
         }
         let view = drawing.screen.parallel_view.unwrap_or_else(|| (drawing.eye - world).normalize_or(Vec3::Z));
         let ball = matcap_uv(drawing.screen.up, view, normal);
@@ -906,16 +2248,16 @@ fn shade_pixel(
         let sample_map = |map: &Texture| sample_texture(map, if map.uv_set == 0 { uv } else { uv1 });
         let smooth_normal = normal;
         if let Some(normal_map) = &material.normal_map {
-            let uvs = vertices.map(|vertex| vertex.uv_of(normal_map));
-            normal = perturb_normal(vertices, uvs, normal, sample_map(normal_map).truncate(), material.normal_scale);
+            let basis = ctx.normal_basis(vertices, normal_map);
+            normal = apply_normal_map(basis, normal, sample_map(normal_map).truncate(), material.normal_scale);
         }
         let texel = |map: SurfaceMap| material.surface_map(map).map(|texture| sample_map(texture));
         let scaled = |value: f32, map: SurfaceMap, channel: usize| texel(map).map_or(value, |t| value * t[channel]);
         let coat_normal = match material.surface_map(SurfaceMap::ClearcoatNormal) {
             Some(map) => {
-                let uvs = vertices.map(|vertex| vertex.uv_of(map));
+                let basis = ctx.coat_basis(vertices, map);
                 let sample = sample_map(map).truncate();
-                perturb_normal(vertices, uvs, smooth_normal, sample, material.clearcoat_normal_scale)
+                apply_normal_map(basis, smooth_normal, sample, material.clearcoat_normal_scale)
             }
             None if material.smooth_clearcoat => smooth_normal,
             None => normal,
@@ -1061,12 +2403,17 @@ pub(crate) fn perturb_normal(
     map_sample: Vec3,
     scale: f32,
 ) -> Vec3 {
-    let Some((t, b)) = uv_tangents(vertices, uvs, normal) else { return normal };
+    apply_normal_map(raw_tangents(vertices, uvs), normal, map_sample, scale)
+}
+
+fn apply_normal_map(raw: Option<RawTangents>, normal: Vec3, map_sample: Vec3, scale: f32) -> Vec3 {
+    let Some(raw) = raw else { return normal };
+    let (t, b) = orthonormal_tangents(raw, normal);
     let ts = (map_sample * 2.0 - Vec3::ONE) * Vec3::new(scale, scale, 1.0);
     (t * ts.x + b * ts.y + normal * ts.z).try_normalize().unwrap_or(normal)
 }
 
-fn uv_tangents(vertices: &[WVertex; 3], uvs: [Vec2; 3], normal: Vec3) -> Option<(Vec3, Vec3)> {
+fn raw_tangents(vertices: &[WVertex; 3], uvs: [Vec2; 3]) -> Option<RawTangents> {
     let dp1 = vertices[1].world - vertices[0].world;
     let dp2 = vertices[2].world - vertices[0].world;
     let duv1 = uvs[1] - uvs[0];
@@ -1076,12 +2423,21 @@ fn uv_tangents(vertices: &[WVertex; 3], uvs: [Vec2; 3], normal: Vec3) -> Option<
         return None;
     }
     let inv_det = 1.0 / det;
-    let raw_t = (dp1 * duv2.y - dp2 * duv1.y) * inv_det;
-    let raw_b = (dp2 * duv1.x - dp1 * duv2.x) * inv_det;
-    let t = (raw_t - normal * normal.dot(raw_t)).try_normalize().unwrap_or(Vec3::X);
+    Some(RawTangents {
+        raw_t: (dp1 * duv2.y - dp2 * duv1.y) * inv_det,
+        raw_b: (dp2 * duv1.x - dp1 * duv2.x) * inv_det,
+    })
+}
+
+fn orthonormal_tangents(raw: RawTangents, normal: Vec3) -> (Vec3, Vec3) {
+    let t = (raw.raw_t - normal * normal.dot(raw.raw_t)).try_normalize().unwrap_or(Vec3::X);
     // why: a normal map's green points up its image, and v grows down it
-    let sign = if normal.cross(t).dot(raw_b) > 0.0 { -1.0 } else { 1.0 };
-    Some((t, normal.cross(t) * sign))
+    let sign = if normal.cross(t).dot(raw.raw_b) > 0.0 { -1.0 } else { 1.0 };
+    (t, normal.cross(t) * sign)
+}
+
+fn uv_tangents(vertices: &[WVertex; 3], uvs: [Vec2; 3], normal: Vec3) -> Option<(Vec3, Vec3)> {
+    raw_tangents(vertices, uvs).map(|raw| orthonormal_tangents(raw, normal))
 }
 
 fn wrap_nearest(coord: f32, size: u32, mode: TextureWrap) -> usize {
@@ -1251,5 +2607,210 @@ mod tests {
     #[test]
     fn screen_tri_size_stays_compact() {
         assert!(std::mem::size_of::<ScreenTri>() <= 96);
+    }
+
+    fn available_simd_backends() -> Vec<SimdBackend> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut backends = Vec::new();
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                backends.push(SimdBackend::Sse41);
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                backends.push(SimdBackend::Avx2);
+            }
+            backends
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            vec![SimdBackend::Neon]
+        }
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_feature = "neon"))))]
+        {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn simd_max_depth_and_blend_match_scalar_bit_for_bit() {
+        let values: Vec<f32> = (0..25).map(|i| ((i * 7 + 3) % 19) as f32 * 0.05).collect();
+        for backend in available_simd_backends() {
+            for len in 0..=values.len() {
+                assert_eq!(
+                    max_depth_slice(&values[..len], backend).to_bits(),
+                    max_depth_scalar(&values[..len]).to_bits(),
+                    "max_depth mismatch at len {len} on {backend:?}"
+                );
+            }
+        }
+        let samples = [
+            ([0.8, 0.4, 0.2, 1.0], [0.1, 0.2, 0.3, 0.5]),
+            ([0.3, 0.2, 0.1, 0.4], [0.5, 0.6, 0.7, 0.8]),
+            ([0.0, 0.0, 0.0, 0.0], [0.2, 0.3, 0.4, 0.9]),
+        ];
+        for (src, below) in samples {
+            for blend in [BlendKind::Normal, BlendKind::Additive, BlendKind::Multiply] {
+                let want = blend_rgba_scalar(src, below, blend);
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if std::arch::is_x86_feature_detected!("sse4.1") {
+                        // SAFETY: guarded by runtime SSE4.1 detection.
+                        let got = unsafe { simd_x86::blend_rgba_sse41_entry(src, below, blend) };
+                        assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits));
+                    }
+                    if std::arch::is_x86_feature_detected!("avx2") {
+                        // SAFETY: guarded by runtime AVX2 detection.
+                        let got = unsafe { simd_x86::blend_rgba_avx2_entry(src, below, blend) };
+                        assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits));
+                    }
+                }
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                {
+                    // SAFETY: NEON is enabled on this target.
+                    let got = unsafe { simd_neon::blend_rgba_neon_entry(src, below, blend) };
+                    assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simd_draw_tile_matches_scalar_across_samples_blends_wireframe_stencil_and_soft() {
+        let backends = available_simd_backends();
+        if backends.is_empty() {
+            return;
+        }
+        let quad = |z: f32, half: f32, color: Vec4| {
+            let v = |x: f32, y: f32, u: f32, v: f32| WVertex {
+                world: Vec3::new(x, y, z),
+                normal: Vec3::Z,
+                uv: Vec2::new(u, v),
+                uv1: Vec2::ZERO,
+                color,
+            };
+            let bl = v(-half, -half, 0.0, 1.0);
+            let br = v(half, -half, 1.0, 1.0);
+            let tr = v(half, half, 1.0, 0.0);
+            let tl = v(-half, half, 0.0, 0.0);
+            [[bl, br, tr], [bl, tr, tl]]
+        };
+        let mut world = World::default();
+        let mut materials = Vec::new();
+
+        let mut push_mat = |m: Material, tris: [[WVertex; 3]; 2]| {
+            let idx = materials.len() as u32;
+            materials.push(m);
+            for tri in tris {
+                world.add_triangle(tri, idx, None, None);
+            }
+        };
+        let mut opaque_back = Material { color: Vec4::new(0.2, 0.5, 0.8, 1.0), unlit: true, ..Material::default() };
+        opaque_back.set_stencil(Some(StencilState {
+            func: StencilFunc::Always,
+            ref_value: 1,
+            pass_op: StencilOp::Replace,
+            ..StencilState::default()
+        }));
+        push_mat(opaque_back, quad(-2.0, 1.2, Vec4::ONE));
+
+        let opaque_front = Material { color: Vec4::new(0.9, 0.3, 0.2, 1.0), unlit: true, ..Material::default() };
+        push_mat(opaque_front, quad(-1.0, 0.6, Vec4::ONE));
+
+        let wire = Material { color: Vec4::new(1.0, 1.0, 0.0, 1.0), unlit: true, wireframe: true, ..Material::default() };
+        push_mat(wire, quad(-0.8, 0.9, Vec4::ONE));
+
+        let mut soft_alpha = Material {
+            color: Vec4::new(0.3, 0.9, 0.4, 0.5),
+            unlit: true,
+            alpha_mode: AlphaMode::Blend,
+            ..Material::default()
+        };
+        soft_alpha.set_soft(0.5);
+        push_mat(soft_alpha, quad(-0.5, 0.8, Vec4::ONE));
+
+        let additive = Material {
+            color: Vec4::new(0.2, 0.1, 0.4, 0.6),
+            unlit: true,
+            blending: Blending::Additive,
+            alpha_mode: AlphaMode::Blend,
+            ..Material::default()
+        };
+        push_mat(additive, quad(-0.3, 0.7, Vec4::ONE));
+
+        let multiply = Material {
+            color: Vec4::new(0.6, 0.7, 0.8, 0.5),
+            unlit: true,
+            blending: Blending::Multiply,
+            alpha_mode: AlphaMode::Blend,
+            ..Material::default()
+        };
+        push_mat(multiply, quad(-0.2, 0.5, Vec4::ONE));
+
+        let size = (29u32, 27u32);
+        let view_mat = glam::camera::rh::view::look_at_mat4(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, Vec3::Y);
+        let proj = glam::camera::rh::proj::directx::perspective(45.0_f32.to_radians(), 29.0 / 27.0, 0.1, 100.0);
+        let view = View { view_projection: proj * view_mat, eye: Vec3::new(0.0, 0.0, 3.0), size, mirrored: false };
+        let screen = Screen::project(&world, &materials, view, 1, |_| true);
+        let lighting = Lighting::new(&[], crate::scene::Environment::None, None, 1.0, 0.0, Vec::new(), Vec::new())
+            .expect("lighting");
+        let range = DepthRange { near: 0.1, far: 100.0, ortho: false };
+        let lens = FocusLens { dof: Dof::default(), range };
+        let tile = Tile { x: 0, y: 0, width: size.0, height: size.1 };
+        let mut list = Vec::new();
+        screen.gather(0, Pass::All, &mut list);
+        assert!(!list.is_empty());
+
+        for samples in [1u32, 2, 4] {
+            let drawing = Drawing {
+                screen: &screen,
+                pass: Pass::All,
+                materials: &materials,
+                lighting: &lighting,
+                eye: view.eye,
+                samples,
+                fog: None,
+                refraction: None,
+                reflect_clip: None,
+                clip_planes: &[],
+                reflectors: &[],
+                contacts: &[],
+                focus: Some(lens),
+                soft_range: Some(range),
+            };
+            let cells = (TILE as usize * samples as usize).pow(2);
+            let make_bufs = || TileBuffers {
+                depth: vec![0.0; cells],
+                color: vec![[0.0; 4]; cells],
+                focus: vec![[0.0; 4]; cells],
+                stencil: Vec::new(),
+                opaque_depth: Vec::new(),
+            };
+            let mut scalar_bufs = make_bufs();
+            draw_tile_with(&drawing, tile, &list, &mut scalar_bufs, None, SimdBackend::Scalar);
+            let count = (tile.width * samples) as usize * (tile.height * samples) as usize;
+            for &backend in &backends {
+                let mut simd_bufs = make_bufs();
+                draw_tile_with(&drawing, tile, &list, &mut simd_bufs, None, backend);
+                for i in 0..count {
+                    assert_eq!(
+                        simd_bufs.depth[i].to_bits(),
+                        scalar_bufs.depth[i].to_bits(),
+                        "depth mismatch samples={samples} backend={backend:?} slot={i}"
+                    );
+                    for c in 0..4 {
+                        assert_eq!(
+                            simd_bufs.color[i][c].to_bits(),
+                            scalar_bufs.color[i][c].to_bits(),
+                            "color mismatch samples={samples} backend={backend:?} slot={i} ch={c}"
+                        );
+                        assert_eq!(
+                            simd_bufs.focus[i][c].to_bits(),
+                            scalar_bufs.focus[i][c].to_bits(),
+                            "focus mismatch samples={samples} backend={backend:?} slot={i} ch={c}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

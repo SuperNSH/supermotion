@@ -28,9 +28,9 @@ use crate::rays::Beam;
 use crate::refraction::{Refraction, attenuation_ratio};
 use crate::render::{
     BloomKernel, Image, MAX_BLOOM_REACH, MAX_SIDE, bloom_level, camera_basis, camera_up, casts_shadow, check_material,
-    custom_dof_taps, face_normal, halation_steps, halved, line_material, line_quads, point_quads_indexed,
-    points_material, reflection_matrix, reflector_plane, reflector_quad, render_path_with, render_scenes,
-    sprite_material, sprite_quad,
+    coarse_side, custom_dof_taps, dof_use_half, face_normal, halation_steps, halved, line_material, line_quads,
+    point_quads_indexed, points_material, reflection_matrix, reflector_plane, reflector_quad, render_path_with,
+    render_scenes, sprite_material, sprite_quad, ssao_use_half,
 };
 use crate::scene::{
     AlphaMode, Blending, Dof, Environment, Fog, Instance, LensBend, LightKind, MAX_CLIP_PLANES, MAX_DOF_SAMPLES,
@@ -260,6 +260,8 @@ pub struct GpuRenderer {
     ssao_blur_layout: wgpu::BindGroupLayout,
     dof_single_layout: wgpu::BindGroupLayout,
     dof_layered_layout: wgpu::BindGroupLayout,
+    dof_upsample_single_layout: wgpu::BindGroupLayout,
+    dof_upsample_layered_layout: wgpu::BindGroupLayout,
     post_layout: wgpu::BindGroupLayout,
     transmission_layout: wgpu::BindGroupLayout,
     refraction_layout: wgpu::PipelineLayout,
@@ -273,7 +275,7 @@ pub struct GpuRenderer {
     glow_format: wgpu::TextureFormat,
     bloom_pipelines: OnceLock<[wgpu::RenderPipeline; 4]>,
     ssao_pipelines: OnceLock<[wgpu::RenderPipeline; 4]>,
-    dof_pipelines: OnceLock<[wgpu::RenderPipeline; 3]>,
+    dof_pipelines: OnceLock<[wgpu::RenderPipeline; 7]>,
     ray_passes: OnceLock<rays::RayPasses>,
     lens_pass: OnceLock<lens::LensPass>,
     volume_pass: OnceLock<volume::VolumePass>,
@@ -508,6 +510,7 @@ struct Lane {
     accums: FxHashMap<(u32, u32), wgpu::TextureView>,
     glows: FxHashMap<(u32, u32), Vec<[wgpu::TextureView; 2]>>,
     dof_radiances: FxHashMap<(u32, u32), wgpu::TextureView>,
+    dof_coarse_radiances: FxHashMap<(u32, u32), wgpu::TextureView>,
     dof_focus_maps: FxHashMap<(u32, u32), wgpu::TextureView>,
     ray_radiances: FxHashMap<(u32, u32), wgpu::TextureView>,
     down_rads: FxHashMap<(u32, u32), wgpu::TextureView>,
@@ -536,6 +539,8 @@ struct Lane {
     down_bright_groups: FxHashMap<(u32, u32, u32, u8), wgpu::BindGroup>,
     dof_groups: FxHashMap<DofGroupKey, wgpu::BindGroup>,
     dof_layered_groups: FxHashMap<DofLayeredGroupKey, wgpu::BindGroup>,
+    dof_upsample_single_groups: FxHashMap<DofLayeredGroupKey, wgpu::BindGroup>,
+    dof_upsample_layered_groups: FxHashMap<DofLayeredGroupKey, wgpu::BindGroup>,
     focus_layers: Option<((u32, u32, u32), FocusLayers)>,
     transmission: Option<TransmissionCache>,
     reflect_slots: Vec<ReflectSlot>,
@@ -545,7 +550,7 @@ struct Lane {
     ssao_buffer: Option<wgpu::Buffer>,
     ssao_depth_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
     ssao_occ_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
-    ssao_blur_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
+    ssao_blur_groups: FxHashMap<((u32, u32, u32), bool), wgpu::BindGroup>,
     ssr_radiances: FxHashMap<(u32, u32), wgpu::TextureView>,
     ssr_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
     tone_buffer: Option<wgpu::Buffer>,
@@ -761,8 +766,10 @@ struct PreparedFrame {
     env: Option<GpuEnv>,
     gobos: GpuSurface,
     ssao_bytes: Option<[u8; SSAO_BYTES]>,
+    ssao_half: bool,
     ssr_bytes: Option<[u8; SSAO_BYTES]>,
     dof: Option<[u8; DOF_BYTES]>,
+    dof_half: bool,
     rays: Option<([u8; TONE_BYTES], [u8; rays::RAYS_BYTES])>,
     volumes: Vec<[u8; volume::VOLUME_BYTES]>,
     bloom: Option<PreparedBloom>,
@@ -1096,6 +1103,34 @@ impl GpuRenderer {
                         multisampled: false,
                     },
                 ),
+            ],
+        });
+        let dof_upsample_single_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("supermotion-3d dof upsample"),
+            entries: &[
+                entry(0, fragment, uniform(false)),
+                entry(1, fragment, filtered),
+                entry(2, fragment, filtering_sampler),
+                entry(3, fragment, depth_1x),
+                entry(6, fragment, filtered),
+            ],
+        });
+        let dof_upsample_layered_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("supermotion-3d dof upsample layered"),
+            entries: &[
+                entry(0, fragment, uniform(false)),
+                entry(1, fragment, filtered),
+                entry(2, fragment, filtering_sampler),
+                entry(
+                    5,
+                    fragment,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+                entry(6, fragment, filtered),
             ],
         });
         let contact_layouts = [(1, depth_1x), (2, filtered)].map(|(binding, source)| {
@@ -1541,6 +1576,8 @@ impl GpuRenderer {
             ssao_blur_layout,
             dof_single_layout,
             dof_layered_layout,
+            dof_upsample_single_layout,
+            dof_upsample_layered_layout,
             post_layout,
             transmission_layout,
             refraction_layout,
@@ -1877,7 +1914,7 @@ impl GpuRenderer {
         })
     }
 
-    fn dof_pipelines(&self) -> &[wgpu::RenderPipeline; 3] {
+    fn dof_pipelines(&self) -> &[wgpu::RenderPipeline; 7] {
         self.dof_pipelines.get_or_init(|| {
             let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("supermotion-3d dof"),
@@ -1885,10 +1922,16 @@ impl GpuRenderer {
             });
             let single_layout = self.pipeline_layout(&[&self.dof_single_layout]);
             let layered_layout = self.pipeline_layout(&[&self.dof_layered_layout]);
+            let upsample_single_layout = self.pipeline_layout(&[&self.dof_upsample_single_layout]);
+            let upsample_layered_layout = self.pipeline_layout(&[&self.dof_upsample_layered_layout]);
             let pipelines = [
                 self.fullscreen_pipeline(&module, "fs_single", &single_layout, RADIANCE),
                 self.fullscreen_pipeline(&module, "fs_focus_map", &single_layout, wgpu::TextureFormat::Rg16Float),
                 self.fullscreen_pipeline(&module, "fs_single_layered", &layered_layout, RADIANCE),
+                self.fullscreen_pipeline(&module, "fs_single_coarse", &single_layout, RADIANCE),
+                self.fullscreen_pipeline(&module, "fs_single_layered_coarse", &layered_layout, RADIANCE),
+                self.fullscreen_pipeline(&module, "fs_upsample_single", &upsample_single_layout, RADIANCE),
+                self.fullscreen_pipeline(&module, "fs_upsample_layered", &upsample_layered_layout, RADIANCE),
             ];
             self.save_pipeline_cache();
             pipelines
@@ -3937,7 +3980,9 @@ impl GpuRenderer {
                 }
             }
         }
-        let dof = active_dof.map(|dof| dof_uniform(dof, &camera, (height * factor) as f32, layered));
+        let full_dims = (width * factor, height * factor);
+        let dof_half = active_dof.is_some_and(|dof| dof_use_half(dof, full_dims));
+        let dof = active_dof.map(|dof| dof_uniform(dof, &camera, full_dims.1 as f32, layered));
         let bloom = self.prepare_bloom(scene, (width, height), factor);
         let rays = scene.god_rays.map(|rays| {
             let beam = Beam::new(rays, &camera, view_projection, width as f32 / height as f32);
@@ -3947,10 +3992,11 @@ impl GpuRenderer {
         let (volume_rays, marched) = crate::volume::prepare(scene, width as f32 / height as f32)?;
         let volumes = marched.iter().map(|marched| volume::uniform(&volume_rays, marched)).collect();
         let gtao = scene.post.as_ref().is_some_and(|post| post.gtao);
-        let ssao_bytes =
-            scene.ssao.or_else(|| gtao.then(Ssao::default)).filter(|ssao| ssao.intensity > 0.0).map(|ssao| {
-                ssao_uniform(ssao, gtao, projection, camera.ortho_height.is_some(), (width * factor, height * factor))
-            });
+        let active_ssao = scene.ssao.or_else(|| gtao.then(Ssao::default)).filter(|ssao| ssao.intensity > 0.0);
+        let ssao_half = active_ssao.is_some_and(|ssao| ssao_use_half(ssao, projection, &camera, full_dims));
+        let ssao_bytes = active_ssao.map(|ssao| {
+            ssao_uniform(ssao, gtao, projection, camera.ortho_height.is_some(), full_dims, ssao_half)
+        });
         let ssr_bytes = scene.post.as_ref().filter(|post| post.ssr_strength > 0.0).map(|post| {
             ssr_uniform(
                 post.ssr_strength,
@@ -3985,8 +4031,10 @@ impl GpuRenderer {
             env,
             gobos,
             ssao_bytes,
+            ssao_half,
             ssr_bytes,
             dof,
+            dof_half,
             rays,
             volumes,
             bloom,
@@ -5019,7 +5067,9 @@ impl GpuRenderer {
             } else {
                 sampled_depth.clone()
             };
-            let ssao_occ = lane.ssao_occ(&self.device, full_size);
+            let occ_size =
+                if prepared.ssao_half { (coarse_side(full_size.0), coarse_side(full_size.1)) } else { full_size };
+            let ssao_occ = lane.ssao_occ(&self.device, occ_size);
             let occ_group = lane.ssao_occ_group(self, target_key, &depth_1x);
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -5045,7 +5095,7 @@ impl GpuRenderer {
                 pass.set_bind_group(0, &occ_group, &[]);
                 pass.draw(0..3, 0..1);
             }
-            let blur_group = lane.ssao_blur_group(self, target_key, &depth_1x, &ssao_occ);
+            let blur_group = lane.ssao_blur_group(self, (target_key, prepared.ssao_half), &depth_1x, &ssao_occ);
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("supermotion-3d ssao blur"),
@@ -5148,8 +5198,16 @@ impl GpuRenderer {
             let layers = layers.as_ref().map_or(&self.no_glow, |layers| &layers.resolved);
             let dof_group =
                 lane.dof_group(self, (target_key, prepared.layered, ssr_active), &scene_radiance, &depth_1x, layers);
-            let [dof_single, dof_focus, dof_layered] = self.dof_pipelines();
-            let (pipeline, bind_group) = if prepared.layered {
+            let [
+                dof_single,
+                dof_focus,
+                dof_layered,
+                dof_single_coarse,
+                dof_layered_coarse,
+                dof_upsample_single,
+                dof_upsample_layered,
+            ] = self.dof_pipelines();
+            let focus_map = prepared.layered.then(|| {
                 let focus_map = lane.dof_focus_map(&self.device, full_size);
                 let mut focus_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("supermotion-3d dof focus"),
@@ -5172,31 +5230,107 @@ impl GpuRenderer {
                 focus_pass.set_bind_group(0, &dof_group, &[]);
                 focus_pass.draw(0..3, 0..1);
                 drop(focus_pass);
-                let layered_group = lane.dof_layered_group(self, (target_key, ssr_active), &scene_radiance, &focus_map);
-                (dof_layered, layered_group)
-            } else {
-                (dof_single, dof_group)
-            };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("supermotion-3d dof"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &dof_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        // SAFETY: fullscreen triangle writes every pixel with blend disabled.
-                        load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
+                focus_map
             });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            if prepared.dof_half {
+                let coarse_size = (coarse_side(full_size.0), coarse_side(full_size.1));
+                let coarse_view = lane.dof_coarse_radiance(&self.device, coarse_size);
+                let (coarse_pipe, coarse_group, upsample_pipe, upsample_group) = match &focus_map {
+                    Some(focus_map) => {
+                        let layered_group =
+                            lane.dof_layered_group(self, (target_key, ssr_active), &scene_radiance, focus_map);
+                        let upsample_group = lane.dof_upsample_layered_group(
+                            self,
+                            (target_key, ssr_active),
+                            &scene_radiance,
+                            focus_map,
+                            &coarse_view,
+                        );
+                        (dof_layered_coarse, layered_group, dof_upsample_layered, upsample_group)
+                    }
+                    None => {
+                        let upsample_group = lane.dof_upsample_single_group(
+                            self,
+                            (target_key, ssr_active),
+                            &scene_radiance,
+                            &depth_1x,
+                            &coarse_view,
+                        );
+                        (dof_single_coarse, dof_group, dof_upsample_single, upsample_group)
+                    }
+                };
+                {
+                    let mut coarse_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("supermotion-3d dof coarse"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &coarse_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                // SAFETY: fullscreen triangle writes every pixel with blend disabled.
+                                load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    coarse_pass.set_pipeline(coarse_pipe);
+                    coarse_pass.set_bind_group(0, &coarse_group, &[]);
+                    coarse_pass.draw(0..3, 0..1);
+                }
+                let mut upsample_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("supermotion-3d dof upsample"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &dof_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            // SAFETY: fullscreen triangle writes every pixel with blend disabled.
+                            load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                upsample_pass.set_pipeline(upsample_pipe);
+                upsample_pass.set_bind_group(0, &upsample_group, &[]);
+                upsample_pass.draw(0..3, 0..1);
+            } else {
+                let (pipeline, bind_group) = match &focus_map {
+                    Some(focus_map) => {
+                        let layered_group =
+                            lane.dof_layered_group(self, (target_key, ssr_active), &scene_radiance, focus_map);
+                        (dof_layered, layered_group)
+                    }
+                    None => (dof_single, dof_group),
+                };
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("supermotion-3d dof"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &dof_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            // SAFETY: fullscreen triangle writes every pixel with blend disabled.
+                            load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
             dof_view
         } else {
             scene_radiance
@@ -6889,6 +7023,8 @@ impl Lane {
         if self.dof_radiances.len() >= MAX_TARGETS && !self.dof_radiances.contains_key(&(width, height)) {
             self.dof_radiances.clear();
             self.dof_groups.clear();
+            self.dof_upsample_single_groups.clear();
+            self.dof_upsample_layered_groups.clear();
             self.bloom_passes.clear();
             self.down_bright_groups.clear();
             self.tone_groups.clear();
@@ -6912,10 +7048,36 @@ impl Lane {
             .clone()
     }
 
+    fn dof_coarse_radiance(&mut self, device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::TextureView {
+        if self.dof_coarse_radiances.len() >= MAX_TARGETS && !self.dof_coarse_radiances.contains_key(&(width, height)) {
+            self.dof_coarse_radiances.clear();
+            self.dof_upsample_single_groups.clear();
+            self.dof_upsample_layered_groups.clear();
+        }
+        self.dof_coarse_radiances
+            .entry((width, height))
+            .or_insert_with(|| {
+                device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("supermotion-3d dof coarse radiance"),
+                        size: extent(width, height),
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: RADIANCE,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default())
+            })
+            .clone()
+    }
+
     fn dof_focus_map(&mut self, device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::TextureView {
         if self.dof_focus_maps.len() >= MAX_TARGETS && !self.dof_focus_maps.contains_key(&(width, height)) {
             self.dof_focus_maps.clear();
             self.dof_layered_groups.clear();
+            self.dof_upsample_layered_groups.clear();
         }
         self.dof_focus_maps
             .entry((width, height))
@@ -7029,6 +7191,60 @@ impl Lane {
         group
     }
 
+    fn dof_upsample_single_group(
+        &mut self,
+        renderer: &GpuRenderer,
+        key: DofLayeredGroupKey,
+        radiance: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        coarse: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        if let Some(group) = self.dof_upsample_single_groups.get(&key) {
+            return group.clone();
+        }
+        let buffer = self.dof_buffer(&renderer.device).clone();
+        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("supermotion-3d dof upsample"),
+            layout: &renderer.dof_upsample_single_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(depth) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(coarse) },
+            ],
+        });
+        self.dof_upsample_single_groups.insert(key, group.clone());
+        group
+    }
+
+    fn dof_upsample_layered_group(
+        &mut self,
+        renderer: &GpuRenderer,
+        key: DofLayeredGroupKey,
+        radiance: &wgpu::TextureView,
+        focus_map: &wgpu::TextureView,
+        coarse: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        if let Some(group) = self.dof_upsample_layered_groups.get(&key) {
+            return group.clone();
+        }
+        let buffer = self.dof_buffer(&renderer.device).clone();
+        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("supermotion-3d dof upsample layered"),
+            layout: &renderer.dof_upsample_layered_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(focus_map) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(coarse) },
+            ],
+        });
+        self.dof_upsample_layered_groups.insert(key, group.clone());
+        group
+    }
+
     fn down_bright_group(
         &mut self,
         renderer: &GpuRenderer,
@@ -7125,6 +7341,8 @@ impl Lane {
                 self.targets.clear();
                 self.dof_groups.clear();
                 self.dof_layered_groups.clear();
+                self.dof_upsample_single_groups.clear();
+                self.dof_upsample_layered_groups.clear();
                 self.bloom_passes.clear();
                 self.down_bright_groups.clear();
                 self.ssao_depth_groups.clear();
@@ -7192,6 +7410,7 @@ impl Lane {
         if depth_read && entry.sampled_with_stencil != has_stencil {
             entry.sampled_with_stencil = has_stencil;
             self.dof_groups.clear();
+            self.dof_upsample_single_groups.clear();
             self.ssao_depth_groups.clear();
             self.ssao_occ_groups.clear();
             self.ssao_blur_groups.clear();
@@ -7731,6 +7950,7 @@ impl Lane {
             self.ssao_blur_groups.clear();
             self.ssr_groups.clear();
             self.dof_groups.clear();
+            self.dof_upsample_single_groups.clear();
         }
         self.ssao_depths
             .entry((width, height))
@@ -7810,7 +8030,7 @@ impl Lane {
     fn ssao_blur_group(
         &mut self,
         renderer: &GpuRenderer,
-        key: (u32, u32, u32),
+        key: ((u32, u32, u32), bool),
         depth_1x: &wgpu::TextureView,
         occ: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
@@ -7844,6 +8064,8 @@ impl Lane {
             self.ssr_radiances.clear();
             self.dof_groups.clear();
             self.dof_layered_groups.clear();
+            self.dof_upsample_single_groups.clear();
+            self.dof_upsample_layered_groups.clear();
             self.bloom_passes.clear();
             self.down_bright_groups.clear();
             self.tone_groups.clear();
@@ -8087,13 +8309,13 @@ fn ssao_wgsl(use_imm: bool, use_subgroups: bool) -> Cow<'static, str> {
         source = replace_once(
             &source,
             "    let dl = select(1.0, load_depth(px - 1, py), valid_l);\n    let dr = select(1.0, load_depth(px + 1, py), valid_r);",
-            "    var dl = 1.0;\n    var dr = 1.0;\n    if (px & 1) != 0 {\n        dl = qx;\n        if valid_r {\n            dr = load_depth(px + 1, py);\n        }\n    } else {\n        dr = select(1.0, qx, valid_r);\n        if valid_l {\n            dl = load_depth(px - 1, py);\n        }\n    }",
+            "    var dl = 1.0;\n    var dr = 1.0;\n    if is_half {\n        dl = select(1.0, load_depth(px - 1, py), valid_l);\n        dr = select(1.0, load_depth(px + 1, py), valid_r);\n    } else if (px & 1) != 0 {\n        dl = qx;\n        if valid_r {\n            dr = load_depth(px + 1, py);\n        }\n    } else {\n        dr = select(1.0, qx, valid_r);\n        if valid_l {\n            dl = load_depth(px - 1, py);\n        }\n    }",
             "horizontal neighbor depth loads",
         );
         source = replace_once(
             &source,
             "    let du = select(1.0, load_depth(px, py - 1), valid_u);\n    let dd = select(1.0, load_depth(px, py + 1), valid_d);",
-            "    var du = 1.0;\n    var dd = 1.0;\n    if (py & 1) != 0 {\n        du = qy;\n        if valid_d {\n            dd = load_depth(px, py + 1);\n        }\n    } else {\n        dd = select(1.0, qy, valid_d);\n        if valid_u {\n            du = load_depth(px, py - 1);\n        }\n    }",
+            "    var du = 1.0;\n    var dd = 1.0;\n    if is_half {\n        du = select(1.0, load_depth(px, py - 1), valid_u);\n        dd = select(1.0, load_depth(px, py + 1), valid_d);\n    } else if (py & 1) != 0 {\n        du = qy;\n        if valid_d {\n            dd = load_depth(px, py + 1);\n        }\n    } else {\n        dd = select(1.0, qy, valid_d);\n        if valid_u {\n            du = load_depth(px, py - 1);\n        }\n    }",
             "vertical neighbor depth loads",
         );
         source.insert_str(0, "enable subgroups;\n");
@@ -10370,7 +10592,14 @@ fn frame_uniform_with(
     Ok((out, write_len))
 }
 
-fn ssao_uniform(ssao: Ssao, gtao: bool, projection: Mat4, ortho: bool, size: (u32, u32)) -> [u8; SSAO_BYTES] {
+fn ssao_uniform(
+    ssao: Ssao,
+    gtao: bool,
+    projection: Mat4,
+    ortho: bool,
+    size: (u32, u32),
+    half: bool,
+) -> [u8; SSAO_BYTES] {
     let mut out = [0u8; SSAO_BYTES];
     let mut bytes = SliceBytes::new(&mut out);
     let p00 = projection.col(0).x;
@@ -10380,7 +10609,7 @@ fn ssao_uniform(ssao: Ssao, gtao: bool, projection: Mat4, ortho: bool, size: (u3
     bytes.f32s(&[p00, p11, p22, p32]);
     bytes.f32s(&[1.0 / p00, 1.0 / p11, 0.0, 0.0]);
     bytes.f32s(&[ssao.radius, ssao.intensity, ssao.bias, if ortho { 1.0 } else { 0.0 }]);
-    bytes.u32s(&[size.0, size.1, u32::from(gtao), 0]);
+    bytes.u32s(&[size.0, size.1, u32::from(gtao), u32::from(half)]);
     out
 }
 

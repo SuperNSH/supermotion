@@ -395,38 +395,62 @@ pub(crate) fn draw(
         return;
     }
     let visible = visible.as_slice();
+    let inv_width = 1.0 / width as f32;
+    let inv_height = 1.0 / height as f32;
     let rows = height.div_ceil(threads.clamp(1, height));
     std::thread::scope(|scope| {
         for (band, chunk) in radiance.chunks_mut(rows * width).enumerate() {
             let band_y0 = band * rows;
-            let band_y1 = (band_y0 + chunk.len() / width).saturating_sub(1);
+            let band_rows = chunk.len() / width;
+            let band_y1 = (band_y0 + band_rows).saturating_sub(1);
             if !visible.iter().any(|&(_, (_, y0, _, y1))| y0 <= band_y1 && y1 >= band_y0) {
                 continue;
             }
             scope.spawn(move || {
-                for (offset, pixel) in chunk.iter_mut().enumerate() {
-                    let index = band_y0 * width + offset;
-                    let (x, y) = (index % width, index / width);
-                    if !visible.iter().any(|&(_, (x0, y0, x1, y1))| x >= x0 && x <= x1 && y >= y0 && y <= y1) {
+                for row_offset in 0..band_rows {
+                    let y = band_y0 + row_offset;
+                    let mut row_x0 = width;
+                    let mut row_x1 = 0usize;
+                    let mut row_active = false;
+                    for &(_, (x0, y0, x1, y1)) in visible {
+                        if y >= y0 && y <= y1 {
+                            row_x0 = row_x0.min(x0);
+                            row_x1 = row_x1.max(x1);
+                            row_active = true;
+                        }
+                    }
+                    if !row_active {
                         continue;
                     }
-                    let uv = Vec2::new((x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32);
-                    let (origin, direction) = rays.through(uv);
-                    let cosine = direction.dot(rays.forward);
-                    let span = (rays.near / cosine, rays.view_depth(depth[index]) / cosine);
-                    for &(volume, (x0, y0, x1, y1)) in visible {
-                        if x < x0 || x > x1 || y < y0 || y > y1 {
+                    let row_start = row_offset * width;
+                    let depth_row = y * width;
+                    let v = (y as f32 + 0.5) * inv_height;
+                    for x in row_x0..=row_x1 {
+                        if !visible.iter().any(|&(_, (x0, y0, x1, y1))| x >= x0 && x <= x1 && y >= y0 && y <= y1) {
                             continue;
                         }
-                        let [r, g, b, a] = volume.march(table, origin, direction, span);
-                        let behind = 1.0 - a;
-                        let under = *pixel;
-                        *pixel = [
-                            r + under[0] * behind,
-                            g + under[1] * behind,
-                            b + under[2] * behind,
-                            a + under[3] * behind,
-                        ];
+                        let uv = Vec2::new((x as f32 + 0.5) * inv_width, v);
+                        let (origin, direction) = rays.through(uv);
+                        let cosine = direction.dot(rays.forward);
+                        let span = (rays.near / cosine, rays.view_depth(depth[depth_row + x]) / cosine);
+                        let pixel = &mut chunk[row_start + x];
+                        for &(volume, (x0, y0, x1, y1)) in visible {
+                            if x < x0 || x > x1 || y < y0 || y > y1 {
+                                continue;
+                            }
+                            let [r, g, b, a] = volume.march(table, origin, direction, span);
+                            if a == 0.0 && r == 0.0 && g == 0.0 && b == 0.0 {
+                                continue;
+                            }
+                            let behind = 1.0 - a;
+                            let under = *pixel;
+                            *pixel = [
+                                r + under[0] * behind,
+                                g + under[1] * behind,
+                                b + under[2] * behind,
+                                a + under[3] * behind,
+                            ];
+                        }
                     }
                 }
             });
@@ -439,17 +463,35 @@ fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+const _: () = assert!(TABLE_SIDE.is_power_of_two());
+const TABLE_MASK: usize = TABLE_SIDE - 1;
+const TABLE_SHIFT: u32 = TABLE_SIDE.trailing_zeros();
+
 fn sample(table: &[f32], point: Vec3) -> f32 {
     let at = point * (TABLE_SIDE as f64 / TABLE_PERIOD) as f32;
     let low = at.floor();
     let part = at - low;
-    let wrap = |value: f32| (value as i32).rem_euclid(TABLE_SIDE as i32) as usize;
-    let [x, y, z] = [wrap(low.x), wrap(low.y), wrap(low.z)];
-    let [x1, y1, z1] = [x, y, z].map(|texel| (texel + 1) % TABLE_SIDE);
-    let load = |x: usize, y: usize, z: usize| table[(z * TABLE_SIDE + y) * TABLE_SIDE + x];
+    let x = (low.x as i32 as usize) & TABLE_MASK;
+    let y = (low.y as i32 as usize) & TABLE_MASK;
+    let z = (low.z as i32 as usize) & TABLE_MASK;
+    let x1 = (x + 1) & TABLE_MASK;
+    let y1 = (y + 1) & TABLE_MASK;
+    let z1 = (z + 1) & TABLE_MASK;
+    let z_off = z << (TABLE_SHIFT * 2);
+    let z1_off = z1 << (TABLE_SHIFT * 2);
+    let y_off = y << TABLE_SHIFT;
+    let y1_off = y1 << TABLE_SHIFT;
     let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let near = mix(mix(load(x, y, z), load(x1, y, z), part.x), mix(load(x, y1, z), load(x1, y1, z), part.x), part.y);
-    let far = mix(mix(load(x, y, z1), load(x1, y, z1), part.x), mix(load(x, y1, z1), load(x1, y1, z1), part.x), part.y);
+    let near = mix(
+        mix(table[z_off | y_off | x], table[z_off | y_off | x1], part.x),
+        mix(table[z_off | y1_off | x], table[z_off | y1_off | x1], part.x),
+        part.y,
+    );
+    let far = mix(
+        mix(table[z1_off | y_off | x], table[z1_off | y_off | x1], part.x),
+        mix(table[z1_off | y1_off | x], table[z1_off | y1_off | x1], part.x),
+        part.y,
+    );
     mix(near, far, part.z)
 }
 
@@ -465,26 +507,43 @@ impl Marched {
         if q.abs().max_element() > 1.0 {
             return 0.0;
         }
-        let point = q * self.stretch * 2.0 + self.offset;
-        let height = q.y * 0.5 + 0.5;
-        let across = Vec2::new(q.x, q.z).length();
-        let sides = 1.0 - smoothstep(0.85, 1.0, q.x.abs().max(q.z.abs()));
         match self.kind {
             VolumeKind::Cloud => {
+                let radius_sq = q.length_squared();
+                if radius_sq >= 1.0 {
+                    return 0.0;
+                }
+                let point = q * self.stretch * 2.0 + self.offset;
                 let noise = fbm(table, point - Vec3::new(self.time * 0.25, 0.0, 0.0));
-                let radius = q.length();
+                let radius = radius_sq.sqrt();
                 let body = 1.0 - smoothstep(0.3, 1.0, radius);
                 (body * 1.4 + noise * 2.0 - 0.5).clamp(0.0, 1.0) * (1.0 - smoothstep(0.75, 1.0, radius))
             }
             VolumeKind::Smoke => {
+                let max_xz = q.x.abs().max(q.z.abs());
+                let height = q.y * 0.5 + 0.5;
+                if max_xz >= 1.0 || height <= 0.0 || height >= 1.0 {
+                    return 0.0;
+                }
+                let sides = 1.0 - smoothstep(0.85, 1.0, max_xz);
+                let ends = smoothstep(0.0, 0.08, height) * (1.0 - smoothstep(0.55, 1.0, height));
+                let point = q * self.stretch * 2.0 + self.offset;
                 let noise = fbm(table, point - Vec3::new(0.0, self.time * 1.2, 0.0));
+                let across = Vec2::new(q.x, q.z).length();
                 let radius = across / (0.25 + 0.7 * height);
                 let body = 1.0 - smoothstep(0.2, 1.2, radius + noise * 1.2);
-                let ends = smoothstep(0.0, 0.08, height) * (1.0 - smoothstep(0.55, 1.0, height));
                 body * sides * ends * (0.6 + noise * 1.8).clamp(0.0, 1.0)
             }
             VolumeKind::Fire => {
+                let max_xz = q.x.abs().max(q.z.abs());
+                let height = q.y * 0.5 + 0.5;
+                if max_xz >= 1.0 || height <= 0.0 || height >= 1.0 {
+                    return 0.0;
+                }
+                let sides = 1.0 - smoothstep(0.85, 1.0, max_xz);
+                let point = q * self.stretch * 2.0 + self.offset;
                 let noise = fbm(table, point - Vec3::new(0.0, self.time * 3.0, 0.0));
+                let across = Vec2::new(q.x, q.z).length();
                 let radius = across / (0.75 - 0.6 * height);
                 let flame = (1.1 - radius - height * 0.8 + noise * 1.8).clamp(0.0, 1.0);
                 flame * sides * smoothstep(0.0, 0.06, height) * (1.0 - smoothstep(0.75, 1.0, height))
@@ -534,12 +593,36 @@ impl Marched {
             return [0.0; 4];
         }
         let stride = (leave - enter) / self.steps as f32;
+        let (step_start, step_end_t) = if self.kind == VolumeKind::Cloud {
+            let a = along.length_squared();
+            let p0 = start + along * from;
+            let t_mid = -p0.dot(along) / a;
+            let closest = p0 + along * t_mid;
+            let d2 = closest.length_squared();
+            if d2 >= 1.0 + 1e-5 {
+                return [0.0; 4];
+            }
+            let half_t = ((1.0 + 1e-5 - d2) / a).sqrt();
+            let s_enter = from + t_mid - half_t;
+            let s_leave = from + t_mid + half_t;
+            if s_leave <= from || s_enter >= to {
+                return [0.0; 4];
+            }
+            let first_step = if s_enter > from {
+                (((s_enter - from) / stride).floor() as u32).saturating_sub(1)
+            } else {
+                0
+            };
+            (first_step, s_leave)
+        } else {
+            (0, to)
+        };
         let per_unit = self.extinction() * along.length();
         let (mut color, mut through) = (Vec3::ZERO, 1.0f32);
-        for step in 0..self.steps {
+        for step in step_start..self.steps {
             let low = from + stride * step as f32;
             let high = (low + stride).min(to);
-            if high <= low || through < 0.005 {
+            if high <= low || low > step_end_t || through < 0.005 {
                 break;
             }
             let q = start + along * ((low + high) * 0.5);
