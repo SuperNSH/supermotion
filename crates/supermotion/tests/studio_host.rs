@@ -265,7 +265,7 @@ fn a_bad_request_gets_a_typed_error_and_the_host_goes_on() {
     let mut host = Host::start(&root);
     let hello = host.ask("hello", json!({}));
     assert_eq!(hello["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(hello["ffmpeg"], true);
+    assert_eq!(hello["ffmpeg"], nsh_media::ffmpeg_installed());
     assert_eq!(hello["root"], root.to_str().unwrap());
     host.write("{ not json");
     assert_eq!(host.answer(0)["error"]["code"], "ERR_HOST_BAD_REQUEST");

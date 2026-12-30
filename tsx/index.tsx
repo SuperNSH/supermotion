@@ -120,6 +120,7 @@ export * from "./sfx";
 export * from "./lipsync";
 export * from "./layer";
 export * from "./effects";
+export * from "./artistic";
 export * from "./charts";
 export * from "./code";
 export * from "./blocks";

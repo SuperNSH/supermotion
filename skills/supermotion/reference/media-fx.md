@@ -375,3 +375,20 @@ Analytic, deterministic SkSL primitives that read as inflated glass instead of f
 - **Route the medium first.** A glossy 3D icon, badge or liquid morph is `GlossyJelly`/`GooeyMorph`; a real object with real light is `<Scene3D>`; a flat logo or silhouette is a clean cubic-Bezier `<Svg>`; a photograph is an explicit high-res `<Img>` asset. Never fake a 3D icon out of clip paths or stacked blurs, and never fake type with traced outlines.
 - **Canvas size is the art direction.** The jelly fills its box from a normalised `[-1, 1]` square, so a square `width`/`height` keeps the silhouette round; a wider box plus `squash` is what reads as soft-body weight.
 - **`glow` is the floating cue.** Keep it near `0.5` over a dark ground and drop it to `0` when the object sits on a lit surface; the halo multiplies the palette, so it never turns grey.
+
+## 8. Artistic Shaders, Ripples & Sakura
+
+Procedural water ripples, impasto oil paint, ink wash, two-plate risograph, and sakura petal fall (`tsx/artistic.tsx`). All numeric shader options accept `number | AnimatedNode` (with `useBaked` or `useAnimatedFrame`), and omitting `time` binds `FrameContext().animated` in seconds automatically.
+
+| Export | Signature | Notes |
+|---|---|---|
+| `rippleField` | `(options?: RippleFieldOptions) => Effect` | Analytic WGSL water surface with up to 4 `sources` (`{ x, y, phase?, frequency?, amplitude? }`), seeded `rainRate` (`0..10`), refraction, chromatic dispersion, specular highlights, and caustic web (`highlightColor?`, `time?`). |
+| `rippleBakeSpec` | `(options?: RippleBakeOptions) => GridSimOptions` | Builds a `gridSim` `"ripple"` spec (`width = 256`, `height = 144`, `seed`, `speed`, `damping`, `drops?`, `circles?`, `stepsPerFrame?`, `colors?`) for `<Composition bakes>` and `<RippleSurface mode="grid">`. |
+| `RippleSurface` | `<RippleSurface mode? = "shader" bake? sources? rainRate? seed? amplitude? wavelength? speed? damping? refraction? chromatic? specular? caustics? highlightColor? time? style?>children?</RippleSurface>` | Full-bleed water refraction layer. `"shader"` drives `rippleField` with reactive `AnimatedNode` time; `"grid"` samples `useBake(bake ?? "ripples")` heightfield maps. Renders a radial pond bed when `children` is omitted. |
+| `SakuraFall` | `<SakuraFall count? = 140 seed? = 2026 speed? = 1 wind? = 0.09 turbulence? = 0.045 flutter? = 1 bokeh? = 1 glow? = 0.55 colors? style? />` | Deterministic 2D `<Canvas>` sakura petal storm with curl-noise drift, 3D-projected pitch/roll flutter, depth-of-field bokeh halos, and CPU/GPU parity. For 3D scenes, use `SakuraPoints3D` (`reference/three.md`). |
+| `oilPaint` | `(options?: OilPaintOptions) => Effect` | Structure-tensor anisotropic Kuwahara brush filter (`radius` `1..4`, `brushScale`, `impasto`, `canvasGrain`, `anisotropy`, `lightAngle` degrees, `time?`). |
+| `inkWash` | `(options?: InkWashOptions) => Effect` | Sumi-e ink diffusion and paper granulation (`edgeStrength`, `bleed`, `granulate`, `paperColor?`, `inkColor?`, `time?`). |
+| `risograph` | `(options?: RisographOptions) => Effect` | Two-plate halftone dot screen with plate misregistration and paper grain (`dotSize`, `angleA`, `angleB`, `misregister`, `grain`, `paperColor?`, `inkA?`, `inkB?`). |
+| `ArtisticFx` | `{ rippleField, oilPaint, inkWash, risograph }` | Namespace grouping the artistic `<Effects>` chain builders. |
+
+For 3D artistic primitives (`SakuraPoints3D`, `MechaRig`, `MechaPart`, `mechaTitaniumMaterial`, `mechaAnodizedMaterial`, `mechaEmissiveMaterial`, `mechaMaterials`), see `reference/three.md`.

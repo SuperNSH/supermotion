@@ -574,3 +574,60 @@ fn a_balloon_hangs_by_its_bottom() {
     let at = points(&bake, "b", 59);
     assert!(distance(at[bottom], start[bottom]) < 0.05, "{:?}", at[bottom]);
 }
+
+#[test]
+fn rigid_joints_vehicle_and_soft_bodies_bake_deterministically() {
+    let joints_spec = json!({
+        "ground": true,
+        "bodies": {
+            "anchor": { "shape": "box", "size": [0.4, 0.4, 0.4], "type": "fixed", "positions": [0, 3, 0] },
+            "arm": { "shape": "box", "size": [0.8, 0.2, 0.2], "positions": [0.4, 3, 0] },
+            "pendulum": { "shape": "sphere", "radius": 0.2, "positions": [0.8, 2.5, 0] },
+            "slider_base": { "shape": "box", "size": [0.4, 0.4, 0.4], "type": "fixed", "positions": [-2, 1.5, 0] },
+            "slider_head": { "shape": "box", "size": [0.3, 0.3, 0.3], "positions": [-2, 1.5, 0.6] },
+            "weight": { "shape": "sphere", "radius": 0.2, "positions": [-2, 0.8, 0.6] }
+        },
+        "joints": [
+            { "type": "hinge", "a": "anchor", "b": "arm", "anchorA": [0.2, 0, 0], "anchorB": [-0.4, 0, 0], "axis": [0, 0, 1], "motor": { "speed": 2.0, "maxForce": 5.0 }, "multibody": true },
+            { "type": "ball", "a": "arm", "b": "pendulum", "anchorA": [0.4, 0, 0], "anchorB": [0, 0.5, 0], "multibody": true },
+            { "type": "slider", "a": "slider_base", "b": "slider_head", "axis": [0, 0, 1], "limits": [-0.2, 1.2] },
+            { "type": "spring", "a": "slider_head", "b": "weight", "length": 0.5, "stiffness": 20.0, "damping": 1.0 }
+        ]
+    });
+    let (_, joints_file) = bake(joints_spec.clone(), 45).expect("joints bake");
+    assert_eq!(bake(joints_spec, 45).expect("joints repeat").1, joints_file);
+
+    let vehicle_soft_spec = json!({
+        "ground": true,
+        "cloth": { "curtain": { "size": [1.2, 1.2], "position": [0, 3.2, 0], "segments": [6, 6], "pins": ["top"] } },
+        "jelly": { "cube": { "size": [0.5, 0.5, 0.5], "position": [1.5, 1.0, 0.0], "segments": [3, 3, 3] } },
+        "bodies": {
+            "car": { "shape": "box", "size": [2, 0.4, 1], "positions": [-3, 0.8, 0], "density": 100 },
+            "roof_box": { "shape": "box", "size": [0.3, 0.3, 0.3], "positions": [-3, 1.2, 0] }
+        },
+        "joints": [
+            { "type": "fixed", "a": "car", "b": "roof_box", "anchorA": [0, 0.25, 0], "anchorB": [0, -0.15, 0], "multibody": true }
+        ],
+        "vehicle": {
+            "chassis": "car",
+            "wheels": [
+                { "position": [0.8, -0.1, 0.55], "radius": 0.3 },
+                { "position": [0.8, -0.1, -0.55], "radius": 0.3 },
+                { "position": [-0.8, -0.1, 0.55], "radius": 0.3 },
+                { "position": [-0.8, -0.1, -0.55], "radius": 0.3 }
+            ],
+            "throttle": [{ "frame": 0, "value": 2.5 }, { "frame": 44, "value": 2.5 }]
+        }
+    });
+    let (_, vehicle_file) = bake(vehicle_soft_spec.clone(), 45).expect("vehicle bake");
+    assert_eq!(bake(vehicle_soft_spec, 45).expect("vehicle repeat").1, vehicle_file);
+
+    assert_eq!(
+        blake3::hash(&joints_file).to_hex().as_str(),
+        "3ab49b6fe8598eb81f297af71d9a357dc53e79e27cafa895f963dc36f6c4e174"
+    );
+    assert_eq!(
+        blake3::hash(&vehicle_file).to_hex().as_str(),
+        "96e1988b036b7056381855c6fb4bb647282fa2fa0420cc574a7589a17ba84604"
+    );
+}

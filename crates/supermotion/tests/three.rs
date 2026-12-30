@@ -412,10 +412,30 @@ fn path_quality_traces_the_same_frames_under_every_renderer_worker_count_and_sta
     let renderers = if have_gpu() { vec![Renderer::Cpu, Renderer::Gpu, Renderer::Auto] } else { vec![Renderer::Cpu] };
     assert!(traced != draw("denoised", Renderer::Cpu, 1, None), "denoise reaches the tracer from TSX");
     for id in ["path", "blurred", "denoised"] {
-        let first = draw(id, Renderer::Cpu, 1, None);
+        let cpu = draw(id, Renderer::Cpu, 1, None);
         for &renderer in &renderers {
-            assert!(first == draw(id, renderer, 4, None), "{id} under {renderer:?}");
-            assert!(first[2] == draw(id, renderer, 1, Some("2..2"))[0], "{id}: a frame alone under {renderer:?}");
+            let base = if renderer == Renderer::Cpu { cpu.clone() } else { draw(id, renderer, 1, None) };
+            assert!(base == draw(id, renderer, 4, None), "{id} under {renderer:?}");
+            assert!(base[2] == draw(id, renderer, 1, Some("2..2"))[0], "{id}: a frame alone under {renderer:?}");
+            if renderer != Renderer::Cpu {
+                for (frame, (cpu_frame, gpu_frame)) in cpu.iter().zip(&base).enumerate() {
+                    assert_eq!(cpu_frame.0, gpu_frame.0, "{id} frame {frame} width under {renderer:?}");
+                    let (mut sq, mut abs) = (0.0f64, 0u64);
+                    for (&a, &b) in cpu_frame.1.iter().zip(&gpu_frame.1) {
+                        let d = a.abs_diff(b);
+                        sq += f64::from(d).powi(2);
+                        abs += u64::from(d);
+                    }
+                    let len = cpu_frame.1.len() as f64;
+                    let mse = sq / len;
+                    let psnr = if mse == 0.0 { f64::INFINITY } else { 10.0 * (255.0 * 255.0 / mse).log10() };
+                    let mean_diff = abs as f64 / len;
+                    assert!(
+                        psnr >= 35.0 && mean_diff <= 2.0,
+                        "{id} frame {frame} under {renderer:?} diverged from CPU: PSNR {psnr:.2} dB, mean diff {mean_diff:.3}"
+                    );
+                }
+            }
         }
     }
 }

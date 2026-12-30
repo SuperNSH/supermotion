@@ -111,10 +111,10 @@ fn advect_density_band(
 }
 
 pub(super) struct Smoke {
-    lift: f32,
-    keep: f32,
-    iterations: u32,
-    density: Vec<f32>,
+    pub(super) lift: f32,
+    pub(super) keep: f32,
+    pub(super) iterations: u32,
+    pub(super) density: Vec<f32>,
     velocity: [Vec<f32>; 2],
     old: [Vec<f32>; 2],
     pressure: Vec<f32>,

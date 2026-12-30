@@ -1,0 +1,6 @@
+Package {
+    name: "sm_qa"
+    version: "0.1.0"
+    entry: "sm_qa.main"
+    src: "src"
+}

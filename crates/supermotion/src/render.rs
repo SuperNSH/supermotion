@@ -17,9 +17,10 @@ use nsh_core::{Points, Size};
 use nsh_media::{
     AudioInput, Backend, BufferPool, Codec, Container, DecoderKill, Encoder, EncoderCancel, EncoderConfig, Fps, Frame,
     FrameLayout, FrameSender, FrameSize, Hardware, ImageSequence, Loudness, OrderedWriter, PixelFormat, Preset,
-    SubtitleTrack, Tune, USER_LOG_TARGET, WRITER_STOPPED, WholeMix, add_subtitles, encode_segment_audio, encode_webp,
-    ffmpeg_installed, flatten_over_black, join_segments_with_audio, nv12_from_premultiplied, nv12_from_straight,
-    subtitle_codec, write_jpeg, yuv420p_from_premultiplied, yuv420p_from_straight,
+    SphericalProjection, SubtitleTrack, Tune, USER_LOG_TARGET, WRITER_STOPPED, WholeMix, add_subtitles,
+    encode_segment_audio, encode_webp, ffmpeg_installed, flatten_over_black, join_segments_with_audio,
+    nv12_from_premultiplied, nv12_from_straight, subtitle_codec, write_jpeg, yuv420p_from_premultiplied,
+    yuv420p_from_straight,
 };
 use nsh_render::{
     FontRegistry, ImageStore, Painter, SkiaTextEngine, StillSvg,
@@ -310,6 +311,7 @@ pub struct RenderJob {
     pub null_encoder: bool,
     pub renderer: Renderer,
     pub allow_software_gpu: bool,
+    pub spherical: Option<SphericalProjection>,
     pub studio: Option<(String, EditDocument)>,
     pub subtitles: Vec<SubtitleTrack>,
 }
@@ -343,6 +345,7 @@ impl RenderJob {
             null_encoder: false,
             renderer: Renderer::Auto,
             allow_software_gpu: false,
+            spherical: None,
             studio: None,
             subtitles: Vec::new(),
         }
@@ -506,21 +509,55 @@ pub struct FramesSummary {
     pub elapsed: Duration,
 }
 
-pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) -> Result<RenderSummary, Error> {
-    render_inner(job, None, progress)
+#[derive(Clone)]
+pub(crate) struct SharedRenderSetup {
+    pub(crate) fonts: SharedFonts,
+    pub(crate) gpu: Arc<nsh_render::Gpu>,
+    pub(crate) gpu_checked: Option<nsh_render::GpuAdapterInfo>,
 }
 
-pub(crate) fn render_with_bundle(
+impl std::fmt::Debug for SharedRenderSetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedRenderSetup").field("gpu_checked", &self.gpu_checked).finish()
+    }
+}
+
+impl SharedRenderSetup {
+    pub(crate) fn new(system_fonts: bool, renderer: Renderer, allow_software_gpu: bool) -> Result<Self, Error> {
+        let gpu_checked = if renderer == Renderer::Gpu {
+            let allow_sw = allow_software_gpu || env_truthy("SUPERMOTION_ALLOW_SOFTWARE_GPU");
+            let info = gpu_ready_checked(allow_sw)?;
+            if let Some(warning) = cpu_gpu_adapter_warning(&info) {
+                log::warn!(target: USER_LOG_TARGET, "{warning}");
+            }
+            Some(info)
+        } else {
+            None
+        };
+        let fonts = SharedFonts::lazy(system_fonts);
+        let _ = fonts.get();
+        let gpu = nsh_render::Gpu::lazy();
+        Ok(Self { fonts, gpu, gpu_checked })
+    }
+}
+
+pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) -> Result<RenderSummary, Error> {
+    render_inner(job, None, None, progress)
+}
+
+pub(crate) fn render_with_setup(
     job: &RenderJob,
     bundle: Arc<Bundle>,
+    setup: SharedRenderSetup,
     progress: impl FnMut(Progress) + Send + 'static,
 ) -> Result<RenderSummary, Error> {
-    render_inner(job, Some(bundle), progress)
+    render_inner(job, Some(bundle), Some(setup), progress)
 }
 
 fn render_inner(
     job: &RenderJob,
     bundle: Option<Arc<Bundle>>,
+    shared_setup: Option<SharedRenderSetup>,
     progress: impl FnMut(Progress) + Send + 'static,
 ) -> Result<RenderSummary, Error> {
     if !job.null_encoder && Container::from_path(&job.output).is_ok_and(Container::is_audio_only) {
@@ -535,6 +572,7 @@ fn render_inner(
     let config = RunConfig {
         entry: job.entry.clone(),
         bundle,
+        shared_setup,
         composition: job.composition.clone(),
         scale: job.scale,
         fps: job.fps,
@@ -562,6 +600,7 @@ fn render_inner(
             encoding: job.encoding.clone(),
             null_encoder: job.null_encoder,
             cache: job.cache.clone(),
+            spherical: job.spherical,
             subtitles: job.subtitles.clone(),
         },
     };
@@ -600,6 +639,7 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
     let config = RunConfig {
         entry: job.entry.clone(),
         bundle: None,
+        shared_setup: None,
         composition: job.composition.clone(),
         scale: job.scale,
         fps: job.fps,
@@ -629,6 +669,7 @@ pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 's
     let config = RunConfig {
         entry: job.entry.clone(),
         bundle: None,
+        shared_setup: None,
         composition: job.composition.clone(),
         scale: job.scale,
         fps: job.fps,
@@ -796,6 +837,7 @@ fn write_timings(path: &Path, report: &Value) -> Result<(), Error> {
 struct RunConfig {
     entry: PathBuf,
     bundle: Option<Arc<Bundle>>,
+    shared_setup: Option<SharedRenderSetup>,
     composition: Option<String>,
     scale: f32,
     fps: Option<f64>,
@@ -828,6 +870,7 @@ enum Mode {
         encoding: Encoding,
         null_encoder: bool,
         cache: Option<PathBuf>,
+        spherical: Option<SphericalProjection>,
         subtitles: Vec<SubtitleTrack>,
     },
     Sequence {
@@ -1229,10 +1272,15 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     let strict_gpu = config.renderer == Renderer::Gpu || env_truthy("SUPERMOTION_STRICT_GPU");
     let mut gpu_adapter = None;
     if config.renderer == Renderer::Gpu {
-        let info = gpu_ready_checked(allow_software_gpu)?;
-        if let Some(warning) = cpu_gpu_adapter_warning(&info) {
-            log::warn!(target: USER_LOG_TARGET, "{warning}");
-        }
+        let info = if let Some(info) = config.shared_setup.as_ref().and_then(|s| s.gpu_checked.clone()) {
+            info
+        } else {
+            let info = gpu_ready_checked(allow_software_gpu)?;
+            if let Some(warning) = cpu_gpu_adapter_warning(&info) {
+                log::warn!(target: USER_LOG_TARGET, "{warning}");
+            }
+            info
+        };
         if let Ok(shared) = nsh_render::SharedGpuContext::get() {
             shared.reset_peak_vram_bytes();
         }
@@ -1273,7 +1321,9 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     let silent = matches!(config.mode, Mode::Video { codec: Codec::Gif | Codec::WebpAnim | Codec::Apng, .. });
     let answers = KitAnswers::default();
     let kit_reads = answers.reads();
-    let shared_fonts = SharedFonts::lazy(config.system_fonts);
+    let shared_bakes: crate::driver::SharedBakes = Arc::new(Mutex::new(None));
+    let shared_fonts =
+        config.shared_setup.as_ref().map_or_else(|| SharedFonts::lazy(config.system_fonts), |s| s.fonts.clone());
     let needs_audio_pass = should_run_audio_pass(video, muted, null_encoder, &bundle);
     let overlap_audio = needs_audio_pass
         && !silent
@@ -1321,14 +1371,15 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
         (Vec::new(), None)
     };
 
-    let gpu = nsh_render::Gpu::lazy();
+    let gpu = config.shared_setup.as_ref().map_or_else(nsh_render::Gpu::lazy, |s| s.gpu.clone());
+    let gpu_active_for_bake = config.renderer != Renderer::Cpu && (config.renderer == Renderer::Gpu || gpu.available());
     let images = ImageStore::default();
     let decoders_killer = DecoderKill::default();
     let _ = events.send(Event::Decoders(decoders_killer.clone()));
     let cancel = config.cancel.clone();
     let step_start_started = Instant::now();
     let shared_fonts_arc = shared_fonts.get().clone();
-    let mut stepper = Stepper::start_sharing(
+    let mut stepper = Stepper::start_with_runtime(
         &bundle,
         StepSetup {
             scale: config.scale,
@@ -1347,6 +1398,8 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
         Some(shared_fonts_arc.clone()),
         false,
         config.frames,
+        gpu_active_for_bake,
+        Some(shared_bakes.clone()),
         move || cancel.is_cancelled(),
     )?;
     if let Mode::Still { crop, .. } = &config.mode {
@@ -1463,7 +1516,9 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     let used_gpu = Arc::new(AtomicBool::new(false));
     let target = match &config.mode {
         Mode::Video { null_encoder: true, .. } => LaneTarget::Null,
-        Mode::Video { output, codec, crf, bitrate, hardware, backend, encoding, cache, subtitles, .. } => {
+        Mode::Video {
+            output, codec, crf, bitrate, hardware, backend, encoding, cache, spherical, subtitles, ..
+        } => {
             let fps = fps_from_f64(meta.fps)?;
             check_output(output)?;
             if let Some(format) = encoding.pixel_format
@@ -1607,6 +1662,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 layout,
                 loudness: meta.loudness.map(Loudness::from),
                 segment_threads: seg_threads,
+                spherical: *spherical,
                 subtitles: subtitles.clone(),
             };
             subtitles_inlined = segmented || *backend != Backend::Native;
@@ -1641,6 +1697,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 let mut joined = settings.encoder(&temp, range.count(), Some((0, 1)));
                 joined.faststart = true;
                 joined.threads = None;
+                joined.spherical = settings.spherical;
                 joined.subtitles = settings.subtitles.clone();
                 joined.validate().map_err(Error::Media)?;
                 let container = Container::from_path(output).map_err(Error::Media)?;
@@ -1791,9 +1848,11 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 system_fonts: config.system_fonts,
                 decoders: decoders_killer.clone(),
                 gpu: Some(gpu.clone()),
+                gpu_active: gpu_active_for_bake,
                 delay_timeout: config.delay_timeout,
                 images: images.clone(),
                 answers: answers.clone(),
+                shared_bakes: Some(shared_bakes.clone()),
                 shared_fonts: shared_fonts_arc.clone(),
                 frames: config.frames,
                 cancel: config.cancel.clone(),
@@ -2656,14 +2715,20 @@ fn choose_zero_copy_pool(
 fn paint_into_pixel_buffer(
     painter: &mut Painter,
     output: &FrameOutput,
-    paint_bgra: impl FnOnce(&mut Painter, &objc2_io_surface::IOSurfaceRef) -> Result<(), nsh_render::RenderError>,
+    paint_bgra: impl FnOnce(
+        &mut Painter,
+        &objc2_io_surface::IOSurfaceRef,
+    ) -> Result<wgpu::SubmissionIndex, nsh_render::RenderError>,
     paint_nv12: impl FnOnce(
         &mut Painter,
         &objc2_io_surface::IOSurfaceRef,
         &objc2_io_surface::IOSurfaceRef,
-    ) -> Result<bool, nsh_render::RenderError>,
+    ) -> Result<Option<wgpu::SubmissionIndex>, nsh_render::RenderError>,
 ) -> Result<Option<Frame>, Error> {
     let Some(pool) = output.apple_pool.get().filter(|_| painter.is_gpu()) else {
+        return Ok(None);
+    };
+    let Some(shared_gpu) = painter.gpu_context() else {
         return Ok(None);
     };
     if pool.is_420v() {
@@ -2677,9 +2742,10 @@ fn paint_into_pixel_buffer(
         let uv = buffer
             .plane_io_surface(1)
             .ok_or_else(|| Error::engine("the encoder's 420v pixel buffer is missing its UV plane"))?;
-        if !paint_nv12(painter, &y, &uv)? {
+        let Some(submission) = paint_nv12(painter, &y, &uv)? else {
             return Ok(None);
-        }
+        };
+        buffer.set_gpu_wait(move || shared_gpu.wait_submission(submission));
         if let Some(profiler) = &output.profiler {
             profiler.record_zero_copy();
         }
@@ -2690,7 +2756,8 @@ fn paint_into_pixel_buffer(
     }
     let buffer = pool.checkout()?;
     let surface = buffer.io_surface().ok_or_else(|| Error::engine("the encoder's pixel buffer has no IOSurface"))?;
-    paint_bgra(painter, &surface)?;
+    let submission = paint_bgra(painter, &surface)?;
+    buffer.set_gpu_wait(move || shared_gpu.wait_submission(submission));
     if let Some(profiler) = &output.profiler {
         profiler.record_zero_copy();
     }
@@ -2803,8 +2870,8 @@ fn paint_list(
     if let Some(frame) = paint_into_pixel_buffer(
         painter,
         output,
-        |painter, surface| painter.paint_into_io_surface(list, surface),
-        |painter, y, uv| painter.paint_into_420v_io_surface(list, y, uv),
+        |painter, surface| painter.paint_into_io_surface_async(list, surface),
+        |painter, y, uv| painter.paint_into_420v_io_surface_async(list, y, uv),
     )? {
         return Ok(frame);
     }
@@ -2848,6 +2915,7 @@ struct VideoSettings {
     layout: FrameLayout,
     loudness: Option<Loudness>,
     segment_threads: Option<u32>,
+    spherical: Option<SphericalProjection>,
     subtitles: Vec<SubtitleTrack>,
 }
 
@@ -2876,6 +2944,7 @@ impl VideoSettings {
         config.loudness = if is_segment { None } else { self.loudness.clone() };
         config.faststart = !is_segment;
         config.threads = if is_segment { self.segment_threads } else { None };
+        config.spherical = if is_segment { None } else { self.spherical };
         config.subtitles =
             if is_segment || self.backend == Backend::Native { Vec::new() } else { self.subtitles.clone() };
         if let Some((lane, count)) = segment {
@@ -3158,7 +3227,7 @@ impl Lanes {
                                     let _ = apple_pool.set(pool);
                                 }
                                 let _ = events.send(Event::Encoders(vec![spawned.cancel_handle()]));
-                                let writer = OrderedWriter::new(spawned, 8)?;
+                                let writer = OrderedWriter::new(spawned, 16)?;
                                 pump_frames(
                                     writer, jobs, hashes, first, total, events, cancel, &failures, flatten, profiler,
                                 )
@@ -3207,7 +3276,7 @@ impl Lanes {
                         let _ = self.shared.apple_pool.set(pool);
                     }
                     let _ = self.shared.events.send(Event::Encoders(vec![spawned.cancel_handle()]));
-                    let writer = OrderedWriter::new(spawned, 8)?;
+                    let writer = OrderedWriter::new(spawned, 16)?;
                     let segments = self.shared.segments.clone();
                     thread::Builder::new()
                         .name(format!("supermotion-pump-{lane}"))
@@ -3437,8 +3506,8 @@ fn blend(
     if let Some(frame) = paint_into_pixel_buffer(
         painter,
         output,
-        |painter, surface| painter.paint_blended_into_io_surface(parts, total, surface),
-        |painter, y, uv| painter.paint_blended_into_420v_io_surface(parts, total, y, uv),
+        |painter, surface| painter.paint_blended_into_io_surface_async(parts, total, surface),
+        |painter, y, uv| painter.paint_blended_into_420v_io_surface_async(parts, total, y, uv),
     )? {
         return Ok(frame);
     }
@@ -3656,6 +3725,7 @@ pub(crate) struct Stepper {
     offsets: Vec<f64>,
     samples: u32,
     start_frame: u32,
+    anchored: bool,
     crop: Option<Crop>,
     strict_gpu: bool,
 }
@@ -3678,6 +3748,21 @@ impl Stepper {
         frames: Option<FrameSpan>,
         cancel: impl Fn() -> bool + Send + 'static,
     ) -> Result<Self, Error> {
+        Self::start_with_runtime(bundle, setup, answers, shared_fonts, audio_pass, frames, false, None, cancel)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_runtime(
+        bundle: &Bundle,
+        setup: StepSetup<'_>,
+        answers: KitAnswers,
+        shared_fonts: Option<Arc<FontRegistry>>,
+        audio_pass: bool,
+        frames: Option<FrameSpan>,
+        gpu_active: bool,
+        shared_bakes: Option<crate::driver::SharedBakes>,
+        cancel: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Self, Error> {
         let viewport = Size::new(Points(1920.0), Points(1080.0));
         let fonts = shared_fonts.unwrap_or_else(|| Arc::new(FontRegistry::new(setup.system_fonts)));
         let mut driver = Driver::start_with(
@@ -3690,6 +3775,10 @@ impl Stepper {
         let assets = driver.assets();
         driver.set_fonts(fonts.clone());
         driver.share_kit_answers(answers);
+        driver.set_gpu_active(gpu_active);
+        if let Some(bakes) = shared_bakes {
+            driver.share_bakes(bakes);
+        }
         driver.set_cancel_check(cancel);
         if audio_pass {
             driver.set_audio_pass(true)?;
@@ -3738,16 +3827,12 @@ impl Stepper {
             offsets,
             samples,
             start_frame,
+            anchored: false,
             crop: None,
             strict_gpu: false,
         };
         if start_frame > 0 {
-            // why: nsh-core's Animator anchors timing animations on their first tick, so Composition's clock must anchor at t = 0 before jumping.
-            for batch in stepper.driver.take_pending() {
-                stepper.scene.apply(&batch);
-            }
-            let finished = stepper.scene.tick(0.0);
-            stepper.driver.report_finished(finished)?;
+            stepper.anchor_at_zero()?;
             let mut cursor = 0u32;
             while let Some(boundary) =
                 next_overlapping_sequence_start(&stepper.driver.studio().tracks, cursor, start_frame)
@@ -3759,6 +3844,19 @@ impl Stepper {
             stepper.driver.seek_to(start_frame);
         }
         Ok(stepper)
+    }
+
+    fn anchor_at_zero(&mut self) -> Result<(), Error> {
+        if self.anchored {
+            return Ok(());
+        }
+        self.anchored = true;
+        // why: nsh-core's Animator anchors timing animations on their first tick, so Composition's clock must anchor at t = 0 before jumping.
+        for batch in self.driver.take_pending() {
+            self.scene.apply(&batch);
+        }
+        let finished = self.scene.tick(0.0);
+        self.driver.report_finished(finished)
     }
 
     pub(crate) fn set_strict_gpu(&mut self, strict: bool) {
@@ -3778,6 +3876,9 @@ impl Stepper {
     }
 
     fn seek_for_parallel(&mut self, prev_end: u32, target: u32) -> Result<(), Error> {
+        if target > prev_end {
+            self.anchor_at_zero()?;
+        }
         let mut cursor = prev_end;
         while let Some(boundary) = next_overlapping_sequence_start(&self.driver.studio().tracks, cursor, target) {
             self.driver.seek_to(boundary);
@@ -3851,6 +3952,9 @@ impl Stepper {
     }
 
     fn step_sub_frames(&mut self, frame: u32, paint: bool) -> Result<Option<Stepped>, Error> {
+        if frame == 0 {
+            self.anchored = true;
+        }
         let mut subframes = SubFrames::new();
         let held = self.meta.duration_in_frames > 1 && frame + 1 >= self.meta.duration_in_frames;
         let steps = if paint && !held { self.offsets.len() } else { 1 };
@@ -4061,6 +4165,7 @@ pub enum Renderer {
 const GPU_PIXELS: u64 = 3840 * 2160;
 const GPU_SAMPLES: u32 = 4;
 const HEAVY_SHADOW_BLUR: f32 = 64.0;
+const HEAVY_SHADOW_WORK: f32 = 200.0;
 
 pub(crate) fn should_use_gpu(renderer: Renderer, parts: &[(DisplayList, u32)], total: u32) -> Result<bool, Error> {
     let warned = AtomicBool::new(false);
@@ -4145,13 +4250,17 @@ fn gains_from_gpu(parts: &[(DisplayList, u32)], total: u32) -> bool {
             let size = list.size();
             let pixels = size.width.round().max(0.0) as u64 * size.height.round().max(0.0) as u64;
             let mut heavy = pixels >= GPU_PIXELS;
+            let mut shadow_work = 0.0f32;
             list.visit(&mut |item| {
                 heavy |= match item {
                     DisplayItem::SaveLayerFilter { .. }
                     | DisplayItem::BackdropFilter { .. }
                     | DisplayItem::SaveLayerShader { .. }
                     | DisplayItem::ShaderFill { .. } => true,
-                    DisplayItem::BoxShadow(shadow) => shadow.blur >= HEAVY_SHADOW_BLUR,
+                    DisplayItem::BoxShadow(shadow) => {
+                        shadow_work += shadow.blur.max(0.0);
+                        shadow.blur >= HEAVY_SHADOW_BLUR || shadow_work >= HEAVY_SHADOW_WORK
+                    }
                     DisplayItem::Image(image) => {
                         image.key.starts_with(nsh_render::GPU_VIEW_FRAME)
                             || image.key.starts_with(crate::three::RESOLVED)
@@ -4867,17 +4976,17 @@ fn bundle_can_direct_seek(bundle: &Bundle) -> bool {
 
 const MULTI_DRIVER_MAX: usize = 4;
 const MULTI_DRIVER_HIGH_CORE_MAX: usize = 8;
-const MULTI_DRIVER_MIN_STEPS: u32 = 96;
+const MULTI_DRIVER_MIN_STEPS: u32 = 48;
 
 fn parallel_driver_count(
     bundle: &Bundle,
     total_frames: u32,
     samples: u32,
     cores: usize,
-    has_studio: bool,
-    has_bakes: bool,
+    _has_studio: bool,
+    _has_bakes: bool,
 ) -> usize {
-    if has_studio || has_bakes || !bundle.studio || !bundle_can_parallel_step(bundle) {
+    if (!bundle.studio && bundle.code().contains("registerSequence")) || !bundle_can_parallel_step(bundle) {
         return 1;
     }
     if bundle.code().contains(crate::video::CARRIER) {
@@ -4888,10 +4997,10 @@ fn parallel_driver_count(
         return 1;
     }
     let max_drivers = (cores / 4).clamp(MULTI_DRIVER_MAX, MULTI_DRIVER_HIGH_CORE_MAX);
-    ((total_steps / 64) as usize).min((cores / 3).max(1)).clamp(1, max_drivers)
+    ((total_steps / 24) as usize).min((cores / 2).max(1)).clamp(1, max_drivers)
 }
 
-fn bundle_can_parallel_step(bundle: &Bundle) -> bool {
+pub(crate) fn bundle_can_parallel_step(bundle: &Bundle) -> bool {
     if !bundle_can_direct_seek(bundle) {
         return false;
     }
@@ -4916,7 +5025,7 @@ fn bundle_can_parallel_step(bundle: &Bundle) -> bool {
     user_code_regions(bundle).into_iter().all(|region| user_region_is_pure(&region))
 }
 
-fn user_code_regions(bundle: &Bundle) -> Vec<String> {
+pub(crate) fn user_code_regions(bundle: &Bundle) -> Vec<String> {
     let code = bundle.code();
     let mut regions = Vec::new();
     let mut current = String::new();
@@ -5137,9 +5246,11 @@ struct ParallelDriverSetup {
     system_fonts: bool,
     decoders: DecoderKill,
     gpu: Option<Arc<nsh_render::Gpu>>,
+    gpu_active: bool,
     delay_timeout: Duration,
     images: ImageStore,
     answers: KitAnswers,
+    shared_bakes: Option<crate::driver::SharedBakes>,
     shared_fonts: Arc<FontRegistry>,
     frames: Option<FrameSpan>,
     cancel: Cancel,
@@ -5160,44 +5271,17 @@ struct StepWindow {
 }
 
 impl StepWindow {
-    fn new(start: u32) -> Self {
+    fn new(start: u32, oldest_unemitted: u32) -> Self {
         Self {
             state: Mutex::new(StepWindowState {
                 next_chunk: start,
-                oldest_unemitted: start,
+                oldest_unemitted,
                 ready: BTreeMap::new(),
                 error: None,
                 abort: false,
             }),
             cv: Condvar::new(),
         }
-    }
-
-    fn try_claim_chunk(
-        &self,
-        end: u32,
-        chunk_size: u32,
-        max_step_ahead: u32,
-        aborted: &dyn Fn() -> bool,
-    ) -> Option<(u32, u32)> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.abort || aborted() {
-            state.abort = true;
-            self.cv.notify_all();
-            return None;
-        }
-        if state.next_chunk > end || state.ready.contains_key(&state.oldest_unemitted) {
-            return None;
-        }
-        if state.next_chunk == state.oldest_unemitted
-            || state.next_chunk < state.oldest_unemitted.saturating_add(max_step_ahead)
-        {
-            let chunk_start = state.next_chunk;
-            let chunk_end = chunk_start.saturating_add(chunk_size.saturating_sub(1)).min(end);
-            state.next_chunk = chunk_end.saturating_add(1);
-            return Some((chunk_start, chunk_end));
-        }
-        None
     }
 
     fn claim_chunk(
@@ -5296,10 +5380,17 @@ fn run_parallel_stepping(
     if start > end {
         return Ok(());
     }
-    let window = StepWindow::new(start);
-    let max_step_ahead = (driver_count as u32).saturating_mul(chunk_size).saturating_mul(2);
-    let chunk_size = chunk_size.max(1);
-    let mut primary_cursor = primary.start_frame();
+    let total = end - start + 1;
+    let primary_count = (total / (driver_count.max(1) as u32)).max(1);
+    let primary_end = start.saturating_add(primary_count - 1).min(end);
+    let worker_start = primary_end.saturating_add(1);
+    let remaining = end.saturating_sub(primary_end);
+    let workers = driver_count.saturating_sub(1).max(1) as u32;
+    let worker_chunk =
+        if remaining == 0 { chunk_size.max(1) } else { (remaining / (workers * 2)).clamp(chunk_size.max(1), 32) };
+    let max_step_ahead = workers.saturating_mul(worker_chunk).saturating_mul(2).max(32);
+    let window = StepWindow::new(worker_start, start);
+    let primary_cursor = primary.start_frame();
     let mut next_emit = start;
 
     let drain_ready = |next_emit: &mut u32, emit: &mut dyn FnMut(u32, Option<Stepped>) -> Result<(), Error>| {
@@ -5324,7 +5415,7 @@ fn run_parallel_stepping(
                 .stack_size(ENGINE_STACK_BYTES)
                 .spawn_scoped(scope, move || {
                     let cancel = extra.cancel.clone();
-                    let mut stepper = match Stepper::start_sharing(
+                    let mut stepper = match Stepper::start_with_runtime(
                         &extra.bundle,
                         StepSetup {
                             scale: extra.scale,
@@ -5343,6 +5434,8 @@ fn run_parallel_stepping(
                         Some(extra.shared_fonts.clone()),
                         false,
                         extra.frames,
+                        extra.gpu_active,
+                        extra.shared_bakes.clone(),
                         move || cancel.is_cancelled(),
                     ) {
                         Ok(mut stepper) => {
@@ -5356,7 +5449,7 @@ fn run_parallel_stepping(
                     };
                     let mut cursor = stepper.start_frame();
                     while let Some((chunk_start, chunk_end)) =
-                        window.claim_chunk(end, chunk_size, max_step_ahead, aborted)
+                        window.claim_chunk(end, worker_chunk, max_step_ahead, aborted)
                     {
                         if let Err(error) = stepper.seek_for_parallel(cursor, chunk_start) {
                             window.fail(error);
@@ -5386,53 +5479,10 @@ fn run_parallel_stepping(
             }
         }
 
-        while next_emit <= end && !window.is_aborted() {
-            if !drain_ready(&mut next_emit, emit) || next_emit > end || window.is_aborted() {
-                break;
-            }
-            if aborted() {
-                window.fail(if extra.cancel.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::engine(PAINTERS_STOPPED)
-                });
-                break;
-            }
-            let next_unclaimed = window.state.lock().unwrap_or_else(PoisonError::into_inner).next_chunk;
-            if next_unclaimed > end {
-                let Some(stepped) = window.wait_for_ready(next_emit, aborted) else { break };
-                if let Err(error) = emit(next_emit, stepped) {
-                    window.fail(error);
-                    break;
-                }
-                next_emit = next_emit.saturating_add(1);
-                window.set_oldest(next_emit);
-                continue;
-            }
-            let Some((chunk_start, chunk_end)) = window.try_claim_chunk(end, chunk_size, max_step_ahead, aborted)
-            else {
-                if window.is_aborted() || aborted() {
-                    window.fail(if extra.cancel.is_cancelled() {
-                        Error::Cancelled
-                    } else {
-                        Error::engine(PAINTERS_STOPPED)
-                    });
-                    break;
-                }
-                let Some(stepped) = window.wait_for_ready(next_emit, aborted) else { break };
-                if let Err(error) = emit(next_emit, stepped) {
-                    window.fail(error);
-                    break;
-                }
-                next_emit = next_emit.saturating_add(1);
-                window.set_oldest(next_emit);
-                continue;
-            };
-            if let Err(error) = primary.seek_for_parallel(primary_cursor, chunk_start) {
-                window.fail(error);
-                break;
-            }
-            for frame in chunk_start..=chunk_end {
+        if let Err(error) = primary.seek_for_parallel(primary_cursor, start) {
+            window.fail(error);
+        } else {
+            for frame in start..=primary_end {
                 if window.is_aborted() || aborted() {
                     if !window.is_aborted() {
                         window.fail(if extra.cancel.is_cancelled() {
@@ -5452,21 +5502,34 @@ fn run_parallel_stepping(
                     }
                 };
                 profiler.add_step(step_started.elapsed());
-                if frame == next_emit {
-                    if let Err(error) = emit(frame, stepped) {
-                        window.fail(error);
-                        break;
-                    }
-                    next_emit = next_emit.saturating_add(1);
-                    window.set_oldest(next_emit);
-                    if !drain_ready(&mut next_emit, emit) {
-                        break;
-                    }
-                } else {
-                    window.publish(frame, stepped);
+                if let Err(error) = emit(frame, stepped) {
+                    window.fail(error);
+                    break;
                 }
+                next_emit = next_emit.saturating_add(1);
+                window.set_oldest(next_emit);
             }
-            primary_cursor = chunk_end;
+        }
+
+        while next_emit <= end && !window.is_aborted() {
+            if !drain_ready(&mut next_emit, emit) || next_emit > end || window.is_aborted() {
+                break;
+            }
+            if aborted() {
+                window.fail(if extra.cancel.is_cancelled() {
+                    Error::Cancelled
+                } else {
+                    Error::engine(PAINTERS_STOPPED)
+                });
+                break;
+            }
+            let Some(stepped) = window.wait_for_ready(next_emit, aborted) else { break };
+            if let Err(error) = emit(next_emit, stepped) {
+                window.fail(error);
+                break;
+            }
+            next_emit = next_emit.saturating_add(1);
+            window.set_oldest(next_emit);
         }
     });
 
@@ -8070,6 +8133,7 @@ mod plane_tests {
             layout: FrameLayout::Nv12,
             loudness: None,
             segment_threads: Some(6),
+            spherical: None,
             subtitles: vec!["eng=/tmp/en.srt".parse().expect("valid subtitle")],
         };
         let single = settings.encoder(Path::new("out.mp4"), 30, None);
@@ -8198,6 +8262,7 @@ mod plane_tests {
             encoding: Encoding::default(),
             null_encoder,
             cache: None,
+            spherical: None,
             subtitles: Vec::new(),
         }
     }
@@ -9336,9 +9401,11 @@ mount(() => <Composition id="det" width={128} height={64} fps={30} durationInFra
                     system_fonts: false,
                     decoders,
                     gpu: None,
+                    gpu_active: false,
                     delay_timeout: Duration::from_secs(10),
                     images,
                     answers,
+                    shared_bakes: None,
                     shared_fonts,
                     frames,
                     cancel,

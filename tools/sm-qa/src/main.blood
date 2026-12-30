@@ -1,0 +1,212 @@
+namespace sm_qa
+
+pub fn usage_text() -> str {
+    "sm-qa [verify] [options]\n\n"
+}
+
+fn full_help() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("sm-qa - supermotion QA & benchmark verifier\n\n")
+    b.push_str("Usage:\n")
+    b.push_str("  sm-qa [verify] [OPTIONS]\n\n")
+    b.push_str("Options:\n")
+    b.push_str("  --bench-report PATH         Verify bench-report.json (schema 2 or 3)\n")
+    b.push_str("  --timings PATH              Verify supermotion --timings JSON (repeatable)\n")
+    b.push_str("  --baseline PATH             Baseline JSON for regression budget checks\n")
+    b.push_str("  --max-regression-pct PCT    Max allowed slowdown/FPS drop % (default: 15.0)\n")
+    b.push_str("  --min-psnr DB               Minimum GPU/CPU PSNR in dB (default: 40.0)\n")
+    b.push_str("  --min-ssim VAL              Minimum GPU/CPU SSIM (default: 0.995)\n")
+    b.push_str("  --strict-warnings           Fail if warnings array is non-empty\n")
+    b.push_str("  --beat-bpm BPM              BeatGrid tempo in BPM\n")
+    b.push_str("  --beat-offset-ms MS         BeatGrid phase offset in ms (default: 0.0)\n")
+    b.push_str("  --beat-tol-ms MS            BeatGrid cue tolerance in ms (default: 35.0)\n")
+    b.push_str("  --beat-cues SPEC            Beat cues ('0.5,1.0', '500ms', or 'name:sec')\n")
+    b.push_str("  --bloodshot-frames DIR      Directory of PNG/JPEG frames for bloodshot qa\n")
+    b.push_str("  --bloodshot-audio WAV       WAV file for bloodshot BS.1770 audio QA\n")
+    b.push_str("  --bloodshot-fps FPS         Frame rate for bloodshot qa (default: 30)\n")
+    b.push_str("  --bloodshot-cues SPEC       A/V cues forwarded to bloodshot qa --cues\n")
+    b.push_str("  --bloodshot-qa-json PATH    Parse pre-captured bloodshot qa --json output\n")
+    b.push_str("  --require-bloodshot         Fail instead of skipping if bloodshot is absent\n")
+    b.push_str("  --json                      Emit a single JSON report on stdout\n")
+    b.push_str("  -h, --help                  Show this help text\n")
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => usage_text()
+    }
+}
+
+fn parse_f64_flag(flag: str, val: str) -> f64 fails { CliError } {
+    let x = try {
+        std.num.parse_f64(val)?
+    } catch {
+        std.Malformed { .. } => fail CliError.BadArgs { msg: "invalid number '$val' for $flag" }
+    }
+    if !x.is_finite() {
+        fail CliError.BadArgs { msg: "non-finite number '$val' for $flag" }
+    }
+    x
+}
+
+fn need_value(args: [str], idx: u64, flag: str) -> str fails { CliError } {
+    if idx + 1 >= args.len() {
+        fail CliError.BadArgs { msg: "missing value after $flag" }
+    }
+    args[idx + 1].clone()
+}
+
+pub fn parse_cli_args(args: [str]) -> QaConfig fails { CliError } {
+    let cfg = QaConfig.default()
+    let i: u64 = 0
+    if args.len() > 0 && args[0] == "verify" {
+        i = 1
+    }
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            cfg.show_help = true
+            i = i + 1
+        } else if arg == "--json" {
+            cfg.emit_json = true
+            i = i + 1
+        } else if arg == "--strict-warnings" {
+            cfg.strict_warnings = true
+            i = i + 1
+        } else if arg == "--require-bloodshot" {
+            cfg.require_bloodshot = true
+            i = i + 1
+        } else if arg == "--timings" {
+            cfg.timings_paths.push(need_value(args, i, arg)?)
+            i = i + 2
+        } else if arg == "--bench-report" {
+            cfg.bench_report_path = .Some(need_value(args, i, arg)?)
+            i = i + 2
+        } else if arg == "--baseline" {
+            cfg.baseline_path = .Some(need_value(args, i, arg)?)
+            i = i + 2
+        } else if arg == "--max-regression-pct" {
+            let val = need_value(args, i, arg)?
+            cfg.max_regression_pct = parse_f64_flag(arg, val)?
+            i = i + 2
+        } else if arg == "--min-psnr" {
+            let val = need_value(args, i, arg)?
+            cfg.min_psnr_db = parse_f64_flag(arg, val)?
+            i = i + 2
+        } else if arg == "--min-ssim" {
+            let val = need_value(args, i, arg)?
+            cfg.min_ssim = parse_f64_flag(arg, val)?
+            i = i + 2
+        } else if arg == "--beat-bpm" {
+            let val = need_value(args, i, arg)?
+            cfg.beat_bpm = .Some(parse_f64_flag(arg, val)?)
+            i = i + 2
+        } else if arg == "--beat-offset-ms" {
+            let val = need_value(args, i, arg)?
+            cfg.beat_offset_ms = parse_f64_flag(arg, val)?
+            i = i + 2
+        } else if arg == "--beat-tol-ms" {
+            let val = need_value(args, i, arg)?
+            cfg.beat_tol_ms = parse_f64_flag(arg, val)?
+            i = i + 2
+        } else if arg == "--beat-cues" {
+            cfg.beat_cues_spec = .Some(need_value(args, i, arg)?)
+            i = i + 2
+        } else if arg == "--bloodshot-frames" {
+            cfg.bloodshot_frames = .Some(need_value(args, i, arg)?)
+            i = i + 2
+        } else if arg == "--bloodshot-audio" {
+            cfg.bloodshot_audio = .Some(need_value(args, i, arg)?)
+            i = i + 2
+        } else if arg == "--bloodshot-fps" {
+            cfg.bloodshot_fps = .Some(need_value(args, i, arg)?)
+            i = i + 2
+        } else if arg == "--bloodshot-cues" {
+            cfg.bloodshot_cues = .Some(need_value(args, i, arg)?)
+            i = i + 2
+        } else if arg == "--bloodshot-qa-json" {
+            cfg.bloodshot_qa_json_path = .Some(need_value(args, i, arg)?)
+            i = i + 2
+        } else {
+            fail CliError.BadArgs { msg: "unknown argument '$arg'" }
+        }
+    }
+    cfg
+}
+
+fn cli_error_message(err: CliError) -> str {
+    match err {
+        CliError.BadArgs { msg } => msg.clone(),
+        CliError.Io { msg } => msg.clone(),
+        CliError.Json { msg } => msg.clone(),
+    }
+}
+
+fn wants_json(args: [str]) -> bool {
+    for arg in args {
+        if arg == "--json" {
+            return true
+        }
+    }
+    false
+}
+
+fn write_stdout_ok(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("sm-qa: stdout error ($kind)")
+            false
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    let json_mode = wants_json(args)
+    let cfg = try {
+        parse_cli_args(args)?
+    } catch {
+        e => {
+            let msg = cli_error_message(e)
+            if json_mode {
+                let err_report = QaReport.new()
+                err_report.passed = false
+                err_report.errors.push(msg)
+                let _ = write_stdout_ok("${render_report_json(err_report)}\n")
+            } else {
+                std.sys.Stdio.eprintln("sm-qa: $msg")
+            }
+            return 2u8
+        }
+    }
+    if cfg.show_help {
+        return if write_stdout_ok(full_help()) { 0u8 } else { 2u8 }
+    }
+    let report = try {
+        run_qa(cfg)?
+    } catch {
+        e => {
+            let msg = cli_error_message(e)
+            if cfg.emit_json {
+                let err_report = QaReport.new()
+                err_report.passed = false
+                err_report.errors.push(msg)
+                let _ = write_stdout_ok("${render_report_json(err_report)}\n")
+            } else {
+                std.sys.Stdio.eprintln("sm-qa: $msg")
+            }
+            return 2u8
+        }
+    }
+    let out_text = if cfg.emit_json {
+        "${render_report_json(report)}\n"
+    } else {
+        render_report_text(report)
+    }
+    if !write_stdout_ok(out_text) {
+        return 2u8
+    }
+    if report.passed { 0u8 } else { 1u8 }
+}

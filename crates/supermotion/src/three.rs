@@ -234,7 +234,8 @@ pub(crate) fn prepare_list(list: &DisplayList, gpu: Option<&SharedGpuContext>) -
 }
 
 fn prepare_picture(picture: &GpuPicture, pixels: &Pixels, gpu: Option<&SharedGpuContext>) -> Result<(), String> {
-    if traced(&picture.scene.get(gpu)?) {
+    let scenes = picture.scene.get(gpu)?;
+    if gpu.is_none() && traced(&scenes) {
         pixels.rgba.load()?;
     }
     Ok(())
@@ -255,9 +256,6 @@ impl TextureSource for ThreeTextures {
             .get(&(Arc::as_ptr(pixels) as usize))
             .filter(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
             .map(|(_, picture)| picture.clone())?;
-        if picture.scene.get_prepared_gpu().is_ok_and(|scenes| traced(&scenes)) {
-            return None;
-        }
         Some(picture.texture.get_or_init(|| render_on_gpu(&picture, shared)).clone())
     }
 }
@@ -1119,7 +1117,7 @@ impl SharedLoader<'_> {
         };
         let child_scene = supermotion_3d::parse_scene(scene_json, &mut child_loader)?;
         let subtree_depth = 1u8.saturating_add(child_loader.max_subtree_depth);
-        let rgba = if let Some(shared) = self.gpu.filter(|_| child_scene.traced_path().is_none()) {
+        let rgba = if let Some(shared) = self.gpu {
             let renderer = RENDERER
                 .get_or_init(|| {
                     GpuRenderer::new(shared.device(), shared.queue())
@@ -1695,6 +1693,38 @@ mod tests {
             on_gpu.iter().zip(&on_cpu).map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2)).sum::<f64>();
         let db = 10.0 * (255.0f64 * 255.0 / (squared / on_gpu.len() as f64).max(1e-12)).log10();
         assert!(db >= 35.0, "the GPU picture matches the CPU picture: {db:.2} dB");
+    }
+
+    #[test]
+    fn a_cropped_traced_scene_renders_on_gpu_without_cpu_fallback() {
+        use nsh_render::Painter;
+
+        let mut gpu = match Painter::with_gpu() {
+            Ok(painter) => painter,
+            Err(error) => {
+                if cfg!(target_os = "macos") {
+                    panic!("a Mac has a Metal device: {error}");
+                }
+                return;
+            }
+        };
+        gpu.set_texture_source(Arc::new(super::ThreeTextures));
+        let (_dir, scenes) = scenes();
+        let traced = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"studio","quality":{"mode":"path","samples":2,"bounces":2,"denoise":true},"objects":[{"kind":"mesh","component":"Mesh","geometry":"sphere","args":[0.8],"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"material":{"color":[0.3,0.6,0.9],"roughness":0.3}}]}"#;
+        let hash = stored(&scenes, traced);
+        let mut paint = |crop: Option<Crop>| {
+            let mut list = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
+            list.push(carrier(&hash, 64, 48, true));
+            scenes.resolve(&mut list, crop).expect("the scene resolves");
+            super::prepare_list(&list, gpu.gpu_context()).expect("prepares GPU scene");
+            let mut out = vec![0u8; 64 * 48 * 4];
+            gpu.paint(&list, &mut out).expect("a GPU paint");
+            out
+        };
+        let whole = paint(None);
+        let cut = paint(Some(Crop::new(16, 12, 24, 20)));
+        assert_eq!(scenes.cpu_renders.load(Ordering::Relaxed), 0, "cropped traced GPU paint must not fall back to CPU");
+        assert_eq!(whole, cut, "cropped traced GPU paint matches uncropped GPU paint bit-for-bit");
     }
 
     #[test]

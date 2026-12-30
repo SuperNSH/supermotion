@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 use rapier3d::{
     dynamics::{SoftBodyBuilder, SoftBodyMaterial, SpringCoefficients},
@@ -43,7 +43,7 @@ fn firmer(along: Vector, finer: Vector) -> f32 {
 }
 
 fn cell_edges(cells: &[[u32; 4]]) -> Vec<[u32; 2]> {
-    let mut seen = HashSet::new();
+    let mut seen = BTreeSet::new();
     let corners = [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]];
     let edges = cells.iter().flat_map(|cell| corners.map(|[a, b]| [cell[a].min(cell[b]), cell[a].max(cell[b])]));
     edges.filter(|edge| seen.insert(*edge)).collect()

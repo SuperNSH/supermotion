@@ -10,7 +10,7 @@ use std::{
 
 use nsh_core::{
     Color, Command, Edges, EventKind, EventPayload, JsonValue, MountBatch, MountItem, NodeId, Point, Points, ROOT_ID,
-    Size, TextEngine, ViewKind,
+    Size, TextEngine, ViewKind, ViewStyle,
     animation::{Animator, Finished},
     canvas::render::{ImageFormat, RenderFailure},
     platform::{ColorScheme, Locale, TimeZone},
@@ -169,6 +169,8 @@ pub struct FrameOutput {
     pub time: f64,
     pub batches: Vec<MountBatch>,
 }
+
+pub(crate) type SharedBakes = Arc<Mutex<Option<(Value, Vec<crate::review::BakeReport>)>>>;
 
 #[derive(Debug, Clone)]
 pub struct DriverOptions {
@@ -382,6 +384,15 @@ pub struct Driver<M: TextEngine + 'static> {
     steps: u32,
     typeset_layouts: u64,
     live_texts: FxHashSet<NodeId>,
+    has_dynamic_layout: bool,
+    text_touched: bool,
+    capturing_step: bool,
+    step_items_non_style: bool,
+    step_style_updates: Vec<(NodeId, Box<ViewStyle>)>,
+    gpu_active: bool,
+    shared_bakes: Option<SharedBakes>,
+    timeline_state: timeline::TimelineState,
+    timeline_fast_path_steps: u64,
     #[cfg(test)]
     work_counts_calls: u64,
     settling: Arc<SettleState>,
@@ -569,6 +580,12 @@ impl<M: TextEngine + 'static> Driver<M> {
             .ok_or_else(|| Error::engine("the engine did not start"))?;
         let epoch = clock.now();
         let control = engine.control();
+        let has_dynamic_layout = timeline::bundle_has_dynamic_layout(bundle);
+        let timeline_state = if !has_dynamic_layout {
+            timeline::TimelineState::from_bundle(bundle)
+        } else {
+            timeline::TimelineState::Disabled
+        };
         let mut driver = Self {
             engine,
             control,
@@ -601,6 +618,15 @@ impl<M: TextEngine + 'static> Driver<M> {
             steps: 0,
             typeset_layouts: 0,
             live_texts: FxHashSet::default(),
+            has_dynamic_layout,
+            text_touched: false,
+            capturing_step: false,
+            step_items_non_style: false,
+            step_style_updates: Vec::new(),
+            gpu_active: false,
+            shared_bakes: None,
+            timeline_state,
+            timeline_fast_path_steps: 0,
             #[cfg(test)]
             work_counts_calls: 0,
             settling: Arc::default(),
@@ -675,6 +701,24 @@ impl<M: TextEngine + 'static> Driver<M> {
 
     pub(crate) fn share_kit_answers(&self, answers: crate::kit::KitAnswers) {
         self.kit.share_answers(answers);
+    }
+
+    pub(crate) fn share_bakes(&mut self, bakes: SharedBakes) {
+        self.shared_bakes = Some(bakes);
+    }
+
+    pub(crate) fn set_gpu_active(&mut self, active: bool) {
+        self.gpu_active = active;
+    }
+
+    pub fn set_timeline_fast_path(&mut self, enabled: bool) {
+        if !enabled {
+            self.timeline_state = timeline::TimelineState::Disabled;
+        }
+    }
+
+    pub fn timeline_fast_path_steps(&self) -> u64 {
+        self.timeline_fast_path_steps
     }
 
     pub(crate) fn assets(&self) -> AssetResolver {
@@ -844,6 +888,13 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     fn bake(&mut self, meta: &CompositionMeta) -> Result<(), Error> {
+        let cached_bakes = self.shared_bakes.as_ref().and_then(|slot| lock(slot).clone());
+        if let Some((baked, reports)) = cached_bakes {
+            self.bake_reports = reports;
+            self.host.send(BAKES_EVENT, baked).map_err(Error::engine)?;
+            self.settle()?;
+            return Ok(());
+        }
         self.host.send(BAKE_SPEC, Value::String(meta.id.clone())).map_err(Error::engine)?;
         self.settle()?;
         self.drain()?;
@@ -855,7 +906,11 @@ impl<M: TextEngine + 'static> Driver<M> {
         let cancelled = || self.cancelled.as_ref().is_some_and(|cancelled| cancelled());
         let request =
             crate::bake::Composition { specs: &reply["specs"], fps: meta.fps, frames: meta.duration_in_frames };
-        let (baked, reports) = crate::bake::declared(&request, &self.kit.assets, &self.bake_cache, &cancelled)?;
+        let (baked, reports) =
+            crate::bake::declared_with_gpu(&request, &self.kit.assets, &self.bake_cache, &cancelled, self.gpu_active)?;
+        if let Some(shared_bakes) = &self.shared_bakes {
+            *lock(shared_bakes) = Some((baked.clone(), reports.clone()));
+        }
         self.bake_reports = reports;
         self.host.send(BAKES_EVENT, baked).map_err(Error::engine)?;
         self.settle()?;
@@ -891,13 +946,30 @@ impl<M: TextEngine + 'static> Driver<M> {
                 "sub-frame {offset} of frame {frame} must follow the frame's own step, in increasing offset"
             )));
         }
-        let fps = self.selected.as_ref().expect("selected").fps;
+        let meta = self.selected.as_ref().expect("selected").clone();
         let position = f64::from(frame) + offset;
-        let time = position / fps;
+        let time = position / meta.fps;
+        if !self.kit.is_audio_pass()
+            && self.pending.is_empty()
+            && let Some(batches) = self.timeline_state.synthesize_if_verified(position, &meta)
+        {
+            self.frame_now = position;
+            self.sub_offset = offset;
+            if offset == 0.0 {
+                self.next_frame = frame + 1;
+            }
+            self.steps += 1;
+            self.timeline_fast_path_steps += 1;
+            return Ok(FrameOutput { frame, time, batches });
+        }
         self.frame_now = position;
         if position > 0.0 {
             self.advance_to(position)?;
         }
+        let observe_timeline = self.timeline_state.is_observing() && !self.kit.is_audio_pass();
+        self.capturing_step = observe_timeline;
+        self.step_items_non_style = false;
+        self.step_style_updates.clear();
         let event = if offset == 0.0 { json!(frame) } else { json!(position) };
         self.host.send(FRAME_EVENT, event).map_err(Error::engine)?;
         self.due_known = false;
@@ -906,6 +978,12 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.settle_ready()?;
         self.tick(time)?;
         self.typeset_afresh()?;
+        self.capturing_step = false;
+        if observe_timeline {
+            let updates = std::mem::take(&mut self.step_style_updates);
+            let non_style = self.step_items_non_style;
+            self.timeline_state.record_probe(position, &meta, non_style, updates);
+        }
         let batches = std::mem::take(&mut self.pending);
         self.sub_offset = offset;
         if offset == 0.0 {
@@ -994,7 +1072,11 @@ impl<M: TextEngine + 'static> Driver<M> {
 
     // why: nsh-core keeps a text's lines while its box rounds to the same pixels, so they would depend on the frames before.
     fn typeset_afresh(&mut self) -> Result<(), Error> {
+        let touched = std::mem::take(&mut self.text_touched);
         if self.kit.is_audio_pass() || self.live_texts.is_empty() {
+            return Ok(());
+        }
+        if !self.has_dynamic_layout && !touched {
             return Ok(());
         }
         for _ in 0..MAX_TYPESET_ROUNDS {
@@ -1005,6 +1087,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             let sent = self.pending.len();
             self.control.fonts_changed();
             self.settle_ready()?;
+            self.text_touched = false;
             let after = self.work_counts()?;
             self.typeset_layouts = after.layouts;
             if after.ops == before.ops {
@@ -1012,6 +1095,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 return Ok(());
             }
         }
+        self.text_touched = false;
         Ok(())
     }
 
@@ -1155,17 +1239,60 @@ impl<M: TextEngine + 'static> Driver<M> {
                         MountItem::Create { id, kind: ViewKind::Text | ViewKind::Input }
                         | MountItem::Text { id, .. } => {
                             self.live_texts.insert(*id);
+                            self.text_touched = true;
+                            if self.capturing_step {
+                                self.step_items_non_style = true;
+                            }
                         }
                         MountItem::Delete { id } => {
-                            self.live_texts.remove(id);
+                            if self.live_texts.remove(id) || !self.live_texts.is_empty() {
+                                self.text_touched = true;
+                            }
+                            if self.capturing_step {
+                                self.step_items_non_style = true;
+                            }
+                        }
+                        MountItem::Frame { id, .. } => {
+                            if self.live_texts.contains(id) {
+                                self.text_touched = true;
+                            }
+                            if self.capturing_step {
+                                self.step_items_non_style = true;
+                            }
+                        }
+                        MountItem::ViewStyle { id, style } => {
+                            if self.live_texts.contains(id) {
+                                self.text_touched = true;
+                            }
+                            if !self.capturing_step && self.timeline_state.is_observing() {
+                                self.timeline_state.record_baseline(*id, style);
+                            } else if self.capturing_step {
+                                self.step_style_updates.push((*id, style.clone()));
+                            }
+                        }
+                        MountItem::Create { .. } | MountItem::Insert { .. } | MountItem::Image { .. } => {
+                            if !self.live_texts.is_empty() {
+                                self.text_touched = true;
+                            }
+                            if self.capturing_step {
+                                self.step_items_non_style = true;
+                            }
                         }
                         MountItem::Command {
                             id: ROOT_ID,
                             command: Command::RenderCanvas { id, drawing, width, height, scale, format },
                         } => {
                             canvas_renders.push((*id, Arc::clone(drawing), *width, *height, *scale, *format));
+                            if self.capturing_step {
+                                self.step_items_non_style = true;
+                            }
                         }
-                        _ => {}
+                        MountItem::TreeOrder(_) | MountItem::Overflow { .. } => {}
+                        _ => {
+                            if self.capturing_step {
+                                self.step_items_non_style = true;
+                            }
+                        }
                     }
                 }
             }
@@ -1764,6 +1891,1989 @@ fn positive_f64(data: &Value, key: &str) -> Result<f64, String> {
     Ok(value)
 }
 
+pub(crate) mod timeline {
+    use nsh_core::{Color, MountBatch, MountItem, NodeId, Points, Transform, TransformKind, ViewStyle};
+    use rustc_hash::FxHashMap;
+
+    use crate::{bundle::Bundle, driver::CompositionMeta};
+
+    const SETTLE_THRESHOLD: f64 = 0.001;
+    const SETTLE_LIMIT_SECONDS: f64 = 60.0;
+    const SETTLE_STEP: f64 = 1.0 / 240.0;
+
+    fn is_layout_prop_key(name: &str) -> bool {
+        matches!(
+            name,
+            "width"
+                | "height"
+                | "minWidth"
+                | "maxWidth"
+                | "minHeight"
+                | "maxHeight"
+                | "left"
+                | "right"
+                | "top"
+                | "bottom"
+                | "inset"
+                | "insetInline"
+                | "insetBlock"
+                | "padding"
+                | "paddingLeft"
+                | "paddingRight"
+                | "paddingTop"
+                | "paddingBottom"
+                | "paddingInline"
+                | "paddingBlock"
+                | "margin"
+                | "marginLeft"
+                | "marginRight"
+                | "marginTop"
+                | "marginBottom"
+                | "marginInline"
+                | "marginBlock"
+                | "gap"
+                | "rowGap"
+                | "columnGap"
+                | "flex"
+                | "flexBasis"
+                | "flexGrow"
+                | "flexShrink"
+                | "fontSize"
+                | "lineHeight"
+                | "letterSpacing"
+                | "wordSpacing"
+                | "fontWeight"
+                | "whiteSpace"
+                | "textAlign"
+                | "fontFamily"
+                | "maxLines"
+                | "ellipsis"
+        )
+    }
+
+    fn expr_is_static_literal(expr: &oxc::ast::ast::Expression<'_>) -> bool {
+        use oxc::ast::ast::{Expression, UnaryOperator};
+        match expr {
+            Expression::NumericLiteral(_)
+            | Expression::StringLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_) => true,
+            Expression::TemplateLiteral(tpl) => tpl.expressions.is_empty(),
+            Expression::ParenthesizedExpression(paren) => expr_is_static_literal(&paren.expression),
+            Expression::UnaryExpression(unary) => {
+                matches!(unary.operator, UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus)
+                    && expr_is_static_literal(&unary.argument)
+            }
+            Expression::BinaryExpression(bin) => {
+                expr_is_static_literal(&bin.left) && expr_is_static_literal(&bin.right)
+            }
+            _ => false,
+        }
+    }
+
+    struct DynamicLayoutScan {
+        dynamic: bool,
+    }
+
+    impl<'a> oxc::ast_visit::Visit<'a> for DynamicLayoutScan {
+        fn visit_object_property(&mut self, it: &oxc::ast::ast::ObjectProperty<'a>) {
+            if self.dynamic {
+                return;
+            }
+            let key_name = match &it.key {
+                oxc::ast::ast::PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
+                oxc::ast::ast::PropertyKey::StringLiteral(lit) => Some(lit.value.as_str()),
+                _ => None,
+            };
+            if let Some(name) = key_name
+                && is_layout_prop_key(name)
+                && !expr_is_static_literal(&it.value)
+            {
+                self.dynamic = true;
+                return;
+            }
+            oxc::ast_visit::walk::walk_object_property(self, it);
+        }
+
+        fn visit_assignment_expression(&mut self, it: &oxc::ast::ast::AssignmentExpression<'a>) {
+            if self.dynamic {
+                return;
+            }
+            match &it.left {
+                oxc::ast::ast::AssignmentTarget::StaticMemberExpression(member)
+                    if is_layout_prop_key(member.property.name.as_str()) =>
+                {
+                    self.dynamic = true;
+                    return;
+                }
+                oxc::ast::ast::AssignmentTarget::ComputedMemberExpression(_) => {
+                    self.dynamic = true;
+                    return;
+                }
+                _ => {}
+            }
+            oxc::ast_visit::walk::walk_assignment_expression(self, it);
+        }
+    }
+
+    pub(crate) fn bundle_has_dynamic_layout(bundle: &Bundle) -> bool {
+        for region in crate::render::user_code_regions(bundle) {
+            let allocator = oxc::allocator::Allocator::default();
+            let parsed = oxc::parser::Parser::new(&allocator, &region, oxc::span::SourceType::mjs()).parse();
+            if !parsed.diagnostics.is_empty() {
+                return true;
+            }
+            let mut scan = DynamicLayoutScan { dynamic: false };
+            oxc::ast_visit::Visit::visit_program(&mut scan, &parsed.program);
+            if scan.dynamic {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub enum EaseKind {
+        Linear,
+        Quad,
+        Cubic,
+        Sin,
+        Exp,
+        Circle,
+        Quart,
+        Quint,
+        Bounce,
+        Back(f64),
+        Elastic(f64),
+        Steps(u32),
+        CubicBezier { x1: f64, y1: f64, x2: f64, y2: f64 },
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub enum EaseDir {
+        In,
+        Out,
+        InOut,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct EasingCurve {
+        pub dir: EaseDir,
+        pub kind: EaseKind,
+    }
+
+    impl EasingCurve {
+        pub fn eval(&self, t: f64) -> f64 {
+            match self.dir {
+                EaseDir::In => self.eval_raw(t),
+                EaseDir::Out => 1.0 - self.eval_raw(1.0 - t),
+                EaseDir::InOut => {
+                    if t < 0.5 {
+                        self.eval_raw(t * 2.0) / 2.0
+                    } else {
+                        1.0 - self.eval_raw((1.0 - t) * 2.0) / 2.0
+                    }
+                }
+            }
+        }
+
+        fn eval_raw(&self, t: f64) -> f64 {
+            match self.kind {
+                EaseKind::Linear => t,
+                EaseKind::Quad => t * t,
+                EaseKind::Cubic => t * t * t,
+                EaseKind::Sin => 1.0 - (t * std::f64::consts::FRAC_PI_2).cos(),
+                EaseKind::Exp => {
+                    if t == 0.0 {
+                        0.0
+                    } else {
+                        2.0_f64.powf(10.0 * (t - 1.0))
+                    }
+                }
+                EaseKind::Circle => 1.0 - (1.0 - t * t).sqrt(),
+                EaseKind::Quart => t * t * t * t,
+                EaseKind::Quint => t * t * t * t * t,
+                EaseKind::Bounce => bounce_out(t),
+                EaseKind::Back(s) => t * t * ((s + 1.0) * t - s),
+                EaseKind::Elastic(bounciness) => {
+                    let phase = bounciness * std::f64::consts::PI;
+                    1.0 - (t * std::f64::consts::FRAC_PI_2).cos().powi(3) * (t * phase).cos()
+                }
+                EaseKind::Steps(n) => {
+                    let steps = f64::from(n);
+                    (t * steps).floor().clamp(0.0, steps) / steps
+                }
+                EaseKind::CubicBezier { x1, y1, x2, y2 } => eval_cubic_bezier(x1, y1, x2, y2, t),
+            }
+        }
+    }
+
+    fn bounce_out(t: f64) -> f64 {
+        if t < 1.0 / 2.75 {
+            7.5625 * t * t
+        } else if t < 2.0 / 2.75 {
+            let u = t - 1.5 / 2.75;
+            7.5625 * u * u + 0.75
+        } else if t < 2.5 / 2.75 {
+            let u = t - 2.25 / 2.75;
+            7.5625 * u * u + 0.9375
+        } else {
+            let u = t - 2.625 / 2.75;
+            7.5625 * u * u + 0.984375
+        }
+    }
+
+    fn eval_cubic_bezier(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> f64 {
+        if t <= 0.0 {
+            return 0.0;
+        }
+        if t >= 1.0 {
+            return 1.0;
+        }
+        let cx = 3.0 * x1;
+        let bx = 3.0 * (x2 - x1) - cx;
+        let ax = 1.0 - cx - bx;
+        let cy = 3.0 * y1;
+        let by = 3.0 * (y2 - y1) - cy;
+        let ay = 1.0 - cy - by;
+        let sample_x = |u: f64| ((ax * u + bx) * u + cx) * u;
+        let sample_y = |u: f64| ((ay * u + by) * u + cy) * u;
+        let slope_x = |u: f64| (3.0 * ax * u + 2.0 * bx) * u + cx;
+
+        let mut u = t;
+        let mut solved = false;
+        for _ in 0..8 {
+            let error = sample_x(u) - t;
+            if error.abs() < 1e-7 {
+                solved = true;
+                break;
+            }
+            let slope = slope_x(u);
+            if slope.abs() < 1e-6 {
+                break;
+            }
+            u -= error / slope;
+        }
+        if !solved {
+            let mut low = 0.0;
+            let mut high = 1.0;
+            u = t;
+            for _ in 0..32 {
+                let err = sample_x(u) - t;
+                if err.abs() < 1e-7 {
+                    break;
+                }
+                if err < 0.0 {
+                    low = u;
+                } else {
+                    high = u;
+                }
+                u = (low + high) / 2.0;
+            }
+        }
+        sample_y(u)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Extrapolate {
+        Clamp,
+        Extend,
+        Identity,
+        Wrap,
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct InterpolateSpec {
+        pub input_range: Vec<f64>,
+        pub output_range: Vec<f64>,
+        pub easing: Option<Vec<Option<EasingCurve>>>,
+        pub extrapolate_left: Extrapolate,
+        pub extrapolate_right: Extrapolate,
+        pub posterize: Option<u32>,
+    }
+
+    fn wrapped(input: f64, first: f64, last: f64) -> f64 {
+        let span = last - first;
+        first + ((((input - first) % span) + span) % span)
+    }
+
+    pub fn eval_interpolate(input: f64, spec: &InterpolateSpec) -> f64 {
+        let segments = spec.input_range.len() - 1;
+        let first = spec.input_range[0];
+        let last = spec.input_range[segments];
+        let mut at = input;
+        if at < first {
+            match spec.extrapolate_left {
+                Extrapolate::Identity => return at,
+                Extrapolate::Clamp => return spec.output_range[0],
+                Extrapolate::Wrap => at = wrapped(at, first, last),
+                Extrapolate::Extend => return eval_segment(at, spec, 0),
+            }
+        }
+        if at > last {
+            match spec.extrapolate_right {
+                Extrapolate::Identity => return at,
+                Extrapolate::Clamp => return spec.output_range[segments],
+                Extrapolate::Wrap => at = wrapped(at, first, last),
+                Extrapolate::Extend => return eval_segment(at, spec, segments - 1),
+            }
+        }
+        let mut i = 0;
+        while i < segments - 1 && at >= spec.input_range[i + 1] {
+            i += 1;
+        }
+        eval_segment(at, spec, i)
+    }
+
+    fn eval_segment(input: f64, spec: &InterpolateSpec, i: usize) -> f64 {
+        let a = spec.input_range[i];
+        let b = spec.input_range[i + 1];
+        let progress = (input - a) / (b - a);
+        let ease = spec.easing.as_ref().and_then(|list| list.get(i).copied().flatten());
+        let eased = ease.map_or(progress, |c| c.eval(progress));
+        let held = match spec.posterize {
+            Some(steps) => ((eased * f64::from(steps) + 1e-9).floor()) / f64::from(steps),
+            None => eased,
+        };
+        spec.output_range[i] + (spec.output_range[i + 1] - spec.output_range[i]) * held
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct SpringParams {
+        pub mass: f64,
+        pub stiffness: f64,
+        pub damping: f64,
+        pub overshoot_clamping: bool,
+        pub from: f64,
+        pub to: f64,
+        pub delay: f64,
+        pub velocity: f64,
+        pub duration_in_frames: Option<f64>,
+        pub reverse: bool,
+        pub rest_threshold: f64,
+    }
+
+    impl Default for SpringParams {
+        fn default() -> Self {
+            Self {
+                mass: 1.0,
+                stiffness: 100.0,
+                damping: 10.0,
+                overshoot_clamping: false,
+                from: 0.0,
+                to: 1.0,
+                delay: 0.0,
+                velocity: 0.0,
+                duration_in_frames: None,
+                reverse: false,
+                rest_threshold: SETTLE_THRESHOLD,
+            }
+        }
+    }
+
+    fn spring_value(zeta: f64, omega: f64, seconds: f64, velocity: f64) -> f64 {
+        if zeta < 1.0 {
+            let damped = omega * (1.0 - zeta * zeta).sqrt();
+            return 1.0
+                - (-zeta * omega * seconds).exp()
+                    * ((damped * seconds).cos() + ((zeta * omega - velocity) / damped) * (damped * seconds).sin());
+        }
+        if (zeta - 1.0).abs() == 0.0 {
+            return 1.0 - (-omega * seconds).exp() * (1.0 + (omega - velocity) * seconds);
+        }
+        let root = omega * (zeta * zeta - 1.0).sqrt();
+        let r2 = -zeta * omega - root;
+        let r1 = (omega * omega) / r2;
+        1.0 - (-(velocity + r2) * (r1 * seconds).exp() + (r1 + velocity) * (r2 * seconds).exp()) / (r1 - r2)
+    }
+
+    fn spring_settle_seconds(omega: f64, zeta: f64, threshold: f64, velocity: f64) -> f64 {
+        let mut settle = 0.0;
+        let mut t = 0.0;
+        while t < SETTLE_LIMIT_SECONDS {
+            if (1.0 - spring_value(zeta, omega, t, velocity)).abs().partial_cmp(&threshold)
+                == Some(std::cmp::Ordering::Greater)
+                || (1.0 - spring_value(zeta, omega, t, velocity)).abs().is_nan()
+            {
+                settle = t + SETTLE_STEP;
+            }
+            t += SETTLE_STEP;
+        }
+        settle
+    }
+
+    pub fn eval_spring(frame: f64, fps: f64, p: &SpringParams) -> f64 {
+        let (omega, zeta) = if (p.mass - 1.0).abs() == 0.0 {
+            let omega = p.stiffness.sqrt();
+            (omega, p.damping / (2.0 * omega))
+        } else {
+            ((p.stiffness / p.mass).sqrt(), p.damping / (2.0 * (p.stiffness * p.mass).sqrt()))
+        };
+        let forward = frame - p.delay;
+        let mut settle_seconds = None;
+        let local = if p.reverse {
+            if let Some(duration) = p.duration_in_frames {
+                duration - forward
+            } else {
+                let s = spring_settle_seconds(omega, zeta, p.rest_threshold, p.velocity);
+                settle_seconds = Some(s);
+                (s * fps).ceil() - forward
+            }
+        } else {
+            forward
+        };
+        let elapsed = if local > 0.0 { local } else { 0.0 };
+        let seconds = if let Some(duration) = p.duration_in_frames {
+            let s = settle_seconds.unwrap_or_else(|| spring_settle_seconds(omega, zeta, p.rest_threshold, p.velocity));
+            (elapsed / duration) * s
+        } else {
+            elapsed / fps
+        };
+        let mut value = if let Some(duration) = p.duration_in_frames
+            && local >= duration
+        {
+            1.0
+        } else {
+            spring_value(zeta, omega, seconds, p.velocity)
+        };
+        if p.overshoot_clamping {
+            value = if p.to >= p.from { value.min(1.0) } else { value.max(1.0) };
+        }
+        if !value.is_finite() {
+            value = 1.0;
+        }
+        p.from + (p.to - p.from) * value
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ColorSpace {
+        Rgb,
+        Oklab,
+        Oklch,
+        Hsl,
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ColorSpec {
+        pub input_range: Vec<f64>,
+        pub rgba_stops: Vec<[f64; 4]>,
+        pub space: ColorSpace,
+        pub easing: Option<Vec<Option<EasingCurve>>>,
+        pub extrapolate_left: Extrapolate,
+        pub extrapolate_right: Extrapolate,
+        pub posterize: Option<u32>,
+    }
+
+    fn linearize_channel(c: f64) -> f64 {
+        let v = c / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    }
+
+    fn encode_channel(linear: f64) -> f64 {
+        let v = if linear <= 0.0031308 { 12.92 * linear } else { 1.055 * linear.powf(1.0 / 2.4) - 0.055 };
+        v.clamp(0.0, 1.0)
+    }
+
+    fn to_oklab(c: [f64; 4]) -> [f64; 3] {
+        let r = linearize_channel(c[0]);
+        let g = linearize_channel(c[1]);
+        let b = linearize_channel(c[2]);
+        let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+        let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+        let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+        [
+            0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
+        ]
+    }
+
+    fn oklab_to_srgb(v: [f64; 3]) -> [f64; 3] {
+        let l = (v[0] + 0.3963377774 * v[1] + 0.2158037573 * v[2]).powi(3);
+        let m = (v[0] - 0.1055613458 * v[1] - 0.0638541728 * v[2]).powi(3);
+        let s = (v[0] - 0.0894841775 * v[1] - 1.291485548 * v[2]).powi(3);
+        [
+            encode_channel(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+            encode_channel(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+            encode_channel(-0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s),
+        ]
+    }
+
+    fn rgb_to_hsl(c: [f64; 4]) -> [f64; 3] {
+        let r = c[0] / 255.0;
+        let g = c[1] / 255.0;
+        let b = c[2] / 255.0;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let lightness = (max + min) / 2.0;
+        let chroma = max - min;
+        if chroma == 0.0 {
+            return [f64::NAN, 0.0, lightness];
+        }
+        let saturation = chroma / (1.0 - (2.0 * lightness - 1.0).abs());
+        let sector = if max == r {
+            ((g - b) / chroma + 6.0) % 6.0
+        } else if max == g {
+            (b - r) / chroma + 2.0
+        } else {
+            (r - g) / chroma + 4.0
+        };
+        [sector * 60.0, saturation, lightness]
+    }
+
+    fn hsl_to_srgb(v: [f64; 3]) -> [f64; 3] {
+        let (hue, saturation, lightness) = (v[0], v[1], v[2]);
+        let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
+        let sector = (((hue % 360.0) + 360.0) % 360.0) / 60.0;
+        let x = chroma * (1.0 - ((sector % 2.0) - 1.0).abs());
+        let (r, g, b) = if sector < 1.0 {
+            (chroma, x, 0.0)
+        } else if sector < 2.0 {
+            (x, chroma, 0.0)
+        } else if sector < 3.0 {
+            (0.0, chroma, x)
+        } else if sector < 4.0 {
+            (0.0, x, chroma)
+        } else if sector < 5.0 {
+            (x, 0.0, chroma)
+        } else {
+            (chroma, 0.0, x)
+        };
+        let offset = lightness - chroma / 2.0;
+        [(r + offset).clamp(0.0, 1.0), (g + offset).clamp(0.0, 1.0), (b + offset).clamp(0.0, 1.0)]
+    }
+
+    fn to_space(c: [f64; 4], space: ColorSpace) -> [f64; 3] {
+        match space {
+            ColorSpace::Hsl => rgb_to_hsl(c),
+            ColorSpace::Oklab => to_oklab(c),
+            ColorSpace::Oklch => {
+                let lab = to_oklab(c);
+                let chroma = lab[1].hypot(lab[2]);
+                let hue = if chroma < 0.0001 { f64::NAN } else { lab[2].atan2(lab[1]).to_degrees() };
+                [lab[0], chroma, hue]
+            }
+            ColorSpace::Rgb => [c[0], c[1], c[2]],
+        }
+    }
+
+    fn from_space(v: [f64; 3], space: ColorSpace) -> [f64; 3] {
+        match space {
+            ColorSpace::Hsl => hsl_to_srgb(v),
+            ColorSpace::Oklab => oklab_to_srgb(v),
+            ColorSpace::Oklch => {
+                let rad = v[2].to_radians();
+                oklab_to_srgb([v[0], v[1] * rad.cos(), v[1] * rad.sin()])
+            }
+            ColorSpace::Rgb => v,
+        }
+    }
+
+    fn hue_sweep(from: [f64; 3], to: [f64; 3], idx: usize) -> (f64, f64) {
+        let start = if from[idx].is_nan() { to[idx] } else { from[idx] };
+        if start.is_nan() {
+            return (0.0, 0.0);
+        }
+        let end = if to[idx].is_nan() { start } else { to[idx] };
+        let mut sweep = end - start;
+        while sweep > 180.0 {
+            sweep -= 360.0;
+        }
+        while sweep <= -180.0 {
+            sweep += 360.0;
+        }
+        (start, sweep)
+    }
+
+    pub fn eval_color_spec(input: f64, spec: &ColorSpec) -> Color {
+        let alphas: Vec<f64> = spec.rgba_stops.iter().map(|c| c[3]).collect();
+        let all_opaque = alphas.iter().all(|a| (*a - 1.0).abs() == 0.0);
+        let alpha_spec = |output_range: Vec<f64>| InterpolateSpec {
+            input_range: spec.input_range.clone(),
+            output_range,
+            easing: spec.easing.clone(),
+            extrapolate_left: spec.extrapolate_left,
+            extrapolate_right: spec.extrapolate_right,
+            posterize: spec.posterize,
+        };
+        let alpha = if all_opaque { 1.0 } else { eval_interpolate(input, &alpha_spec(alphas)).clamp(0.0, 1.0) };
+        if spec.space == ColorSpace::Rgb {
+            if alpha == 0.0 {
+                return Color::TRANSPARENT;
+            }
+            let rs: Vec<f64> = spec.rgba_stops.iter().map(|c| c[0] * c[3]).collect();
+            let gs: Vec<f64> = spec.rgba_stops.iter().map(|c| c[1] * c[3]).collect();
+            let bs: Vec<f64> = spec.rgba_stops.iter().map(|c| c[2] * c[3]).collect();
+            let r = (eval_interpolate(input, &alpha_spec(rs)) / alpha).clamp(0.0, 255.0).round() as u8;
+            let g = (eval_interpolate(input, &alpha_spec(gs)) / alpha).clamp(0.0, 255.0).round() as u8;
+            let b = (eval_interpolate(input, &alpha_spec(bs)) / alpha).clamp(0.0, 255.0).round() as u8;
+            let formatted = format!("rgba({r}, {g}, {b}, {})", (alpha * 10000.0).round() / 10000.0);
+            return Color::parse(&formatted).unwrap_or(Color::TRANSPARENT);
+        }
+
+        let filled: Vec<[f64; 4]> = spec
+            .rgba_stops
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| {
+                if c[3] > 0.0 {
+                    return *c;
+                }
+                for dist in 1..spec.rgba_stops.len() {
+                    if let Some(prev) = idx.checked_sub(dist).and_then(|j| spec.rgba_stops.get(j))
+                        && prev[3] > 0.0
+                    {
+                        return [prev[0], prev[1], prev[2], 0.0];
+                    }
+                    if let Some(next) = spec.rgba_stops.get(idx + dist)
+                        && next[3] > 0.0
+                    {
+                        return [next[0], next[1], next[2], 0.0];
+                    }
+                }
+                *c
+            })
+            .collect();
+        let points: Vec<[f64; 3]> = filled.iter().map(|c| to_space(*c, spec.space)).collect();
+        let range_len = spec.input_range.len();
+        let first = spec.input_range[0];
+        let last = spec.input_range[range_len - 1];
+        let mut at = input;
+        let mut seg = 0usize;
+        let progress = if at < first && spec.extrapolate_left == Extrapolate::Clamp {
+            0.0
+        } else if at > last && spec.extrapolate_right == Extrapolate::Clamp {
+            seg = range_len - 2;
+            1.0
+        } else {
+            if (at < first && spec.extrapolate_left == Extrapolate::Wrap)
+                || (at > last && spec.extrapolate_right == Extrapolate::Wrap)
+            {
+                at = wrapped(at, first, last);
+            }
+            if at >= first && at <= last {
+                while seg < range_len - 2 && at >= spec.input_range[seg + 1] {
+                    seg += 1;
+                }
+            } else if at > last {
+                seg = range_len - 2;
+            }
+            let a = spec.input_range[seg];
+            let b = spec.input_range[seg + 1];
+            let mut p = (at - a) / (b - a);
+            if let Some(ease) = spec.easing.as_ref().and_then(|list| list.get(seg).copied().flatten()) {
+                p = ease.eval(p);
+            }
+            if let Some(steps) = spec.posterize {
+                p = ((p * f64::from(steps) + 1e-9).floor()) / f64::from(steps);
+            }
+            p
+        };
+        let from = points[seg];
+        let to = points[seg + 1];
+        let (v0, v1, v2) = match spec.space {
+            ColorSpace::Oklab => (
+                from[0] + (to[0] - from[0]) * progress,
+                from[1] + (to[1] - from[1]) * progress,
+                from[2] + (to[2] - from[2]) * progress,
+            ),
+            ColorSpace::Hsl => {
+                let (h0, hs) = hue_sweep(from, to, 0);
+                (h0 + hs * progress, from[1] + (to[1] - from[1]) * progress, from[2] + (to[2] - from[2]) * progress)
+            }
+            ColorSpace::Oklch => {
+                let (h0, hs) = hue_sweep(from, to, 2);
+                (from[0] + (to[0] - from[0]) * progress, from[1] + (to[1] - from[1]) * progress, h0 + hs * progress)
+            }
+            ColorSpace::Rgb => unreachable!(),
+        };
+        let rgb = from_space([v0, v1, v2], spec.space);
+        let r = (rgb[0] * 255.0).round() as i64;
+        let g = (rgb[1] * 255.0).round() as i64;
+        let b = (rgb[2] * 255.0).round() as i64;
+        let formatted = format!("rgba({r}, {g}, {b}, {})", (alpha * 10000.0).round() / 10000.0);
+        Color::parse(&formatted).unwrap_or(Color::TRANSPARENT)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum BinOp {
+        Add,
+        Sub,
+        Mul,
+        Div,
+        Rem,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum MathOp {
+        Sin,
+        Cos,
+        Tan,
+        Abs,
+        Floor,
+        Ceil,
+        Round,
+        Sqrt,
+        Min,
+        Max,
+        Pow,
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum ScalarExpr {
+        Frame,
+        Fps,
+        DurationInFrames,
+        Width,
+        Height,
+        Const(f64),
+        Neg(Box<ScalarExpr>),
+        Bin(BinOp, Box<ScalarExpr>, Box<ScalarExpr>),
+        Math(MathOp, Vec<ScalarExpr>),
+        Interpolate { input: Box<ScalarExpr>, spec: InterpolateSpec },
+        Spring { frame: Box<ScalarExpr>, fps: Option<Box<ScalarExpr>>, params: SpringParams },
+        AtMountZero(Box<ScalarExpr>),
+    }
+
+    impl ScalarExpr {
+        pub fn eval(&self, frame: f64, meta: &CompositionMeta) -> f64 {
+            match self {
+                Self::Frame => frame,
+                Self::Fps => meta.fps,
+                Self::DurationInFrames => f64::from(meta.duration_in_frames),
+                Self::Width => f64::from(meta.width),
+                Self::Height => f64::from(meta.height),
+                Self::Const(v) => *v,
+                Self::AtMountZero(inner) => inner.eval(0.0, meta),
+                Self::Neg(inner) => -inner.eval(frame, meta),
+                Self::Bin(op, lhs, rhs) => {
+                    let l = lhs.eval(frame, meta);
+                    let r = rhs.eval(frame, meta);
+                    match op {
+                        BinOp::Add => l + r,
+                        BinOp::Sub => l - r,
+                        BinOp::Mul => l * r,
+                        BinOp::Div => l / r,
+                        BinOp::Rem => l % r,
+                    }
+                }
+                Self::Math(op, args) => match op {
+                    MathOp::Sin => args[0].eval(frame, meta).sin(),
+                    MathOp::Cos => args[0].eval(frame, meta).cos(),
+                    MathOp::Tan => args[0].eval(frame, meta).tan(),
+                    MathOp::Abs => args[0].eval(frame, meta).abs(),
+                    MathOp::Floor => args[0].eval(frame, meta).floor(),
+                    MathOp::Ceil => args[0].eval(frame, meta).ceil(),
+                    MathOp::Round => js_math_round(args[0].eval(frame, meta)),
+                    MathOp::Sqrt => args[0].eval(frame, meta).sqrt(),
+                    MathOp::Min => args.iter().map(|a| a.eval(frame, meta)).fold(f64::INFINITY, f64::min),
+                    MathOp::Max => args.iter().map(|a| a.eval(frame, meta)).fold(f64::NEG_INFINITY, f64::max),
+                    MathOp::Pow => args[0].eval(frame, meta).powf(args[1].eval(frame, meta)),
+                },
+                Self::Interpolate { input, spec } => eval_interpolate(input.eval(frame, meta), spec),
+                Self::Spring { frame: f_expr, fps, params } => {
+                    let f = f_expr.eval(frame, meta);
+                    let resolved_fps = fps.as_ref().map_or(meta.fps, |e| e.eval(frame, meta));
+                    eval_spring(f, resolved_fps, params)
+                }
+            }
+        }
+
+        fn depends_on_frame(&self) -> bool {
+            match self {
+                Self::Frame => true,
+                Self::Fps | Self::DurationInFrames | Self::Width | Self::Height | Self::Const(_) => false,
+                Self::Neg(inner) => inner.depends_on_frame(),
+                Self::Bin(_, l, r) => l.depends_on_frame() || r.depends_on_frame(),
+                Self::Math(_, args) => args.iter().any(Self::depends_on_frame),
+                Self::Interpolate { input, .. } => input.depends_on_frame(),
+                Self::Spring { frame, fps, .. } => {
+                    frame.depends_on_frame() || fps.as_ref().is_some_and(|e| e.depends_on_frame())
+                }
+                Self::AtMountZero(_) => false,
+            }
+        }
+    }
+
+    fn js_math_round(v: f64) -> f64 {
+        (v + 0.5).floor()
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum ColorExpr {
+        Interpolate { input: Box<ScalarExpr>, spec: ColorSpec },
+        AtMountZero(Box<ColorExpr>),
+    }
+
+    impl ColorExpr {
+        pub fn eval(&self, frame: f64, meta: &CompositionMeta) -> Color {
+            match self {
+                Self::Interpolate { input, spec } => eval_color_spec(input.eval(frame, meta), spec),
+                Self::AtMountZero(inner) => inner.eval(0.0, meta),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ElementTrack {
+        pub opacity: Option<ScalarExpr>,
+        pub border_radius: Option<ScalarExpr>,
+        pub background_color: Option<ColorExpr>,
+        pub transform_ops: Option<Vec<(TransformKind, ScalarExpr)>>,
+    }
+
+    impl ElementTrack {
+        fn apply_to(&self, base: &ViewStyle, frame: f64, meta: &CompositionMeta) -> Box<ViewStyle> {
+            let mut style = base.clone();
+            if let Some(expr) = &self.opacity {
+                style.opacity = (expr.eval(frame, meta) as f32).clamp(0.0, 1.0);
+            }
+            if let Some(expr) = &self.border_radius {
+                let v = expr.eval(frame, meta);
+                style.border_radius = Points(if v.is_finite() && v >= 0.0 { v as f32 } else { 0.0 });
+            }
+            if let Some(expr) = &self.background_color {
+                style.background_color = expr.eval(frame, meta);
+            }
+            if let Some(ops) = &self.transform_ops {
+                let mut t = Transform::IDENTITY;
+                for (kind, expr) in ops {
+                    let _ = t.push(*kind, expr.eval(frame, meta) as f32);
+                }
+                style.transform = t;
+            }
+            Box::new(style)
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    enum VarBinding {
+        FrameFn,
+        Fps,
+        DurationInFrames,
+        Width,
+        Height,
+        Scalar(ScalarExpr),
+        ScalarFn(ScalarExpr),
+        Color(ColorExpr),
+        ColorFn(ColorExpr),
+        StyleTrack(Box<ElementTrack>),
+    }
+
+    fn base_ident(name: &str) -> &str {
+        name.split('$').next().unwrap_or(name)
+    }
+
+    struct InterpOpts {
+        easing: Option<Vec<Option<EasingCurve>>>,
+        left: Extrapolate,
+        right: Extrapolate,
+        posterize: Option<u32>,
+        space: Option<ColorSpace>,
+    }
+
+    struct Extractor {
+        scopes: Vec<FxHashMap<String, VarBinding>>,
+        tracks: Vec<ElementTrack>,
+        unhandled_dynamic: bool,
+    }
+
+    impl Extractor {
+        fn new() -> Self {
+            Self { scopes: vec![FxHashMap::default()], tracks: Vec::new(), unhandled_dynamic: false }
+        }
+
+        fn lookup(&self, name: &str) -> Option<&VarBinding> {
+            self.scopes.iter().rev().find_map(|s| s.get(name))
+        }
+
+        fn bind(&mut self, name: String, value: VarBinding) {
+            if let Some(top) = self.scopes.last_mut() {
+                top.insert(name, value);
+            }
+        }
+
+        fn is_frame_expr(expr: &oxc::ast::ast::Expression<'_>, env: &Self) -> bool {
+            use oxc::ast::ast::Expression;
+            match expr {
+                Expression::CallExpression(call) => {
+                    if let Expression::Identifier(id) = &call.callee {
+                        let name = id.name.as_str();
+                        if base_ident(name) == "useCurrentFrame" {
+                            return true;
+                        }
+                        if matches!(env.lookup(name), Some(VarBinding::FrameFn)) {
+                            return true;
+                        }
+                    }
+                    if let Expression::CallExpression(inner) = &call.callee
+                        && let Expression::Identifier(id) = &inner.callee
+                        && base_ident(id.name.as_str()) == "useCurrentFrame"
+                    {
+                        return true;
+                    }
+                    false
+                }
+                Expression::ParenthesizedExpression(p) => Self::is_frame_expr(&p.expression, env),
+                _ => false,
+            }
+        }
+
+        fn extract_const_number(&self, expr: &oxc::ast::ast::Expression<'_>) -> Option<f64> {
+            self.extract_scalar(expr).and_then(|e| match e {
+                ScalarExpr::Const(v) => Some(v),
+                _ => None,
+            })
+        }
+
+        fn extract_number_array(&self, expr: &oxc::ast::ast::Expression<'_>) -> Option<Vec<f64>> {
+            let oxc::ast::ast::Expression::ArrayExpression(arr) = expr else {
+                return None;
+            };
+            let mut out = Vec::with_capacity(arr.elements.len());
+            for el in &arr.elements {
+                let expr = el.as_expression()?;
+                out.push(self.extract_const_number(expr)?);
+            }
+            Some(out)
+        }
+
+        fn extract_string_array(&self, expr: &oxc::ast::ast::Expression<'_>) -> Option<Vec<[f64; 4]>> {
+            let oxc::ast::ast::Expression::ArrayExpression(arr) = expr else {
+                return None;
+            };
+            let mut out = Vec::with_capacity(arr.elements.len());
+            for el in &arr.elements {
+                let oxc::ast::ast::Expression::StringLiteral(lit) = el.as_expression()? else {
+                    return None;
+                };
+                let c = Color::parse(lit.value.as_str())?;
+                let [r, g, b, a] = c.0.to_be_bytes();
+                out.push([f64::from(r), f64::from(g), f64::from(b), f64::from(a) / 255.0]);
+            }
+            Some(out)
+        }
+
+        fn extract_easing(&self, expr: &oxc::ast::ast::Expression<'_>) -> Option<EasingCurve> {
+            use oxc::ast::ast::Expression;
+            match expr {
+                Expression::ParenthesizedExpression(p) => self.extract_easing(&p.expression),
+                Expression::StaticMemberExpression(member) => {
+                    if let Expression::Identifier(obj) = &member.object
+                        && base_ident(obj.name.as_str()) == "Easing"
+                    {
+                        let kind = match member.property.name.as_str() {
+                            "linear" => EaseKind::Linear,
+                            "quad" => EaseKind::Quad,
+                            "cubic" => EaseKind::Cubic,
+                            "sin" => EaseKind::Sin,
+                            "exp" => EaseKind::Exp,
+                            "circle" => EaseKind::Circle,
+                            "quart" => EaseKind::Quart,
+                            "quint" => EaseKind::Quint,
+                            "bounce" => EaseKind::Bounce,
+                            _ => return None,
+                        };
+                        return Some(EasingCurve { dir: EaseDir::In, kind });
+                    }
+                    None
+                }
+                Expression::CallExpression(call) => {
+                    let Expression::StaticMemberExpression(member) = &call.callee else {
+                        return None;
+                    };
+                    let Expression::Identifier(obj) = &member.object else {
+                        return None;
+                    };
+                    if base_ident(obj.name.as_str()) != "Easing" {
+                        return None;
+                    }
+                    match member.property.name.as_str() {
+                        "in" | "out" | "inOut" => {
+                            let arg = call.arguments.first()?.as_expression()?;
+                            let inner = self.extract_easing(arg)?;
+                            let dir = match member.property.name.as_str() {
+                                "in" => EaseDir::In,
+                                "out" => EaseDir::Out,
+                                _ => EaseDir::InOut,
+                            };
+                            Some(EasingCurve { dir, kind: inner.kind })
+                        }
+                        "back" => {
+                            let s = match call.arguments.first().and_then(|a| a.as_expression()) {
+                                Some(e) => self.extract_const_number(e)?,
+                                None => 1.70158,
+                            };
+                            Some(EasingCurve { dir: EaseDir::In, kind: EaseKind::Back(s) })
+                        }
+                        "elastic" => {
+                            let b = match call.arguments.first().and_then(|a| a.as_expression()) {
+                                Some(e) => self.extract_const_number(e)?,
+                                None => 1.0,
+                            };
+                            Some(EasingCurve { dir: EaseDir::In, kind: EaseKind::Elastic(b) })
+                        }
+                        "steps" => {
+                            let n = self.extract_const_number(call.arguments.first()?.as_expression()?)?;
+                            if n < 1.0 || n.fract() != 0.0 {
+                                return None;
+                            }
+                            Some(EasingCurve { dir: EaseDir::In, kind: EaseKind::Steps(n as u32) })
+                        }
+                        "bezier" => {
+                            if call.arguments.len() != 4 {
+                                return None;
+                            }
+                            let x1 = self.extract_const_number(call.arguments[0].as_expression()?)?;
+                            let y1 = self.extract_const_number(call.arguments[1].as_expression()?)?;
+                            let x2 = self.extract_const_number(call.arguments[2].as_expression()?)?;
+                            let y2 = self.extract_const_number(call.arguments[3].as_expression()?)?;
+                            if !(0.0..=1.0).contains(&x1) || !(0.0..=1.0).contains(&x2) {
+                                return None;
+                            }
+                            Some(EasingCurve { dir: EaseDir::In, kind: EaseKind::CubicBezier { x1, y1, x2, y2 } })
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+
+        fn parse_extrapolate(expr: &oxc::ast::ast::Expression<'_>) -> Option<Extrapolate> {
+            let oxc::ast::ast::Expression::StringLiteral(s) = expr else {
+                return None;
+            };
+            match s.value.as_str() {
+                "clamp" => Some(Extrapolate::Clamp),
+                "extend" => Some(Extrapolate::Extend),
+                "identity" => Some(Extrapolate::Identity),
+                "wrap" => Some(Extrapolate::Wrap),
+                _ => None,
+            }
+        }
+
+        fn parse_interp_opts(
+            &self,
+            obj: &oxc::ast::ast::ObjectExpression<'_>,
+            segments: usize,
+            allow_identity: bool,
+        ) -> Option<InterpOpts> {
+            let mut easing = None;
+            let mut left = Extrapolate::Extend;
+            let mut right = Extrapolate::Extend;
+            let mut posterize = None;
+            let mut space = None;
+            for prop in &obj.properties {
+                let oxc::ast::ast::ObjectPropertyKind::ObjectProperty(p) = prop else {
+                    return None;
+                };
+                if p.computed {
+                    return None;
+                }
+                let key = match &p.key {
+                    oxc::ast::ast::PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                    oxc::ast::ast::PropertyKey::StringLiteral(lit) => lit.value.as_str(),
+                    _ => return None,
+                };
+                match key {
+                    "easing" => {
+                        if let oxc::ast::ast::Expression::ArrayExpression(arr) = &p.value {
+                            if arr.elements.len() != segments {
+                                return None;
+                            }
+                            let mut curves = Vec::with_capacity(segments);
+                            for el in &arr.elements {
+                                curves.push(Some(self.extract_easing(el.as_expression()?)?));
+                            }
+                            easing = Some(curves);
+                        } else {
+                            let c = self.extract_easing(&p.value)?;
+                            easing = Some(vec![Some(c); segments]);
+                        }
+                    }
+                    "extrapolateLeft" => {
+                        let ex = Self::parse_extrapolate(&p.value)?;
+                        if !allow_identity && ex == Extrapolate::Identity {
+                            return None;
+                        }
+                        left = ex;
+                    }
+                    "extrapolateRight" => {
+                        let ex = Self::parse_extrapolate(&p.value)?;
+                        if !allow_identity && ex == Extrapolate::Identity {
+                            return None;
+                        }
+                        right = ex;
+                    }
+                    "posterize" => {
+                        let n = self.extract_const_number(&p.value)?;
+                        if n < 1.0 || n.fract() != 0.0 {
+                            return None;
+                        }
+                        posterize = Some(n as u32);
+                    }
+                    "space" => {
+                        let oxc::ast::ast::Expression::StringLiteral(lit) = &p.value else {
+                            return None;
+                        };
+                        space = Some(match lit.value.as_str() {
+                            "rgb" => ColorSpace::Rgb,
+                            "oklab" => ColorSpace::Oklab,
+                            "oklch" => ColorSpace::Oklch,
+                            "hsl" => ColorSpace::Hsl,
+                            _ => return None,
+                        });
+                    }
+                    _ => return None,
+                }
+            }
+            Some(InterpOpts { easing, left, right, posterize, space })
+        }
+
+        fn extract_scalar(&self, expr: &oxc::ast::ast::Expression<'_>) -> Option<ScalarExpr> {
+            use oxc::ast::ast::{BinaryOperator, Expression, UnaryOperator};
+            if Self::is_frame_expr(expr, self) {
+                return Some(ScalarExpr::Frame);
+            }
+            match expr {
+                Expression::ParenthesizedExpression(p) => self.extract_scalar(&p.expression),
+                Expression::NumericLiteral(n) if n.value.is_finite() => Some(ScalarExpr::Const(n.value)),
+                Expression::Identifier(id) => match self.lookup(id.name.as_str())? {
+                    VarBinding::Fps => Some(ScalarExpr::Fps),
+                    VarBinding::DurationInFrames => Some(ScalarExpr::DurationInFrames),
+                    VarBinding::Width => Some(ScalarExpr::Width),
+                    VarBinding::Height => Some(ScalarExpr::Height),
+                    VarBinding::Scalar(s) => Some(s.clone()),
+                    _ => None,
+                },
+                Expression::UnaryExpression(u) => match u.operator {
+                    UnaryOperator::UnaryNegation => Some(ScalarExpr::Neg(Box::new(self.extract_scalar(&u.argument)?))),
+                    UnaryOperator::UnaryPlus => self.extract_scalar(&u.argument),
+                    _ => None,
+                },
+                Expression::BinaryExpression(b) => {
+                    let op = match b.operator {
+                        BinaryOperator::Addition => BinOp::Add,
+                        BinaryOperator::Subtraction => BinOp::Sub,
+                        BinaryOperator::Multiplication => BinOp::Mul,
+                        BinaryOperator::Division => BinOp::Div,
+                        BinaryOperator::Remainder => BinOp::Rem,
+                        _ => return None,
+                    };
+                    Some(ScalarExpr::Bin(
+                        op,
+                        Box::new(self.extract_scalar(&b.left)?),
+                        Box::new(self.extract_scalar(&b.right)?),
+                    ))
+                }
+                Expression::CallExpression(call) => {
+                    if let Expression::StaticMemberExpression(member) = &call.callee
+                        && let Expression::Identifier(obj) = &member.object
+                        && obj.name.as_str() == "Math"
+                    {
+                        let op = match member.property.name.as_str() {
+                            "sin" => MathOp::Sin,
+                            "cos" => MathOp::Cos,
+                            "tan" => MathOp::Tan,
+                            "abs" => MathOp::Abs,
+                            "floor" => MathOp::Floor,
+                            "ceil" => MathOp::Ceil,
+                            "round" => MathOp::Round,
+                            "sqrt" => MathOp::Sqrt,
+                            "min" => MathOp::Min,
+                            "max" => MathOp::Max,
+                            "pow" => MathOp::Pow,
+                            _ => return None,
+                        };
+                        let expected_args = match op {
+                            MathOp::Min | MathOp::Max => 1..=16,
+                            MathOp::Pow => 2..=2,
+                            _ => 1..=1,
+                        };
+                        if !expected_args.contains(&call.arguments.len()) {
+                            return None;
+                        }
+                        let mut args = Vec::with_capacity(call.arguments.len());
+                        for a in &call.arguments {
+                            args.push(self.extract_scalar(a.as_expression()?)?);
+                        }
+                        return Some(ScalarExpr::Math(op, args));
+                    }
+                    let Expression::Identifier(callee) = &call.callee else {
+                        return None;
+                    };
+                    if call.arguments.is_empty()
+                        && let Some(VarBinding::ScalarFn(s)) = self.lookup(callee.name.as_str())
+                    {
+                        return Some(s.clone());
+                    }
+                    match base_ident(callee.name.as_str()) {
+                        "interpolate" => {
+                            if !(3..=4).contains(&call.arguments.len()) {
+                                return None;
+                            }
+                            let input = self.extract_scalar(call.arguments[0].as_expression()?)?;
+                            let input_range = self.extract_number_array(call.arguments[1].as_expression()?)?;
+                            let output_range = self.extract_number_array(call.arguments[2].as_expression()?)?;
+                            if input_range.len() < 2 || input_range.len() != output_range.len() {
+                                return None;
+                            }
+                            for i in 1..input_range.len() {
+                                if input_range[i].partial_cmp(&input_range[i - 1]) != Some(std::cmp::Ordering::Greater)
+                                {
+                                    return None;
+                                }
+                            }
+                            let (easing, left, right, posterize) = if let Some(arg) = call.arguments.get(3) {
+                                let Expression::ObjectExpression(obj) = arg.as_expression()? else {
+                                    return None;
+                                };
+                                let opts = self.parse_interp_opts(obj, input_range.len() - 1, true)?;
+                                if opts.space.is_some() {
+                                    return None;
+                                }
+                                (opts.easing, opts.left, opts.right, opts.posterize)
+                            } else {
+                                (None, Extrapolate::Extend, Extrapolate::Extend, None)
+                            };
+                            Some(ScalarExpr::Interpolate {
+                                input: Box::new(input),
+                                spec: InterpolateSpec {
+                                    input_range,
+                                    output_range,
+                                    easing,
+                                    extrapolate_left: left,
+                                    extrapolate_right: right,
+                                    posterize,
+                                },
+                            })
+                        }
+                        "spring" => {
+                            if call.arguments.len() != 1 {
+                                return None;
+                            }
+                            let Expression::ObjectExpression(obj) = call.arguments[0].as_expression()? else {
+                                return None;
+                            };
+                            let mut frame_expr = None;
+                            let mut fps_expr = None;
+                            let mut params = SpringParams::default();
+                            for prop in &obj.properties {
+                                let oxc::ast::ast::ObjectPropertyKind::ObjectProperty(p) = prop else {
+                                    return None;
+                                };
+                                let key = match &p.key {
+                                    oxc::ast::ast::PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                                    oxc::ast::ast::PropertyKey::StringLiteral(lit) => lit.value.as_str(),
+                                    _ => return None,
+                                };
+                                match key {
+                                    "frame" => frame_expr = Some(self.extract_scalar(&p.value)?),
+                                    "fps" => fps_expr = Some(Box::new(self.extract_scalar(&p.value)?)),
+                                    "from" => params.from = self.extract_const_number(&p.value)?,
+                                    "to" => params.to = self.extract_const_number(&p.value)?,
+                                    "delay" => params.delay = self.extract_const_number(&p.value)?,
+                                    "velocity" => params.velocity = self.extract_const_number(&p.value)?,
+                                    "durationInFrames" => {
+                                        let d = self.extract_const_number(&p.value)?;
+                                        if d <= 0.0 {
+                                            return None;
+                                        }
+                                        params.duration_in_frames = Some(d);
+                                    }
+                                    "reverse" => {
+                                        let Expression::BooleanLiteral(b) = &p.value else { return None };
+                                        params.reverse = b.value;
+                                    }
+                                    "durationRestThreshold" => {
+                                        let r = self.extract_const_number(&p.value)?;
+                                        if !(r > 0.0 && r < 1.0) {
+                                            return None;
+                                        }
+                                        params.rest_threshold = r;
+                                    }
+                                    "config" => {
+                                        let Expression::ObjectExpression(cfg) = &p.value else { return None };
+                                        for cprop in &cfg.properties {
+                                            let oxc::ast::ast::ObjectPropertyKind::ObjectProperty(cp) = cprop else {
+                                                return None;
+                                            };
+                                            let ck = match &cp.key {
+                                                oxc::ast::ast::PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                                                _ => return None,
+                                            };
+                                            match ck {
+                                                "mass" => {
+                                                    let v = self.extract_const_number(&cp.value)?;
+                                                    if v <= 0.0 {
+                                                        return None;
+                                                    }
+                                                    params.mass = v;
+                                                }
+                                                "stiffness" => {
+                                                    let v = self.extract_const_number(&cp.value)?;
+                                                    if v <= 0.0 {
+                                                        return None;
+                                                    }
+                                                    params.stiffness = v;
+                                                }
+                                                "damping" => {
+                                                    let v = self.extract_const_number(&cp.value)?;
+                                                    if v < 0.0 {
+                                                        return None;
+                                                    }
+                                                    params.damping = v;
+                                                }
+                                                "overshootClamping" => {
+                                                    let Expression::BooleanLiteral(b) = &cp.value else {
+                                                        return None;
+                                                    };
+                                                    params.overshoot_clamping = b.value;
+                                                }
+                                                _ => return None,
+                                            }
+                                        }
+                                    }
+                                    _ => return None,
+                                }
+                            }
+                            Some(ScalarExpr::Spring { frame: Box::new(frame_expr?), fps: fps_expr, params })
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+
+        fn extract_color(&self, expr: &oxc::ast::ast::Expression<'_>) -> Option<ColorExpr> {
+            use oxc::ast::ast::Expression;
+            if let Expression::Identifier(id) = expr
+                && let Some(VarBinding::Color(c)) = self.lookup(id.name.as_str())
+            {
+                return Some(c.clone());
+            }
+            let Expression::CallExpression(call) = expr else {
+                return None;
+            };
+            let Expression::Identifier(callee) = &call.callee else {
+                return None;
+            };
+            if call.arguments.is_empty()
+                && let Some(VarBinding::ColorFn(c)) = self.lookup(callee.name.as_str())
+            {
+                return Some(c.clone());
+            }
+            if base_ident(callee.name.as_str()) != "interpolateColors" || !(3..=4).contains(&call.arguments.len()) {
+                return None;
+            }
+            let input = self.extract_scalar(call.arguments[0].as_expression()?)?;
+            let input_range = self.extract_number_array(call.arguments[1].as_expression()?)?;
+            let rgba_stops = self.extract_string_array(call.arguments[2].as_expression()?)?;
+            if input_range.len() < 2 || input_range.len() != rgba_stops.len() {
+                return None;
+            }
+            for i in 1..input_range.len() {
+                if input_range[i].partial_cmp(&input_range[i - 1]) != Some(std::cmp::Ordering::Greater) {
+                    return None;
+                }
+            }
+            let (easing, left, right, posterize, space) = if let Some(arg) = call.arguments.get(3) {
+                let Expression::ObjectExpression(obj) = arg.as_expression()? else {
+                    return None;
+                };
+                let opts = self.parse_interp_opts(obj, input_range.len() - 1, false)?;
+                (opts.easing, opts.left, opts.right, opts.posterize, opts.space)
+            } else {
+                (None, Extrapolate::Extend, Extrapolate::Extend, None, None)
+            };
+            Some(ColorExpr::Interpolate {
+                input: Box::new(input),
+                spec: ColorSpec {
+                    input_range,
+                    rgba_stops,
+                    space: space.unwrap_or(ColorSpace::Rgb),
+                    easing,
+                    extrapolate_left: left,
+                    extrapolate_right: right,
+                    posterize,
+                },
+            })
+        }
+
+        fn extract_angle_scalar(&self, expr: &oxc::ast::ast::Expression<'_>) -> Option<ScalarExpr> {
+            use oxc::ast::ast::{BinaryOperator, Expression};
+            if let Some(s) = self.extract_scalar(expr) {
+                return Some(s);
+            }
+            match expr {
+                Expression::TemplateLiteral(tpl)
+                    if tpl.expressions.len() == 1
+                        && tpl.quasis.len() == 2
+                        && tpl.quasis[0].value.raw.is_empty()
+                        && tpl.quasis[1].value.raw == "deg" =>
+                {
+                    self.extract_scalar(&tpl.expressions[0])
+                }
+                Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => {
+                    if let Expression::StringLiteral(s) = &b.right
+                        && s.value == "deg"
+                    {
+                        self.extract_scalar(&b.left)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+
+        fn extract_style_track(&self, obj: &oxc::ast::ast::ObjectExpression<'_>) -> Option<ElementTrack> {
+            let mut track =
+                ElementTrack { opacity: None, border_radius: None, background_color: None, transform_ops: None };
+            let mut has_dynamic = false;
+            for prop in &obj.properties {
+                let oxc::ast::ast::ObjectPropertyKind::ObjectProperty(p) = prop else {
+                    return None;
+                };
+                if p.computed {
+                    return None;
+                }
+                let key = match &p.key {
+                    oxc::ast::ast::PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                    oxc::ast::ast::PropertyKey::StringLiteral(lit) => lit.value.as_str(),
+                    _ => return None,
+                };
+                match key {
+                    "opacity" => {
+                        let expr = self.extract_scalar(&p.value)?;
+                        if expr.depends_on_frame() {
+                            has_dynamic = true;
+                        }
+                        track.opacity = Some(expr);
+                    }
+                    "borderRadius" => {
+                        let expr = self.extract_scalar(&p.value)?;
+                        if expr.depends_on_frame() {
+                            has_dynamic = true;
+                        }
+                        track.border_radius = Some(expr);
+                    }
+                    "backgroundColor" => {
+                        if let Some(color) = self.extract_color(&p.value) {
+                            has_dynamic = true;
+                            track.background_color = Some(color);
+                        } else if !expr_is_static_literal(&p.value) {
+                            return None;
+                        }
+                    }
+                    "transform" => {
+                        let oxc::ast::ast::Expression::ArrayExpression(arr) = &p.value else {
+                            return None;
+                        };
+                        let mut ops = Vec::with_capacity(arr.elements.len());
+                        for el in &arr.elements {
+                            let oxc::ast::ast::Expression::ObjectExpression(item) = el.as_expression()? else {
+                                return None;
+                            };
+                            if item.properties.len() != 1 {
+                                return None;
+                            }
+                            let oxc::ast::ast::ObjectPropertyKind::ObjectProperty(tp) = &item.properties[0] else {
+                                return None;
+                            };
+                            if tp.computed {
+                                return None;
+                            }
+                            let tk = match &tp.key {
+                                oxc::ast::ast::PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                                oxc::ast::ast::PropertyKey::StringLiteral(lit) => lit.value.as_str(),
+                                _ => return None,
+                            };
+                            let kind = TransformKind::parse(tk)?;
+                            let scalar = if kind.is_angle() {
+                                self.extract_angle_scalar(&tp.value)?
+                            } else {
+                                self.extract_scalar(&tp.value)?
+                            };
+                            if scalar.depends_on_frame() {
+                                has_dynamic = true;
+                            }
+                            ops.push((kind, scalar));
+                        }
+                        track.transform_ops = Some(ops);
+                    }
+                    _ => {
+                        if !expr_is_static_literal(&p.value) {
+                            return None;
+                        }
+                    }
+                }
+            }
+            has_dynamic.then_some(track)
+        }
+
+        fn extract_return_style_object(&self, expr: &oxc::ast::ast::Expression<'_>) -> Option<ElementTrack> {
+            use oxc::ast::ast::{Expression, Statement};
+            match expr {
+                Expression::ObjectExpression(obj) => self.extract_style_track(obj),
+                Expression::ArrowFunctionExpression(arrow) => {
+                    if !arrow.params.items.is_empty() {
+                        return None;
+                    }
+                    if let Some(expr) = arrow.get_expression() {
+                        return self.extract_style_track_expr(expr);
+                    }
+                    if let Some(body) = arrow.get_function_body()
+                        && body.statements.len() == 1
+                        && let Statement::ReturnStatement(ret) = &body.statements[0]
+                        && let Some(arg) = &ret.argument
+                    {
+                        return self.extract_style_track_expr(arg);
+                    }
+                    None
+                }
+                Expression::FunctionExpression(func) => {
+                    if !func.params.items.is_empty() {
+                        return None;
+                    }
+                    let body = func.body.as_ref()?;
+                    if body.statements.len() == 1
+                        && let Statement::ReturnStatement(ret) = &body.statements[0]
+                        && let Some(arg) = &ret.argument
+                    {
+                        return self.extract_style_track_expr(arg);
+                    }
+                    None
+                }
+                Expression::Identifier(id) => match self.lookup(id.name.as_str())? {
+                    VarBinding::StyleTrack(track) => Some((**track).clone()),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+
+        fn extract_style_track_expr(&self, expr: &oxc::ast::ast::Expression<'_>) -> Option<ElementTrack> {
+            match expr {
+                oxc::ast::ast::Expression::ObjectExpression(obj) => self.extract_style_track(obj),
+                oxc::ast::ast::Expression::ParenthesizedExpression(p) => self.extract_style_track_expr(&p.expression),
+                _ => None,
+            }
+        }
+
+        fn record_declarator(&mut self, declarator: &oxc::ast::ast::VariableDeclarator<'_>) -> bool {
+            let Some(init) = &declarator.init else {
+                return false;
+            };
+            if let oxc::ast::ast::BindingPattern::BindingIdentifier(id) = &declarator.id {
+                let name = id.name.as_str().to_owned();
+                if let oxc::ast::ast::Expression::CallExpression(call) = init
+                    && let oxc::ast::ast::Expression::Identifier(callee) = &call.callee
+                    && base_ident(callee.name.as_str()) == "useCurrentFrame"
+                {
+                    self.bind(name, VarBinding::FrameFn);
+                    return true;
+                }
+                if let Some(track) = self.extract_return_style_object(init) {
+                    self.bind(name, VarBinding::StyleTrack(Box::new(track)));
+                    return true;
+                }
+                if let oxc::ast::ast::Expression::ArrowFunctionExpression(arrow) = init
+                    && arrow.params.items.is_empty()
+                    && let Some(body_expr) = arrow.get_expression()
+                {
+                    if let Some(color) = self.extract_color(body_expr) {
+                        self.bind(name, VarBinding::ColorFn(color));
+                        return true;
+                    }
+                    if let Some(scalar) = self.extract_scalar(body_expr) {
+                        self.bind(name, VarBinding::ScalarFn(scalar));
+                        return true;
+                    }
+                }
+                if Self::is_frame_expr(init, self) {
+                    self.bind(name, VarBinding::Scalar(ScalarExpr::Const(0.0)));
+                    return true;
+                }
+                if let Some(color) = self.extract_color(init) {
+                    self.bind(name, VarBinding::Color(ColorExpr::AtMountZero(Box::new(color))));
+                    return true;
+                }
+                if let Some(scalar) = self.extract_scalar(init) {
+                    let frozen =
+                        if scalar.depends_on_frame() { ScalarExpr::AtMountZero(Box::new(scalar)) } else { scalar };
+                    self.bind(name, VarBinding::Scalar(frozen));
+                    return true;
+                }
+            } else if let oxc::ast::ast::BindingPattern::ObjectPattern(pat) = &declarator.id
+                && let oxc::ast::ast::Expression::CallExpression(call) = init
+                && let oxc::ast::ast::Expression::Identifier(callee) = &call.callee
+                && base_ident(callee.name.as_str()) == "useVideoConfig"
+            {
+                for prop in &pat.properties {
+                    let key_name = match &prop.key {
+                        oxc::ast::ast::PropertyKey::StaticIdentifier(k) => k.name.as_str(),
+                        _ => continue,
+                    };
+                    let oxc::ast::ast::BindingPattern::BindingIdentifier(target) = &prop.value else {
+                        return false;
+                    };
+                    let binding = match key_name {
+                        "fps" => VarBinding::Fps,
+                        "durationInFrames" => VarBinding::DurationInFrames,
+                        "width" => VarBinding::Width,
+                        "height" => VarBinding::Height,
+                        _ => continue,
+                    };
+                    self.bind(target.name.as_str().to_owned(), binding);
+                }
+                return true;
+            }
+            false
+        }
+    }
+
+    impl<'a> oxc::ast_visit::Visit<'a> for Extractor {
+        fn visit_if_statement(&mut self, _it: &oxc::ast::ast::IfStatement<'a>) {
+            self.unhandled_dynamic = true;
+        }
+
+        fn visit_conditional_expression(&mut self, _it: &oxc::ast::ast::ConditionalExpression<'a>) {
+            self.unhandled_dynamic = true;
+        }
+
+        fn visit_switch_statement(&mut self, _it: &oxc::ast::ast::SwitchStatement<'a>) {
+            self.unhandled_dynamic = true;
+        }
+
+        fn visit_for_statement(&mut self, _it: &oxc::ast::ast::ForStatement<'a>) {
+            self.unhandled_dynamic = true;
+        }
+
+        fn visit_while_statement(&mut self, _it: &oxc::ast::ast::WhileStatement<'a>) {
+            self.unhandled_dynamic = true;
+        }
+
+        fn visit_do_while_statement(&mut self, _it: &oxc::ast::ast::DoWhileStatement<'a>) {
+            self.unhandled_dynamic = true;
+        }
+
+        fn visit_variable_declarator(&mut self, it: &oxc::ast::ast::VariableDeclarator<'a>) {
+            if !self.unhandled_dynamic && !self.record_declarator(it) {
+                oxc::ast_visit::walk::walk_variable_declarator(self, it);
+            }
+        }
+
+        fn visit_function(&mut self, it: &oxc::ast::ast::Function<'a>, flags: oxc::syntax::scope::ScopeFlags) {
+            self.scopes.push(FxHashMap::default());
+            oxc::ast_visit::walk::walk_function(self, it, flags);
+            self.scopes.pop();
+        }
+
+        fn visit_arrow_function_expression(&mut self, it: &oxc::ast::ast::ArrowFunctionExpression<'a>) {
+            self.scopes.push(FxHashMap::default());
+            oxc::ast_visit::walk::walk_arrow_function_expression(self, it);
+            self.scopes.pop();
+        }
+
+        fn visit_object_property(&mut self, it: &oxc::ast::ast::ObjectProperty<'a>) {
+            if self.unhandled_dynamic {
+                return;
+            }
+            let key = if it.computed {
+                None
+            } else {
+                match &it.key {
+                    oxc::ast::ast::PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
+                    oxc::ast::ast::PropertyKey::StringLiteral(lit) => Some(lit.value.as_str()),
+                    _ => None,
+                }
+            };
+            if key == Some("style")
+                && let Some(track) = self.extract_return_style_object(&it.value)
+            {
+                self.tracks.push(track);
+                return;
+            }
+            oxc::ast_visit::walk::walk_object_property(self, it);
+        }
+
+        fn visit_call_expression(&mut self, it: &oxc::ast::ast::CallExpression<'a>) {
+            if self.unhandled_dynamic {
+                return;
+            }
+            if let oxc::ast::ast::Expression::Identifier(callee) = &it.callee
+                && base_ident(callee.name.as_str()) == "bindProp"
+                && it.arguments.len() == 3
+                && let Some(oxc::ast::ast::Expression::StringLiteral(prop)) = it.arguments[1].as_expression()
+                && prop.value.as_str() == "style"
+                && let Some(expr) = it.arguments[2].as_expression()
+                && let Some(track) = self.extract_return_style_object(expr)
+            {
+                self.tracks.push(track);
+                oxc::ast_visit::walk::walk_argument(self, &it.arguments[0]);
+                return;
+            }
+            if Self::is_frame_expr_call(it, self) {
+                self.unhandled_dynamic = true;
+                return;
+            }
+            oxc::ast_visit::walk::walk_call_expression(self, it);
+        }
+
+        fn visit_assignment_expression(&mut self, it: &oxc::ast::ast::AssignmentExpression<'a>) {
+            if !self.unhandled_dynamic
+                && let oxc::ast::ast::AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left
+                && self.lookup(id.name.as_str()).is_some()
+            {
+                self.unhandled_dynamic = true;
+                return;
+            }
+            oxc::ast_visit::walk::walk_assignment_expression(self, it);
+        }
+
+        fn visit_identifier_reference(&mut self, it: &oxc::ast::ast::IdentifierReference<'a>) {
+            if self.unhandled_dynamic {
+                return;
+            }
+            let raw = it.name.as_str();
+            let base = base_ident(raw);
+            if matches!(
+                self.lookup(raw),
+                Some(
+                    VarBinding::FrameFn
+                        | VarBinding::Scalar(_)
+                        | VarBinding::ScalarFn(_)
+                        | VarBinding::Color(_)
+                        | VarBinding::ColorFn(_)
+                        | VarBinding::StyleTrack(_)
+                )
+            ) || matches!(base, "useCurrentFrame" | "Sequence")
+            {
+                self.unhandled_dynamic = true;
+            }
+        }
+    }
+
+    impl Extractor {
+        fn is_frame_expr_call(call: &oxc::ast::ast::CallExpression<'_>, env: &Self) -> bool {
+            use oxc::ast::ast::Expression;
+            if let Expression::Identifier(id) = &call.callee {
+                let name = id.name.as_str();
+                if base_ident(name) == "useCurrentFrame" || matches!(env.lookup(name), Some(VarBinding::FrameFn)) {
+                    return true;
+                }
+            }
+            if let Expression::CallExpression(inner) = &call.callee
+                && let Expression::Identifier(id) = &inner.callee
+                && base_ident(id.name.as_str()) == "useCurrentFrame"
+            {
+                return true;
+            }
+            false
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct BoundTrack {
+        pub node_id: NodeId,
+        pub baseline: Box<ViewStyle>,
+        pub track: ElementTrack,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct TimelinePlan {
+        candidates: Vec<ElementTrack>,
+    }
+
+    impl TimelinePlan {
+        pub fn compile_from_bundle(bundle: &Bundle) -> Option<Self> {
+            if !crate::render::bundle_can_parallel_step(bundle) {
+                return None;
+            }
+            let code = bundle.code();
+            if code.contains(crate::video::CARRIER) {
+                return None;
+            }
+            let mut candidates = Vec::new();
+            for region in crate::render::user_code_regions(bundle) {
+                if region.contains("Scene3D") || region.contains("RuntimeShader") || region.contains("Lottie") {
+                    return None;
+                }
+                let allocator = oxc::allocator::Allocator::default();
+                let parsed = oxc::parser::Parser::new(&allocator, &region, oxc::span::SourceType::mjs()).parse();
+                if !parsed.diagnostics.is_empty() {
+                    return None;
+                }
+                let mut ext = Extractor::new();
+                oxc::ast_visit::Visit::visit_program(&mut ext, &parsed.program);
+                if ext.unhandled_dynamic {
+                    return None;
+                }
+                candidates.extend(ext.tracks);
+            }
+            Some(Self { candidates })
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct BoundTimeline {
+        tracks: Vec<BoundTrack>,
+    }
+
+    impl BoundTimeline {
+        pub fn batches(&self, position: f64, meta: &CompositionMeta) -> Vec<MountBatch> {
+            if self.tracks.is_empty() {
+                return Vec::new();
+            }
+            let items = self
+                .tracks
+                .iter()
+                .map(|entry| MountItem::ViewStyle {
+                    id: entry.node_id,
+                    style: entry.track.apply_to(&entry.baseline, position, meta),
+                })
+                .collect();
+            vec![MountBatch { items }]
+        }
+    }
+
+    struct ProbeFrame {
+        position: f64,
+        updates: Vec<(NodeId, Box<ViewStyle>)>,
+    }
+
+    pub(crate) struct ProbeState {
+        plan: TimelinePlan,
+        baselines: FxHashMap<NodeId, Box<ViewStyle>>,
+        probes: Vec<ProbeFrame>,
+    }
+
+    pub(crate) enum TimelineState {
+        Disabled,
+        Observing(ProbeState),
+        Verified(BoundTimeline),
+    }
+
+    impl TimelineState {
+        pub(crate) fn from_bundle(bundle: &Bundle) -> Self {
+            match TimelinePlan::compile_from_bundle(bundle) {
+                Some(plan) => Self::Observing(ProbeState { plan, baselines: FxHashMap::default(), probes: Vec::new() }),
+                None => Self::Disabled,
+            }
+        }
+
+        pub(crate) fn is_observing(&self) -> bool {
+            matches!(self, Self::Observing(_))
+        }
+
+        pub(crate) fn record_baseline(&mut self, id: NodeId, style: &ViewStyle) {
+            if let Self::Observing(state) = self {
+                state.baselines.insert(id, Box::new(style.clone()));
+            }
+        }
+
+        pub(crate) fn record_probe(
+            &mut self,
+            position: f64,
+            meta: &CompositionMeta,
+            non_style: bool,
+            updates: Vec<(NodeId, Box<ViewStyle>)>,
+        ) {
+            let Self::Observing(state) = self else {
+                return;
+            };
+            if non_style {
+                *self = Self::Disabled;
+                return;
+            }
+            if updates.is_empty() && position == 0.0 && !state.plan.candidates.is_empty() {
+                return;
+            }
+            state.probes.push(ProbeFrame { position, updates });
+            if state.probes.len() < 3 {
+                return;
+            }
+            match bind_probes(&state.plan, &state.baselines, &state.probes, meta) {
+                Some(bound) => *self = Self::Verified(bound),
+                None => *self = Self::Disabled,
+            }
+        }
+
+        pub(crate) fn synthesize_if_verified(&self, position: f64, meta: &CompositionMeta) -> Option<Vec<MountBatch>> {
+            let Self::Verified(bound) = self else {
+                return None;
+            };
+            Some(bound.batches(position, meta))
+        }
+    }
+
+    fn bind_probes(
+        plan: &TimelinePlan,
+        baselines: &FxHashMap<NodeId, Box<ViewStyle>>,
+        probes: &[ProbeFrame],
+        meta: &CompositionMeta,
+    ) -> Option<BoundTimeline> {
+        let first_updates = &probes[0].updates;
+        if first_updates.is_empty() {
+            if plan.candidates.is_empty() && probes.iter().all(|probe| probe.updates.is_empty()) {
+                return Some(BoundTimeline { tracks: Vec::new() });
+            }
+            return None;
+        }
+        let mut node_ids = Vec::with_capacity(first_updates.len());
+        for (id, _) in first_updates {
+            if node_ids.contains(id) {
+                return None;
+            }
+            node_ids.push(*id);
+        }
+        for probe in &probes[1..] {
+            if probe.updates.len() != node_ids.len() {
+                return None;
+            }
+            for id in &node_ids {
+                if !probe.updates.iter().any(|(uid, _)| uid == id) {
+                    return None;
+                }
+            }
+        }
+        let mut used_candidates = vec![false; plan.candidates.len()];
+        let mut bound = Vec::with_capacity(node_ids.len());
+        for id in node_ids {
+            let base = baselines.get(&id)?;
+            let mut matched = None;
+            for (cand_idx, cand) in plan.candidates.iter().enumerate() {
+                let all_match = probes.iter().all(|probe| {
+                    let Some((_, observed)) = probe.updates.iter().find(|(uid, _)| *uid == id) else {
+                        return false;
+                    };
+                    let predicted = cand.apply_to(base, probe.position, meta);
+                    predicted == *observed
+                });
+                if all_match {
+                    if matched.is_some() {
+                        return None;
+                    }
+                    matched = Some((cand_idx, cand.clone()));
+                }
+            }
+            let (cand_idx, track) = matched?;
+            if used_candidates[cand_idx] {
+                return None;
+            }
+            used_candidates[cand_idx] = true;
+            bound.push(BoundTrack { node_id: id, baseline: base.clone(), track });
+        }
+        if used_candidates.iter().any(|&used| !used) {
+            return None;
+        }
+        Some(BoundTimeline { tracks: bound })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2033,5 +4143,136 @@ mount(() => <Composition id="text" width={64} height={64} fps={30} durationInFra
             normal_driver.step(frame).expect("step during text sequence");
         }
         assert!(normal_driver.work_counts_calls() > 0, "frames with mounted Text run typeset_afresh()");
+    }
+
+    #[test]
+    fn typeset_afresh_skips_work_counts_after_mount_on_static_width_text() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("nsh.json"), "{}").unwrap();
+        let static_text = dir.path().join("static-text.tsx");
+        std::fs::write(
+            &static_text,
+            r##"
+import { mount, Text, View } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "supermotion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill>
+      <Text style={{ fontSize: 18, width: 120 }}>Fixed Header</Text>
+      <View style={{ width: 64, height: 64, opacity: 0.2 + frame() * 0.05 }} />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="static-text" width={160} height={120} fps={30} durationInFrames={12} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&static_text).unwrap();
+        let mut driver =
+            Driver::start(&bundle, Size::new(Points(160.0), Points(120.0)), 1.0, nsh_core::ApproxTextEngine)
+                .expect("start driver");
+        for frame in 0..12 {
+            driver.step(frame).expect("step frame");
+        }
+        assert!(
+            driver.work_counts_calls() <= 2,
+            "static-width text must check work_counts only on mount round, got {}",
+            driver.work_counts_calls()
+        );
+    }
+
+    #[test]
+    fn timeline_plan_matches_quickjs_bit_for_bit_on_keyframes_bezier_spring_and_colors() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("nsh.json"), "{}").unwrap();
+        let entry = dir.path().join("timeline.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount, View } from "nsh";
+import { AbsoluteFill, Composition, Easing, interpolate, interpolateColors, spring, useCurrentFrame, useVideoConfig } from "supermotion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  const { fps } = useVideoConfig();
+  const fade = () => interpolate(frame(), [0, 15, 29], [0, 1, 0.25], {
+    easing: [Easing.bezier(0.25, 0.1, 0.25, 1), Easing.out(Easing.cubic)],
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+  const pop = () => spring({ frame: frame(), fps, from: 0.5, to: 1.5, config: { stiffness: 180, damping: 14 } });
+  const bg = () => interpolateColors(frame(), [0, 29], ["#ff0000", "#0000ff"], { space: "oklab" });
+  return (
+    <AbsoluteFill>
+      <View
+        style={{
+          width: 100,
+          height: 100,
+          opacity: fade(),
+          borderRadius: 4 + frame() * 0.5,
+          backgroundColor: bg(),
+          transform: [{ translateX: frame() * 3 }, { scale: pop() }, { rotate: `${frame() * 2}deg` }],
+        }}
+      />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="timeline" width={200} height={200} fps={30} durationInFrames={30} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+
+        let mut fast =
+            Driver::start(&bundle, Size::new(Points(200.0), Points(200.0)), 1.0, nsh_core::ApproxTextEngine).unwrap();
+        let mut slow =
+            Driver::start(&bundle, Size::new(Points(200.0), Points(200.0)), 1.0, nsh_core::ApproxTextEngine).unwrap();
+        slow.set_timeline_fast_path(false);
+
+        let fast_pending = fast.take_pending();
+        let slow_pending = slow.take_pending();
+        assert_eq!(format!("{fast_pending:?}"), format!("{slow_pending:?}"));
+
+        let mut fast_scene = nsh_scene::Scene::new(Size::new(Points(200.0), Points(200.0)), 1.0);
+        let mut slow_scene = nsh_scene::Scene::new(Size::new(Points(200.0), Points(200.0)), 1.0);
+        for b in &fast_pending {
+            fast_scene.apply(b);
+        }
+        for b in &slow_pending {
+            slow_scene.apply(b);
+        }
+
+        for frame in 0..30 {
+            let f_out = fast.step(frame).unwrap();
+            let s_out = slow.step(frame).unwrap();
+            assert_eq!(
+                format!("{:?}", f_out.batches),
+                format!("{:?}", s_out.batches),
+                "batches differ at frame {frame}"
+            );
+            for b in &f_out.batches {
+                fast_scene.apply(b);
+            }
+            for b in &s_out.batches {
+                slow_scene.apply(b);
+            }
+            let _ = fast_scene.tick(f_out.time);
+            let _ = slow_scene.tick(s_out.time);
+            assert_eq!(
+                fast_scene.display_list().hash(),
+                slow_scene.display_list().hash(),
+                "display list hash differs at frame {frame}"
+            );
+        }
+        assert!(
+            fast.timeline_fast_path_steps() >= 20,
+            "expected fast-path steps, got {}",
+            fast.timeline_fast_path_steps()
+        );
+        assert_eq!(slow.timeline_fast_path_steps(), 0);
     }
 }

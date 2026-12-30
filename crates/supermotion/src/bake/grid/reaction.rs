@@ -5,8 +5,8 @@ use crate::Error;
 
 pub(super) const FIELDS: &[&str] = &["feed", "kill"];
 
-const SEEDED: f32 = 0.5;
-const SHOWN: f32 = 2.5;
+pub(super) const SEEDED: f32 = 0.5;
+pub(super) const SHOWN: f32 = 2.5;
 const PARALLEL_CELLS: usize = 131_072;
 const MAX_WORKERS: usize = 8;
 
@@ -50,9 +50,9 @@ fn step_band(
 }
 
 pub(super) struct Reaction {
-    feed: f32,
-    kill: f32,
-    now: [Vec<f32>; 2],
+    pub(super) feed: f32,
+    pub(super) kill: f32,
+    pub(super) now: [Vec<f32>; 2],
     next: [Vec<f32>; 2],
 }
 

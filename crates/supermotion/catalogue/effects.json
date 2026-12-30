@@ -1888,5 +1888,140 @@
     "technical": ["oklab gradient stops", "perceptual interpolation"],
     "related": ["interpolateColors", "GradientText", "Path"],
     "example": "<GradientText colors={oklabStops([\"#ff0000\", \"#00ff00\"])}>Fresh</GradientText>"
+  },
+  {
+    "name": "RippleSurface",
+    "kind": "component",
+    "one_line": "Animated multi-source water ripples and raindrop surface with chromatic refraction, specular glints and caustics, in live WGSL or baked gridSim mode.",
+    "plain": ["pond ripples over a scene", "raindrops hitting water surface", "water reflection and refraction", "rippling pool with caustics"],
+    "technical": ["water surface shader", "caustic projection", "chromatic refraction"],
+    "related": ["rippleField", "rippleBakeSpec", "Effects", "gridSim"],
+    "example": "<RippleSurface rainRate={5} caustics={0.6}><Scene /></RippleSurface>"
+  },
+  {
+    "name": "rippleField",
+    "kind": "effect",
+    "one_line": "WGSL effect filter projecting multi-source concentric waves and raindrops with analytical normals and caustics.",
+    "plain": ["concentric wave distortion", "raindrop ripple filter", "water caustic overlay", "refractive wave effect"],
+    "technical": ["analytical wave field", "surface normal refraction"],
+    "related": ["RippleSurface", "Fx.ripple", "Fx.custom"],
+    "example": "<Effects chain={[rippleField({ rainRate: 4, caustics: 0.5 })]}><Scene /></Effects>"
+  },
+  {
+    "name": "rippleBakeSpec",
+    "kind": "function",
+    "one_line": "Builds a deterministic gridSim ripple bake spec for physics-backed RippleSurface rendering.",
+    "plain": ["bake water wave simulation", "precompute pond ripple physics", "deterministic raindrop heightfield", "wave grid bake helper"],
+    "technical": ["shallow water grid bake", "heightfield simulation"],
+    "related": ["RippleSurface", "gridSim", "useBake"],
+    "example": "const bakes = { ripples: rippleBakeSpec({ width: 256, height: 144 }) };"
+  },
+  {
+    "name": "SakuraFall",
+    "kind": "component",
+    "one_line": "Deterministic seeded cherry blossom petal layer with aerodynamic pitch-roll flutter, curl wind and depth-of-field bokeh.",
+    "plain": ["falling cherry blossom petals", "pink sakura leaves in wind", "blossom petals drifting down", "dreamy spring petal snow"],
+    "technical": ["aerodynamic petal emitter", "curl wind bokeh"],
+    "related": ["SakuraPoints3D", "Snow", "Confetti"],
+    "example": "<SakuraFall count={140} wind={0.1} bokeh={1} />"
+  },
+  {
+    "name": "SakuraPoints3D",
+    "kind": "component",
+    "one_line": "3D sakura petal cloud inside Scene3D using Points3D with custom WGSL notched petal geometry and flutter.",
+    "plain": ["3d cherry blossom petals", "petals floating in 3d space", "sakura cloud for scene3d", "blossoms with 3d camera depth"],
+    "technical": ["3d point sprite petals", "custom point shader"],
+    "related": ["SakuraFall", "Points3D", "Scene3D"],
+    "example": "<SakuraPoints3D count={180} size={0.24} wind={0.8} />"
+  },
+  {
+    "name": "MechaPart",
+    "kind": "component",
+    "one_line": "Declarative 3D mechanical joint wrapper around Group3D with optional hinge pivot offsetting.",
+    "plain": ["articulated robot joint group", "hinged 3d mecha limb", "pivot point for robot arm", "mechanical hierarchy node"],
+    "technical": ["pivoted joint transform", "hierarchical 3d rig"],
+    "related": ["MechaRig", "Group3D", "Mesh"],
+    "example": "<MechaPart pivot={[0, 0.5, 0]} rotation={[15, 0, 0]}><Mesh geometry=\"box\" /></MechaPart>"
+  },
+  {
+    "name": "MechaRig",
+    "kind": "component",
+    "one_line": "Articulated 3D mecha assembly with poseable torso, head, visor, pauldrons, arms, legs and glowing thrusters.",
+    "plain": ["poseable 3d robot figure", "articulated mecha character rig", "armored mech with thrusters", "sci fi robot 3d model"],
+    "technical": ["articulated mecha rig", "procedural armor assembly"],
+    "related": ["MechaPart", "mechaMaterials", "Scene3D"],
+    "example": "<MechaRig position={[0, -0.5, 0]} thrusterIntensity={3.2} />"
+  },
+  {
+    "name": "mechaTitaniumMaterial",
+    "kind": "function",
+    "one_line": "Procedural brushed titanium surfaceMaterial with chamfered panel seams and rim sheen.",
+    "plain": ["brushed titanium armor shader", "robot panel line metal", "scratched sci fi plating", "metallic mecha hull material"],
+    "technical": ["procedural brushed titanium", "panel seam surface shader"],
+    "related": ["mechaMaterials", "mechaAnodizedMaterial", "surfaceMaterial"],
+    "example": "const hull = mechaTitaniumMaterial({ color: \"#dce4ee\", panelScale: 2.2 });"
+  },
+  {
+    "name": "mechaAnodizedMaterial",
+    "kind": "function",
+    "one_line": "Dark anodized metallic armor surfaceMaterial with crisp mechanical panel lines.",
+    "plain": ["dark gunmetal robot paint", "anodized metal armor surface", "matte tactical mech plating", "dark mechanical frame shader"],
+    "technical": ["anodized metal surface shader", "procedural panel plating"],
+    "related": ["mechaMaterials", "mechaTitaniumMaterial", "surfaceMaterial"],
+    "example": "const darkArmor = mechaAnodizedMaterial({ color: \"#1f293d\" });"
+  },
+  {
+    "name": "mechaEmissiveMaterial",
+    "kind": "function",
+    "one_line": "Animated emissive visor scanline or plasma thruster core surfaceMaterial for 3D mecha parts.",
+    "plain": ["glowing robot visor shader", "plasma thruster core glow", "animated sci fi energy material", "pulsing neon mech visor"],
+    "technical": ["emissive visor surface shader", "thruster plasma shader"],
+    "related": ["mechaMaterials", "MechaRig", "surfaceMaterial"],
+    "example": "const visor = mechaEmissiveMaterial({ color: \"#22d3ee\", kind: \"visor\" });"
+  },
+  {
+    "name": "mechaMaterials",
+    "kind": "setting",
+    "one_line": "Ready-made procedural mecha armor material presets for titanium, anodized, crimson, cobalt, gold, frame, visor and thruster.",
+    "plain": ["robot armor material presets", "mecha metal palette kit", "titanium and gold mech finishes", "ready mecha surface materials"],
+    "technical": ["procedural armor material presets", "mecha pbr shader collection"],
+    "related": ["MechaRig", "mechaTitaniumMaterial", "materials"],
+    "example": "const { titanium, anodized, visor, thruster } = mechaMaterials;"
+  },
+  {
+    "name": "oilPaint",
+    "kind": "effect",
+    "one_line": "Directional structure-tensor Kuwahara brushwork with impasto paint-ridge specular relief and woven canvas grain.",
+    "plain": ["thick impasto oil painting", "directional brushstroke canvas look", "textured oil paint filter", "painterly canvas ridge relief"],
+    "technical": ["anisotropic kuwahara", "structure tensor brushwork", "impasto normal relief"],
+    "related": ["Fx.kuwahara", "inkWash", "risograph"],
+    "example": "<Effects chain={[oilPaint({ radius: 3, impasto: 1.1 })]}><Scene /></Effects>"
+  },
+  {
+    "name": "inkWash",
+    "kind": "effect",
+    "one_line": "Sumi-e and watercolour wash filter with pigment edge pooling, capillary bleed and fibrous washi paper grain.",
+    "plain": ["watercolour ink wash look", "sumi e brush painting filter", "bleeding ink on paper", "wet pigment edge pooling"],
+    "technical": ["sumi-e ink wash", "capillary pigment bleed"],
+    "related": ["oilPaint", "risograph", "Fx.edge"],
+    "example": "<Effects chain={[inkWash({ edgeStrength: 1, bleed: 0.85 })]}><Scene /></Effects>"
+  },
+  {
+    "name": "risograph",
+    "kind": "effect",
+    "one_line": "Two-ink overprint risograph halftone screen with rotated dot angles, misregistration and paper grain.",
+    "plain": ["two colour print poster", "retro risograph halftone grain", "misaligned ink print look", "indie zine screen print"],
+    "technical": ["risograph halftone overprint", "colour drum misregistration"],
+    "related": ["Fx.halftone", "oilPaint", "inkWash"],
+    "example": "<Effects chain={[risograph({ dotSize: 6.5, misregister: 3.5 })]}><Scene /></Effects>"
+  },
+  {
+    "name": "ArtisticFx",
+    "kind": "setting",
+    "one_line": "Collection of painterly and refractive shader effect builders: rippleField, oilPaint, inkWash and risograph.",
+    "plain": ["painterly shader effect kit", "art style filter bundle", "oil ink and ripple effects", "stylized post processing builders"],
+    "technical": ["artistic shader builder namespace"],
+    "related": ["oilPaint", "inkWash", "risograph", "rippleField"],
+    "example": "<Effects chain={[ArtisticFx.oilPaint({ impasto: 1.2 })]}><Scene /></Effects>"
   }
 ]

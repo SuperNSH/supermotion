@@ -1,0 +1,831 @@
+namespace sm_qa
+
+pub struct QaConfig {
+    timings_paths: Vec<str>,
+    bench_report_path: Option<str>,
+    baseline_path: Option<str>,
+    max_regression_pct: f64,
+    min_psnr_db: f64,
+    min_ssim: f64,
+    strict_warnings: bool,
+    beat_bpm: Option<f64>,
+    beat_offset_ms: f64,
+    beat_tol_ms: f64,
+    beat_cues_spec: Option<str>,
+    bloodshot_frames: Option<str>,
+    bloodshot_audio: Option<str>,
+    bloodshot_fps: Option<str>,
+    bloodshot_cues: Option<str>,
+    bloodshot_qa_json_path: Option<str>,
+    require_bloodshot: bool,
+    emit_json: bool,
+    show_help: bool,
+}
+
+pub fn QaConfig.default() -> QaConfig {
+    QaConfig {
+        timings_paths: Vec.new(),
+        bench_report_path: .None,
+        baseline_path: .None,
+        max_regression_pct: 15.0,
+        min_psnr_db: 40.0,
+        min_ssim: 0.995,
+        strict_warnings: false,
+        beat_bpm: .None,
+        beat_offset_ms: 0.0,
+        beat_tol_ms: 35.0,
+        beat_cues_spec: .None,
+        bloodshot_frames: .None,
+        bloodshot_audio: .None,
+        bloodshot_fps: .None,
+        bloodshot_cues: .None,
+        bloodshot_qa_json_path: .None,
+        require_bloodshot: false,
+        emit_json: false,
+        show_help: false,
+    }
+}
+
+pub struct CheckResult {
+    name: str,
+    status: str,
+    passed: bool,
+    detail: str,
+}
+
+@derive(Copy)
+pub struct QaSummary {
+    total: u64,
+    passed: u64,
+    failed: u64,
+    skipped: u64,
+}
+
+pub struct QaReport {
+    passed: bool,
+    checks: Vec<CheckResult>,
+    summary: QaSummary,
+    bloodshot_json: Option<str>,
+    errors: Vec<str>,
+}
+
+@derive(Copy)
+pub struct BeatGrid {
+    bpm: f64,
+    offset_ms: f64,
+    tolerance_ms: f64,
+}
+
+pub struct BeatCue {
+    name: str,
+    ms: f64,
+}
+
+@derive(Show)
+pub enum CliError {
+    BadArgs { msg: str },
+    Io { msg: str },
+    Json { msg: str },
+}
+
+pub fn QaReport.new() -> QaReport {
+    QaReport {
+        passed: true,
+        checks: Vec.new(),
+        summary: QaSummary { total: 0, passed: 0, failed: 0, skipped: 0 },
+        bloodshot_json: .None,
+        errors: Vec.new(),
+    }
+}
+
+pub fn QaReport.record(mut r: QaReport, name: str, status: str, passed: bool, detail: str) {
+    r.summary.total = r.summary.total + 1
+    if status == "skipped" {
+        r.summary.skipped = r.summary.skipped + 1
+    } else if passed {
+        r.summary.passed = r.summary.passed + 1
+    } else {
+        r.summary.failed = r.summary.failed + 1
+        r.passed = false
+    }
+    r.checks.push(CheckResult { name: name.clone(), status: status.clone(), passed, detail: detail.clone() })
+}
+
+pub fn QaReport.record_pass(mut r: QaReport, name: str, detail: str) {
+    r.record(name, "passed", true, detail)
+}
+
+pub fn QaReport.record_fail(mut r: QaReport, name: str, detail: str) {
+    r.record(name, "failed", false, detail)
+}
+
+pub fn QaReport.record_skip(mut r: QaReport, name: str, detail: str) {
+    r.record(name, "skipped", true, detail)
+}
+
+pub fn format_f64_2(x: f64) -> str {
+    let scaled = (x * 100.0).round().to_i64()
+    let neg = scaled < 0
+    let abs_val = if neg { -scaled } else { scaled }
+    let whole = abs_val / 100
+    let frac = abs_val % 100
+    let prefix = if neg { "-" } else { "" }
+    let pad = if frac < 10 { "0" } else { "" }
+    "${prefix}${whole}.${pad}${frac}"
+}
+
+pub fn format_f64_5(x: f64) -> str {
+    let scaled = (x * 100000.0).round().to_i64()
+    let neg = scaled < 0
+    let abs_val = if neg { -scaled } else { scaled }
+    let whole = abs_val / 100000
+    let frac = abs_val % 100000
+    let prefix = if neg { "-" } else { "" }
+    let pad = if frac < 10 {
+        "0000"
+    } else if frac < 100 {
+        "000"
+    } else if frac < 1000 {
+        "00"
+    } else if frac < 10000 {
+        "0"
+    } else {
+        ""
+    }
+    "${prefix}${whole}.${pad}${frac}"
+}
+
+fn check_finite_non_neg(v: view std.json.Value, key: str, allow_zero: bool) -> Option<str> {
+    let .Some(field) = v.get_view(key) else {
+        return .Some("missing $key")
+    }
+    let .Some(num) = field.as_f64() else {
+        return .Some("non-numeric $key")
+    }
+    if !num.is_finite() {
+        return .Some("non-finite $key")
+    }
+    if num < 0.0 {
+        return .Some("negative $key")
+    }
+    if !allow_zero && num <= 0.0 {
+        return .Some("non-positive $key")
+    }
+    .None
+}
+
+pub fn validate_timings_value(mut r: QaReport, label: str, v: view std.json.Value, strict_warnings: bool) {
+    if !v.is_object() {
+        r.record_fail("timings:$label", "timings value is not a JSON object")
+        return
+    }
+    let failures: Vec<str> = Vec.new()
+    let required_non_neg = [
+        "bundle_ms",
+        "audio_ms",
+        "step_ms",
+        "paint_ms",
+        "encode_ms",
+        "zero_copy_frames",
+        "vram_bytes",
+        "size_bytes",
+    ]
+    for key in required_non_neg {
+        if check_finite_non_neg(v, key, true) is .Some(err) {
+            failures.push(err)
+        }
+    }
+    if check_finite_non_neg(v, "fps", false) is .Some(err) {
+        failures.push(err)
+    }
+    if strict_warnings {
+        if v.get_view("warnings") is .Some(w) {
+            if w.is_array() && w.len() > 0 {
+                failures.push("warnings count ${w.len()}")
+            }
+        }
+    }
+    if failures.is_empty() {
+        r.record_pass("timings:$label", "all 9 required metrics valid")
+    } else {
+        let joined = std.text.join(failures, "; ")
+        r.record_fail("timings:$label", joined)
+    }
+}
+
+fn validate_ffprobe_value(mut r: QaReport, label: str, fp: view std.json.Value) {
+    if !fp.is_object() {
+        r.record_fail("ffprobe:$label", "ffprobe entry is not a JSON object")
+        return
+    }
+    let has_passed = fp.get_view("passed")
+    let has_valid = fp.get_view("valid")
+    let has_streams = fp.get_view("streams")
+    if has_passed is .Some(passed_v) {
+        if passed_v.as_bool() is .Some(ok) {
+            if !ok {
+                r.record_fail("ffprobe:$label", "ffprobe passed=false")
+                return
+            }
+        } else {
+            r.record_fail("ffprobe:$label", "ffprobe passed is not a boolean")
+            return
+        }
+    }
+    if has_valid is .Some(valid_v) {
+        if valid_v.as_bool() is .Some(ok) {
+            if !ok {
+                r.record_fail("ffprobe:$label", "ffprobe valid=false")
+                return
+            }
+        } else {
+            r.record_fail("ffprobe:$label", "ffprobe valid is not a boolean")
+            return
+        }
+    }
+    if has_streams is .Some(streams) {
+        if !streams.is_array() || streams.len() == 0 {
+            r.record_fail("ffprobe:$label", "ffprobe streams array is empty or invalid")
+            return
+        }
+    }
+    if has_passed is .None && has_valid is .None && has_streams is .None {
+        r.record_fail("ffprobe:$label", "ffprobe entry missing passed/valid/streams")
+        return
+    }
+    r.record_pass("ffprobe:$label", "stream metadata valid")
+}
+
+fn validate_fallback_check(mut r: QaReport, label: str, fb: view std.json.Value) {
+    if !fb.is_object() {
+        r.record_fail("fallback_check:$label", "fallback_check entry is not a JSON object")
+        return
+    }
+    let .Some(passed_v) = fb.get_view("passed") else {
+        r.record_fail("fallback_check:$label", "missing fallback_check.passed")
+        return
+    }
+    let .Some(ok) = passed_v.as_bool() else {
+        r.record_fail("fallback_check:$label", "fallback_check.passed is not a boolean")
+        return
+    }
+    let reasons: Vec<str> = Vec.new()
+    if fb.get_view("failures") is .Some(fv) {
+        if fv.is_array() {
+            for i in 0..fv.len() {
+                if fv.at_view(i) is .Some(item) {
+                    if item.as_str() is .Some(msg) {
+                        reasons.push(msg.clone())
+                    }
+                }
+            }
+        }
+    }
+    if ok && reasons.is_empty() {
+        r.record_pass("fallback_check:$label", "no silent fallbacks")
+    } else if !reasons.is_empty() {
+        let joined = std.text.join(reasons, "; ")
+        r.record_fail("fallback_check:$label", joined)
+    } else {
+        r.record_fail("fallback_check:$label", "fallback_check passed=false")
+    }
+}
+
+fn validate_parity_row(mut r: QaReport, row: view std.json.Value, min_psnr_db: f64, min_ssim: f64) {
+    let scene_name = if row.get_view("scene") is .Some(sv) {
+        sv.as_str() ?? "unknown"
+    } else {
+        "unknown"
+    }
+    let psnr_ok = if row.get_view("psnr_min_db") is .Some(pv) {
+        if pv.is_null() {
+            true
+        } else if pv.as_f64() is .Some(db) {
+            db.is_finite() && db >= min_psnr_db
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    let ssim_ok = if row.get_view("ssim_min") is .Some(sv) {
+        if sv.as_f64() is .Some(ssim) {
+            ssim.is_finite() && ssim >= min_ssim
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    let flag_ok = if row.get_view("passed") is .Some(bv) {
+        bv.as_bool() ?? false
+    } else {
+        psnr_ok && ssim_ok
+    }
+    let psnr_txt = if row.get_view("psnr_min_db") is .Some(pv) {
+        if pv.is_null() {
+            "inf"
+        } else if pv.as_f64() is .Some(db) {
+            format_f64_2(db)
+        } else {
+            "missing"
+        }
+    } else {
+        "missing"
+    }
+    let ssim_txt = if row.get_view("ssim_min") is .Some(sv) {
+        if sv.as_f64() is .Some(s) { format_f64_5(s) } else { "missing" }
+    } else {
+        "missing"
+    }
+    if psnr_ok && ssim_ok && flag_ok {
+        r.record_pass("parity:$scene_name", "psnr=${psnr_txt} dB, ssim=${ssim_txt}")
+    } else {
+        r.record_fail(
+            "parity:$scene_name",
+            "psnr=${psnr_txt} dB (min ${format_f64_2(min_psnr_db)}), ssim=${ssim_txt} (min ${format_f64_5(min_ssim)})",
+        )
+    }
+}
+
+pub fn validate_bench_report_value(
+    mut r: QaReport,
+    v: view std.json.Value,
+    min_psnr_db: f64,
+    min_ssim: f64,
+    strict_warnings: bool,
+) {
+    if !v.is_object() {
+        r.record_fail("bench_report", "bench report is not a JSON object")
+        return
+    }
+    let .Some(scenes) = v.get_view("scenes") else {
+        r.record_fail("bench_report", "missing scenes array")
+        return
+    }
+    if !scenes.is_array() || scenes.len() == 0 {
+        r.record_fail("bench_report", "scenes array is empty")
+        return
+    }
+    for i in 0..scenes.len() {
+        let .Some(row) = scenes.at_view(i) else { continue }
+        let scene_name = if row.get_view("scene") is .Some(sv) { sv.as_str() ?? "scene_$i" } else { "scene_$i" }
+        let renderer = if row.get_view("renderer") is .Some(rv) { rv.as_str() ?? "auto" } else { "auto" }
+        let label = "${scene_name}:${renderer}"
+        if row.get_view("timings") is .Some(t) {
+            if t.is_null() {
+                r.record_fail("timings:$label", "missing timings object")
+            } else {
+                validate_timings_value(mut r, label, t, strict_warnings)
+            }
+        } else {
+            r.record_fail("timings:$label", "missing timings field")
+        }
+        if strict_warnings {
+            if row.get_view("warnings") is .Some(w) {
+                if w.is_array() && w.len() > 0 {
+                    r.record_fail("warnings:$label", "${w.len()} warning(s) emitted")
+                } else {
+                    r.record_pass("warnings:$label", "zero warnings")
+                }
+            }
+        }
+        if row.get_view("determinism") is .Some(det) {
+            if det.get_view("checked") is .Some(cv) {
+                if cv.as_bool() ?? false {
+                    let det_ok = if det.get_view("passed") is .Some(pv) { pv.as_bool() ?? false } else { false }
+                    if det_ok {
+                        r.record_pass("determinism:$label", "1T == 4T == default")
+                    } else {
+                        r.record_fail("determinism:$label", "frame hash mismatch across concurrency")
+                    }
+                }
+            }
+        }
+        if row.get_view("ffprobe") is .Some(fp) {
+            if !fp.is_null() {
+                validate_ffprobe_value(mut r, label, fp)
+            }
+        }
+        if row.get_view("fallback_check") is .Some(fb) {
+            validate_fallback_check(mut r, label, fb)
+        }
+    }
+    if v.get_view("parity") is .Some(parity) {
+        if parity.is_array() {
+            for i in 0..parity.len() {
+                let .Some(prow) = parity.at_view(i) else { continue }
+                validate_parity_row(mut r, prow, min_psnr_db, min_ssim)
+            }
+        }
+    }
+}
+
+fn scene_wall_and_fps(row: view std.json.Value) -> Option<(f64, f64)> {
+    let .Some(def) = row.get_view("default") else {
+        return .None
+    }
+    let .Some(wall_v) = def.get_view("wall_median_s") else {
+        return .None
+    }
+    let .Some(fps_v) = def.get_view("fps_median") else {
+        return .None
+    }
+    let .Some(wall) = wall_v.as_f64() else { return .None }
+    let .Some(fps) = fps_v.as_f64() else { return .None }
+    if wall > 0.0 && fps > 0.0 && wall.is_finite() && fps.is_finite() {
+        .Some((wall, fps))
+    } else {
+        .None
+    }
+}
+
+pub fn check_regression_values(
+    mut r: QaReport,
+    current: view std.json.Value,
+    baseline: view std.json.Value,
+    max_regression_pct: f64,
+) {
+    if current.get_view("scenes") is .Some(cur_scenes) && baseline.get_view("scenes") is .Some(base_scenes) {
+        if !cur_scenes.is_array() || !base_scenes.is_array() {
+            r.record_fail("regression", "invalid scenes array in regression comparison")
+            return
+        }
+        let compared: u64 = 0
+        for i in 0..cur_scenes.len() {
+            let .Some(crow) = cur_scenes.at_view(i) else { continue }
+            let cname = if crow.get_view("scene") is .Some(sv) { sv.as_str() ?? "" } else { "" }
+            let crend = if crow.get_view("renderer") is .Some(rv) { rv.as_str() ?? "" } else { "" }
+            let .Some(cmetrics) = scene_wall_and_fps(crow) else { continue }
+            let found: Option<(f64, f64)> = .None
+            for j in 0..base_scenes.len() {
+                let .Some(brow) = base_scenes.at_view(j) else { continue }
+                let bname = if brow.get_view("scene") is .Some(sv) { sv.as_str() ?? "" } else { "" }
+                let brend = if brow.get_view("renderer") is .Some(rv) { rv.as_str() ?? "" } else { "" }
+                if bname == cname && brend == crend {
+                    found = scene_wall_and_fps(brow)
+                    break
+                }
+            }
+            let .Some(bmetrics) = found else { continue }
+            compared = compared + 1
+            let wall_reg_pct = ((cmetrics.0 - bmetrics.0) / bmetrics.0) * 100.0
+            let fps_drop_pct = ((bmetrics.1 - cmetrics.1) / bmetrics.1) * 100.0
+            let label = "regression:${cname}:${crend}"
+            if wall_reg_pct <= max_regression_pct && fps_drop_pct <= max_regression_pct {
+                r.record_pass(
+                    label,
+                    "wall ${format_f64_2(wall_reg_pct)}%, fps_drop ${format_f64_2(fps_drop_pct)}% within ${format_f64_2(max_regression_pct)}%",
+                )
+            } else {
+                r.record_fail(
+                    label,
+                    "wall +${format_f64_2(wall_reg_pct)}% / fps -${format_f64_2(fps_drop_pct)}% exceeds ${format_f64_2(max_regression_pct)}%",
+                )
+            }
+        }
+        if compared == 0 {
+            r.record_fail("regression", "no matching (scene, renderer) pairs found in baseline")
+        }
+        return
+    }
+    if current.get_view("total_ms") is .Some(ctv) && baseline.get_view("total_ms") is .Some(btv) {
+        if ctv.as_f64() is .Some(ct) && btv.as_f64() is .Some(bt) && bt > 0.0 {
+            let reg_pct = ((ct - bt) / bt) * 100.0
+            if reg_pct <= max_regression_pct {
+                r.record_pass("regression:timings", "total_ms ${format_f64_2(reg_pct)}% within ${format_f64_2(max_regression_pct)}%")
+            } else {
+                r.record_fail("regression:timings", "total_ms +${format_f64_2(reg_pct)}% exceeds ${format_f64_2(max_regression_pct)}%")
+            }
+            return
+        }
+    }
+    r.record_fail("regression", "incompatible current/baseline JSON layouts")
+}
+
+pub fn BeatGrid.period_ms(g: BeatGrid) -> f64 {
+    60000.0 / g.bpm
+}
+
+pub fn BeatGrid.delta_ms(g: BeatGrid, cue_ms: f64) -> f64 {
+    let period = g.period_ms()
+    let rel = cue_ms - g.offset_ms
+    let nearest_idx = (rel / period).round()
+    let beat_ms = g.offset_ms + nearest_idx * period
+    cue_ms - beat_ms
+}
+
+pub fn BeatGrid.is_aligned(g: BeatGrid, cue_ms: f64) -> bool {
+    g.delta_ms(cue_ms).abs() <= g.tolerance_ms
+}
+
+pub fn parse_beat_cues(spec: str) -> Vec<BeatCue> fails { CliError } {
+    let out: Vec<BeatCue> = Vec.new()
+    let parts = spec.split(",")
+    for raw in parts {
+        let item = raw.trim()
+        if item.is_empty() {
+            continue
+        }
+        let colon_pos = item.find(":") ?? item.len()
+        let (label, time_str) = if colon_pos < item.len() {
+            (item[0..colon_pos].trim(), item[(colon_pos + 1)..item.len()].trim())
+        } else {
+            (item.clone(), item.clone())
+        }
+        let ms = if time_str.ends_with("ms") {
+            let num_part = time_str[0..(time_str.len() - 2)].trim()
+            try {
+                std.num.parse_f64(num_part)?
+            } catch {
+                std.Malformed { .. } => fail CliError.BadArgs { msg: "invalid beat cue '$item'" }
+            }
+        } else {
+            let secs = try {
+                std.num.parse_f64(time_str)?
+            } catch {
+                std.Malformed { .. } => fail CliError.BadArgs { msg: "invalid beat cue '$item'" }
+            }
+            secs * 1000.0
+        }
+        if !ms.is_finite() || ms < 0.0 {
+            fail CliError.BadArgs { msg: "negative or non-finite beat cue '$item'" }
+        }
+        out.push(BeatCue { name: label, ms })
+    }
+    out
+}
+
+pub fn validate_beat_cues(mut r: QaReport, grid: BeatGrid, cues: Vec<BeatCue>) {
+    if grid.bpm <= 0.0 || !grid.bpm.is_finite() || grid.tolerance_ms < 0.0 || !grid.tolerance_ms.is_finite() {
+        r.record_fail("beatgrid", "invalid BeatGrid parameters")
+        return
+    }
+    if cues.is_empty() {
+        r.record_fail("beatgrid", "no beat cues supplied")
+        return
+    }
+    let bad: Vec<str> = Vec.new()
+    let max_abs = 0.0
+    for cue in cues {
+        let d = grid.delta_ms(cue.ms)
+        let abs_d = d.abs()
+        if abs_d > max_abs {
+            max_abs = abs_d
+        }
+        if abs_d > grid.tolerance_ms {
+            bad.push("${cue.name} (${format_f64_2(d)} ms)")
+        }
+    }
+    if bad.is_empty() {
+        r.record_pass(
+            "beatgrid",
+            "${cues.len()} cue(s) aligned at ${format_f64_2(grid.bpm)} BPM (max_delta=${format_f64_2(max_abs)} ms <= ${format_f64_2(grid.tolerance_ms)} ms)",
+        )
+    } else {
+        r.record_fail(
+            "beatgrid",
+            "off-beat cue(s): ${std.text.join(bad, ", ")} (tol=${format_f64_2(grid.tolerance_ms)} ms)",
+        )
+    }
+}
+
+pub fn validate_bloodshot_qa_text(mut r: QaReport, json_text: str) fails { CliError } {
+    let clean_json = json_text.trim()
+    let parsed = try {
+        std.json.Value.parse(clean_json)?
+    } catch {
+        std.json.Bad { .. } => fail CliError.Json { msg: "invalid JSON from bloodshot qa" }
+    }
+    if !parsed.is_object() {
+        fail CliError.Json { msg: "bloodshot qa output is not a JSON object" }
+    }
+    r.bloodshot_json = .Some(clean_json)
+    let overall_ok = if parsed.get_view("passed") is .Some(pv) { pv.as_bool() ?? false } else { false }
+    let pic_detail = if parsed.get_view("picture") is .Some(pic) {
+        if pic.is_object() {
+            let fv = if pic.get_view("flash_violations") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+            let fw = if pic.get_view("flash_warnings") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+            let frames = if pic.get_view("frames") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+            "frames=${frames}, wcag_flash_violations=${fv}, flash_warnings=${fw}"
+        } else {
+            "no_picture"
+        }
+    } else {
+        "no_picture"
+    }
+    let audio_detail = if parsed.get_view("audio") is .Some(aud) {
+        if aud.is_object() {
+            let lufs = if aud.get_view("integrated_lufs") is .Some(v) {
+                if v.as_f64() is .Some(x) { format_f64_2(x) } else { "?" }
+            } else {
+                "?"
+            }
+            let tp = if aud.get_view("true_peak_dbtp") is .Some(v) {
+                if v.as_f64() is .Some(x) { format_f64_2(x) } else { "?" }
+            } else {
+                "?"
+            }
+            let aok = if aud.get_view("passed") is .Some(v) { v.as_bool() ?? false } else { false }
+            "audio_ok=${aok}, lufs=${lufs}, true_peak=${tp}"
+        } else {
+            "no_audio"
+        }
+    } else {
+        "no_audio"
+    }
+    if overall_ok {
+        r.record_pass("bloodshot_qa", "${pic_detail}; ${audio_detail}")
+    } else {
+        r.record_fail("bloodshot_qa", "${pic_detail}; ${audio_detail}")
+    }
+}
+
+fn build_bloodshot_cmd(exe: str, cfg: QaConfig) -> std.sys.Command {
+    let cmd = std.sys.command(exe)
+    cmd.args.push("qa")
+    if cfg.bloodshot_frames is .Some(dir) {
+        cmd.args.push("--frames")
+        cmd.args.push(dir.clone())
+        cmd.args.push("--flicker")
+        if cfg.bloodshot_fps is .Some(fps) {
+            cmd.args.push("--fps")
+            cmd.args.push(fps.clone())
+        } else {
+            cmd.args.push("--fps")
+            cmd.args.push("30")
+        }
+    }
+    if cfg.bloodshot_audio is .Some(wav) {
+        cmd.args.push("--audio")
+        cmd.args.push(wav.clone())
+    }
+    if cfg.bloodshot_cues is .Some(cues) {
+        cmd.args.push("--cues")
+        cmd.args.push(cues.clone())
+    }
+    cmd.args.push("--json")
+    cmd
+}
+
+pub fn run_bloodshot_qa(mut r: QaReport, cfg: QaConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    if cfg.bloodshot_qa_json_path is .Some(path) {
+        let content = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } => fail CliError.Io { msg: "failed reading bloodshot QA JSON '$path'" },
+            std.Malformed { .. } => fail CliError.Io { msg: "non-UTF-8 bloodshot QA JSON '$path'" },
+        }
+        validate_bloodshot_qa_text(mut r, content)?
+        return
+    }
+    if cfg.bloodshot_frames is .None && cfg.bloodshot_audio is .None {
+        return
+    }
+    let exe_opt = std.sys.which("bloodshot", std.sys.WhichMode.BinaryOnly)
+    let .Some(exe) = exe_opt else {
+        if cfg.require_bloodshot {
+            r.record_fail("bloodshot_qa", "bloodshot binary not found on PATH")
+        } else {
+            r.record_skip("bloodshot_qa", "bloodshot not found on PATH")
+        }
+        return
+    }
+    let cmd = build_bloodshot_cmd(exe, cfg)
+    // why: bloodshot qa exits 1 when QA checks fail while still writing valid JSON to stdout.
+    let stdout_text = try {
+        let out = std.sys.Process.run(cmd)?
+        out.stdout
+    } catch {
+        std.sys.Nonzero { output } => {
+            if output.stdout.trim().is_empty() {
+                fail CliError.Io { msg: "bloodshot qa failed: ${output.stderr}" }
+            }
+            output.stdout
+        },
+        std.sys.IoError { .. } => fail CliError.Io { msg: "failed executing bloodshot qa" },
+    }
+    validate_bloodshot_qa_text(mut r, stdout_text)?
+}
+
+pub fn read_json_file(path: str) -> std.json.Value needs { std.sys.Fs } fails { CliError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail CliError.Io { msg: "failed reading '$path'" },
+        std.Malformed { .. } => fail CliError.Io { msg: "non-UTF-8 file '$path'" },
+    }
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail CliError.Json { msg: "invalid JSON in '$path'" },
+    }
+}
+
+pub fn run_qa(cfg: QaConfig) -> QaReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let r = QaReport.new()
+    for path in cfg.timings_paths {
+        let v = read_json_file(path)?
+        validate_timings_value(mut r, path, v, cfg.strict_warnings)
+    }
+    let bench_val: Option<std.json.Value> = if cfg.bench_report_path is .Some(bpath) {
+        let bv = read_json_file(bpath)?
+        validate_bench_report_value(mut r, bv, cfg.min_psnr_db, cfg.min_ssim, cfg.strict_warnings)
+        .Some(bv)
+    } else {
+        .None
+    }
+    if cfg.baseline_path is .Some(base_path) {
+        let base_val = read_json_file(base_path)?
+        if bench_val is .Some(cur_bench) {
+            check_regression_values(mut r, cur_bench, base_val, cfg.max_regression_pct)
+        } else if cfg.timings_paths.len() > 0 {
+            let cur_timings = read_json_file(cfg.timings_paths[0])?
+            check_regression_values(mut r, cur_timings, base_val, cfg.max_regression_pct)
+        } else {
+            r.record_fail("regression", "--baseline requires --bench-report or --timings")
+        }
+    }
+    if cfg.beat_bpm is .Some(bpm) {
+        let spec = cfg.beat_cues_spec ?? cfg.bloodshot_cues ?? ""
+        if spec.trim().is_empty() {
+            r.record_fail("beatgrid", "--beat-bpm requires --beat-cues or --bloodshot-cues")
+        } else {
+            let cues = parse_beat_cues(spec)?
+            let grid = BeatGrid { bpm, offset_ms: cfg.beat_offset_ms, tolerance_ms: cfg.beat_tol_ms }
+            validate_beat_cues(mut r, grid, cues)
+        }
+    }
+    run_bloodshot_qa(mut r, cfg)?
+    if r.summary.total == 0 {
+        fail CliError.BadArgs { msg: "no checks specified; pass --bench-report, --timings, --beat-bpm, or --bloodshot-*" }
+    }
+    r
+}
+
+pub fn render_report_json(r: QaReport) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("schema", 1)
+    w.field_bool("passed", r.passed)
+    w.key("checks")
+    w.begin_array()
+    for c in r.checks {
+        w.begin_object()
+        w.field_str("name", c.name)
+        w.field_str("status", c.status)
+        w.field_bool("passed", c.passed)
+        w.field_str("detail", c.detail)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("summary")
+    w.begin_object()
+    w.field_u64("total", r.summary.total)
+    w.field_u64("passed", r.summary.passed)
+    w.field_u64("failed", r.summary.failed)
+    w.field_u64("skipped", r.summary.skipped)
+    w.end_object()
+    if r.bloodshot_json is .Some(raw_bs) {
+        let bs_ok = try {
+            w.field_raw("bloodshot", raw_bs)?
+            true
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if !bs_ok {
+            w.field_null("bloodshot")
+        }
+    } else {
+        w.field_null("bloodshot")
+    }
+    w.key("errors")
+    w.begin_array()
+    for err in r.errors {
+        w.str(err)
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn render_report_text(r: QaReport) -> str {
+    let b = std.bytes.Bytes.new()
+    for c in r.checks {
+        let tag = if c.status == "skipped" {
+            "SKIP"
+        } else if c.passed {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+        b.push_str("[${tag}] ${c.name}: ${c.detail}\n")
+    }
+    let verdict = if r.passed { "PASS" } else { "FAIL" }
+    b.push_str("sm-qa ${verdict}: ${r.summary.passed}/${r.summary.total} passed, ${r.summary.failed} failed, ${r.summary.skipped} skipped\n")
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "sm-qa formatting error\n"
+    }
+}

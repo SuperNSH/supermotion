@@ -588,6 +588,14 @@ pub(crate) fn resolve_confined(src: &str, assets: &AssetResolver, what: &str) ->
         return Err(format!("{what}: src must be a non-empty string"));
     }
     if crate::remote::is_remote(src) {
+        if let Some(cached) = cached_remote_file(src) {
+            let path = strip_verbatim(cached);
+            assets.note(&path);
+            return verify_file(what, src, path);
+        }
+        if !crate::remote::current().network() {
+            return Err(format!("{what} {src:?}: uncached remote URLs require explicit opt-in (--allow-network)"));
+        }
         let path = crate::render::resolve_media(src, assets, what).map_err(|error| error.to_string())?;
         return verify_file(what, src, strip_verbatim(path));
     }
@@ -650,6 +658,15 @@ fn join_asset_path(parts: &[&str]) -> String {
     out
 }
 
+fn cached_remote_file(url: &str) -> Option<PathBuf> {
+    let media_dir = crate::remote::current().cache().join("media");
+    let key = blake3::hash(url.as_bytes()).to_hex().to_string();
+    let prefix = format!("{key}.");
+    std::fs::read_dir(&media_dir).ok()?.filter_map(Result::ok).map(|entry| entry.path()).find(|path| {
+        path.is_file() && path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with(&prefix))
+    })
+}
+
 fn files_beside(bytes: &[u8], dir: &str, overrides: &LottieOverrides) -> Vec<String> {
     let root = serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null);
     let text = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
@@ -663,9 +680,13 @@ fn files_beside(bytes: &[u8], dir: &str, overrides: &LottieOverrides) -> Vec<Str
     });
     let files = assets.chain(fonts).chain(slots);
     files
-        .filter(|(_, path)| !path.is_empty() && !path.starts_with("data:") && !path.starts_with("http"))
+        .filter(|(_, path)| !path.is_empty() && !path.starts_with("data:"))
         .map(|(folder, path)| {
-            if path.starts_with("asset:/") {
+            if crate::remote::is_remote(&path) {
+                path
+            } else if crate::remote::is_remote(&folder) {
+                format!("{}/{}", folder.trim_end_matches('/'), path.trim_start_matches('/'))
+            } else if path.starts_with("asset:/") {
                 path
             } else {
                 format!("asset:/{}", join_asset_path(&[dir, &folder, &path]))

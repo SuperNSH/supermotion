@@ -57,6 +57,7 @@ const TSX_FILE_NAMES: &[&str] = &[
     "lipsync.ts",
     "layer.tsx",
     "effects.tsx",
+    "artistic.tsx",
     "charts.tsx",
     "code.tsx",
     "blocks.tsx",

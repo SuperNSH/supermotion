@@ -5,14 +5,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_media::Container;
+use nsh_media::{Backend, Codec, Container, Hardware, SphericalProjection};
 use rustc_hash::FxHashMap;
 use serde_json::{Map, Value};
 
 use crate::{
-    Bundle, Cancel, Error, Extensions, RenderJob, RenderSummary,
+    Bundle, Cancel, Error, Extensions, RenderJob, RenderSummary, Renderer,
     bundle::{CompileOptions, compile_with},
-    render::render_with_bundle,
+    render::{SharedRenderSetup, render_with_setup},
     studio_edits::ChosenDocument,
 };
 
@@ -26,6 +26,15 @@ pub(crate) struct BatchJob {
     pub composition: Option<String>,
     pub studio: Option<ChosenDocument>,
     pub scale: f32,
+    pub codec: Option<Codec>,
+    pub crf: Option<u8>,
+    pub hardware: Hardware,
+    pub backend: Backend,
+    pub null_encoder: bool,
+    pub renderer: Renderer,
+    pub allow_software_gpu: bool,
+    pub concurrency: Option<usize>,
+    pub spherical: Option<SphericalProjection>,
     pub skip_existing: bool,
     pub keep_going: bool,
     pub cancel: Cancel,
@@ -41,6 +50,15 @@ impl BatchJob {
             composition: None,
             studio: None,
             scale: 1.0,
+            codec: None,
+            crf: None,
+            hardware: Hardware::Auto,
+            backend: Backend::Auto,
+            null_encoder: false,
+            renderer: Renderer::Auto,
+            allow_software_gpu: false,
+            concurrency: None,
+            spherical: None,
             skip_existing: false,
             keep_going: false,
             cancel: Cancel::new(),
@@ -99,14 +117,16 @@ pub(crate) fn run(job: &BatchJob, mut report: impl FnMut(&Outcome)) -> Result<Su
     if let Some(parent) = job.template.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|error| Error::io(format!("creating {}", parent.display()), error))?;
     }
-    let bundle = if planned.iter().any(|(_, output)| !(job.skip_existing && output.exists())) {
+    let shared = if planned.iter().any(|(_, output)| !(job.skip_existing && output.exists())) {
         if job.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        Some(Arc::new(compile_with(
+        let bundle = Arc::new(compile_with(
             &job.entry,
-            &CompileOptions { extensions: job.extensions.clone(), ..CompileOptions::default() },
-        )?))
+            &CompileOptions { extensions: job.extensions.clone(), studio: true, ..CompileOptions::default() },
+        )?);
+        let setup = SharedRenderSetup::new(false, job.renderer, job.allow_software_gpu)?;
+        Some((bundle, setup))
     } else {
         None
     };
@@ -120,7 +140,8 @@ pub(crate) fn run(job: &BatchJob, mut report: impl FnMut(&Outcome)) -> Result<Su
             summary.skipped += 1;
             Status::Skipped
         } else {
-            match render_row(job, bundle.clone().expect("compiled for non-skipped row"), &row, &output) {
+            let (bundle, setup) = shared.as_ref().expect("compiled for non-skipped row");
+            match render_row(job, bundle.clone(), setup.clone(), &row, &output) {
                 Ok(done) => {
                     summary.rendered += 1;
                     Status::Rendered { frames: done.frames, seconds: done.elapsed.as_secs_f64() }
@@ -144,16 +165,30 @@ pub(crate) fn run(job: &BatchJob, mut report: impl FnMut(&Outcome)) -> Result<Su
     Ok(summary)
 }
 
-fn render_row(job: &BatchJob, bundle: Arc<Bundle>, row: &Row, output: &Path) -> Result<RenderSummary, Error> {
+fn render_row(
+    job: &BatchJob,
+    bundle: Arc<Bundle>,
+    setup: SharedRenderSetup,
+    row: &Row,
+    output: &Path,
+) -> Result<RenderSummary, Error> {
     let mut render_job = RenderJob::new(&job.entry, output);
     render_job.cancel = job.cancel.clone();
     render_job.extensions = job.extensions.clone();
     render_job.composition = job.composition.clone();
     render_job.studio = job.studio.clone();
-    render_job.codec = crate::cli::default_codec(output);
+    render_job.codec = job.codec.unwrap_or_else(|| crate::cli::default_codec(output));
+    render_job.crf = job.crf;
+    render_job.hardware = job.hardware;
+    render_job.backend = job.backend;
+    render_job.null_encoder = job.null_encoder;
+    render_job.renderer = job.renderer;
+    render_job.allow_software_gpu = job.allow_software_gpu;
+    render_job.concurrency = job.concurrency;
+    render_job.spherical = job.spherical;
     render_job.scale = job.scale;
     render_job.props = Some(row.props.clone());
-    render_with_bundle(&render_job, bundle, |_| {})
+    render_with_setup(&render_job, bundle, setup, |_| {})
 }
 
 fn plan(template: &Path, rows: Vec<Row>) -> Result<Vec<(Row, PathBuf)>, Error> {

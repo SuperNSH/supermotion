@@ -7,7 +7,7 @@ use crate::Error;
 pub(super) const FIELDS: &[&str] = &["speed", "damping", "drops"];
 
 const DROP_RADIUS: f32 = 2.5;
-const PUSH: f32 = 0.25;
+pub(super) const PUSH: f32 = 0.25;
 const PARALLEL_CELLS: usize = 131_072;
 const MAX_WORKERS: usize = 8;
 
@@ -44,11 +44,11 @@ struct Drops {
 }
 
 pub(super) struct Ripple {
-    pull: f32,
-    keep: f32,
+    pub(super) pull: f32,
+    pub(super) keep: f32,
     drops: Option<Drops>,
-    now: Vec<f32>,
-    last: Vec<f32>,
+    pub(super) now: Vec<f32>,
+    pub(super) last: Vec<f32>,
     random: Box<dyn FnMut() -> f64>,
     steps_per_second: f64,
     step: u64,
@@ -108,6 +108,19 @@ impl Ripple {
         }
         std::mem::swap(&mut self.now, &mut self.last);
     }
+
+    pub(super) fn next_drops(&mut self, scene: &Scene) -> Vec<[f32; 4]> {
+        self.step += 1;
+        let Some(drops) = self.drops else { return Vec::new() };
+        let mut out = Vec::new();
+        while (self.dropped as f64) * self.steps_per_second < self.step as f64 * drops.rate {
+            let x = ((self.random)() * scene.width as f64) as f32;
+            let y = ((self.random)() * scene.height as f64) as f32;
+            out.push([x, y, DROP_RADIUS, drops.strength]);
+            self.dropped += 1;
+        }
+        out
+    }
 }
 
 fn raise(scene: &Scene, heights: &mut [f32], [x, y, radius]: [f32; 3], by: f32) {
@@ -134,13 +147,8 @@ impl Rule for Ripple {
         for obstacle in &scene.obstacles {
             displace(scene, &mut self.now, obstacle, obstacle.at(from), obstacle.at(to));
         }
-        self.step += 1;
-        let Some(drops) = self.drops else { return };
-        while (self.dropped as f64) * self.steps_per_second < self.step as f64 * drops.rate {
-            let x = ((self.random)() * scene.width as f64) as f32;
-            let y = ((self.random)() * scene.height as f64) as f32;
-            raise(scene, &mut self.now, [x, y, DROP_RADIUS], drops.strength);
-            self.dropped += 1;
+        for drop in self.next_drops(scene) {
+            raise(scene, &mut self.now, [drop[0], drop[1], drop[2]], drop[3]);
         }
     }
 

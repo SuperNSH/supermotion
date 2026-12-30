@@ -3000,11 +3000,42 @@ function ringsOf(d: string, extent: number): number[][] {
   });
   const outlines = rings.filter((ring) => ring.length >= 6);
   if (outlines.length === 0) throw new Error("<ClipTo>: the path needs at least three points");
-  const count = outlines.reduce((sum, ring) => sum + ring.length / 2, 0);
-  if (count > MAX_CLIP_POINTS) {
-    throw new Error(`<ClipTo>: the path has ${count} points, more than ${MAX_CLIP_POINTS}; simplify it`);
-  }
   return outlines;
+}
+
+function pointCount(outlines: readonly number[][]): number {
+  let count = 0;
+  for (const ring of outlines) count += ring.length / 2;
+  return count;
+}
+
+function polygonClip(outlines: readonly (readonly number[])[], box: readonly [number, number]): string {
+  const parts: string[] = [];
+  const pushPoint = (x: number, y: number): void => {
+    parts.push(`${(x / box[0]) * 100}% ${(y / box[1]) * 100}%`);
+  };
+  if (outlines.length === 1) {
+    const ring = outlines[0];
+    for (let i = 0; i < ring.length; i += 2) {
+      pushPoint(ring[i], ring[i + 1]);
+    }
+    return `polygon(evenodd, ${parts.join(", ")})`;
+  }
+  const anchorX = outlines[0][0];
+  const anchorY = outlines[0][1];
+  for (let i = 0; i < outlines[0].length; i += 2) {
+    pushPoint(outlines[0][i], outlines[0][i + 1]);
+  }
+  pushPoint(anchorX, anchorY);
+  for (let r = 1; r < outlines.length; r++) {
+    const ring = outlines[r];
+    for (let i = 0; i < ring.length; i += 2) {
+      pushPoint(ring[i], ring[i + 1]);
+    }
+    pushPoint(ring[0], ring[1]);
+    pushPoint(anchorX, anchorY);
+  }
+  return `polygon(evenodd, ${parts.join(", ")})`;
 }
 
 function followingCorners(rings: readonly number[][]): number[] {
@@ -3143,6 +3174,14 @@ export function ClipTo(props: ClipToProps) {
     const box = boxOf(props.box);
     return ringsOf(props.path ?? "", Math.max(box[0], box[1]));
   };
+  const initial = rings();
+  if (pointCount(initial) > MAX_CLIP_POINTS) {
+    return (
+      <View style={{ ...FILL, ...props.style, clipPath: polygonClip(rings(), boxOf(props.box)) }}>
+        {props.children}
+      </View>
+    );
+  }
   const isOneRing = (): boolean => rings().length === 1 && rings()[0].length <= 2 * RING_CLIP_POINTS;
   const shape = (): Uniforms => {
     const outline = rings().flat();

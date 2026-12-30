@@ -1,57 +1,101 @@
 # Upstream switches
 
-Workarounds this repo carries until an upstream release lands. Each entry says what we do today, what we wait
-for, and what to change when it ships.
+Workarounds this repo carries until an upstream release lands. Each entry states what we do today, what we wait for,
+and the exact switch checklist when it ships.
 
-## nsh-skia-safe back to skia-safe
+## `rust-skia` (`nsh-skia-safe` back to `skia-safe`)
 
-Today the workspace depends on `skia-safe = { package = "nsh-skia-safe", version = "=0.158.2" }` (`Cargo.toml`),
-a vendored rust-skia build, with `textlayout`, `svg` and `webp`. `crates/nsh-render/Cargo.toml` adds `ganesh` and
-`metal` on macOS, and `ganesh` and `vulkan` on Linux and Windows.
+Today `[workspace.dependencies]` in `Cargo.toml` pins
+`skia-safe = { package = "nsh-skia-safe", version = "=0.158.2", features = ["textlayout", "svg", "webp"] }`, a vendored
+rust-skia build. `crates/nsh-render/Cargo.toml` adds `ganesh` + `metal` on macOS, and `ganesh` + `vulkan` on Linux
+and Windows.
 
-It carries two changes that upstream has not released:
+It carries two upstream changes not yet released in an official `skia-safe` crate version compatible with this tree:
 
 - [rust-skia/rust-skia#1405](https://github.com/rust-skia/rust-skia/pull/1405): callbacks on `FlushInfo`.
-- [rust-skia/rust-skia#1406](https://github.com/rust-skia/rust-skia/pull/1406): renamed symbols for the libraries
-  Skia bundles, so they do not collide with other copies linked into the same binary.
+- [rust-skia/rust-skia#1406](https://github.com/rust-skia/rust-skia/pull/1406): renamed symbols for Skia's bundled
+  libraries so they do not collide with other copies linked into the same binary.
 
-When a skia-safe release contains both:
+Switch checklist once a `skia-safe` release includes both `#1405` and `#1406`:
 
-1. Point the workspace dependency at that `skia-safe` version, with the same features, and drop the `package` rename.
-2. Check that each platform's feature set has a published prebuilt binary; otherwise CI builds Skia from source.
-3. Run `just check`, `just test` and `cargo clippy -p nsh-render --all-targets --target x86_64-unknown-linux-gnu`, which
-   checks the Vulkan code from a Mac.
+1. Point `skia-safe` in `[workspace.dependencies]` (`Cargo.toml`) to the published `skia-safe` version with the same
+   features and drop `package = "nsh-skia-safe"`.
+2. Verify each target platform (`macos`, `linux`, `windows`) has published prebuilt binaries (or confirm CI builds from
+   source cleanly).
+3. Run `just check`, `just test`, and
+   `cargo clippy -p nsh-render --all-targets --target x86_64-unknown-linux-gnu` to verify Vulkan compilation from macOS.
 
-## Text in perspective on the GPU
+## Text in perspective on the GPU (`8831a82` / `paint_text`)
 
-For text in perspective, Skia's Ganesh backend draws distance field glyphs, and its shader takes screen derivatives of the
-sampled distance (`GrDistanceFieldA8TextGeoProc`). At a glyph's edge those samples reach past the glyph into atlas texels
-that Skia never cleared (`GrDrawOpAtlas::activateNewPage`). With Mesa's lavapipe the pixels then change from run to run:
-with image memory filled with one value, 6 renders of `gpu-tilted-text.tsx` were identical, and another value gave other
-pixels.
+For text under a perspective matrix, Skia's Ganesh backend renders distance-field glyphs whose shader
+(`GrDistanceFieldA8TextGeoProc`) takes screen derivatives of the sampled distance. At glyph edges, samples reach past the
+glyph into uninitialized atlas texels (`GrDrawOpAtlas::activateNewPage`), producing non-deterministic pixels across runs
+(observed on Mesa lavapipe with `gpu-tilted-text.tsx`).
 
-Skia's main branch keeps those samples inside the glyph since 2026-12-22
-([8831a82](https://github.com/google/skia/commit/8831a82139b0eaffb1c013ef8a477c70ec6545d3)). The branches up to
-`chrome/m161` do not have it, and we have not run our text with it.
+Google Skia main fixed this on 2026-12-22 in commit
+[`8831a82`](https://github.com/google/skia/commit/8831a82139b0eaffb1c013ef8a477c70ec6545d3), which is not yet included
+in `nsh-skia-safe =0.158.2`.
 
-`paint_text` in `crates/nsh-render/src/gpu_context.rs` draws such text on the CPU and gives the canvas the picture.
+Today `paint_text` in `crates/nsh-render/src/gpu_context.rs` detects `matrix.has_perspective()` when drawing onto a
+Ganesh surface, renders into a CPU `raster_n32_premul` surface, and composites the snapshot onto the GPU canvas.
+(`context_options` also sets `allow_path_mask_caching = false` to stabilize atlas UV rounding across cold/warm runs.)
 
-When `nsh-skia-safe` or `skia-safe` contains that commit, let `paint_text` draw on the GPU again only if
-`text_tilted_in_perspective_hashes_the_same_frames_for_any_painter_count` passes on Linux. The glyph's place in the atlas
-also changed the rounding, which needed `free_gpu_resources` before each text.
+Switch checklist once `nsh-skia-safe` / `skia-safe` ships a Skia revision containing `8831a82`:
 
-## Typesetting every text again after a layout
+1. Remove the perspective CPU-raster fallback in `paint_text` (`crates/nsh-render/src/gpu_context.rs`) so perspective
+   text renders directly on Ganesh.
+2. Verify `text_tilted_in_perspective_hashes_the_same_frames_for_any_painter_count` passes deterministically on Linux
+   (Vulkan/lavapipe) as well as macOS/Windows without `free_gpu_resources` workarounds.
 
-nsh-core 0.11.0 keeps a text's layout while its rounded content box stays the same (`flush_text` in `core/layout.rs`),
-but typesets it at the width before rounding (`typeset_width`). In a box of animated fractional width, aligned text then
-sits where an earlier frame put it, and a wrapped text can keep an earlier frame's line breaks.
-`Driver::typeset_afresh` calls `EngineControl::fonts_changed` after each step that ran a layout, which drops what the
-core kept.
+## `nsh-core` / `nsh-engine` (`=0.11.0`, `flush_text` `typeset_width`)
 
-When a release also compares the width a text was typeset at, delete `typeset_afresh` and run
-`cargo test -p supermotion --test text_start_frame`, which fails while the core still keeps such a layout.
+`nsh-core =0.11.0` (`flush_text` in `core/layout.rs`) caches a text node's shaped layout as long as its rounded content
+box matches, even though text shaping uses the pre-rounding `typeset_width`. When a box width animates fractionally
+across frames inside the same integer pixel, alignment shifts and line breaks drift relative to a fresh standalone frame.
 
-## nsh-webgpu from a git commit (done)
+Today `Driver::typeset_afresh` in `crates/supermotion/src/driver.rs` forces `EngineControl::fonts_changed` after layout
+passes (`self.settle_ready()`, updating `self.typeset_layouts`), while skipping audio passes, scenes without live text
+(`self.live_texts.is_empty()`), and frames where neither dynamic layout nor touched text (`!self.has_dynamic_layout &&
+!touched`) occurred.
 
-`nsh-webgpu = "=0.4.0"` comes from crates.io in `[workspace.dependencies]`, and requires `nsh-core ^0.11.0`
-and `wgpu ^30`. `cargo tree -i nsh-core` shows one copy (`0.11.0`).
+Switch checklist once `nsh-core` compares `typeset_width` when invalidating cached text layouts:
+
+1. Bump `nsh-base`, `nsh-bundler`, `nsh-core`, `nsh-engine`, `nsh-gpu`, and `nsh-js` in `[workspace.dependencies]`
+   (`Cargo.toml`), keeping `oxc` aligned with `nsh-bundler` and `nsh-webgpu` compatible.
+2. Remove `Driver::typeset_afresh` and its `live_texts` / `text_touched` / `typeset_layouts` tracking in
+   `crates/supermotion/src/driver.rs`.
+3. Run `cargo test -p supermotion --test text_start_frame` (every case must pass without re-typesetting workarounds).
+
+## `nsh-webgpu` (`=0.4.0` on crates.io)
+
+Verified complete for the current `0.11.0` / `wgpu 30` stack: `Cargo.toml` pins `nsh-webgpu = { version = "=0.4.0",
+default-features = false }` from crates.io (depending on `nsh-core ^0.11.0` and `wgpu ^30`), and `cargo tree -i
+nsh-core` resolves a single `nsh-core v0.11.0` across the workspace. Any future bump to `wgpu 31+` remains gated on a
+matching `nsh-webgpu` release.
+
+## `wgpu` (`EXPERIMENTAL_RAY_QUERY` and hardware ray tracing)
+
+`wgpu = "30"` exposes hardware ray queries solely under the unstable flag `wgpu::Features::EXPERIMENTAL_RAY_QUERY`
+(documented primarily for Vulkan, with `ExperimentalFeatures::enabled()` required at device creation).
+
+Today:
+
+- `SharedGpuContext::open()` and `should_enable_ray_query` (`crates/nsh-render/src/gpu_context.rs`) strip experimental
+  features by default, then selectively re-enable `wgpu::Features::EXPERIMENTAL_RAY_QUERY` and `unsafe {
+  wgpu::ExperimentalFeatures::enabled() }` on `wgpu::Backend::Vulkan` adapters that advertise it unless
+  `SUPERMOTION_RAY_QUERY=0` is set (or on other backends only when `SUPERMOTION_RAY_QUERY=1`).
+- `crates/supermotion-3d/src/gpu/path.rs` (`ray_query_supported`) gates WGSL `acceleration_structure` ray-query
+  traversal on `SUPERMOTION_RAY_QUERY != "0"`, `EXPERIMENTAL_RAY_QUERY`, and acceleration-structure limits, falling back
+  to the storage-buffer BVH compute shader (`path.wgsl`) whenever unavailable.
+
+Switch checklist once `wgpu` (and `nsh-webgpu`) promote ray queries to a stable non-experimental feature across
+backends:
+
+1. Bump `wgpu` and `nsh-webgpu` in `[workspace.dependencies]` (`Cargo.toml`).
+2. Replace `EXPERIMENTAL_RAY_QUERY`, `unsafe { wgpu::ExperimentalFeatures::enabled() }`, and the `Backend::Vulkan` gate
+   in `should_enable_ray_query` (`crates/nsh-render/src/gpu_context.rs`) with the stable `wgpu` ray-query feature flag.
+3. Update `ray_query_supported` and `test` device descriptors in `crates/supermotion-3d/src/gpu/path.rs` and
+   `crates/supermotion-3d/tests/track_3c_path.rs` to check the stable feature flag and keep the storage-buffer BVH
+   compute fallback for adapters without hardware RT.
+4. Run `cargo test -p supermotion-3d --test track_3c_path` and `cargo test -p nsh-render gpu_context` across Vulkan,
+   Metal, and DX12 targets.

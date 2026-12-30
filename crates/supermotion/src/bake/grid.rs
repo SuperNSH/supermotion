@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use nsh_render::{
     decode_data_uri,
     runtime_shader::{decode_image_pixels, parse_color},
@@ -11,10 +13,60 @@ use supermotion_3d::{
 use super::{Job, Kind};
 use crate::Error;
 
+mod gpu;
 mod life;
 mod reaction;
 mod ripple;
 mod smoke;
+
+thread_local! {
+    static GRID_GPU_ACTIVE: Cell<Option<bool>> = const { Cell::new(None) };
+    static GRID_LAST_FELL_BACK_TO_CPU: Cell<bool> = const { Cell::new(false) };
+}
+
+struct GridGpuGuard(Option<bool>);
+
+impl Drop for GridGpuGuard {
+    fn drop(&mut self) {
+        GRID_GPU_ACTIVE.with(|flag| flag.set(self.0));
+    }
+}
+
+pub(crate) fn with_gpu_active<R>(active: bool, f: impl FnOnce() -> R) -> R {
+    let prev = GRID_GPU_ACTIVE.with(|flag| flag.replace(Some(active)));
+    let _guard = GridGpuGuard(prev);
+    f()
+}
+
+pub(crate) fn gpu_active() -> bool {
+    let explicit = GRID_GPU_ACTIVE.with(Cell::get);
+    if explicit == Some(false) {
+        return false;
+    }
+    if let Some(env) = std::env::var_os("SUPERMOTION_GRID_GPU") {
+        if env == "0" || env == "false" {
+            return false;
+        }
+        if env == "1" || env == "true" {
+            return true;
+        }
+    }
+    explicit.unwrap_or(false)
+}
+
+pub(crate) fn take_fell_back_to_cpu() -> bool {
+    GRID_LAST_FELL_BACK_TO_CPU.with(|flag| flag.replace(false))
+}
+
+pub(crate) fn cache_backend_key(spec: &Value) -> Option<String> {
+    if !gpu_active() {
+        return None;
+    }
+    if !matches!(spec.get("rule").and_then(Value::as_str), Some("ripple" | "reaction-diffusion" | "smoke")) {
+        return None;
+    }
+    gpu::backend_tag()
+}
 
 pub(super) const KIND: Kind = Kind {
     name: "gridSim",
@@ -180,7 +232,34 @@ fn colour(index: usize, value: &Value) -> Result<[f32; 4], Error> {
         .ok_or_else(|| refused(format!("colors[{index}] is not a colour: {value}")))
 }
 
-fn scene(job: &Job) -> Result<(Scene, Box<dyn Rule>), Error> {
+enum ParsedRule {
+    Ripple(ripple::Ripple),
+    Life(life::Life),
+    Reaction(reaction::Reaction),
+    Smoke(smoke::Smoke),
+}
+
+impl ParsedRule {
+    fn as_dyn_mut(&mut self) -> &mut dyn Rule {
+        match self {
+            Self::Ripple(rule) => rule,
+            Self::Life(rule) => rule,
+            Self::Reaction(rule) => rule,
+            Self::Smoke(rule) => rule,
+        }
+    }
+
+    fn as_dyn(&self) -> &dyn Rule {
+        match self {
+            Self::Ripple(rule) => rule,
+            Self::Life(rule) => rule,
+            Self::Reaction(rule) => rule,
+            Self::Smoke(rule) => rule,
+        }
+    }
+}
+
+fn scene(job: &Job) -> Result<(Scene, ParsedRule), Error> {
     let map = job.spec.as_object().ok_or_else(|| refused("its spec must be an object".to_owned()))?;
     let wanted = map.get("rule");
     let Some(&(rule, steps, own)) = RULES.iter().find(|(name, ..)| wanted.and_then(Value::as_str) == Some(name)) else {
@@ -237,11 +316,11 @@ fn scene(job: &Job) -> Result<(Scene, Box<dyn Rule>), Error> {
     };
     let steps = whole("stepsPerFrame", map.get("stepsPerFrame"), Some(steps), [1, 64])? as u32;
     let scene = Scene { width, height, steps, seed, circles, picture, density, obstacles, colors };
-    let rule: Box<dyn Rule> = match rule {
-        "ripple" => Box::new(ripple::Ripple::new(map, &scene, job.fps)?),
-        "life" => Box::new(life::Life::new(map, &scene)?),
-        "reaction-diffusion" => Box::new(reaction::Reaction::new(map, &scene)?),
-        _ => Box::new(smoke::Smoke::new(map, &scene)?),
+    let rule = match rule {
+        "ripple" => ParsedRule::Ripple(ripple::Ripple::new(map, &scene, job.fps)?),
+        "life" => ParsedRule::Life(life::Life::new(map, &scene)?),
+        "reaction-diffusion" => ParsedRule::Reaction(reaction::Reaction::new(map, &scene)?),
+        _ => ParsedRule::Smoke(smoke::Smoke::new(map, &scene)?),
     };
     Ok((scene, rule))
 }
@@ -316,6 +395,7 @@ fn record(scene: &Scene, rule: &dyn Rule, out: &mut Vec<u8>) {
 }
 
 fn run(job: &Job) -> Result<BakeData, Error> {
+    GRID_LAST_FELL_BACK_TO_CPU.with(|flag| flag.set(false));
     let (scene, mut rule) = scene(job)?;
     let cells = scene.width * scene.height;
     let channels = if scene.colors.is_some() { 4 } else { 1 };
@@ -327,19 +407,42 @@ fn run(job: &Job) -> Result<BakeData, Error> {
             MAX_BYTES >> 20
         )));
     }
-    let mut values = Vec::with_capacity(bytes as usize);
-    record(&scene, rule.as_ref(), &mut values);
-    for frame in 1..job.frames {
-        for part in 0..scene.steps {
-            if (job.cancelled)() {
-                return Err(Error::Cancelled);
+    let want_gpu = gpu_active() && !matches!(rule, ParsedRule::Life(_));
+    let gpu_values = if want_gpu {
+        let sim = match &mut rule {
+            ParsedRule::Ripple(r) => Some(gpu::GpuSimInput::Ripple(r)),
+            ParsedRule::Reaction(r) => Some(gpu::GpuSimInput::Reaction(r)),
+            ParsedRule::Smoke(s) => Some(gpu::GpuSimInput::Smoke(s)),
+            ParsedRule::Life(_) => None,
+        };
+        if let Some(sim) = sim {
+            match gpu::run_shared(&scene, sim, job.frames, job.cancelled, job.progress) {
+                Some(Ok(values)) => Some(values),
+                Some(Err(Error::Cancelled)) => return Err(Error::Cancelled),
+                Some(Err(err)) => {
+                    log::warn!(target: nsh_media::USER_LOG_TARGET, "gridSim: GPU compute failed ({err}); falling back to CPU");
+                    if matches!(rule, ParsedRule::Ripple(_))
+                        && let Some(map) = job.spec.as_object()
+                    {
+                        rule = ParsedRule::Ripple(ripple::Ripple::new(map, &scene, job.fps)?);
+                    }
+                    None
+                }
+                None => None,
             }
-            let time = |part: u32| f64::from(frame - 1) + f64::from(part) / f64::from(scene.steps);
-            rule.step(&scene, [time(part), time(part + 1)]);
+        } else {
+            None
         }
-        record(&scene, rule.as_ref(), &mut values);
-        (job.progress)(frame + 1);
+    } else {
+        None
+    };
+    if want_gpu && gpu_values.is_none() {
+        GRID_LAST_FELL_BACK_TO_CPU.with(|flag| flag.set(true));
     }
+    let values = match gpu_values {
+        Some(values) => values,
+        None => run_cpu(&scene, &mut rule, job, bytes as usize)?,
+    };
     let (width, height) = (scene.width as u32, scene.height as u32);
     Ok(BakeData {
         kind: KIND.name.to_owned(),
@@ -357,6 +460,23 @@ fn run(job: &Job) -> Result<BakeData, Error> {
         event_kinds: Vec::new(),
         event_names: Vec::new(),
     })
+}
+
+fn run_cpu(scene: &Scene, rule: &mut ParsedRule, job: &Job, bytes: usize) -> Result<Vec<u8>, Error> {
+    let mut values = Vec::with_capacity(bytes);
+    record(scene, rule.as_dyn(), &mut values);
+    for frame in 1..job.frames {
+        for part in 0..scene.steps {
+            if (job.cancelled)() {
+                return Err(Error::Cancelled);
+            }
+            let time = |part: u32| f64::from(frame - 1) + f64::from(part) / f64::from(scene.steps);
+            rule.as_dyn_mut().step(scene, [time(part), time(part + 1)]);
+        }
+        record(scene, rule.as_dyn(), &mut values);
+        (job.progress)(frame + 1);
+    }
+    Ok(values)
 }
 
 #[cfg(test)]
@@ -384,5 +504,187 @@ mod tests {
             };
             assert!(bake() == bake(), "{rule}");
         }
+    }
+
+    fn psnr(a: &[u8], b: &[u8]) -> f64 {
+        let mse = a
+            .iter()
+            .zip(b)
+            .map(|(&x, &y)| {
+                let d = f64::from(x) - f64::from(y);
+                d * d
+            })
+            .sum::<f64>()
+            / a.len() as f64;
+        if mse == 0.0 { f64::INFINITY } else { 10.0 * (255.0 * 255.0 / mse).log10() }
+    }
+
+    fn ssim(a: &[u8], b: &[u8]) -> f64 {
+        let n = a.len() as f64;
+        let mean_a = a.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
+        let mean_b = b.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
+        let (mut var_a, mut var_b, mut cov) = (0.0, 0.0, 0.0);
+        for (&x, &y) in a.iter().zip(b) {
+            let da = f64::from(x) - mean_a;
+            let db = f64::from(y) - mean_b;
+            var_a += da * da;
+            var_b += db * db;
+            cov += da * db;
+        }
+        var_a /= n;
+        var_b /= n;
+        cov /= n;
+        let c1 = (0.01 * 255.0f64).powi(2);
+        let c2 = (0.03 * 255.0f64).powi(2);
+        ((2.0 * mean_a * mean_b + c1) * (2.0 * cov + c2))
+            / ((mean_a * mean_a + mean_b * mean_b + c1) * (var_a + var_b + c2))
+    }
+
+    #[test]
+    fn gpu_compute_matches_cpu_and_stays_deterministic() {
+        let Ok(shared) = nsh_render::SharedGpuContext::get() else {
+            return;
+        };
+        if !gpu::device_supports_compute(shared.device()) {
+            return;
+        }
+        let specs = [
+            (
+                "ripple_drops_colors",
+                json!({
+                    "kind": "gridSim",
+                    "rule": "ripple",
+                    "width": 64,
+                    "height": 48,
+                    "seed": 7,
+                    "drops": { "rate": 25.0, "strength": 0.9 },
+                    "colors": ["#102040", "#80d0ff"],
+                    "start": { "circles": [[32, 24, 6]] },
+                    "obstacles": [{ "radius": 4, "path": [{ "frame": 0, "position": [10, 24] }, { "frame": 5, "position": [54, 24] }] }],
+                }),
+                40.0,
+                0.995,
+            ),
+            (
+                "reaction_diffusion",
+                json!({
+                    "kind": "gridSim",
+                    "rule": "reaction-diffusion",
+                    "width": 48,
+                    "height": 48,
+                    "start": { "circles": [[24, 24, 6]] },
+                    "obstacles": [{ "radius": 3, "path": [{ "frame": 0, "position": [10, 12] }, { "frame": 5, "position": [38, 12] }] }],
+                }),
+                45.0,
+                0.998,
+            ),
+            (
+                "smoke_obstacles",
+                json!({
+                    "kind": "gridSim",
+                    "rule": "smoke",
+                    "width": 48,
+                    "height": 48,
+                    "iterations": 20,
+                    "start": { "circles": [[24, 34, 6]] },
+                    "obstacles": [
+                        { "radius": 4, "emit": 0.9, "path": [{ "frame": 0, "position": [24, 38] }] },
+                        { "radius": 5, "path": [{ "frame": 0, "position": [24, 20] }, { "frame": 5, "position": [28, 20] }] }
+                    ],
+                }),
+                40.0,
+                0.995,
+            ),
+        ];
+        for (name, spec, min_psnr, min_ssim) in specs {
+            let job = Job { spec: &spec, fps: 30.0, frames: 6, files: &[], cancelled: &|| false, progress: &|_| {} };
+            let (parsed_scene, mut cpu_rule) = scene(&job).expect("scene");
+            let cpu = run_cpu(&parsed_scene, &mut cpu_rule, &job, 1 << 20).expect("cpu");
+            let run_gpu_once = || {
+                let (s, mut r) = scene(&job).expect("scene");
+                let sim = match &mut r {
+                    ParsedRule::Ripple(v) => gpu::GpuSimInput::Ripple(v),
+                    ParsedRule::Reaction(v) => gpu::GpuSimInput::Reaction(v),
+                    ParsedRule::Smoke(v) => gpu::GpuSimInput::Smoke(v),
+                    ParsedRule::Life(_) => unreachable!(),
+                };
+                gpu::run_with_device(shared.device(), shared.queue(), &s, sim, job.frames, job.cancelled, job.progress)
+                    .expect("gpu")
+            };
+            let gpu_a = run_gpu_once();
+            let gpu_b = run_gpu_once();
+            assert_eq!(gpu_a, gpu_b, "{name}: GPU gridSim must be deterministic");
+            assert_eq!(cpu.len(), gpu_a.len(), "{name}: byte length mismatch");
+            let db = psnr(&cpu, &gpu_a);
+            let sim = ssim(&cpu, &gpu_a);
+            assert!(db >= min_psnr, "{name}: PSNR too low ({db:.2} dB < {min_psnr:.1} dB)");
+            assert!(sim >= min_ssim, "{name}: SSIM too low ({sim:.5} < {min_ssim:.4})");
+        }
+    }
+
+    #[test]
+    fn backend_cache_key_is_none_for_cpu_and_life_and_some_for_gpu_rules() {
+        let ripple = json!({ "kind": "gridSim", "rule": "ripple", "width": 32, "height": 24 });
+        let life = json!({ "kind": "gridSim", "rule": "life", "width": 32, "height": 24 });
+        with_gpu_active(false, || {
+            assert_eq!(cache_backend_key(&ripple), None);
+            assert_eq!(cache_backend_key(&life), None);
+        });
+        with_gpu_active(true, || {
+            assert_eq!(cache_backend_key(&life), None);
+            if gpu::backend_tag().is_some() {
+                assert!(cache_backend_key(&ripple).is_some_and(|k| k.starts_with("gpu:")));
+            }
+        });
+    }
+
+    #[test]
+    fn gpu_fallback_preserves_ripple_prng_warns_user_and_never_poisons_gpu_cache() {
+        crate::app_log::print_to_stderr();
+        let spec = json!({
+            "kind": "gridSim",
+            "rule": "ripple",
+            "width": 32,
+            "height": 24,
+            "seed": "fallback-prng",
+            "drops": { "rate": 60.0, "strength": 0.9 },
+            "start": { "circles": [[16, 12, 4]] }
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let assets = crate::assets::AssetResolver::from_files(dir.path(), []).expect("assets");
+        let bakes = crate::bake::Bakes::new(1 << 24);
+        let request = crate::bake::Request { name: "g", spec: &spec, fps: 30.0, frames: 6 };
+
+        let cpu_dir = dir.path().join("cpu");
+        let cpu_baked = with_gpu_active(false, || bakes.get(&request, &assets, &cpu_dir, &|| false)).expect("cpu");
+
+        let gpu_dir = dir.path().join("gpu");
+        let warnings = crate::app_log::Warnings::collect();
+        let fallback_baked = with_gpu_active(true, || {
+            gpu::with_injected_failure("injected mid-run failure", || bakes.get(&request, &assets, &gpu_dir, &|| false))
+        })
+        .expect("fallback succeeds");
+        let collected = warnings.take();
+
+        assert!(
+            collected.iter().any(|w| w.contains("gridSim: GPU compute failed") && w.contains("falling back to CPU")),
+            "expected USER_LOG_TARGET fallback warning, got {collected:?}"
+        );
+        assert_eq!(fallback_baked.key, cpu_baked.key, "fallback must cache under CPU key, not gpu:* key");
+        let cached_files: Vec<_> = std::fs::read_dir(gpu_dir.join(crate::bake::BAKES))
+            .expect("bakes dir")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(cached_files, vec![format!("{}.smbake", cpu_baked.key)]);
+        assert_eq!(
+            supermotion_3d::bake::encode(&with_gpu_active(false, || {
+                run(&Job { spec: &spec, fps: 30.0, frames: 6, files: &[], cancelled: &|| false, progress: &|_| {} })
+                    .expect("cpu run")
+            }))
+            .expect("encode cpu"),
+            std::fs::read(gpu_dir.join(crate::bake::BAKES).join(format!("{}.smbake", cpu_baked.key))).expect("smbake"),
+            "fallback Ripple PRNG must match pure CPU run bit-for-bit"
+        );
     }
 }

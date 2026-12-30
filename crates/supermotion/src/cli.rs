@@ -32,7 +32,8 @@ use crate::{
 };
 use clap::{Args, Parser, Subcommand, ValueEnum, builder::PossibleValuesParser, value_parser};
 use nsh_media::{
-    Backend, Codec, Container, Hardware, PixelFormat, Preset, SubtitleTrack, Tune, probe, resolve_hardware,
+    Backend, Codec, Container, Hardware, PixelFormat, Preset, SphericalProjection, SubtitleTrack, Tune, probe,
+    resolve_hardware,
 };
 use serde_json::{Value, json};
 
@@ -308,8 +309,8 @@ struct RenderArgs {
     /// Video bitrate: 12M, 8000k or a raw bits-per-second number.
     #[arg(long)]
     bitrate: Option<String>,
-    /// Hardware: auto, software, videotoolbox (ffmpeg on macOS) or nvenc (ffmpeg with NVIDIA GPUs for H.264, HEVC
-    /// and AV1). The native encoders take auto and software; hevc-alpha takes auto or videotoolbox only.
+    /// Hardware: auto, software, videotoolbox (ffmpeg on macOS), nvenc, qsv, amf or vaapi (ffmpeg hardware encoders).
+    /// The native encoders take auto and software; hevc-alpha takes auto or videotoolbox only.
     #[arg(long, value_enum, default_value = "auto")]
     hardware: HardwareArg,
     /// Encoder: auto uses ffmpeg when it is installed. native is the platform's own encoder: AVFoundation on macOS
@@ -393,6 +394,12 @@ struct RenderArgs {
     /// Writes no sound, even when the composition has audio.
     #[arg(long)]
     muted: bool,
+    #[arg(
+        long,
+        value_enum,
+        help = "Write 360 spherical projection boxes (`sv3d`/`st3d`): equirectangular, mono, top-bottom or left-right."
+    )]
+    spherical: Option<SphericalArg>,
     /// A subtitle track viewers can switch on, such as eng=en.srt: a three-letter language code and an SRT or VTT
     /// file. Repeat it for more languages. .mp4, .mov, .webm and .mkv take them; needs ffmpeg.
     #[arg(long, value_name = "LANG=FILE")]
@@ -922,6 +929,31 @@ struct BatchArgs {
     studio: Option<PathBuf>,
     #[arg(long, default_value_t = 1.0, help = "Device pixels per point.")]
     scale: f32,
+    #[arg(long, alias = "crf", help = "Quality for x264, x265, VP9 and AV1 (lower is better).")]
+    quality: Option<u8>,
+    #[arg(long, value_enum, help = "Video codec: h264, hevc, hevc-alpha, prores, vp9, av1, webp, apng or gif.")]
+    codec: Option<CodecArg>,
+    #[arg(long, value_enum, default_value = "auto", help = "Encoder backend: auto, ffmpeg or native.")]
+    encoder: EncoderArg,
+    #[arg(long, value_enum, default_value = "auto", help = "Painter backend: auto, cpu or gpu.")]
+    renderer: RendererArg,
+    #[arg(
+        long,
+        value_enum,
+        default_value = "auto",
+        help = "Hardware acceleration: auto, software, videotoolbox, nvenc, qsv, amf or vaapi."
+    )]
+    hardware: HardwareArg,
+    #[arg(long, help = "Painter threads, 1-256.")]
+    concurrency: Option<usize>,
+    #[arg(long, help = "Allow --renderer gpu to use a CPU software GPU adapter.")]
+    allow_software_gpu: bool,
+    #[arg(
+        long,
+        value_enum,
+        help = "Write 360 spherical projection boxes (`sv3d`/`st3d`): equirectangular, mono, top-bottom or left-right."
+    )]
+    spherical: Option<SphericalArg>,
     #[arg(long, help = "Leave out the rows whose video already exists.")]
     skip_existing: bool,
     #[arg(long, help = "Render the remaining rows after one fails; by default the batch stops at the first failure.")]
@@ -1443,6 +1475,27 @@ impl From<PixelFormatArg> for PixelFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum SphericalArg {
+    Equirectangular,
+    Mono,
+    #[value(name = "top-bottom", alias = "top_bottom")]
+    TopBottom,
+    #[value(name = "left-right", alias = "left_right")]
+    LeftRight,
+}
+
+impl From<SphericalArg> for SphericalProjection {
+    fn from(arg: SphericalArg) -> Self {
+        match arg {
+            SphericalArg::Equirectangular => Self::Equirectangular,
+            SphericalArg::Mono => Self::Mono,
+            SphericalArg::TopBottom => Self::TopBottom,
+            SphericalArg::LeftRight => Self::LeftRight,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 enum HardwareArg {
     #[default]
@@ -1450,6 +1503,9 @@ enum HardwareArg {
     Software,
     Videotoolbox,
     Nvenc,
+    Qsv,
+    Amf,
+    Vaapi,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -1498,6 +1554,9 @@ impl From<HardwareArg> for Hardware {
             HardwareArg::Software => Self::Software,
             HardwareArg::Videotoolbox => Self::VideoToolbox,
             HardwareArg::Nvenc => Self::Nvenc,
+            HardwareArg::Qsv => Self::Qsv,
+            HardwareArg::Amf => Self::Amf,
+            HardwareArg::Vaapi => Self::Vaapi,
         }
     }
 }
@@ -2073,6 +2132,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     job.system_fonts = args.system_fonts;
     job.encoding = encoding;
+    job.spherical = args.spherical.map(Into::into);
     job.subtitles = args.subtitles;
     job.segments = args.segments.unwrap_or_default();
     system_fonts_note(args.system_fonts);
@@ -2982,6 +3042,15 @@ fn run_batch(args: BatchArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
     job.studio = studio_document(args.studio.as_deref(), &args.entry, args.composition.as_deref(), extensions)?;
     job.composition = args.composition;
     job.scale = args.scale;
+    job.codec = args.codec.map(Codec::from);
+    job.crf = args.quality;
+    job.hardware = args.hardware.into();
+    job.backend = args.encoder.backend();
+    job.null_encoder = args.encoder == EncoderArg::Null;
+    job.renderer = args.renderer.into();
+    job.allow_software_gpu = args.allow_software_gpu;
+    job.concurrency = args.concurrency;
+    job.spherical = args.spherical.map(Into::into);
     job.skip_existing = args.skip_existing;
     job.keep_going = args.keep_going;
     job.cancel = cancel.clone();
@@ -3749,6 +3818,7 @@ fn video_only_flag(args: &RenderArgs) -> Option<&'static str> {
         (args.timings.is_some(), "--timings"),
         (args.cache.is_some(), "--cache"),
         (args.segments.is_some(), "--segments"),
+        (args.spherical.is_some(), "--spherical"),
     ]
     .into_iter()
     .find_map(|(given, flag)| given.then_some(flag))
@@ -4197,13 +4267,21 @@ mod fast_exit_tests {
 
     #[test]
     fn hardware_nvenc_parses_and_maps_to_media_hardware() {
-        let parsed =
-            Cli::try_parse_from(["supermotion", "render", "video.tsx", "-o", "out.mp4", "--hardware", "nvenc"])
-                .expect("parses");
-        let super::Cmd::Render(args) = parsed.command else {
-            panic!("expected render command");
-        };
-        assert_eq!(args.hardware, super::HardwareArg::Nvenc);
-        assert_eq!(super::Hardware::from(args.hardware), super::Hardware::Nvenc);
+        let cases = [
+            ("nvenc", super::HardwareArg::Nvenc, super::Hardware::Nvenc),
+            ("qsv", super::HardwareArg::Qsv, super::Hardware::Qsv),
+            ("amf", super::HardwareArg::Amf, super::Hardware::Amf),
+            ("vaapi", super::HardwareArg::Vaapi, super::Hardware::Vaapi),
+        ];
+        for (flag, arg, expected) in cases {
+            let parsed =
+                Cli::try_parse_from(["supermotion", "render", "video.tsx", "-o", "out.mp4", "--hardware", flag])
+                    .expect("parses");
+            let super::Cmd::Render(args) = parsed.command else {
+                panic!("expected render command");
+            };
+            assert_eq!(args.hardware, arg, "{flag}");
+            assert_eq!(super::Hardware::from(args.hardware), expected, "{flag}");
+        }
     }
 }

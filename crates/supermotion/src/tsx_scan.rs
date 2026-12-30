@@ -4,17 +4,19 @@ use nsh_core::js::host::style_patch_prop;
 use oxc::{
     allocator::Allocator,
     ast::ast::{
-        AssignmentExpression, AssignmentTarget, CallExpression, Declaration, ExportAllDeclaration,
-        ExportFromDeclaration, Expression, IdentifierReference, ImportDeclaration, ImportDeclarationSpecifier,
-        ImportExpression, JSXAttribute, JSXAttributeItem, JSXAttributeName, JSXElementName, JSXMemberExpressionObject,
-        JSXOpeningElement, ModuleExportName, ObjectProperty, Program, Statement, TSExternalModuleReference,
+        AssignmentExpression, AssignmentTarget, BinaryOperator, BindingPattern, CallExpression, Declaration,
+        ExportAllDeclaration, ExportFromDeclaration, Expression, IdentifierReference, ImportDeclaration,
+        ImportDeclarationSpecifier, ImportExpression, JSXAttribute, JSXAttributeItem, JSXAttributeName,
+        JSXClosingElement, JSXElementName, JSXMemberExpressionObject, JSXOpeningElement, ModuleExportName,
+        NewExpression, ObjectProperty, Program, Statement, StaticMemberExpression, StringLiteral,
+        TSExternalModuleReference, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
     },
     ast_visit::{Visit, walk},
     parser::Parser,
     span::{GetSpan, SourceType, Span},
     syntax::module_record::ExportExportName,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{props, suggest};
 
@@ -522,6 +524,508 @@ impl<'a> Visit<'a> for CanvasCompat<'_> {
     }
 }
 
+pub(crate) const ERR_LEGACY_THREEJS_UNSUPPORTED: &str = "ERR_LEGACY_THREEJS_UNSUPPORTED";
+
+const THREE_NAMESPACE_SYMBOLS: &[&str] = &[
+    "AmbientLight",
+    "BoxGeometry",
+    "BufferGeometry",
+    "Clock",
+    "DirectionalLight",
+    "EffectComposer",
+    "Group",
+    "Mesh",
+    "MeshBasicMaterial",
+    "MeshPhysicalMaterial",
+    "MeshStandardMaterial",
+    "OrbitControls",
+    "OrthographicCamera",
+    "PerspectiveCamera",
+    "PlaneGeometry",
+    "PointLight",
+    "Scene",
+    "ShaderMaterial",
+    "SphereGeometry",
+    "SpotLight",
+    "TextureLoader",
+    "WebGLRenderTarget",
+    "WebGLRenderer",
+];
+
+pub(crate) struct LegacyThreeJsScan {
+    pub(crate) error: Option<String>,
+    pub(crate) specifiers: Vec<String>,
+    pub(crate) has_dynamic_import_or_require: bool,
+    pub(crate) has_three_literal: bool,
+}
+
+pub(crate) fn scan_legacy_threejs(file: &SourceFile) -> LegacyThreeJsScan {
+    let parse_with = |kind: SourceType| -> Option<LegacyThreeJsScan> {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, &file.text, kind).parse();
+        parsed.diagnostics.is_empty().then(|| {
+            let mut scan = LegacyThreeJs::new(&parsed.program);
+            scan.visit_program(&parsed.program);
+            scan.into_result(file)
+        })
+    };
+    if let Some(result) = parse_with(file.kind) {
+        return result;
+    }
+    if file.kind.is_javascript()
+        && !file.kind.is_jsx()
+        && let Some(result) = parse_with(SourceType::jsx())
+    {
+        return result;
+    }
+    LegacyThreeJsScan {
+        error: None,
+        specifiers: Vec::new(),
+        has_dynamic_import_or_require: false,
+        has_three_literal: false,
+    }
+}
+
+pub(crate) fn scan_legacy_threejs_bundle(text: &str) -> LegacyThreeJsScan {
+    let file = SourceFile { name: "bundle.mjs".to_owned(), text: text.to_owned(), kind: SourceType::mjs() };
+    scan_legacy_threejs(&file)
+}
+
+pub(crate) fn legacy_threejs_bundle_error(detail: &str) -> String {
+    legacy_threejs_message(detail, None)
+}
+
+pub(crate) fn map_unresolved_threejs_bundle_error(raw: &str) -> Option<String> {
+    let looks_unresolved = raw.contains("[UNRESOLVED_IMPORT]")
+        || raw.contains("UnresolvedImport")
+        || raw.contains("Could not resolve")
+        || raw.contains("Cannot find module")
+        || raw.contains("Can't resolve")
+        || raw.contains("Unable to resolve")
+        || raw.contains("Module not found")
+        || raw.contains("unresolved import");
+    if !looks_unresolved {
+        return None;
+    }
+    let specifier = find_quoted_threejs_specifier(raw)?;
+    Some(legacy_threejs_message(&format!("imports unresolved Three.js module \"{specifier}\""), None))
+}
+
+fn find_quoted_threejs_specifier(text: &str) -> Option<&str> {
+    for (idx, quote) in text.match_indices(['"', '\'', '`']) {
+        let rest = &text[idx + quote.len()..];
+        let Some(end) = rest.find(quote) else {
+            continue;
+        };
+        let candidate = &rest[..end];
+        if !candidate.contains('\n') && !candidate.chars().any(char::is_whitespace) && is_threejs_specifier(candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_threejs_specifier(specifier: &str) -> bool {
+    specifier == "three" || specifier.starts_with("three/")
+}
+
+fn is_three_namespace_symbol(name: &str) -> bool {
+    THREE_NAMESPACE_SYMBOLS.binary_search(&name).is_ok()
+}
+
+fn legacy_threejs_message(detail: &str, framed: Option<&str>) -> String {
+    match framed {
+        Some(framed) => format!(
+            "{ERR_LEGACY_THREEJS_UNSUPPORTED}: {detail}; unmodified imperative Three.js scripts are not supported\n\
+             {framed}\n\
+             help: port to declarative <Scene3D> (supermotion-3d) with Mesh, Points3D, shaderMaterial/surfaceMaterial, and canvasTexture; see skills/supermotion/reference/porting.md"
+        ),
+        None => format!(
+            "{ERR_LEGACY_THREEJS_UNSUPPORTED}: {detail}; unmodified imperative Three.js scripts are not supported\n\
+             help: port to declarative <Scene3D> (supermotion-3d) with Mesh, Points3D, shaderMaterial/surfaceMaterial, and canvasTexture; see skills/supermotion/reference/porting.md"
+        ),
+    }
+}
+
+fn eval_string_expr(expr: &Expression<'_>, consts: &FxHashMap<String, String>) -> Option<String> {
+    match expr {
+        Expression::StringLiteral(literal) => Some(literal.value.as_str().to_owned()),
+        Expression::ParenthesizedExpression(paren) => eval_string_expr(&paren.expression, consts),
+        Expression::Identifier(id) => consts.get(id.name.as_str()).cloned(),
+        Expression::TemplateLiteral(template) => {
+            if template.quasis.len() != template.expressions.len() + 1 {
+                return None;
+            }
+            let mut out = String::new();
+            for (index, quasi) in template.quasis.iter().enumerate() {
+                let value = &quasi.value;
+                out.push_str(value.cooked.as_ref().map_or(value.raw.as_str(), |cooked| cooked.as_str()));
+                if let Some(expr) = template.expressions.get(index) {
+                    out.push_str(&eval_string_expr(expr, consts)?);
+                }
+            }
+            Some(out)
+        }
+        Expression::BinaryExpression(bin) if bin.operator == BinaryOperator::Addition => {
+            let mut left = eval_string_expr(&bin.left, consts)?;
+            let right = eval_string_expr(&bin.right, consts)?;
+            left.push_str(&right);
+            Some(left)
+        }
+        _ => None,
+    }
+}
+
+struct ConstCountCollector {
+    counts: FxHashMap<String, usize>,
+}
+
+impl<'a> Visit<'a> for ConstCountCollector {
+    fn visit_variable_declaration(&mut self, decl: &VariableDeclaration<'a>) {
+        if decl.kind == VariableDeclarationKind::Const {
+            for declarator in &decl.declarations {
+                if let Some(id) = declarator.id.get_binding_identifier() {
+                    *self.counts.entry(id.name.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+        walk::walk_variable_declaration(self, decl);
+    }
+}
+
+struct ConstPass<'c> {
+    counts: &'c FxHashMap<String, usize>,
+    resolved: &'c mut FxHashMap<String, String>,
+    changed: bool,
+}
+
+impl<'a> Visit<'a> for ConstPass<'_> {
+    fn visit_variable_declaration(&mut self, decl: &VariableDeclaration<'a>) {
+        if decl.kind == VariableDeclarationKind::Const {
+            for declarator in &decl.declarations {
+                if let Some(id) = declarator.id.get_binding_identifier()
+                    && let Some(init) = &declarator.init
+                {
+                    let name = id.name.as_str();
+                    if self.counts.get(name).copied().unwrap_or(0) == 1
+                        && !self.resolved.contains_key(name)
+                        && let Some(value) = eval_string_expr(init, self.resolved)
+                    {
+                        self.resolved.insert(name.to_owned(), value);
+                        self.changed = true;
+                    }
+                }
+            }
+        }
+        walk::walk_variable_declaration(self, decl);
+    }
+}
+
+fn collect_const_strings(program: &Program<'_>) -> FxHashMap<String, String> {
+    let mut counter = ConstCountCollector { counts: FxHashMap::default() };
+    counter.visit_program(program);
+    let mut resolved = FxHashMap::default();
+    for _ in 0..4 {
+        let mut pass = ConstPass { counts: &counter.counts, resolved: &mut resolved, changed: false };
+        pass.visit_program(program);
+        if !pass.changed {
+            break;
+        }
+    }
+    resolved
+}
+
+fn is_global_object(expr: &Expression<'_>) -> bool {
+    matches!(expr, Expression::Identifier(id) if matches!(id.name.as_str(), "window" | "globalThis" | "self"))
+}
+
+fn is_three_namespace(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::Identifier(id) => id.name == "THREE",
+        Expression::StaticMemberExpression(member) => {
+            member.property.name == "THREE" && is_global_object(&member.object)
+        }
+        _ => false,
+    }
+}
+
+fn is_require_callee(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::Identifier(id) => id.name == "require",
+        Expression::StaticMemberExpression(member) => {
+            member.property.name == "require" && is_global_object(&member.object)
+        }
+        _ => false,
+    }
+}
+
+fn collect_local_declarations(program: &Program<'_>) -> FxHashSet<String> {
+    let mut names = FxHashSet::default();
+    for statement in &program.body {
+        match statement {
+            Statement::ImportDeclaration(import) => {
+                if !is_threejs_specifier(import.source.value.as_str()) {
+                    for specifier in import.specifiers.iter().flatten() {
+                        names.insert(specifier.local().name.to_string());
+                    }
+                }
+            }
+            _ => {
+                let declaration = match statement {
+                    Statement::ExportDeclaration(export) => Some(&export.declaration),
+                    other => other.as_declaration(),
+                };
+                if let Some(declaration) = declaration {
+                    match declaration {
+                        Declaration::FunctionDeclaration(function) => {
+                            if let Some(id) = &function.id {
+                                names.insert(id.name.to_string());
+                            }
+                        }
+                        Declaration::ClassDeclaration(class) => {
+                            if let Some(id) = &class.id {
+                                names.insert(id.name.to_string());
+                            }
+                        }
+                        Declaration::TSTypeAliasDeclaration(alias) => {
+                            names.insert(alias.id.name.to_string());
+                        }
+                        Declaration::TSInterfaceDeclaration(interface) => {
+                            names.insert(interface.id.name.to_string());
+                        }
+                        Declaration::VariableDeclaration(variables) => {
+                            for declarator in &variables.declarations {
+                                let from_three = declarator.init.as_ref().is_some_and(is_three_namespace);
+                                if !from_three && let Some(id) = declarator.id.get_binding_identifier() {
+                                    names.insert(id.name.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+struct LegacyThreeJs {
+    local_decls: FxHashSet<String>,
+    const_strings: FxHashMap<String, String>,
+    skip_ident_spans: FxHashSet<Span>,
+    specifiers: Vec<String>,
+    findings: Vec<(String, Span)>,
+    paired_candidates: Vec<(String, Span)>,
+    has_three_import: bool,
+    has_three_namespace: bool,
+    has_dynamic_import_or_require: bool,
+    has_three_literal: bool,
+}
+
+impl LegacyThreeJs {
+    fn new(program: &Program<'_>) -> Self {
+        Self {
+            local_decls: collect_local_declarations(program),
+            const_strings: collect_const_strings(program),
+            skip_ident_spans: FxHashSet::default(),
+            specifiers: Vec::new(),
+            findings: Vec::new(),
+            paired_candidates: Vec::new(),
+            has_three_import: false,
+            has_three_namespace: false,
+            has_dynamic_import_or_require: false,
+            has_three_literal: false,
+        }
+    }
+
+    fn into_result(mut self, file: &SourceFile) -> LegacyThreeJsScan {
+        if self.has_three_namespace || self.has_three_import {
+            self.findings.extend(self.paired_candidates);
+        }
+        self.findings.sort_by_key(|(_, span)| (span.start, span.end));
+        self.findings.dedup_by_key(|(_, span)| (span.start, span.end));
+        let error = (!self.findings.is_empty()).then(|| {
+            let detail = self.findings.iter().map(|(reason, _)| reason.as_str()).collect::<Vec<_>>().join("; ");
+            let framed = self.findings.iter().map(|(_, span)| file.framed(*span)).collect::<Vec<_>>().join("\n");
+            legacy_threejs_message(&detail, Some(&framed))
+        });
+        LegacyThreeJsScan {
+            error,
+            specifiers: self.specifiers,
+            has_dynamic_import_or_require: self.has_dynamic_import_or_require,
+            has_three_literal: self.has_three_literal,
+        }
+    }
+}
+
+impl<'a> Visit<'a> for LegacyThreeJs {
+    fn visit_import_declaration(&mut self, import: &ImportDeclaration<'a>) {
+        let spec = import.source.value.as_str();
+        self.specifiers.push(spec.to_owned());
+        if is_threejs_specifier(spec) {
+            self.has_three_import = true;
+            self.findings.push((format!("imports \"{spec}\""), import.source.span));
+        }
+    }
+
+    fn visit_export_from_declaration(&mut self, export: &ExportFromDeclaration<'a>) {
+        let spec = export.source.value.as_str();
+        self.specifiers.push(spec.to_owned());
+        if is_threejs_specifier(spec) {
+            self.has_three_import = true;
+            self.findings.push((format!("re-exports from \"{spec}\""), export.source.span));
+        }
+    }
+
+    fn visit_export_all_declaration(&mut self, export: &ExportAllDeclaration<'a>) {
+        let spec = export.source.value.as_str();
+        self.specifiers.push(spec.to_owned());
+        if is_threejs_specifier(spec) {
+            self.has_three_import = true;
+            self.findings.push((format!("re-exports from \"{spec}\""), export.source.span));
+        }
+    }
+
+    fn visit_string_literal(&mut self, lit: &StringLiteral<'a>) {
+        if is_threejs_specifier(lit.value.as_str()) {
+            self.has_three_literal = true;
+        }
+    }
+
+    fn visit_import_expression(&mut self, import: &ImportExpression<'a>) {
+        if let Some(spec) = eval_string_expr(&import.source, &self.const_strings) {
+            if is_threejs_specifier(&spec) {
+                self.has_three_import = true;
+                self.has_three_literal = true;
+                self.findings.push((format!("dynamically imports \"{spec}\""), import.span));
+            }
+            self.specifiers.push(spec);
+        } else {
+            self.has_dynamic_import_or_require = true;
+        }
+        walk::walk_import_expression(self, import);
+    }
+
+    fn visit_ts_external_module_reference(&mut self, reference: &TSExternalModuleReference<'a>) {
+        let spec = reference.expression.value.as_str();
+        self.specifiers.push(spec.to_owned());
+        if is_threejs_specifier(spec) {
+            self.has_three_import = true;
+            self.findings.push((format!("imports \"{spec}\""), reference.span));
+        }
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if is_require_callee(&call.callee)
+            && !self.local_decls.contains("require")
+            && let Some(arg) = call.arguments.first().and_then(|arg| arg.as_expression())
+        {
+            if let Some(spec) = eval_string_expr(arg, &self.const_strings) {
+                if is_threejs_specifier(&spec) {
+                    self.has_three_import = true;
+                    self.has_three_literal = true;
+                    self.findings.push((format!("requires \"{spec}\""), call.span));
+                }
+                self.specifiers.push(spec);
+            } else {
+                self.has_dynamic_import_or_require = true;
+            }
+        }
+        walk::walk_call_expression(self, call);
+    }
+
+    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        if declarator.init.as_ref().is_some_and(is_three_namespace) {
+            self.has_three_namespace = true;
+            if let BindingPattern::ObjectPattern(pattern) = &declarator.id {
+                for property in &pattern.properties {
+                    if let Some(name) = property.key.static_name()
+                        && is_three_namespace_symbol(&name)
+                    {
+                        self.findings.push((
+                            format!("destructures imperative Three.js symbol `{name}` from `THREE`"),
+                            property.span,
+                        ));
+                    }
+                }
+            }
+        }
+        walk::walk_variable_declarator(self, declarator);
+    }
+
+    fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
+        if is_three_namespace(&member.object) {
+            self.has_three_namespace = true;
+            let prop = member.property.name.as_str();
+            if is_three_namespace_symbol(prop) {
+                self.findings.push((format!("uses imperative Three.js symbol `THREE.{prop}`"), member.span));
+            }
+        } else if is_global_object(&member.object)
+            && matches!(member.property.name.as_str(), "WebGLRenderer" | "EffectComposer" | "OrbitControls")
+        {
+            self.findings.push((format!("uses imperative Three.js symbol `{}`", member.property.name), member.span));
+        }
+        walk::walk_static_member_expression(self, member);
+    }
+
+    fn visit_new_expression(&mut self, new_expr: &NewExpression<'a>) {
+        if let Expression::Identifier(id) = &new_expr.callee {
+            match id.name.as_str() {
+                "WebGLRenderer" | "EffectComposer" | "OrbitControls" => {
+                    self.findings.push((format!("uses imperative Three.js `new {}(...)`", id.name), new_expr.span));
+                    self.skip_ident_spans.insert(id.span);
+                }
+                "PerspectiveCamera" | "Mesh" | "Scene" => {
+                    self.paired_candidates
+                        .push((format!("uses imperative Three.js `new {}(...)`", id.name), new_expr.span));
+                    self.skip_ident_spans.insert(id.span);
+                }
+                _ => {}
+            }
+        }
+        walk::walk_new_expression(self, new_expr);
+    }
+
+    fn visit_jsx_opening_element(&mut self, element: &JSXOpeningElement<'a>) {
+        match &element.name {
+            JSXElementName::IdentifierReference(id) => {
+                self.skip_ident_spans.insert(id.span);
+            }
+            JSXElementName::MemberExpression(member) => {
+                if let JSXMemberExpressionObject::IdentifierReference(obj) = &member.object
+                    && obj.name == "THREE"
+                    && is_three_namespace_symbol(member.property.name.as_str())
+                {
+                    self.has_three_namespace = true;
+                    self.findings.push((
+                        format!("uses imperative Three.js symbol `THREE.{}`", member.property.name),
+                        member.span,
+                    ));
+                }
+            }
+            _ => {}
+        }
+        walk::walk_jsx_opening_element(self, element);
+    }
+
+    fn visit_jsx_closing_element(&mut self, element: &JSXClosingElement<'a>) {
+        if let JSXElementName::IdentifierReference(id) = &element.name {
+            self.skip_ident_spans.insert(id.span);
+        }
+        walk::walk_jsx_closing_element(self, element);
+    }
+
+    fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
+        if matches!(id.name.as_str(), "EffectComposer" | "OrbitControls")
+            && !self.skip_ident_spans.contains(&id.span)
+            && !self.local_decls.contains(id.name.as_str())
+        {
+            self.findings.push((format!("uses imperative Three.js symbol `{}`", id.name), id.span));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,5 +1074,83 @@ img.filter = "none";
         assert!(warnings[2].contains(".drawImage"));
         assert!(warnings[3].contains(".drawImage"));
         assert!(warnings[4].contains(".drawImage"));
+    }
+
+    #[test]
+    fn legacy_threejs_rejects_module_specifiers_and_runtime_symbols() {
+        let samples = [
+            r#"import "three";"#,
+            r#"import * as THREE from "three";"#,
+            r#"import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";"#,
+            r#"export { Scene } from "three";"#,
+            r#"export * from "three/addons/postprocessing/EffectComposer.js";"#,
+            r#"const mod = await import("three");"#,
+            r#"const three = require("three");"#,
+            r#"const controls = require("three/examples/jsm/controls/OrbitControls");"#,
+            r#"const renderer = new THREE.WebGLRenderer({ antialias: true });"#,
+            r#"const renderer = new WebGLRenderer();"#,
+            r#"const scene = new THREE.Scene();"#,
+            r#"const composer = new EffectComposer(renderer);"#,
+            r#"const controls = new OrbitControls(camera, dom);"#,
+            r#"const cam = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 100);"#,
+            r#"const mesh = new THREE.Mesh();"#,
+            r#"const cam = new PerspectiveCamera(45, 1, 0.1, 10); const s = new THREE.Scene();"#,
+            r#"const { Mesh, PerspectiveCamera } = THREE;"#,
+        ];
+        for source in samples {
+            let scan = scan_legacy_threejs(&file(source));
+            let err = scan.error.unwrap_or_else(|| panic!("expected rejection for: {source}"));
+            assert!(err.contains(ERR_LEGACY_THREEJS_UNSUPPORTED), "{source}: {err}");
+            assert!(err.contains("<Scene3D>"), "{source}: {err}");
+            assert!(err.contains("supermotion-3d"), "{source}: {err}");
+            assert!(err.contains("skills/supermotion/reference/porting.md"), "{source}: {err}");
+        }
+    }
+
+    #[test]
+    fn legacy_threejs_preserves_declarative_scene3d_and_non_three_symbols() {
+        let declarative = r#"
+import { mount } from "nsh";
+import {
+  Composition,
+  Scene3D,
+  Mesh,
+  Points3D,
+  Sdf3D,
+  shaderMaterial,
+  surfaceMaterial,
+  canvasTexture,
+  canvasCompat,
+  usePixels,
+} from "supermotion";
+import { helper } from "./three";
+
+const THREE = [{ id: "a" }, { id: "b" }];
+const mapped = THREE.map((item) => item.id);
+const mat = shaderMaterial({ wgsl: "fn shade() -> vec4f { return vec4f(1.0); }" });
+const surf = surfaceMaterial({ wgsl: "fn shade() -> vec4f { return vec4f(1.0); }" });
+const tex = canvasTexture("proc", 64, 64, (cx) => { canvasCompat(cx); });
+
+function EffectComposer(props: { children?: unknown }) {
+  return <Scene3D width={100} height={100} camera={{ position: [0, 0, 5], target: [0, 0, 0] }}><Mesh geometry="box" material={mat} /><Points3D points={[[0,0,0]]} /></Scene3D>;
+}
+
+mount(() => <Composition id="c" width={100} height={100} fps={30} durationInFrames={1} component={() => <EffectComposer />} />);
+"#;
+        let scan = scan_legacy_threejs(&file(declarative));
+        assert!(scan.error.is_none(), "unexpected error: {:?}", scan.error);
+        assert!(scan.specifiers.contains(&"./three".to_owned()));
+        assert!(scan.specifiers.contains(&"supermotion".to_owned()));
+    }
+
+    #[test]
+    fn unresolved_threejs_bundler_error_maps_to_legacy_error_code() {
+        let raw = r#"[UNRESOLVED_IMPORT] "three/examples/jsm/postprocessing/EffectComposer.js" is imported by "video.tsx", but could not be resolved"#;
+        let mapped = map_unresolved_threejs_bundle_error(raw).expect("maps unresolved three import");
+        assert!(mapped.contains(ERR_LEGACY_THREEJS_UNSUPPORTED), "{mapped}");
+        assert!(mapped.contains("skills/supermotion/reference/porting.md"), "{mapped}");
+
+        let local_raw = r#"[UNRESOLVED_IMPORT] "./three" is imported by "video.tsx", but could not be resolved"#;
+        assert!(map_unresolved_threejs_bundle_error(local_raw).is_none());
     }
 }

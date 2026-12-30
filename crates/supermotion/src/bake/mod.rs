@@ -186,10 +186,30 @@ impl Bakes {
                 {
                     fields.remove("frames");
                 }
+                if kind.name == grid::KIND.name {
+                    let _ = grid::take_fell_back_to_cpu();
+                }
                 let meter = Progress::new(name, frames);
                 let report = |done| meter.frame(done);
                 let job = Job { spec: &spec, fps: request.fps, frames, files: &files, cancelled, progress: &report };
                 let bytes = encode(&(kind.run)(&job)?).map_err(|error| failed(error.to_string()))?;
+                if kind.name == grid::KIND.name && grid::take_fell_back_to_cpu() {
+                    let cpu_key =
+                        grid::with_gpu_active(false, || self::key(&Request { frames, ..*request }, kind, &contents));
+                    let cpu_path = folder.join(format!("{cpu_key}.smbake"));
+                    drop(held);
+                    let cpu_slot = self.slot(&cpu_path);
+                    let mut cpu_held = cpu_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(bake) = cpu_held.clone() {
+                        return Ok(Baked { key: cpu_key, bake, cached: true });
+                    }
+                    save(&folder, &cpu_path, &bytes)?;
+                    let bake = Arc::new(Bake::decode(bytes).map_err(|error| failed(error.to_string()))?);
+                    *cpu_held = Some(bake.clone());
+                    drop(cpu_held);
+                    self.keep(&cpu_path, bake.size());
+                    return Ok(Baked { key: cpu_key, bake, cached: false });
+                }
                 save(&folder, &path, &bytes)?;
                 Bake::decode(bytes).map_err(|error| failed(error.to_string()))?
             }
@@ -250,6 +270,16 @@ pub(crate) struct Composition<'a> {
     pub(crate) specs: &'a Value,
     pub(crate) fps: f64,
     pub(crate) frames: u32,
+}
+
+pub(crate) fn declared_with_gpu(
+    composition: &Composition,
+    assets: &AssetResolver,
+    cache: &Path,
+    cancelled: &dyn Fn() -> bool,
+    gpu_active: bool,
+) -> Result<(Value, Vec<BakeReport>), Error> {
+    grid::with_gpu_active(gpu_active, || declared(composition, assets, cache, cancelled))
 }
 
 pub(crate) fn declared(
@@ -330,6 +360,11 @@ fn key(request: &Request, kind: &Kind, contents: &[[u8; 32]]) -> String {
     }
     put(&mut hasher, kind.name.as_bytes());
     put(&mut hasher, &kind.version.to_le_bytes());
+    if kind.name == grid::KIND.name
+        && let Some(backend) = grid::cache_backend_key(request.spec)
+    {
+        put(&mut hasher, backend.as_bytes());
+    }
     put(&mut hasher, canonical(request.spec).as_bytes());
     put(&mut hasher, &request.frames.to_le_bytes());
     put(&mut hasher, &request.fps.to_bits().to_le_bytes());
