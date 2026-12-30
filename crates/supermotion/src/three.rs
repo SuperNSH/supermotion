@@ -378,17 +378,17 @@ fn analyze_stored_scene(
 ) {
     match stored {
         StoredScene::Single(description) => {
-            analyze_scene_json(description, size, frame_count, motion_blur_samples.max(1), 0, collector);
+            analyze_scene_json(&description.json, size, frame_count, motion_blur_samples.max(1), 0, collector);
         }
         StoredScene::Blurred { whole, subframes } => {
             let effective = motion_blur_samples.max(1).saturating_mul(subframes.len().max(1) as u32);
             let mut seen: Vec<&str> = Vec::with_capacity(subframes.len() + 1);
-            seen.push(whole.as_ref());
-            analyze_scene_json(whole, size, frame_count, effective, 0, collector);
+            seen.push(&whole.json);
+            analyze_scene_json(&whole.json, size, frame_count, effective, 0, collector);
             for subframe in subframes.iter() {
-                if !seen.contains(&subframe.as_ref()) {
-                    seen.push(subframe.as_ref());
-                    analyze_scene_json(subframe, size, frame_count, effective, 0, collector);
+                if !seen.contains(&subframe.json.as_ref()) {
+                    seen.push(&subframe.json);
+                    analyze_scene_json(&subframe.json, size, frame_count, effective, 0, collector);
                 }
             }
         }
@@ -1325,7 +1325,7 @@ impl ThreeScenes {
     }
 
     pub(crate) fn model_pose(&self, src: &str, posing: &Value) -> supermotion_3d::Result<Vec<(String, Mat4)>> {
-        supermotion_3d::posed_nodes(&self.scene_assets.model_asset(src)?, posing)
+        supermotion_3d::posed_nodes(self.scene_assets.model_asset(src)?.as_ref(), posing)
     }
 
     #[cfg(test)]

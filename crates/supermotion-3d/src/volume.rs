@@ -46,10 +46,12 @@ impl Ramp {
         Ok(Self { stops, count: colors.len() as u32 })
     }
 
+    #[cfg(feature = "gpu")]
     pub(crate) fn stops(&self) -> [Vec3; MAX_FIRE_COLORS] {
         self.stops
     }
 
+    #[cfg(feature = "gpu")]
     pub(crate) fn count(&self) -> u32 {
         self.count
     }
@@ -119,7 +121,7 @@ impl Volume {
         Ok(())
     }
 
-    fn to_world(&self) -> Mat4 {
+    fn to_world(self) -> Mat4 {
         self.matrix * Mat4::from_scale(self.size * 0.5)
     }
 

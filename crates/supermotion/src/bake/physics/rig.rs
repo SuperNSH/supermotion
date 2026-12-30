@@ -3,10 +3,10 @@ use std::{collections::BTreeSet, ops::Range};
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use rapier3d::{
     dynamics::{GenericJoint, ImpulseJointHandle, JointAxesMask, JointAxis, RigidBodyHandle, RigidBodyType},
-    geometry::{ActiveHooks, ColliderBuilder, SolverFlags},
+    geometry::{ColliderBuilder, SolverFlags},
     math::{Pose, Rotation, Vector},
     parry::query,
-    pipeline::{PairFilterContext, PhysicsHooks, PhysicsWorld},
+    pipeline::{ActiveHooks, PairFilterContext, PhysicsHooks, PhysicsWorld},
 };
 use serde_json::{Value, json};
 
@@ -575,7 +575,7 @@ impl<'a> Cast<'a> {
             for (a, upper) in poses.iter().enumerate().take(b) {
                 let overlap = query::intersection_test(upper, shape(a), lower, shape(b));
                 // why: rapier throws apart two bodies that overlap when they first collide.
-                if rig.bones[b].parent != Some(a) && !overlap.unwrap_or(true) {
+                if rig.bones[b].parent != Some(a) && !overlap.map_or(true, |hit| hit.intersecting) {
                     self.apart.free.insert([rig.first + a, rig.first + b]);
                 }
             }
