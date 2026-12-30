@@ -482,3 +482,29 @@ const wave = () => model().clips.find((clip) => clip.name === "Wave")?.duration 
   ]}
 />
 ```
+
+## 9. Shot Helpers: Looks, Ink, Portals, Faces, Impacts
+
+`GroupLook3D`, `RegionLook3D`, `Ink3D`, `Portal3D` and `Shake3D` stand in for `<Scene3D>`. Give them the settings as `scene={{ width, height, camera, ... }}` (type `Shot3D`: every `Scene3D` prop but `output`) and the objects as children. The children are built once per picture, so put them in a component. Working scenes: `examples/features/helpers3d.tsx`.
+
+| Export | Use | Notes |
+|---|---|---|
+| `GroupLook3D` | `<GroupLook3D scene ids={[1]} look? rest?>` | `look` is the `Fx` chain on the objects with those `objectId`s, `rest` the chain on everything else. Give at least one. Draws the scene 4 times. |
+| `RegionLook3D` | `<RegionLook3D scene region={{ kind: "ball", position, radius }} look? rest?>` | The same, inside and outside a `"disc"` (faces +Z, turned by `rotation`) or a `"ball"` in the world. Objects in front of it hide it. Animate `radius` to grow it. |
+| `Ink3D` | `<Ink3D scene width? color? ids? crease? wobble? boil? seed? depthRange?>` | Lines where the `objectId` changes, where the surface turns by more than `crease` degrees (30) and where the depth jumps. `width` (2, up to 12) is how far a line reaches to each side of an edge, in points. `ids={[1, 2]}` inks only those, `ids={{ 1: 4, 2: 1.5 }}` gives each its width. `wobble` (0) bends lines by that many widths; `boil` redraws the wobble that many times a second. Draws the scene 4 times. |
+| `Portal3D` | `<Portal3D scene doors={[{ a: { at, yaw }, b: { at, yaw }, size: [w, h] }]} depth?>` | `at` is the middle of the sill, `yaw` the way the door faces (0 is +Z). Both sides of a door work. `depth` (1 to 4) is how many doors deep you see. Draw the frames yourself. |
+| `carry` | `carry({ position, rotation? }, door, { end?, side? }?)` | `{ here, there }`, each `{ position, rotation, clipPlane }`: draw the traveller twice, with `clipPlane` on its materials. `end` is the door it enters (`"a"`), `side` the side it comes from (`"front"`). |
+| `faceRig` | `faceRig({ part, frame, fps, cues?, look?, mood?, seed?, alive?, skin?, pupil?, brow?, size? })` | Returns `{ [part]: { map } }` for `materialOverrides`, or `faceRig(...).face` for a `material`. `cues` come from `visemes` or `supermotion lipsync`. `look` is `[right, up]` from -1 to 1, or `{ from, to, facing? }` with world points and the head's yaw. `mood` is `neutral`, `happy`, `sad`, `angry`, `wow`, `sleepy` or weights of them. `seed` picks the blinks and eye darts; `alive={false}` stops them. Set `skin` to the model's colour. |
+| `shake3` | `shake3({ seed, amp, freq?, roll?, hits?, fade? })` | `(frame, camera) => Camera3D`. `amp` is in world units, `roll` in degrees (1). Without `hits` it shakes all the time; each `{ frame, strength }` fades over `fade` frames (20), squared. The events of `useBake(name).events()` fit `hits`. |
+| `Shake3D` | `<Shake3D scene seed amp ...>` | A `Scene3D` with `shake3` on its camera. |
+| `cameraPath3D` | `cameraPath3D([{ frame, position, target, fov?, easing? }])` | `(frame) => Camera3D` through every key on a `catmullRom3` curve. `easing` shapes the way to the next key. |
+| `Trail3D` | `<Trail3D base={(frame) => Vec3} tip={(frame) => Vec3} frames? fade? color? material?>` | A ribbon between the two points over the last `frames` (8). Inside a `Scene3D`. |
+| `hitStop` | `hitStop(frame, hits, hold)` | The frame to show when time stops for `hold` frames at each hit, for `<Freeze frame>`. |
+
+- Ids 254 and 255 are taken by these helpers for their mattes; number your own objects from 1 to 253.
+- Light does not pass through a portal, and a scene's `clipPlanes` leave shadows whole, so a cut traveller casts the shadow of all of it.
+- A portal's own cut takes one of the 4 clip planes of a scene. `Portal3D` needs a `{ position, target }` camera.
+- `Ink3D` reads its pictures from a tiled layer of at most 4096 device pixels a side, so a composition over 2048 device pixels a side fails.
+- Each picture is a full draw of the scene. One pair of doors with both in view takes 13 at `depth={2}`.
+
+Types: `Shot3D`, `GroupLook3DProps`, `Region3D`, `RegionLook3DProps`, `Ink3DProps`, `Portal3DProps`, `PortalDoor3D`, `PortalEnd3D`, `CarriedPose3D`, `CarryOptions3D`, `FaceMood3D`, `FaceLook3D`, `FaceRigOptions3D`, `ShakeHit3D`, `Shake3DOptions`, `Shake3DProps`, `CameraKey3D`, `Trail3DProps`.

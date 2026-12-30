@@ -1,6 +1,7 @@
 #!/bin/sh
 printf '%s %s %s %s\n' "$1" "$2" "$3" "$4" >> calls.log
 head -c 4 "$6" >> calls.log
+[ $# -gt 6 ] && (shift 6; printf '\n%s\n' "$*" >> calls.log)
 cat > "$5" <<'JSON'
 {
   "metadata": { "soundFile": "audio.wav", "duration": 1.0 },

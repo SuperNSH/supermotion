@@ -84,6 +84,28 @@ Numbers assume 30 fps; scale frame counts by `fps / 30` at other frame rates. Re
 - **Settle cleanly, stay gently alive.** Primary text and cards settle at full fps (never `posterize` primary card or headline entrances — stepping a 20-frame entrance looks like 10 fps lag). During holds, keep subtle secondary motion alive: gliding `<Code activeLine>`, pulsing status dot, hairline progress bar, or gentle ambient drift.
 - **Cut on beats.** With music, align cuts to `useBeats`; trigger entrances on the beat so they land 6–10 frames later.
 
+### Impact Frames (3D)
+
+At a hit, hold time for 3 to 5 frames and draw the first one or two in black and white ink. `Fight` holds the objects, `shot` the `Scene3D` settings.
+
+```tsx
+const HITS = [30];
+const HOLD = 4;
+const isInked = (frame: number) => HITS.some((hit, index) => frame >= hit + index * HOLD && frame < hit + index * HOLD + 2);
+
+<Freeze frame={hitStop(frame(), HITS, HOLD)}>
+  {() => isInked(frame()) ? (
+    <Effects chain={[Fx.saturate(0), Fx.posterize(2)]}>
+      <Ink3D scene={shot} width={4}><Fight /></Ink3D>
+    </Effects>
+  ) : (
+    <Scene3D {...shot}><Fight /></Scene3D>
+  )}
+</Freeze>
+```
+
+Shake the camera with `shake3` on the same hits, read outside the `Freeze` so it keeps moving while the picture holds (`three`, Section 9). Two or three per film is plenty.
+
 ## 4. Art Styles (`<ThemeProvider>` & 10-Style Matrix)
 
 Mount `<ThemeProvider theme={STYLE}>` once at the root. Blocks, charts, maps, diagrams, `<CodeWindow>`, `<BrowserFrame>`, and `<Captions>` inherit it automatically; explicit props still override.

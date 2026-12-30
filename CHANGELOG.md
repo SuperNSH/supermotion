@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- `supermotion`: `GroupLook3D` and `RegionLook3D` give some objects, or a disc or ball in the world, their own effect look; `Ink3D` draws ink lines with a width per object, wobble and boil; `Portal3D` and `carry` draw linked doors and what walks through them.
+- `supermotion`: `faceRig` draws a talking, blinking face with moods for one part of a model. `shake3`, `Shake3D`, `cameraPath3D`, `Trail3D` and `hitStop` cover camera shake, camera flights, sword trails and held hits.
+- `supermotion`: `supermotion lipsync` takes `--language` (Rhubarb's `-r phonetic` for any but English) and `--script` (its `-d`).
+
 ## [0.2.1] - 2026-12-30
 
 - `supermotion`, `supermotion-3d`, `nsh-render`, `nsh-media`: Fix `clippy -D warnings` on Linux/Windows (`smoke.rs`, `gltf_model.rs`, `lottie/paint.rs`, `windows.rs`), TypeScript checks (`tsx/artistic.tsx`, `tsx/pixels.ts`, `tsx/stack.tsx`), and the `track_3d_lottie_physics` adjustment-layer fixture (`adjustmentLayer: 1`).

@@ -373,6 +373,37 @@ fn a_side_output_reaches_a_2d_effect_byte_for_byte_and_a_matte_puts_text_behind_
     }
 }
 
+fn likeness(a: &Image, b: &Image) -> f64 {
+    assert_eq!(a.1.len(), b.1.len());
+    let squares: f64 = a.1.iter().zip(&b.1).map(|(&a, &b)| f64::from(a.abs_diff(b)).powi(2)).sum();
+    if squares == 0.0 { f64::INFINITY } else { 10.0 * (255.0 * 255.0 * a.1.len() as f64 / squares).log10() }
+}
+
+#[test]
+fn the_shot_helpers_draw_the_same_at_any_worker_count_and_a_door_onto_itself_shows_the_plain_scene() {
+    let stage = Stage::new();
+    let draw = |id: &str, renderer, workers| {
+        let frames = stage.render("helpers3d.tsx", id, |job| {
+            job.renderer = renderer;
+            job.concurrency = Some(workers);
+        });
+        frames.unwrap_or_else(|error| panic!("{id}: {error}"))
+    };
+    let renderers = if have_gpu() { vec![Renderer::Cpu, Renderer::Gpu] } else { vec![Renderer::Cpu] };
+    for renderer in renderers {
+        let plain = draw("plain", renderer, 1);
+        for id in ["group", "region", "ink", "apart", "shake", "trail"] {
+            let frames = draw(id, renderer, 1);
+            assert!(frames[1] != plain[1], "{id} changes the picture under {renderer:?}");
+            assert!(frames == draw(id, renderer, 8), "{id} at 8 workers under {renderer:?}");
+            let alike = likeness(&frames[1], &draw(id, Renderer::Cpu, 1)[1]);
+            assert!(alike >= 28.0, "{id} under {renderer:?} is {alike:.1} dB from the CPU");
+        }
+        let alike = likeness(&plain[0], &draw("same-place", renderer, 1)[0]);
+        assert!(alike >= 45.0, "a door onto itself is {alike:.1} dB from the plain scene under {renderer:?}");
+    }
+}
+
 #[test]
 fn a_surface_material_animates_the_same_at_any_worker_count_and_start_frame_and_needs_the_gpu() {
     let stage = Stage::new();

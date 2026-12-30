@@ -585,12 +585,13 @@ fn narration_defaults_voice_to_true_and_allows_omitting_timings() {
 }
 
 #[cfg(unix)]
-fn lipsync_with(dir: &Path, rhubarb: &Path) -> Output {
+fn lipsync_with(dir: &Path, rhubarb: &Path, more: &[&str]) -> Output {
     let audio = fixture("tone.wav");
     Command::new(env!("CARGO_BIN_EXE_supermotion"))
         .current_dir(dir)
         .env("RHUBARB", rhubarb)
         .args(["lipsync", audio.to_str().expect("a UTF-8 path"), "-o", "cues.json"])
+        .args(more)
         .output()
         .expect("the CLI starts")
 }
@@ -599,7 +600,7 @@ fn lipsync_with(dir: &Path, rhubarb: &Path) -> Output {
 #[test]
 fn lipsync_writes_what_rhubarb_hears_in_our_mouth_shapes() {
     let dir = scratch();
-    let output = lipsync_with(dir.path(), &fixture("fake-rhubarb.sh"));
+    let output = lipsync_with(dir.path(), &fixture("fake-rhubarb.sh"), &[]);
     assert!(output.status.success(), "{}", words_of(&output));
     assert_eq!(calls(dir.path()), ["-f json -q -o", "RIFF"]);
     let text = std::fs::read_to_string(dir.path().join("cues.json")).expect("the cues are written");
@@ -619,6 +620,27 @@ fn lipsync_writes_what_rhubarb_hears_in_our_mouth_shapes() {
             ],
         })
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn lipsync_picks_the_recognizer_by_language_and_passes_the_script_on() {
+    for (more, passed) in [
+        (&["--language", "de"][..], &["-r phonetic"][..]),
+        (&["--language", "en-GB"][..], &[][..]),
+        (&["--script", "words.txt"][..], &["-d words.txt"][..]),
+        (&["--language", "pt_BR", "--script", "words.txt"][..], &["-r phonetic -d words.txt"][..]),
+    ] {
+        let dir = scratch();
+        std::fs::write(dir.path().join("words.txt"), "hello there").expect("the script is written");
+        let output = lipsync_with(dir.path(), &fixture("fake-rhubarb.sh"), more);
+        assert!(output.status.success(), "{more:?}: {}", words_of(&output));
+        assert_eq!(calls(dir.path())[2..], *passed, "{more:?}");
+    }
+    let dir = scratch();
+    let output = lipsync_with(dir.path(), &fixture("fake-rhubarb.sh"), &["--script", "gone.txt"]);
+    assert!(!output.status.success());
+    assert!(words_of(&output).contains("no script at gone.txt"), "{}", words_of(&output));
 }
 
 #[cfg(unix)]
