@@ -1,17 +1,23 @@
 use std::{
     collections::BTreeMap,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock},
-    time::Duration,
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
 };
 
 use nsh_scene::{DisplayItem, DisplayList};
+use rustc_hash::FxHashMap;
+use skrifa::raw::{FontData, FontRead as _, tables::name::Name, types::NameId};
 
-use crate::{Error, render::Cancel};
+use crate::{Error, render::Cancel, segment_cache::Stamp};
 
 const MAX_BYTES: u64 = 512 << 20;
+const MAX_PREALLOC: usize = 256 << 10;
 const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REDIRECTS: usize = 5;
 const RETRIES: u32 = 2;
@@ -23,6 +29,11 @@ const MEDIA: &str = "media";
 pub(crate) const SEGMENTS: &str = "segments";
 const GOOGLE_CSS: &str = "https://fonts.googleapis.com/css2";
 const HEAD_BYTES: usize = 16;
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_CACHE_CAP: usize = 256;
+const MAX_FETCH_WORKERS: usize = 8;
+const MAX_NAME_TABLE_BYTES: usize = 4 << 20;
+const FONT_FAMILY_CACHE_CAP: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub struct RemoteAccess {
@@ -115,8 +126,8 @@ fn fetch_file(url: &str) -> Result<PathBuf, String> {
         return Err(format!("{url}: only http and https addresses are remote"));
     }
     let memo = (access.cache.clone(), url.to_owned());
-    if let Some(path) = lock(&RESOLVED).get(&memo) {
-        return Ok(path.clone());
+    if let Some(path) = lock(&RESOLVED).get(&memo).filter(|path| path.is_file()).cloned() {
+        return Ok(path);
     }
     let key = blake3::hash(url.as_bytes()).to_hex().to_string();
     let dir = media_directory()?;
@@ -130,23 +141,77 @@ fn fetch_file(url: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-pub(crate) fn resolve_images(list: &mut DisplayList) -> Result<(), Error> {
-    let mut failure: Option<Error> = None;
-    list.visit_mut(&mut |item| {
-        if let DisplayItem::Image(image) = item
-            && failure.is_none()
-            && is_remote(&image.key)
-        {
-            match fetch(&image.key) {
-                Ok(path) => image.key = path.display().to_string().into(),
-                Err(error) => failure = Some(error),
-            }
+pub(crate) fn fetch_all(urls: &[&str]) -> Result<Vec<PathBuf>, Error> {
+    if urls.is_empty() {
+        return Ok(Vec::new());
+    }
+    if urls.len() == 1 {
+        return fetch(urls[0]).map(|path| vec![path]);
+    }
+    let mut unique: Vec<&str> = Vec::with_capacity(urls.len());
+    let mut unique_map: FxHashMap<&str, usize> = FxHashMap::default();
+    let mut indices: Vec<usize> = Vec::with_capacity(urls.len());
+    for &url in urls {
+        let index = *unique_map.entry(url).or_insert_with(|| {
+            let index = unique.len();
+            unique.push(url);
+            index
+        });
+        indices.push(index);
+    }
+    if unique.len() == 1 {
+        let path = fetch(unique[0])?;
+        return Ok(vec![path; urls.len()]);
+    }
+    let outcomes: Vec<Mutex<Option<Result<PathBuf, Error>>>> = (0..unique.len()).map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let workers = unique.len().min(MAX_FETCH_WORKERS);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&url) = unique.get(index) else {
+                        break;
+                    };
+                    *lock(&outcomes[index]) = Some(fetch(url));
+                }
+            });
         }
     });
-    match failure {
-        Some(error) => Err(error),
-        None => Ok(()),
+    let mut resolved = Vec::with_capacity(unique.len());
+    for slot in outcomes {
+        let result = lock(&slot).take().unwrap_or_else(|| Err(Error::invalid("remote fetch did not complete")));
+        resolved.push(result?);
     }
+    Ok(indices.into_iter().map(|index| resolved[index].clone()).collect())
+}
+
+pub(crate) fn resolve_images(list: &mut DisplayList) -> Result<(), Error> {
+    let mut urls: Vec<Arc<str>> = Vec::new();
+    list.visit(&mut |item| {
+        if let DisplayItem::Image(image) = item
+            && is_remote(&image.key)
+            && !urls.iter().any(|known| known == &image.key)
+        {
+            urls.push(image.key.clone());
+        }
+    });
+    if urls.is_empty() {
+        return Ok(());
+    }
+    let refs: Vec<&str> = urls.iter().map(Arc::as_ref).collect();
+    let paths = fetch_all(&refs)?;
+    let map: FxHashMap<&str, Arc<str>> =
+        refs.into_iter().zip(paths).map(|(url, path)| (url, Arc::from(path.display().to_string()))).collect();
+    list.visit_mut(&mut |item| {
+        if let DisplayItem::Image(image) = item
+            && let Some(local) = map.get(image.key.as_ref())
+        {
+            image.key = local.clone();
+        }
+    });
+    Ok(())
 }
 
 #[derive(Default)]
@@ -191,13 +256,74 @@ fn share(key: PathBuf, load: impl FnOnce() -> Result<PathBuf, String>) -> Result
     outcome
 }
 
+struct DirIndex {
+    mtime: Option<SystemTime>,
+    files: FxHashMap<String, PathBuf>,
+}
+
+fn media_index() -> &'static Mutex<FxHashMap<PathBuf, DirIndex>> {
+    static INDEX: OnceLock<Mutex<FxHashMap<PathBuf, DirIndex>>> = OnceLock::new();
+    INDEX.get_or_init(Mutex::default)
+}
+
+fn scan_media_dir(dir: &Path) -> Option<DirIndex> {
+    let mtime = std::fs::metadata(dir).ok().and_then(|meta| meta.modified().ok());
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut files = FxHashMap::default();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some((stem, _)) = name.split_once('.') else {
+            continue;
+        };
+        if !stem.is_empty() {
+            files.entry(stem.to_owned()).or_insert(path);
+        }
+    }
+    Some(DirIndex { mtime, files })
+}
+
 fn cached(dir: &Path, key: &str) -> Option<PathBuf> {
-    let prefix = format!("{key}.");
-    std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with(&prefix)))
+    let mtime = std::fs::metadata(dir).ok().and_then(|meta| meta.modified().ok());
+    {
+        let mut index = lock(media_index());
+        if let Some(entry) = index.get_mut(dir)
+            && mtime.is_some()
+            && entry.mtime == mtime
+        {
+            if let Some(path) = entry.files.get(key) {
+                if path.is_file() {
+                    return Some(path.clone());
+                }
+                entry.files.remove(key);
+            }
+            return None;
+        }
+    }
+    let scanned = scan_media_dir(dir)?;
+    let found = scanned.files.get(key).filter(|path| path.is_file()).cloned();
+    lock(media_index()).insert(dir.to_path_buf(), scanned);
+    found
+}
+
+fn record_cached_media(dir: &Path, key: &str, path: &Path) {
+    let mtime = std::fs::metadata(dir).ok().and_then(|meta| meta.modified().ok());
+    let mut index = lock(media_index());
+    if let Some(entry) = index.get_mut(dir) {
+        entry.files.insert(key.to_owned(), path.to_path_buf());
+        entry.mtime = mtime;
+    }
+}
+
+fn invalidate_media_dir(dir: &Path) {
+    let abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut index = lock(media_index());
+    index.remove(dir);
+    index.remove(&abs);
+    drop(index);
+    lock(&RESOLVED).retain(|_, path| !path.starts_with(dir) && !path.starts_with(&abs));
 }
 
 enum Attempt {
@@ -215,6 +341,7 @@ impl Download {
     fn store(self, dir: &Path, key: &str, url: &str) -> Result<PathBuf, String> {
         let path = dir.join(format!("{key}.{}", extension(&self.head, url, self.content_type.as_deref())));
         self.file.persist(&path).map_err(|error| format!("saving {}: {}", path.display(), error.error))?;
+        record_cached_media(dir, key, &path);
         Ok(path)
     }
 }
@@ -245,20 +372,31 @@ fn tls_config() -> ureq::tls::TlsConfig {
         .build()
 }
 
-fn get(url: &str, access: &RemoteAccess, dir: &Path, limit: u64) -> Result<Download, Attempt> {
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .user_agent(USER_AGENT)
-            .proxy(None)
-            .tls_config(tls_config())
-            .timeout_connect(Some(TIMEOUT))
-            .timeout_resolve(Some(TIMEOUT))
-            .timeout_recv_response(Some(TIMEOUT))
-            .timeout_per_read(Some(TIMEOUT))
-            .build(),
-    );
+fn shared_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .user_agent(USER_AGENT)
+                .proxy(None)
+                .tls_config(tls_config())
+                .timeout_connect(Some(TIMEOUT))
+                .timeout_resolve(Some(TIMEOUT))
+                .timeout_recv_response(Some(TIMEOUT))
+                .timeout_per_read(Some(TIMEOUT))
+                .build(),
+        )
+    })
+}
+
+fn request_ok(
+    url: &str,
+    access: &RemoteAccess,
+    limit: u64,
+) -> Result<(String, ureq::http::Response<ureq::Body>, Option<u64>), Attempt> {
+    let agent = shared_agent();
     let mut current = url.to_owned();
     for _ in 0..=MAX_REDIRECTS {
         let (host, port) = origin(&current).map_err(Attempt::Fail)?;
@@ -278,8 +416,6 @@ fn get(url: &str, access: &RemoteAccess, dir: &Path, limit: u64) -> Result<Downl
             let message = format!("{url}: HTTP {status}");
             return Err(if (500..600).contains(&status) { Attempt::Retry(message) } else { Attempt::Fail(message) });
         }
-        let content_type =
-            response.headers().get("content-type").and_then(|value| value.to_str().ok()).map(str::to_owned);
         let declared = response
             .headers()
             .get("content-length")
@@ -288,12 +424,18 @@ fn get(url: &str, access: &RemoteAccess, dir: &Path, limit: u64) -> Result<Downl
         if declared.is_some_and(|length| length > limit) {
             return Err(Attempt::Fail(too_large(url, limit)));
         }
-        let mut file = tempfile::NamedTempFile::new_in(dir)
-            .map_err(|error| Attempt::Fail(format!("writing {}: {error}", dir.display())))?;
-        let head = read_body(response.into_body().into_reader(), &mut file, url, access, limit)?;
-        return Ok(Download { file, head, content_type });
+        return Ok((current, response, declared));
     }
     Err(Attempt::Fail(format!("{url}: more than {MAX_REDIRECTS} redirects")))
+}
+
+fn get(url: &str, access: &RemoteAccess, dir: &Path, limit: u64) -> Result<Download, Attempt> {
+    let (_, response, _) = request_ok(url, access, limit)?;
+    let content_type = response.headers().get("content-type").and_then(|value| value.to_str().ok()).map(str::to_owned);
+    let mut file = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|error| Attempt::Fail(format!("writing {}: {error}", dir.display())))?;
+    let head = read_body(response.into_body().into_reader(), &mut file, url, access, limit)?;
+    Ok(Download { file, head, content_type })
 }
 
 fn origin(url: &str) -> Result<(String, u16), String> {
@@ -399,53 +541,15 @@ fn download_bytes(url: &str, access: &RemoteAccess, limit: u64) -> Result<Fetche
     }
 }
 
+fn prealloc_cap(declared: Option<u64>, limit: u64) -> usize {
+    declared.map_or(0, |length| (length.min(limit) as usize).min(MAX_PREALLOC))
+}
+
 fn get_bytes(url: &str, access: &RemoteAccess, limit: u64) -> Result<Fetched, Attempt> {
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .user_agent(USER_AGENT)
-            .proxy(None)
-            .tls_config(tls_config())
-            .timeout_connect(Some(TIMEOUT))
-            .timeout_resolve(Some(TIMEOUT))
-            .timeout_recv_response(Some(TIMEOUT))
-            .timeout_per_read(Some(TIMEOUT))
-            .build(),
-    );
-    let mut current = url.to_owned();
-    for _ in 0..=MAX_REDIRECTS {
-        let (host, port) = origin(&current).map_err(Attempt::Fail)?;
-        check_address(&host, port, access).map_err(Attempt::Fail)?;
-        let response = agent.get(current.as_str()).call().map_err(|error| transport_failure(&current, error))?;
-        let status = response.status().as_u16();
-        if (300..400).contains(&status) {
-            let location = response
-                .headers()
-                .get("location")
-                .and_then(|value| value.to_str().ok())
-                .ok_or_else(|| Attempt::Fail(format!("{current}: HTTP {status} without a location")))?;
-            current = redirect_target(&current, location).map_err(Attempt::Fail)?;
-            continue;
-        }
-        if !(200..300).contains(&status) {
-            let message = format!("{url}: HTTP {status}");
-            return Err(if (500..600).contains(&status) { Attempt::Retry(message) } else { Attempt::Fail(message) });
-        }
-        let declared = response
-            .headers()
-            .get("content-length")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok());
-        if declared.is_some_and(|length| length > limit) {
-            return Err(Attempt::Fail(too_large(url, limit)));
-        }
-        let cap = declared.map_or(0, |length| length.min(limit) as usize);
-        let mut bytes = Vec::with_capacity(cap);
-        read_body(response.into_body().into_reader(), &mut bytes, url, access, limit)?;
-        return Ok(Fetched { url: current, bytes });
-    }
-    Err(Attempt::Fail(format!("{url}: more than {MAX_REDIRECTS} redirects")))
+    let (current, response, declared) = request_ok(url, access, limit)?;
+    let mut bytes = Vec::with_capacity(prealloc_cap(declared, limit));
+    read_body(response.into_body().into_reader(), &mut bytes, url, access, limit)?;
+    Ok(Fetched { url: current, bytes })
 }
 
 fn read_body(
@@ -502,9 +606,20 @@ fn check_address(host: &str, port: u16, access: &RemoteAccess) -> Result<(), Str
     }
 }
 
+fn dns_cache() -> &'static Mutex<FxHashMap<(String, u16), (Instant, Vec<IpAddr>)>> {
+    static CACHE: OnceLock<Mutex<FxHashMap<(String, u16), (Instant, Vec<IpAddr>)>>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
 fn resolve_host(host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
     if let Ok(address) = host.parse::<IpAddr>() {
         return Ok(vec![address]);
+    }
+    let key = (host.to_ascii_lowercase(), port);
+    if let Some((stored, ips)) = lock(dns_cache()).get(&key)
+        && stored.elapsed() < DNS_CACHE_TTL
+    {
+        return Ok(ips.clone());
     }
     let (sender, receiver) = std::sync::mpsc::channel();
     let target = (host.to_owned(), port);
@@ -512,10 +627,19 @@ fn resolve_host(host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
         let found = target.to_socket_addrs().map(|addresses| addresses.map(|address| address.ip()).collect::<Vec<_>>());
         let _ = sender.send(found);
     });
-    match receiver.recv_timeout(TIMEOUT) {
-        Ok(found) => found.map_err(|error| format!("{host}: {error}")),
-        Err(_) => Err(format!("{host}: the name did not resolve within {} s", TIMEOUT.as_secs())),
+    let resolved = match receiver.recv_timeout(TIMEOUT) {
+        Ok(found) => found.map_err(|error| format!("{host}: {error}"))?,
+        Err(_) => return Err(format!("{host}: the name did not resolve within {} s", TIMEOUT.as_secs())),
+    };
+    let mut cache = lock(dns_cache());
+    if cache.len() >= DNS_CACHE_CAP {
+        cache.retain(|_, (stored, _)| stored.elapsed() < DNS_CACHE_TTL);
+        if cache.len() >= DNS_CACHE_CAP {
+            cache.clear();
+        }
     }
+    cache.insert(key, (Instant::now(), resolved.clone()));
+    Ok(resolved)
 }
 
 fn is_private(ip: IpAddr) -> bool {
@@ -693,7 +817,10 @@ fn folder_info(directory: PathBuf) -> Result<CacheInfo, Error> {
 }
 
 pub fn clear_cache(cache: &Path) -> Result<u64, Error> {
-    clear_folder(&cache.join(MEDIA))
+    let media = cache.join(MEDIA);
+    let removed = clear_folder(&media)?;
+    invalidate_media_dir(&media);
+    Ok(removed)
 }
 
 pub fn clear_segment_cache(cache: &Path) -> Result<u64, Error> {
@@ -736,7 +863,121 @@ pub struct LocalFont {
     pub bytes: Vec<u8>,
 }
 
-pub fn local_fonts(dir: &Path) -> Result<Vec<LocalFont>, Error> {
+fn font_family_cache() -> &'static Mutex<FxHashMap<(PathBuf, Stamp), Option<String>>> {
+    static CACHE: OnceLock<Mutex<FxHashMap<(PathBuf, Stamp), Option<String>>>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+fn read_name_table_family(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).ok()?;
+    let table_header = if &header[0..4] == b"ttcf".as_slice() {
+        let num_fonts = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+        if num_fonts == 0 {
+            return None;
+        }
+        let mut first_offset = [0u8; 4];
+        file.read_exact(&mut first_offset).ok()?;
+        file.seek(SeekFrom::Start(u64::from(u32::from_be_bytes(first_offset)))).ok()?;
+        let mut sub = [0u8; 12];
+        file.read_exact(&mut sub).ok()?;
+        sub
+    } else {
+        header
+    };
+    let sfnt = [table_header[0], table_header[1], table_header[2], table_header[3]];
+    if !matches!(&sfnt, b"\x00\x01\x00\x00" | b"true" | b"OTTO") {
+        return None;
+    }
+    let num_tables = usize::from(u16::from_be_bytes([table_header[4], table_header[5]]));
+    if num_tables == 0 {
+        return None;
+    }
+    let mut dir = vec![0u8; num_tables * 16];
+    file.read_exact(&mut dir).ok()?;
+    let mut has_head = false;
+    let mut name_span: Option<(u32, u32)> = None;
+    for record in dir.chunks_exact(16) {
+        let tag = &record[0..4];
+        let offset = u32::from_be_bytes([record[8], record[9], record[10], record[11]]);
+        let length = u32::from_be_bytes([record[12], record[13], record[14], record[15]]);
+        if tag == b"head".as_slice() && length >= 54 {
+            has_head = true;
+        } else if tag == b"name".as_slice() {
+            name_span = Some((offset, length));
+        }
+    }
+    if !has_head {
+        return None;
+    }
+    let (offset, length) = name_span?;
+    let length = usize::try_from(length).ok()?;
+    if length == 0 || length > MAX_NAME_TABLE_BYTES {
+        return None;
+    }
+    file.seek(SeekFrom::Start(u64::from(offset))).ok()?;
+    let mut name_bytes = vec![0u8; length];
+    file.read_exact(&mut name_bytes).ok()?;
+    let name = Name::read(FontData::new(&name_bytes)).ok()?;
+    let find = |id: NameId| -> Option<String> {
+        name.name_record()
+            .iter()
+            .filter(|r| r.name_id() == id && matches!((r.platform_id(), r.encoding_id()), (0, _) | (3, 0 | 1)))
+            .find_map(|r| r.string(name.string_data()).ok())
+            .map(|s| s.chars().collect())
+    };
+    find(NameId::TYPOGRAPHIC_FAMILY_NAME).or_else(|| find(NameId::FAMILY_NAME))
+}
+
+fn font_family_of_file(path: &Path) -> Result<String, Error> {
+    if let Some(stamp) = Stamp::of(path)
+        && let Some(Some(cached)) = lock(font_family_cache()).get(&(path.to_path_buf(), stamp)).cloned()
+    {
+        return Ok(cached);
+    }
+    if let Some(family) = read_name_table_family(path) {
+        if let Some(stamp) = Stamp::of(path) {
+            let mut cache = lock(font_family_cache());
+            if cache.len() >= FONT_FAMILY_CACHE_CAP {
+                cache.clear();
+            }
+            cache.insert((path.to_path_buf(), stamp), Some(family.clone()));
+        }
+        return Ok(family);
+    }
+    let bytes = std::fs::read(path).map_err(|error| Error::io(format!("reading {}", path.display()), error))?;
+    let family =
+        nsh_core::font_family(&bytes).map_err(|error| Error::invalid(format!("{}: {error}", path.display())))?;
+    if let Some(stamp) = Stamp::of(path) {
+        let mut cache = lock(font_family_cache());
+        if cache.len() >= FONT_FAMILY_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert((path.to_path_buf(), stamp), Some(family.clone()));
+    }
+    Ok(family)
+}
+
+fn font_family_cached_opt(path: &Path) -> Option<String> {
+    let stamp = Stamp::of(path)?;
+    let key = (path.to_path_buf(), stamp);
+    if let Some(hit) = lock(font_family_cache()).get(&key).cloned() {
+        return hit;
+    }
+    let family = read_name_table_family(path).or_else(|| {
+        let bytes = std::fs::read(path).ok()?;
+        nsh_core::font_family(&bytes).ok()
+    });
+    let mut cache = lock(font_family_cache());
+    if cache.len() >= FONT_FAMILY_CACHE_CAP {
+        cache.clear();
+    }
+    cache.insert(key, family.clone());
+    family
+}
+
+fn sorted_font_paths(dir: &Path) -> Result<Vec<PathBuf>, Error> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -750,12 +991,42 @@ pub fn local_fonts(dir: &Path) -> Result<Vec<LocalFont>, Error> {
         }
     }
     paths.sort();
+    Ok(paths)
+}
+
+pub fn local_fonts(dir: &Path) -> Result<Vec<LocalFont>, Error> {
     let mut fonts = Vec::new();
-    for path in paths {
+    for path in sorted_font_paths(dir)? {
         let bytes = std::fs::read(&path).map_err(|error| Error::io(format!("reading {}", path.display()), error))?;
         let family =
             nsh_core::font_family(&bytes).map_err(|error| Error::invalid(format!("{}: {error}", path.display())))?;
         fonts.push(LocalFont { family, path, bytes });
+    }
+    Ok(fonts)
+}
+
+pub(crate) struct LocalFontHeader {
+    pub(crate) family: String,
+    pub(crate) path: PathBuf,
+}
+
+pub(crate) fn local_font_headers(dir: &Path) -> Result<Vec<LocalFontHeader>, Error> {
+    let mut headers = Vec::new();
+    for path in sorted_font_paths(dir)? {
+        let family = font_family_of_file(&path)?;
+        headers.push(LocalFontHeader { family, path });
+    }
+    Ok(headers)
+}
+
+pub(crate) fn local_fonts_matching(dir: &Path, family: &str) -> Result<Vec<LocalFont>, Error> {
+    let mut fonts = Vec::new();
+    for path in sorted_font_paths(dir)? {
+        let found = font_family_of_file(&path)?;
+        if found.eq_ignore_ascii_case(family) {
+            let bytes = std::fs::read(&path).map_err(|error| Error::io(format!("reading {}", path.display()), error))?;
+            fonts.push(LocalFont { family: found, path, bytes });
+        }
     }
     Ok(fonts)
 }
@@ -780,9 +1051,12 @@ pub fn installed_fonts(family: &str) -> Vec<LocalFont> {
     paths
         .into_iter()
         .filter_map(|path| {
+            let found = font_family_cached_opt(&path)?;
+            if !found.eq_ignore_ascii_case(family) {
+                return None;
+            }
             let bytes = std::fs::read(&path).ok()?;
-            let found = nsh_core::font_family(&bytes).ok()?;
-            found.eq_ignore_ascii_case(family).then_some(LocalFont { family: found, path, bytes })
+            Some(LocalFont { family: found, path, bytes })
         })
         .collect()
 }
@@ -1041,8 +1315,19 @@ mod tests {
 
     #[test]
     fn a_fonts_folder_lists_the_family_of_each_font_file() {
-        let fonts = local_fonts(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/remote/fonts").as_path())
-            .expect("reads");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/remote/fonts");
+        let fonts = local_fonts(&dir).expect("reads");
         assert_eq!(fonts.iter().map(|font| font.family.as_str()).collect::<Vec<_>>(), ["Custom"]);
+        let headers = local_font_headers(&dir).expect("reads headers");
+        assert_eq!(headers.iter().map(|header| header.family.as_str()).collect::<Vec<_>>(), ["Custom"]);
+        assert_eq!(read_name_table_family(&headers[0].path).as_deref(), Some("Custom"));
+    }
+
+    #[test]
+    fn prealloc_cap_bounds_untrusted_content_length() {
+        assert_eq!(prealloc_cap(None, MAX_BYTES), 0);
+        assert_eq!(prealloc_cap(Some(1024), MAX_BYTES), 1024);
+        assert_eq!(prealloc_cap(Some(500 << 20), MAX_BYTES), MAX_PREALLOC);
+        assert_eq!(prealloc_cap(Some(4096), 2048), 2048);
     }
 }

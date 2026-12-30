@@ -1,6 +1,3 @@
-//! Apps with Rust crates (`nsh.json` `"rust"`): a command on such an entry runs in a runner, a cargo project in
-//! `<app>/.supermotion/runner` that links supermotion with the app's crates' UI sets.
-
 use std::{
     ffi::OsStr,
     io::{BufRead, BufReader, Write},
@@ -16,44 +13,32 @@ use std::{
 use serde_json::Value;
 
 use crate::{
-    bundle::{canonical, relative_specifier, resolve_entry},
+    bundle::{ConfigRead, canonical, read_nsh_json_cached, relative_specifier, resolve_entry},
     cli::INTERRUPTED,
     error::Error,
     preview::ensure_ignore,
 };
 
-/// Set in the runner's environment: its commands use the sets it links, and build no runner of their own.
 pub(crate) const RUNNER_ENV: &str = "SUPERMOTION_RUNNER";
-/// The checkout that holds supermotion (its `crates/supermotion`), for a binary whose own checkout is gone.
 const SOURCE_ENV: &str = "SUPERMOTION_PATH";
-/// cargo's target directory variable; the runner's default is inside the app, unless the user set one.
 const TARGET_DIR_ENV: &str = "CARGO_TARGET_DIR";
-/// The runner's package, and its binary.
 const PACKAGE: &str = "supermotion-runner";
-/// The checkout's `Cargo.lock` as it was when the runner's was last started from it.
 const LOCK_SEED: &str = "Cargo.lock.seed";
-/// How long a child gets to end by itself after an interrupt, then how long after SIGINT before it is killed.
 const GRACE: Duration = Duration::from_secs(5);
 const FORCE: Duration = Duration::from_secs(5);
-/// How often a child is polled while supermotion waits for it.
 const POLL: Duration = Duration::from_millis(50);
 
-/// The directories of the app's Rust crates, joined to the app. Not checked: a crate that is missing fails the build.
 pub(crate) fn crate_dirs(config: &Value, app: &Path) -> Result<Vec<PathBuf>, Error> {
     Ok(listed_crates(config)?.unwrap_or_default().iter().map(|path| app.join(path)).collect())
 }
 
-/// The Rust crate directories of the app `entry` belongs to, for `--watch`. Empty when the app lists none, or when its
-/// `nsh.json` cannot be read: the render reports that.
 pub(crate) fn watched_crates(entry: &Path) -> Vec<PathBuf> {
     let Ok(entry) = resolve_entry(entry) else { return Vec::new() };
     let app = nsh_bundler::app_dir::app_dir(entry.parent().unwrap_or(Path::new(".")));
-    let Ok(text) = nsh_bundler::app_dir::read(&app.join("nsh.json")) else { return Vec::new() };
-    let Ok(config) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
+    let Ok(ConfigRead::Value(config)) = read_nsh_json_cached(&app) else { return Vec::new() };
     crate_dirs(&config, &app).unwrap_or_default()
 }
 
-/// The app's crate paths from `nsh.json` `"rust"`: one path, or a list. `None` when the config has none.
 pub(crate) fn listed_crates(config: &Value) -> Result<Option<Vec<String>>, Error> {
     const WHAT: &str = r#"nsh.json: "rust" is the path of the app's crate (".", "native") or a list of them ("native/charts", "native/storage")"#;
     let not_a_path = || Error::invalid(WHAT);
@@ -69,13 +54,11 @@ pub(crate) fn listed_crates(config: &Value) -> Result<Option<Vec<String>>, Error
     }
 }
 
-/// What a runner is built from: the app's directory, and its crates' directories in `"rust"`'s order.
 struct Plan {
     app: PathBuf,
     crates: Vec<PathBuf>,
 }
 
-/// The plan for `entry`'s app, when the app lists Rust crates and this process is not the runner already.
 fn plan(entry: &Path) -> Result<Option<Plan>, Error> {
     if std::env::var_os(RUNNER_ENV).is_some() {
         return Ok(None);
@@ -85,14 +68,10 @@ fn plan(entry: &Path) -> Result<Option<Plan>, Error> {
 }
 
 fn app_plan(app: PathBuf) -> Result<Option<Plan>, Error> {
-    let config_path = app.join("nsh.json");
-    let text = match nsh_bundler::app_dir::read(&config_path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(Error::io(format!("reading {}", config_path.display()), error)),
+    let config = match read_nsh_json_cached(&app)? {
+        ConfigRead::Value(config) => config,
+        ConfigRead::Missing | ConfigRead::InvalidJson(_) => return Ok(None),
     };
-    // Not JSON: the bundle reads the same file and reports it.
-    let Ok(config) = serde_json::from_str::<Value>(&text) else { return Ok(None) };
     let Some(paths) = listed_crates(&config)? else { return Ok(None) };
     let crates = paths
         .iter()
@@ -104,8 +83,6 @@ fn app_plan(app: PathBuf) -> Result<Option<Plan>, Error> {
     Ok(Some(Plan { app, crates }))
 }
 
-/// Runs `entry`'s command in its app's runner, built first, and returns the runner's exit status. `None` when the
-/// command runs in this process: the entry is no Rust app's, or this process is a runner already.
 pub(crate) fn delegate(entry: &Path) -> Result<Option<u8>, Error> {
     plan(entry)?.map(run_in_runner).transpose()
 }
@@ -135,7 +112,6 @@ fn run_in_runner(plan: Plan) -> Result<u8, Error> {
     if interrupted.load(Ordering::SeqCst) {
         return Err(Error::Cancelled);
     }
-    // The runner gets the terminal's Ctrl-C too. This process waits for it, and passes its status on.
     let mut child = Command::new(&executable)
         .args(std::env::args_os().skip(1))
         .env(RUNNER_ENV, "1")
@@ -145,8 +121,6 @@ fn run_in_runner(plan: Plan) -> Result<u8, Error> {
     Ok(exit_code(status, interrupted.load(Ordering::SeqCst)))
 }
 
-/// Starts the runner's `Cargo.lock` from the checkout's, again whenever the checkout's changes, so the runner's
-/// dependencies are the versions supermotion is tested with. cargo adds what the runner needs and keeps the rest.
 fn seed_lock(runner: &Path, checkout: &Path) -> Result<(), Error> {
     let lock = runner.join("Cargo.lock");
     let seed = runner.join(LOCK_SEED);
@@ -194,12 +168,10 @@ fn crate_version(dir: &Path) -> Result<String, Error> {
         .ok_or_else(|| Error::runner(format!("{}: no version for its package", manifest.display())))
 }
 
-/// `<app>/.supermotion/runner`: where the runner's sources and target directory are. `.supermotion/` is gitignored.
 fn runner_dir(app: &Path) -> PathBuf {
     app.join(".supermotion").join("runner")
 }
 
-/// One dependency of the runner: the name it is imported by, the package it is, and its path from the runner.
 #[derive(Debug, PartialEq, Eq)]
 struct Dependency {
     key: String,
@@ -207,7 +179,6 @@ struct Dependency {
     path: String,
 }
 
-/// The app's crates as dependencies, in order. Two that share an import name would make one of them unreachable.
 fn dependencies(crates: &[PathBuf], runner: &Path) -> Result<Vec<Dependency>, Error> {
     let mut out: Vec<Dependency> = Vec::new();
     for (index, dir) in crates.iter().enumerate() {
@@ -226,7 +197,6 @@ fn dependencies(crates: &[PathBuf], runner: &Path) -> Result<Vec<Dependency>, Er
     Ok(out)
 }
 
-/// The `name` of a manifest's `[package]` table.
 fn package_name(manifest: &Path) -> Result<String, Error> {
     read_manifest(manifest)?
         .get("package")
@@ -242,14 +212,11 @@ fn read_manifest(manifest: &Path) -> Result<toml::Table, Error> {
     toml::from_str(&text).map_err(|error| Error::runner(format!("{}: {error}", manifest.display())))
 }
 
-/// `to` as a path from `from`: relative when the two share a root, else absolute; always with forward slashes.
 fn specifier(from: &Path, to: &Path) -> String {
     let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
     relative_specifier(&from, &to).unwrap_or_else(|| to.replace('\\', "/"))
 }
 
-/// The supermotion crate the runner depends on: `SUPERMOTION_PATH`'s checkout, else the one this binary was built
-/// from. A set `SUPERMOTION_PATH` that is no checkout is an error, not a fallback.
 fn motion_source(checkout: Option<&OsStr>, built_from: &Path) -> Result<PathBuf, Error> {
     if let Some(checkout) = checkout {
         let dir = Path::new(checkout).join("crates").join("supermotion");
@@ -270,9 +237,6 @@ fn motion_source(checkout: Option<&OsStr>, built_from: &Path) -> Result<PathBuf,
     )))
 }
 
-/// The runner's `Cargo.toml`: its own workspace, the app's crates and supermotion, all by path, then `patches`. Every string
-/// goes through `quote`, so a path with a quote or a backslash still parses. supermotion's \`declarations\`
-/// feature keeps the source paths of the app's asset files, which a release build would otherwise drop.
 fn cargo_toml(dependencies: &[Dependency], motion: &str, patches: &str) -> String {
     let crates: String = dependencies
         .iter()
@@ -294,8 +258,6 @@ fn cargo_toml(dependencies: &[Dependency], motion: &str, patches: &str) -> Strin
     )
 }
 
-/// The `[patch.crates-io]` section that sends an app crate's crates.io NSH crates to the `longbridge/nsh` commits the
-/// checkout's workspace manifest (`workspace`) pins, so the runner links one copy of each. Empty when it pins none.
 const NSH_GIT: &str = "https://github.com/longbridge/nsh";
 
 fn nsh_patches(workspace: &str) -> String {
@@ -324,12 +286,10 @@ fn nsh_patches(workspace: &str) -> String {
     format!("\n[patch.crates-io]\n{lines}")
 }
 
-/// `text` as a TOML string, quoted and escaped.
 fn quote(text: &str) -> String {
     toml::Value::String(text.to_owned()).to_string()
 }
 
-/// The runner's `src/main.rs`: supermotion's command line, with each crate's UI set added.
 fn main_rs(keys: &[&str]) -> String {
     let sets: String = keys.iter().map(|key| format!("\n        .with_ui_set({key}::__nsh_native_module())")).collect();
     format!(
@@ -340,9 +300,7 @@ fn main_rs(keys: &[&str]) -> String {
     )
 }
 
-/// Writes the runner's sources. A file whose text is unchanged is not written, so cargo's fingerprints hold.
 fn write_runner(runner: &Path, dependencies: &[Dependency], motion: &str, patches: &str) -> Result<(), Error> {
-    // The runner is inside the state directory, which git must ignore as a whole.
     if let Some(state) = runner.parent() {
         ensure_ignore(state)?;
     }
@@ -361,8 +319,6 @@ fn write_if_changed(path: &Path, text: &str) -> Result<(), Error> {
     std::fs::write(path, text).map_err(|error| Error::io(format!("writing {}", path.display()), error))
 }
 
-/// Builds the runner in release mode and returns its binary. cargo's own output goes to stderr; its JSON messages
-/// name the binary. An interrupt ends the wait for cargo, as it does for the runner.
 fn build(runner: &Path, interrupted: &AtomicBool) -> Result<PathBuf, Error> {
     let _ = writeln!(std::io::stderr(), "building the app's Rust crates ...");
     let mut command = Command::new("cargo");
@@ -380,7 +336,6 @@ fn build(runner: &Path, interrupted: &AtomicBool) -> Result<PathBuf, Error> {
         _ => Error::io("starting cargo", error),
     })?;
     let stdout = child.stdout.take().expect("cargo's stdout is piped");
-    // Read on a thread: an interrupt must not wait for the end of cargo's output.
     let reader = std::thread::spawn(move || -> std::io::Result<Option<PathBuf>> {
         let mut executable = None;
         for line in BufReader::new(stdout).lines() {
@@ -408,7 +363,6 @@ fn build(runner: &Path, interrupted: &AtomicBool) -> Result<PathBuf, Error> {
     executable.ok_or_else(|| Error::runner("cargo built no supermotion-runner binary"))
 }
 
-/// The binary of the runner in one of cargo's JSON messages.
 fn runner_artifact(message: &Value) -> Option<PathBuf> {
     if message.get("reason")?.as_str()? != "compiler-artifact" {
         return None;
@@ -421,7 +375,6 @@ fn runner_artifact(message: &Value) -> Option<PathBuf> {
     Some(PathBuf::from(message.get("executable")?.as_str()?))
 }
 
-/// Records Ctrl-C for this process, which waits for the runner rather than exiting under it.
 fn interrupt_flag() -> Result<Arc<AtomicBool>, Error> {
     let flag = Arc::new(AtomicBool::new(false));
     let set = Arc::clone(&flag);
@@ -430,8 +383,6 @@ fn interrupt_flag() -> Result<Arc<AtomicBool>, Error> {
     Ok(flag)
 }
 
-/// Waits for `child` and returns its status. After an interrupt it gets `GRACE` to end by itself (a terminal's Ctrl-C
-/// reached it too), then SIGINT, then `FORCE` more before it is killed. The child is always reaped.
 fn wait_child(child: &mut Child, interrupted: &AtomicBool) -> std::io::Result<ExitStatus> {
     let mut since: Option<Instant> = None;
     let mut sent = false;
@@ -442,7 +393,6 @@ fn wait_child(child: &mut Child, interrupted: &AtomicBool) -> std::io::Result<Ex
         if interrupted.load(Ordering::SeqCst) {
             let waited = since.get_or_insert_with(Instant::now).elapsed();
             if waited >= GRACE + FORCE {
-                // kill fails only once the child has ended; wait reports how it ended.
                 let _ = child.kill();
                 return child.wait();
             }
@@ -455,21 +405,17 @@ fn wait_child(child: &mut Child, interrupted: &AtomicBool) -> std::io::Result<Ex
     }
 }
 
-/// Sends SIGINT to `child`. Off unix there is no such signal, so the child is only killed.
 #[cfg(unix)]
 fn interrupt_child(child: &Child) {
-    // A pid that does not fit is not sent to: pid -1 would signal every process of the user.
+    // why: libc::kill(-1, SIGINT) signals every process of the user if pid overflows pid_t.
     let Ok(pid) = libc::pid_t::try_from(child.id()) else { return };
-    // SAFETY: the child is not reaped (`try_wait` saw it running), so the pid is still its own. A child that has
-    // ended makes the call fail, which the wait then reports.
+    // SAFETY: the child is not reaped (`try_wait` saw it running), so the pid is still its own.
     unsafe { libc::kill(pid, libc::SIGINT) };
 }
 
 #[cfg(not(unix))]
 fn interrupt_child(_child: &Child) {}
 
-/// The status this process ends with: the runner's own code. A runner that a signal ended gives 130 when an interrupt
-/// was received, and 1 otherwise.
 fn exit_code(status: ExitStatus, interrupted: bool) -> u8 {
     match status.code() {
         Some(code) => u8::try_from(code).unwrap_or(1),
@@ -591,7 +537,6 @@ mod tests {
         let dir = temp("same");
         let path = dir.path().join("Cargo.toml");
         write_if_changed(&path, "one\n").unwrap();
-        // An old time that a write would replace, so Cargo would rebuild.
         let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
         let modified = || std::fs::metadata(&path).unwrap().modified().unwrap();
@@ -611,7 +556,6 @@ mod tests {
         let motion = canonical(&checkout.path().join("crates").join("supermotion")).unwrap();
         assert_eq!(motion_source(Some(checkout.path().as_os_str()), built.path()).unwrap(), motion);
         assert_eq!(motion_source(None, built.path()).unwrap(), canonical(built.path()).unwrap());
-        // A set SUPERMOTION_PATH that is no checkout is an error, not a fallback to the built one.
         assert!(motion_source(Some(built.path().as_os_str()), built.path()).is_err());
         let gone = temp("gone").path().join("missing");
         assert!(motion_source(None, &gone).is_err());
@@ -685,11 +629,9 @@ mod tests {
         std::fs::create_dir_all(&runner).unwrap();
         seed_lock(&runner, checkout.path()).unwrap();
         assert_eq!(std::fs::read_to_string(runner.join("Cargo.lock")).unwrap(), "the checkout's lock\n");
-        // A lock the runner already has is cargo's now, and is kept.
         std::fs::write(runner.join("Cargo.lock"), "the runner's own\n").unwrap();
         seed_lock(&runner, checkout.path()).unwrap();
         assert_eq!(std::fs::read_to_string(runner.join("Cargo.lock")).unwrap(), "the runner's own\n");
-        // A checkout without a lock seeds nothing.
         let bare = temp("bare-checkout");
         let fresh = temp("fresh-runner");
         seed_lock(fresh.path(), bare.path()).unwrap();

@@ -71,10 +71,7 @@ fn load(args: &Value, kit: &Kit) -> Result<Value, Error> {
     let request = request(args)?;
     let registry = target_registry(kit)?;
     let dir = kit.assets.root().join(FONTS_DIR);
-    let local: Vec<LocalFont> = remote::local_fonts(&dir)?
-        .into_iter()
-        .filter(|font| font.family.eq_ignore_ascii_case(request.family))
-        .collect();
+    let local: Vec<LocalFont> = remote::local_fonts_matching(&dir, request.family)?;
     if !local.is_empty() {
         if let Some(registry) = registry {
             for font in &local {
@@ -100,8 +97,9 @@ fn load(args: &Value, kit: &Kit) -> Result<Value, Error> {
     }
     let files = remote::google_font_files(request.family, &request.weights, request.italic)
         .map_err(|error| not_found(&format!("on Google Fonts ({error})")))?;
-    for file in &files {
-        let path = remote::fetch(&file.url)?;
+    let urls: Vec<&str> = files.iter().map(|file| file.url.as_str()).collect();
+    let paths = remote::fetch_all(&urls)?;
+    for path in paths {
         kit.assets.note(&path);
         if let Some(registry) = registry {
             let bytes =

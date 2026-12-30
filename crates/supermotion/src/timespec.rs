@@ -1,11 +1,11 @@
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use nsh_media::DecoderKill;
 use nsh_render::{Gpu, ImageStore};
 
 use crate::{
     AudioClip, CompositionMeta, DriverOptions, Error, FrameRange,
-    bundle::{CompileOptions, compile_with},
+    bundle::{Bundle, CompileOptions, compile_with},
     driver::TrackMeta,
     render::{FrameBound, FrameSpan, StepSetup, Stepper},
     review::Source,
@@ -434,12 +434,25 @@ pub struct Loader {
 
 impl Loader {
     pub fn open(source: &Source, fps: Option<f64>) -> Result<Self, Error> {
-        let options =
-            CompileOptions { extensions: source.extensions.clone(), studio: true, fps, ..CompileOptions::default() };
-        let bundle = compile_with(&source.entry, &options)?;
+        let bundle = match &source.bundle {
+            Some(bundle) if bundle.studio && source.fps == fps => Arc::clone(bundle),
+            _ => {
+                let options = CompileOptions {
+                    extensions: source.extensions.clone(),
+                    studio: true,
+                    fps,
+                    ..CompileOptions::default()
+                };
+                Arc::new(compile_with(&source.entry, &options)?)
+            }
+        };
+        Self::open_with_bundle(source, &bundle)
+    }
+
+    pub(crate) fn open_with_bundle(source: &Source, bundle: &Bundle) -> Result<Self, Error> {
         let props = props_over_studio(source.studio.as_ref(), source.props.clone());
         let stepper = Stepper::start(
-            &bundle,
+            bundle,
             StepSetup {
                 scale: 1.0,
                 props: props.as_ref(),

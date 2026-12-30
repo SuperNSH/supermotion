@@ -2,15 +2,20 @@ use std::{
     collections::BTreeMap,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
     time::SystemTime,
 };
 
 use nsh_media::{EFFECTS_VERSION, Effects, SFX, Sfx, effected_wav};
 use nsh_render::decode_data_uri;
 use nsh_scene::{DisplayItem, DisplayList};
+use rustc_hash::FxHashMap;
 
 use crate::{Error, assets::AssetResolver, remote, suggest::nearest};
+
+const SFX_CACHE_VERSION: u32 = 1;
+const PNG_SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
+const STILL_MEMO_CAP: usize = 512;
 
 type CacheKey = (PathBuf, String);
 
@@ -85,7 +90,9 @@ pub(crate) fn data_uri_file(uri: &str) -> Result<PathBuf, String> {
         let content_type = uri.strip_prefix("data:").and_then(|rest| rest.split([';', ',']).next());
         let head = &bytes[..bytes.len().min(HEAD_BYTES)];
         let path = stem.with_extension(remote::extension(head, "", content_type));
-        publish(&path, |file| file.write_all(&bytes).map_err(|error| error.to_string()))?;
+        if !path.is_file() {
+            publish(&path, |file| file.write_all(&bytes).map_err(|error| error.to_string()))?;
+        }
         Ok(path)
     })
 }
@@ -105,29 +112,21 @@ pub(crate) fn effected_file(source: &Path, stream: usize, effects: &Effects, tai
     })
 }
 
-pub(crate) fn sfx_file(src: &str) -> Result<PathBuf, String> {
-    made_once(blake3::hash(src.as_bytes()).to_hex().to_string(), |stem| {
-        let request = src.strip_prefix("sfx:").unwrap_or(src);
-        let (name, query) = request.split_once('?').unwrap_or((request, ""));
-        let (mut seed, mut seconds) = ("0", None);
-        for part in query.split('&').filter(|part| !part.is_empty()) {
-            match part.split_once('=') {
-                Some(("seed", value)) => seed = value,
-                Some(("seconds", value)) => seconds = Some(value),
-                _ => return Err(format!("sfx: {src:?} takes only seed and seconds")),
-            }
+fn parse_sfx_params(src: &str) -> Result<(&'static Sfx, u32, f64), String> {
+    let request = src.strip_prefix("sfx:").unwrap_or(src);
+    let (name, query) = request.split_once('?').unwrap_or((request, ""));
+    let (mut seed, mut seconds) = ("0", None);
+    for part in query.split('&').filter(|part| !part.is_empty()) {
+        match part.split_once('=') {
+            Some(("seed", value)) => seed = value,
+            Some(("seconds", value)) => seconds = Some(value),
+            _ => return Err(format!("sfx: {src:?} takes only seed and seconds")),
         }
-        let wav = sfx_wav(name, seed, seconds)?;
-        let path = stem.with_extension("wav");
-        // why: the segment cache stamps a file's modification time, so an unchanged sound is left alone.
-        if std::fs::read(&path).ok().as_ref() != Some(&wav) {
-            publish(&path, |file| file.write_all(&wav).map_err(|error| error.to_string()))?;
-        }
-        Ok(path)
-    })
+    }
+    parse_sfx_parts(name, seed, seconds)
 }
 
-pub(crate) fn sfx_wav(name: &str, seed: &str, seconds: Option<&str>) -> Result<Vec<u8>, String> {
+fn parse_sfx_parts(name: &str, seed: &str, seconds: Option<&str>) -> Result<(&'static Sfx, u32, f64), String> {
     let sound = sfx_named(name)?;
     let seed = seed
         .parse::<u32>()
@@ -140,6 +139,27 @@ pub(crate) fn sfx_wav(name: &str, seed: &str, seconds: Option<&str>) -> Result<V
             .filter(|seconds| (0.02..=10.0).contains(seconds))
             .ok_or_else(|| format!("sfx: seconds must be from 0.02 to 10, got {given}"))?,
     };
+    Ok((sound, seed, seconds))
+}
+
+pub(crate) fn sfx_file(src: &str) -> Result<PathBuf, String> {
+    let (sound, seed, seconds) = parse_sfx_params(src)?;
+    let key = blake3::hash(format!("sfx-v{SFX_CACHE_VERSION}\n{}\n{seed}\n{seconds:?}", sound.name).as_bytes())
+        .to_hex()
+        .to_string();
+    made_once(key, |stem| {
+        let path = stem.with_extension("wav");
+        // why: the segment cache stamps a file's modification time, so an unchanged sound is left alone.
+        if !path.is_file() {
+            let wav = sound.wav(seed, seconds).map_err(|error| error.to_string())?;
+            publish(&path, |file| file.write_all(&wav).map_err(|error| error.to_string()))?;
+        }
+        Ok(path)
+    })
+}
+
+pub(crate) fn sfx_wav(name: &str, seed: &str, seconds: Option<&str>) -> Result<Vec<u8>, String> {
+    let (sound, seed, seconds) = parse_sfx_parts(name, seed, seconds)?;
     sound.wav(seed, seconds).map_err(|error| error.to_string())
 }
 
@@ -194,41 +214,91 @@ fn asset_file(key: &str, assets: &AssetResolver) -> PathBuf {
 }
 
 fn names_heif(name: &str) -> bool {
-    let extension = name.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase());
-    matches!(extension.as_deref(), Some("avif" | "heic" | "heif"))
+    name.rsplit_once('.').is_some_and(|(_, extension)| {
+        extension.eq_ignore_ascii_case("avif")
+            || extension.eq_ignore_ascii_case("heic")
+            || extension.eq_ignore_ascii_case("heif")
+    })
 }
 
 fn is_heif(bytes: &[u8]) -> bool {
     matches!(remote::sniff(bytes), Some("avif" | "heic"))
 }
 
+type StillFileKey = (PathBuf, PathBuf, u64, Option<SystemTime>);
+type StillBytesKey = (PathBuf, [u8; 32]);
+
+fn still_file_memo() -> &'static Mutex<FxHashMap<StillFileKey, PathBuf>> {
+    static MEMO: OnceLock<Mutex<FxHashMap<StillFileKey, PathBuf>>> = OnceLock::new();
+    MEMO.get_or_init(Mutex::default)
+}
+
+fn still_bytes_memo() -> &'static Mutex<FxHashMap<StillBytesKey, PathBuf>> {
+    static MEMO: OnceLock<Mutex<FxHashMap<StillBytesKey, PathBuf>>> = OnceLock::new();
+    MEMO.get_or_init(Mutex::default)
+}
+
+fn has_png_signature(path: &Path) -> bool {
+    let mut signature = [0u8; 8];
+    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut signature)).is_ok()
+        && signature == PNG_SIGNATURE
+}
+
 fn still_from_bytes(bytes: &[u8]) -> Result<PathBuf, String> {
+    let directory = remote::media_directory()?;
+    let hash = blake3::hash(bytes);
+    let memo_key = (directory.clone(), *hash.as_bytes());
+    if let Some(cached) = lock(still_bytes_memo()).get(&memo_key).filter(|path| path.is_file()).cloned() {
+        return Ok(cached);
+    }
     let extension = remote::sniff(bytes).unwrap_or("heic");
-    let key = blake3::hash(bytes).to_hex().to_string();
-    let source = made_once(key, |stem| {
+    let source = made_once_in(&CACHE, directory, hash.to_hex().to_string(), |stem| {
         let path = stem.with_extension(extension);
-        publish(&path, |file| file.write_all(bytes).map_err(|error| error.to_string()))?;
+        if !path.is_file() {
+            publish(&path, |file| file.write_all(bytes).map_err(|error| error.to_string()))?;
+        }
         Ok(path)
     })?;
-    still_from_file(&source)
+    let png = still_from_file(&source)?;
+    let mut memo = lock(still_bytes_memo());
+    if memo.len() >= STILL_MEMO_CAP {
+        memo.clear();
+    }
+    memo.insert(memo_key, png.clone());
+    Ok(png)
 }
 
 fn still_from_file(path: &Path) -> Result<PathBuf, String> {
     let failed = |error: String| format!("image {}: {error}", path.display());
+    let directory = remote::media_directory()?;
     let metadata = std::fs::metadata(path).map_err(|error| failed(error.to_string()))?;
-    let modified = metadata.modified().ok().and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok());
-    let stamp = format!("{}\n{}\n{:?}", path.display(), metadata.len(), modified);
-    made_once(blake3::hash(stamp.as_bytes()).to_hex().to_string(), |stem| {
+    let len = metadata.len();
+    let modified = metadata.modified().ok();
+    let memo_key = (directory.clone(), path.to_path_buf(), len, modified);
+    if let Some(cached) = lock(still_file_memo()).get(&memo_key).filter(|png| png.is_file()).cloned() {
+        return Ok(cached);
+    }
+    let modified_epoch = modified.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok());
+    let stamp = format!("{}\n{len}\n{modified_epoch:?}", path.display());
+    let png = made_once_in(&CACHE, directory, blake3::hash(stamp.as_bytes()).to_hex().to_string(), |stem| {
         let png = stem.with_extension("png");
-        publish(&png, |file| {
-            nsh_media::convert_still(path, file.path()).map_err(|error| failed(error.to_string()))?;
-            let mut signature = [0; 8];
-            std::fs::File::open(file.path())
-                .and_then(|mut made| made.read_exact(&mut signature))
-                .map_err(|error| failed(error.to_string()))
-        })?;
+        if !has_png_signature(&png) {
+            publish(&png, |file| {
+                nsh_media::convert_still(path, file.path()).map_err(|error| failed(error.to_string()))?;
+                let mut signature = [0; 8];
+                std::fs::File::open(file.path())
+                    .and_then(|mut made| made.read_exact(&mut signature))
+                    .map_err(|error| failed(error.to_string()))
+            })?;
+        }
         Ok(png)
-    })
+    })?;
+    let mut memo = lock(still_file_memo());
+    if memo.len() >= STILL_MEMO_CAP {
+        memo.clear();
+    }
+    memo.insert(memo_key, png.clone());
+    Ok(png)
 }
 
 fn made_once(key: String, make: impl FnOnce(&Path) -> Result<PathBuf, String>) -> Result<PathBuf, String> {

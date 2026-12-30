@@ -5,7 +5,7 @@ use std::process::ExitCode;
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> ExitCode {
-    let (code, fast_exit) = supermotion::cli::run_for_main(supermotion::Extensions::default());
+    let (code, fast_exit) = supermotion::cli::run_default_for_main();
     if fast_exit {
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();

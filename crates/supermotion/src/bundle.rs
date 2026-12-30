@@ -1,7 +1,9 @@
 use std::{
     collections::VecDeque,
+    ops::Range,
     path::{Component, Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+    time::SystemTime,
 };
 
 use nsh_core::element::{Registry, description::SetDescription};
@@ -102,6 +104,16 @@ impl LazySourceMap {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct BundleAnalysis {
+    pub(crate) user_regions: OnceLock<Vec<Range<usize>>>,
+    pub(crate) can_direct_seek: OnceLock<bool>,
+    pub(crate) can_parallel_step: OnceLock<bool>,
+    pub(crate) needs_layout_for_audio: OnceLock<bool>,
+    pub(crate) has_dynamic_layout: OnceLock<bool>,
+    pub(crate) timeline_plan: OnceLock<Option<crate::driver::timeline::TimelinePlan>>,
+}
+
 pub struct Bundle {
     pub(crate) engine: nsh_engine::Bundle,
     pub(crate) scratch: tempfile::TempDir,
@@ -113,6 +125,7 @@ pub struct Bundle {
     pub(crate) extensions: Extensions,
     pub(crate) studio: bool,
     pub(crate) user_files: Vec<PathBuf>,
+    pub(crate) analysis: BundleAnalysis,
 }
 
 impl std::fmt::Debug for Bundle {
@@ -145,6 +158,50 @@ impl Bundle {
     pub fn code(&self) -> &str {
         &self.code
     }
+
+    pub(crate) fn user_region_ranges(&self) -> &[Range<usize>] {
+        self.analysis.user_regions.get_or_init(|| compute_user_region_ranges(&self.code))
+    }
+}
+
+fn compute_user_region_ranges(code: &str) -> Vec<Range<usize>> {
+    let mut regions = Vec::new();
+    let mut in_internal = code.contains("//#region ");
+    let mut current_start: Option<usize> = None;
+    let mut offset = 0usize;
+    for raw_line in code.split_inclusive('\n') {
+        let line_start = offset;
+        let line_end = offset + raw_line.len();
+        offset = line_end;
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        if let Some(region) = line.strip_prefix("//#region ") {
+            if let Some(start) = current_start.take()
+                && !code[start..line_start].trim().is_empty()
+            {
+                regions.push(start..line_start);
+            }
+            in_internal = is_internal_module_path(region.trim());
+            continue;
+        }
+        if line == "//#endregion" {
+            if let Some(start) = current_start.take()
+                && !code[start..line_start].trim().is_empty()
+            {
+                regions.push(start..line_start);
+            }
+            in_internal = false;
+            continue;
+        }
+        if !in_internal && current_start.is_none() {
+            current_start = Some(line_start);
+        }
+    }
+    if let Some(start) = current_start
+        && !code[start..code.len()].trim().is_empty()
+    {
+        regions.push(start..code.len());
+    }
+    regions
 }
 
 pub(crate) fn scratch_root() -> PathBuf {
@@ -159,13 +216,16 @@ pub fn compile_with(entry: &Path, options: &CompileOptions) -> Result<Bundle, Er
     let entry = resolve_entry(entry)?;
     let app = nsh_bundler::app_dir::app_dir(entry.parent().unwrap_or(Path::new(".")));
     let mut config = merged_config(&app, &entry)?;
-    check_legacy_threejs(&app, &entry, Some(&config))?;
+    let mut scan_files: FxHashMap<PathBuf, Option<tsx_scan::SourceFile>> = FxHashMap::default();
+    let mut scanned_legacy: FxHashSet<PathBuf> = FxHashSet::default();
+    check_legacy_threejs_with_cache(&app, &entry, Some(&config), &mut scan_files, &mut scanned_legacy)?;
 
     let scratch = tempfile::Builder::new()
         .prefix("supermotion-build-")
         .tempdir_in(scratch_root())
         .map_err(|e| Error::io("creating a build directory", e))?;
-    if let Some(slim) = tailored_index(&entry) {
+    let (slim, gl_use) = prebundle_scan(&app, &entry, &config, &mut scan_files);
+    if let Some(slim) = slim {
         let slim_path = scratch.path().join(".slim/supermotion/index.tsx");
         if let Some(parent) = slim_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| Error::io("creating the build directory", e))?;
@@ -180,21 +240,23 @@ pub fn compile_with(entry: &Path, options: &CompileOptions) -> Result<Bundle, Er
             alias.insert("supermotion".to_owned(), json!("./.slim/supermotion/index.tsx"));
         }
     }
-    write_scratch(scratch.path(), &app, &config, &entry)?;
+    write_scratch_with_gl(scratch.path(), &app, &config, &entry, gl_use)?;
     let wrapper = scratch.path().join("wrapper.tsx");
-    link(wrapper, scratch, entry, &app, options)
+    link(wrapper, scratch, entry, &app, options, &scanned_legacy)
 }
 
 #[doc(hidden)]
 pub fn compile_in_place(entry: &Path) -> Result<Bundle, Error> {
     let entry = resolve_entry(entry)?;
     let app = app_root(&entry)?;
-    check_legacy_threejs(&app, &entry, None)?;
+    let mut scan_files = FxHashMap::default();
+    let mut scanned_legacy = FxHashSet::default();
+    check_legacy_threejs_with_cache(&app, &entry, None, &mut scan_files, &mut scanned_legacy)?;
     let scratch = tempfile::Builder::new()
         .prefix("supermotion-build-")
         .tempdir_in(scratch_root())
         .map_err(|e| Error::io("creating a build directory", e))?;
-    link(entry.clone(), scratch, entry, &app, &CompileOptions::default())
+    link(entry.clone(), scratch, entry, &app, &CompileOptions::default(), &scanned_legacy)
 }
 
 fn link(
@@ -203,6 +265,7 @@ fn link(
     entry: PathBuf,
     app: &Path,
     options: &CompileOptions,
+    scanned_legacy: &FxHashSet<PathBuf>,
 ) -> Result<Bundle, Error> {
     if let Some(fps) = options.fps {
         checked_fps(fps)?;
@@ -229,7 +292,7 @@ fn link(
         Error::bundle(&entry, with_url_import_hint(message))
     })?;
     let user_files = user_files(&bundled.watch_files, &scratch_dir);
-    check_bundled_legacy_threejs(&bundled.watch_files, &user_files, &bundled.code, app, &entry)?;
+    check_bundled_legacy_threejs(&bundled.watch_files, &user_files, &bundled.code, app, &entry, scanned_legacy)?;
     if let Some(message) = tsx_scan::class_name_error(&user_files, app) {
         return Err(Error::bundle(&entry, message));
     }
@@ -241,8 +304,7 @@ fn link(
     if let Some(fps) = options.fps {
         prelude.push_str(&format!("\nglobalThis.__superMotionFps = {fps:?};"));
     }
-    let bundled_code = wrap_audio_pass_imports(&bundled.code);
-    let code = format!("{prelude}\n{bundled_code}");
+    let code = assemble_bundle_code(&prelude, &bundled.code);
     let source_map =
         bundled.source_map.map(|map| LazySourceMap::new(map, prelude.lines().count(), scratch_dir, app.to_path_buf()));
     let used_ui_sets: Vec<SetDescription> =
@@ -270,6 +332,7 @@ fn link(
         extensions: options.extensions.clone(),
         studio: options.studio,
         user_files,
+        analysis: BundleAnalysis::default(),
     })
 }
 
@@ -358,16 +421,57 @@ pub(crate) fn resolve_entry(entry: &Path) -> Result<PathBuf, Error> {
     canonical(&entry).map_err(|e| Error::io(format!("finding {}", entry.display()), e))
 }
 
-pub(crate) fn merged_config(app: &Path, entry: &Path) -> Result<Map<String, Value>, Error> {
+pub(crate) enum ConfigRead {
+    Missing,
+    InvalidJson(String),
+    Value(Value),
+}
+
+type ConfigCacheKey = (PathBuf, u64, Option<SystemTime>);
+
+fn nsh_json_cache() -> &'static Mutex<FxHashMap<ConfigCacheKey, Value>> {
+    static CACHE: OnceLock<Mutex<FxHashMap<ConfigCacheKey, Value>>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+const NSH_JSON_CACHE_CAP: usize = 64;
+
+pub(crate) fn read_nsh_json_cached(app: &Path) -> Result<ConfigRead, Error> {
     let path = app.join("nsh.json");
-    let mut config = match nsh_bundler::app_dir::read(&path) {
-        Ok(text) => match serde_json::from_str::<Value>(&text) {
-            Ok(Value::Object(map)) => map,
-            Ok(_) => return Err(Error::bundle(entry, "nsh.json is not a JSON object")),
-            Err(e) => return Err(Error::bundle(entry, format!("nsh.json: {e}"))),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+    let meta = match std::fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ConfigRead::Missing),
         Err(e) => return Err(Error::io(format!("reading {}", path.display()), e)),
+    };
+    let abs = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+    let key = (abs, meta.len(), meta.modified().ok());
+    if let Some(cached) = nsh_json_cache().lock().unwrap_or_else(PoisonError::into_inner).get(&key).cloned() {
+        return Ok(ConfigRead::Value(cached));
+    }
+    let text = match nsh_bundler::app_dir::read(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ConfigRead::Missing),
+        Err(e) => return Err(Error::io(format!("reading {}", path.display()), e)),
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(value) => {
+            let mut cache = nsh_json_cache().lock().unwrap_or_else(PoisonError::into_inner);
+            if cache.len() >= NSH_JSON_CACHE_CAP {
+                cache.clear();
+            }
+            cache.insert(key, value.clone());
+            Ok(ConfigRead::Value(value))
+        }
+        Err(e) => Ok(ConfigRead::InvalidJson(e.to_string())),
+    }
+}
+
+pub(crate) fn merged_config(app: &Path, entry: &Path) -> Result<Map<String, Value>, Error> {
+    let mut config = match read_nsh_json_cached(app)? {
+        ConfigRead::Value(Value::Object(map)) => map,
+        ConfigRead::Value(_) => return Err(Error::bundle(entry, "nsh.json is not a JSON object")),
+        ConfigRead::InvalidJson(e) => return Err(Error::bundle(entry, format!("nsh.json: {e}"))),
+        ConfigRead::Missing => Map::new(),
     };
 
     // why: nsh-bundler resolves relative paths from the directory of the nsh.json it reads, which is the scratch app.
@@ -403,9 +507,15 @@ pub(crate) fn merged_config(app: &Path, entry: &Path) -> Result<Map<String, Valu
     Ok(config)
 }
 
-fn write_scratch(scratch: &Path, app: &Path, config: &Map<String, Value>, entry: &Path) -> Result<(), Error> {
+fn write_scratch_with_gl(
+    scratch: &Path,
+    app: &Path,
+    config: &Map<String, Value>,
+    entry: &Path,
+    gl_use: GlTransitionUse,
+) -> Result<(), Error> {
     write_config(scratch, config, entry)?;
-    let (cache, with_gl, gl_override) = match gl_transition_use(app, entry, config) {
+    let (cache, with_gl, gl_override) = match gl_use {
         GlTransitionUse::None => (module_cache_no_gl(&scratch_root())?, false, None),
         GlTransitionUse::Subset(text) => (module_cache(&scratch_root())?, true, Some(text)),
         GlTransitionUse::All => (module_cache(&scratch_root())?, true, None),
@@ -561,68 +671,163 @@ fn slice_gl_transitions(names: &FxHashSet<String>) -> Option<String> {
     Some(out)
 }
 
-fn gl_transition_use(app: &Path, entry: &Path, config: &Map<String, Value>) -> GlTransitionUse {
-    if has_user_alias(config) {
-        return GlTransitionUse::All;
-    }
-    let mut visited = FxHashSet::default();
-    let mut queue = VecDeque::new();
-    queue.push_back(entry.to_path_buf());
-    if !collect_app_scripts(app, &mut queue, MAX_GL_SCAN_FILES) {
-        return GlTransitionUse::All;
-    }
-    let mut used = FxHashSet::default();
-    while let Some(file) = queue.pop_front() {
-        let key = canonical(&file).unwrap_or(file);
-        if !visited.insert(key.clone()) {
-            continue;
-        }
-        if visited.len() > MAX_GL_SCAN_FILES {
-            return GlTransitionUse::All;
-        }
-        let Ok(meta) = std::fs::metadata(&key) else {
-            return GlTransitionUse::All;
-        };
+fn read_cached_source<'a>(
+    key: &Path,
+    app: &Path,
+    files: &'a mut FxHashMap<PathBuf, Option<tsx_scan::SourceFile>>,
+) -> Option<&'a str> {
+    if !files.contains_key(key) {
+        let meta = std::fs::metadata(key).ok()?;
         if meta.len() as usize > MAX_SCAN_FILE_BYTES {
-            return GlTransitionUse::All;
+            return None;
         }
-        let Ok(source) = std::fs::read_to_string(&key) else {
-            return GlTransitionUse::All;
-        };
-        if source.contains("GL_TRANSITIONS") {
-            return GlTransitionUse::All;
-        }
-        let Some(tokens) = lex_code(&source) else {
-            return GlTransitionUse::All;
-        };
-        let parent = key.parent().unwrap_or(Path::new("."));
-        if !scan_gl_specifiers(&tokens, parent, &mut queue) {
-            return GlTransitionUse::All;
-        }
-        if source.contains("glTransition") && !collect_gl_transition_names(&tokens, &mut used) {
-            return GlTransitionUse::All;
-        }
+        let loaded = tsx_scan::SourceFile::read(key, app);
+        files.insert(key.to_path_buf(), loaded);
     }
-    if used.is_empty() {
-        return GlTransitionUse::None;
+    let source = files.get(key)?.as_ref()?;
+    if source.text.len() > MAX_SCAN_FILE_BYTES {
+        return None;
     }
-    match slice_gl_transitions(&used) {
-        Some(sliced) => GlTransitionUse::Subset(sliced),
-        None => GlTransitionUse::All,
-    }
+    Some(source.text.as_str())
 }
 
-fn collect_gl_transition_names(tokens: &[Token], used: &mut FxHashSet<String>) -> bool {
+fn prebundle_scan(
+    app: &Path,
+    entry: &Path,
+    config: &Map<String, Value>,
+    files: &mut FxHashMap<PathBuf, Option<tsx_scan::SourceFile>>,
+) -> (Option<String>, GlTransitionUse) {
+    let entry_key = canonical(entry).unwrap_or_else(|_| entry.to_path_buf());
+    let mut tailored_ok = true;
+    let mut needed = FxHashSet::default();
+    let mut tailored_visited = FxHashSet::default();
+    let mut tailored_queue = VecDeque::new();
+    tailored_queue.push_back(entry_key.clone());
+
+    let mut gl_all = has_user_alias(config);
+    let mut gl_used = FxHashSet::default();
+    let mut gl_visited = FxHashSet::default();
+    let mut gl_queue = VecDeque::new();
+    if !gl_all {
+        gl_queue.push_back(entry_key);
+        if !collect_app_scripts(app, &mut gl_queue, MAX_GL_SCAN_FILES) {
+            gl_all = true;
+        }
+    }
+
+    while let Some(file) = tailored_queue.pop_front() {
+        let key = canonical(&file).unwrap_or(file);
+        if !tailored_visited.insert(key.clone()) {
+            continue;
+        }
+        let Some(source) = read_cached_source(&key, app, files) else {
+            tailored_ok = false;
+            if !gl_all && gl_visited.insert(key) {
+                gl_all = true;
+            }
+            break;
+        };
+        let parent = key.parent().unwrap_or(Path::new("."));
+        let Some(tokens) = lex_code(source) else {
+            tailored_ok = false;
+            if !gl_all && gl_visited.insert(key) {
+                gl_all = true;
+            }
+            break;
+        };
+        if !scan_module_imports_tokens(&tokens, parent, &mut needed, &mut tailored_queue) {
+            tailored_ok = false;
+        }
+        if !gl_all
+            && gl_visited.insert(key)
+            && (gl_visited.len() > MAX_GL_SCAN_FILES
+                || source.contains("GL_TRANSITIONS")
+                || !scan_gl_specifiers(&tokens, parent, &mut gl_queue)
+                || (source.contains("glTransition") && !collect_gl_transition_names(&tokens, &mut gl_used)))
+        {
+            gl_all = true;
+        }
+        if !tailored_ok {
+            break;
+        }
+    }
+
+    if !gl_all {
+        while let Some(file) = gl_queue.pop_front() {
+            let key = canonical(&file).unwrap_or(file);
+            if !gl_visited.insert(key.clone()) {
+                continue;
+            }
+            if gl_visited.len() > MAX_GL_SCAN_FILES {
+                gl_all = true;
+                break;
+            }
+            let Some(source) = read_cached_source(&key, app, files) else {
+                gl_all = true;
+                break;
+            };
+            if source.contains("GL_TRANSITIONS") {
+                gl_all = true;
+                break;
+            }
+            let Some(tokens) = lex_code(source) else {
+                gl_all = true;
+                break;
+            };
+            let parent = key.parent().unwrap_or(Path::new("."));
+            if !scan_gl_specifiers(&tokens, parent, &mut gl_queue) {
+                gl_all = true;
+                break;
+            }
+            if source.contains("glTransition") && !collect_gl_transition_names(&tokens, &mut gl_used) {
+                gl_all = true;
+                break;
+            }
+        }
+    }
+
+    let slim = tailored_ok.then(|| build_tailored_index(&needed));
+    let gl_use = if gl_all {
+        GlTransitionUse::All
+    } else if gl_used.is_empty() {
+        GlTransitionUse::None
+    } else {
+        match slice_gl_transitions(&gl_used) {
+            Some(sliced) => GlTransitionUse::Subset(sliced),
+            None => GlTransitionUse::All,
+        }
+    };
+    (slim, gl_use)
+}
+
+fn build_tailored_index(needed: &FxHashSet<String>) -> String {
+    let mut out = String::with_capacity(INDEX_CORE_BODY.len() + 512);
+    out.push_str(INDEX_CORE_BODY);
+    out.push('\n');
+    for clause in INDEX_REEXPORTS {
+        if needed.iter().any(|name| clause.exports.binary_search(&name.as_str()).is_ok()) {
+            out.push_str(clause.statement);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn gl_transition_use(app: &Path, entry: &Path, config: &Map<String, Value>) -> GlTransitionUse {
+    let mut files = FxHashMap::default();
+    prebundle_scan(app, entry, config, &mut files).1
+}
+
+fn collect_gl_transition_names(tokens: &[Token<'_>], used: &mut FxHashSet<String>) -> bool {
     let mut i = 0;
     while i < tokens.len() {
-        if matches!(&tokens[i], Token::Ident(s) if s == "import")
-            && matches!(tokens.get(i + 1), Some(Token::Punct('{')))
-        {
+        if matches!(tokens[i], Token::Ident("import")) && matches!(tokens.get(i + 1), Some(Token::Punct('{'))) {
             let mut j = i + 2;
             let mut saw_gl = false;
             while j < tokens.len() && !matches!(tokens[j], Token::Punct('}')) {
-                if matches!(&tokens[j], Token::Ident(s) if s == "glTransition") {
-                    if matches!(tokens.get(j + 1), Some(Token::Ident(s)) if s == "as") {
+                if matches!(tokens[j], Token::Ident("glTransition")) {
+                    if matches!(tokens.get(j + 1), Some(Token::Ident("as"))) {
                         return false;
                     }
                     saw_gl = true;
@@ -633,15 +838,15 @@ fn collect_gl_transition_names(tokens: &[Token], used: &mut FxHashSet<String>) -
                 return false;
             }
             if saw_gl
-                && !(matches!(tokens.get(j + 1), Some(Token::Ident(s)) if s == "from")
-                    && matches!(tokens.get(j + 2), Some(Token::Str(spec)) if spec == "supermotion"))
+                && !(matches!(tokens.get(j + 1), Some(Token::Ident("from")))
+                    && matches!(tokens.get(j + 2), Some(Token::Str("supermotion"))))
             {
                 return false;
             }
             i = j + 1;
             continue;
         }
-        if matches!(&tokens[i], Token::Ident(s) if s == "glTransition") {
+        if matches!(tokens[i], Token::Ident("glTransition")) {
             if i > 0 && matches!(tokens.get(i - 1), Some(Token::Punct('.'))) {
                 return false;
             }
@@ -654,7 +859,7 @@ fn collect_gl_transition_names(tokens: &[Token], used: &mut FxHashSet<String>) -
             let Some(Token::Punct(',' | ')')) = tokens.get(i + 3) else {
                 return false;
             };
-            used.insert(name.clone());
+            used.insert((*name).to_owned());
             i += 4;
             continue;
         }
@@ -668,17 +873,17 @@ fn app_uses_gl_transitions(app: &Path, entry: &Path, config: &Map<String, Value>
     !matches!(gl_transition_use(app, entry, config), GlTransitionUse::None)
 }
 
-fn scan_gl_specifiers(tokens: &[Token], dir: &Path, queue: &mut VecDeque<PathBuf>) -> bool {
+fn scan_gl_specifiers(tokens: &[Token<'_>], dir: &Path, queue: &mut VecDeque<PathBuf>) -> bool {
     let mut i = 0;
     while i < tokens.len() {
-        if matches!(&tokens[i], Token::Ident(s) if s == "require")
+        if matches!(tokens[i], Token::Ident("require"))
             && matches!(tokens.get(i + 1), Some(Token::Punct('(')))
             && (i == 0 || !matches!(tokens.get(i - 1), Some(Token::Punct('.'))))
         {
             return false;
         }
-        let is_import = matches!(&tokens[i], Token::Ident(s) if s == "import");
-        let is_export = matches!(&tokens[i], Token::Ident(s) if s == "export");
+        let is_import = matches!(tokens[i], Token::Ident("import"));
+        let is_export = matches!(tokens[i], Token::Ident("export"));
         if !is_import && !is_export {
             i += 1;
             continue;
@@ -701,23 +906,17 @@ fn scan_gl_specifiers(tokens: &[Token], dir: &Path, queue: &mut VecDeque<PathBuf
         let mut depth = 0usize;
         let mut from_pos = None;
         while j < tokens.len() {
-            match &tokens[j] {
+            match tokens[j] {
                 Token::Punct('{') => depth += 1,
                 Token::Punct('}') => depth = depth.saturating_sub(1),
                 Token::Punct(';') if depth == 0 => break,
-                Token::Ident(s) if depth == 0 && s == "from" => {
+                Token::Ident("from") if depth == 0 => {
                     if matches!(tokens.get(j + 1), Some(Token::Str(_))) {
                         from_pos = Some(j);
                         break;
                     }
                 }
-                Token::Ident(s)
-                    if depth == 0
-                        && matches!(
-                            s.as_str(),
-                            "function" | "const" | "let" | "var" | "class" | "interface" | "enum"
-                        ) =>
-                {
+                Token::Ident("function" | "const" | "let" | "var" | "class" | "interface" | "enum") if depth == 0 => {
                     break;
                 }
                 _ => {}
@@ -1159,6 +1358,7 @@ fn collect_braced_imports(inner: &str, out: &mut FxHashSet<String>) -> bool {
 
 const MAX_SCAN_FILE_BYTES: usize = 2 << 20;
 
+#[cfg(test)]
 fn tailored_index(entry: &Path) -> Option<String> {
     let mut needed = FxHashSet::default();
     let mut visited = FxHashSet::default();
@@ -1176,31 +1376,23 @@ fn tailored_index(entry: &Path) -> Option<String> {
         }
         let source = std::fs::read_to_string(&key).ok()?;
         let parent = key.parent().unwrap_or(Path::new("."));
-        if !scan_module_imports(&source, parent, &mut needed, &mut queue) {
+        let tokens = lex_code(&source)?;
+        if !scan_module_imports_tokens(&tokens, parent, &mut needed, &mut queue) {
             return None;
         }
     }
 
-    let mut out = String::with_capacity(INDEX_CORE_BODY.len() + 512);
-    out.push_str(INDEX_CORE_BODY);
-    out.push('\n');
-    for clause in INDEX_REEXPORTS {
-        if needed.iter().any(|name| clause.exports.binary_search(&name.as_str()).is_ok()) {
-            out.push_str(clause.statement);
-            out.push('\n');
-        }
-    }
-    Some(out)
+    Some(build_tailored_index(&needed))
 }
 
-#[derive(Clone, Debug)]
-enum Token {
-    Ident(String),
-    Str(String),
+#[derive(Clone, Copy, Debug)]
+enum Token<'a> {
+    Ident(&'a str),
+    Str(&'a str),
     Punct(char),
 }
 
-fn lex_code(source: &str) -> Option<Vec<Token>> {
+fn lex_code(source: &str) -> Option<Vec<Token<'_>>> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -1229,7 +1421,7 @@ fn lex_code(source: &str) -> Option<Vec<Token>> {
             i += 2;
             continue;
         }
-        if b == b'/' && regex_allowed(tokens.last()) {
+        if b == b'/' && regex_allowed(tokens.last().copied()) {
             let saved = i;
             i += 1;
             let mut in_class = false;
@@ -1281,7 +1473,7 @@ fn lex_code(source: &str) -> Option<Vec<Token>> {
             if i >= len {
                 return None;
             }
-            let text = source.get(start..i)?.to_owned();
+            let text = source.get(start..i)?;
             i += 1;
             tokens.push(Token::Str(text));
             continue;
@@ -1322,7 +1514,7 @@ fn lex_code(source: &str) -> Option<Vec<Token>> {
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
                 i += 1;
             }
-            tokens.push(Token::Ident(source[start..i].to_owned()));
+            tokens.push(Token::Ident(&source[start..i]));
             continue;
         }
         tokens.push(Token::Punct(b as char));
@@ -1331,7 +1523,7 @@ fn lex_code(source: &str) -> Option<Vec<Token>> {
     Some(tokens)
 }
 
-fn regex_allowed(prev: Option<&Token>) -> bool {
+fn regex_allowed(prev: Option<Token<'_>>) -> bool {
     match prev {
         None => true,
         Some(Token::Punct(ch)) => {
@@ -1342,7 +1534,7 @@ fn regex_allowed(prev: Option<&Token>) -> bool {
         }
         Some(Token::Ident(word)) => {
             matches!(
-                word.as_str(),
+                word,
                 "return"
                     | "throw"
                     | "case"
@@ -1361,25 +1553,22 @@ fn regex_allowed(prev: Option<&Token>) -> bool {
     }
 }
 
-fn scan_module_imports(
-    source: &str,
+fn scan_module_imports_tokens(
+    tokens: &[Token<'_>],
     dir: &Path,
     needed: &mut FxHashSet<String>,
     queue: &mut VecDeque<PathBuf>,
 ) -> bool {
-    let Some(tokens) = lex_code(source) else {
-        return false;
-    };
     let mut i = 0;
     while i < tokens.len() {
-        if matches!(&tokens[i], Token::Ident(s) if s == "require")
+        if matches!(tokens[i], Token::Ident("require"))
             && matches!(tokens.get(i + 1), Some(Token::Punct('(')))
             && (i == 0 || !matches!(tokens.get(i - 1), Some(Token::Punct('.'))))
         {
             return false;
         }
-        let is_import = matches!(&tokens[i], Token::Ident(s) if s == "import");
-        let is_export = matches!(&tokens[i], Token::Ident(s) if s == "export");
+        let is_import = matches!(tokens[i], Token::Ident("import"));
+        let is_export = matches!(tokens[i], Token::Ident("export"));
         if !is_import && !is_export {
             i += 1;
             continue;
@@ -1403,23 +1592,17 @@ fn scan_module_imports(
         let mut depth = 0usize;
         let mut from_pos = None;
         while j < tokens.len() {
-            match &tokens[j] {
+            match tokens[j] {
                 Token::Punct('{') => depth += 1,
                 Token::Punct('}') => depth = depth.saturating_sub(1),
                 Token::Punct(';') if depth == 0 => break,
-                Token::Ident(s) if depth == 0 && s == "from" => {
+                Token::Ident("from") if depth == 0 => {
                     if matches!(tokens.get(j + 1), Some(Token::Str(_))) {
                         from_pos = Some(j);
                         break;
                     }
                 }
-                Token::Ident(s)
-                    if depth == 0
-                        && matches!(
-                            s.as_str(),
-                            "function" | "const" | "let" | "var" | "class" | "interface" | "enum"
-                        ) =>
-                {
+                Token::Ident("function" | "const" | "let" | "var" | "class" | "interface" | "enum") if depth == 0 => {
                     break;
                 }
                 _ => {}
@@ -1445,7 +1628,7 @@ fn scan_module_imports(
                 return false;
             };
             let before = &clause[..open];
-            if !(before.is_empty() || matches!(before, [Token::Ident(s)] if s == "type")) {
+            if !(before.is_empty() || matches!(before, [Token::Ident("type")])) {
                 return false;
             }
             let mut inner = String::new();
@@ -1590,6 +1773,7 @@ fn check_bundled_legacy_threejs(
     code: &str,
     app: &Path,
     entry: &Path,
+    already_scanned: &FxHashSet<PathBuf>,
 ) -> Result<(), Error> {
     if watch_files.iter().any(|path| watch_file_is_node_modules_three(path)) {
         return Err(Error::bundle(
@@ -1598,7 +1782,11 @@ fn check_bundled_legacy_threejs(
         ));
     }
     for file in user_files {
-        if let Some(source_file) = tsx_scan::SourceFile::read(file, app) {
+        let key = canonical(file).unwrap_or_else(|_| file.clone());
+        if already_scanned.contains(&key) {
+            continue;
+        }
+        if let Some(source_file) = tsx_scan::SourceFile::read(&key, app) {
             let scan = tsx_scan::scan_legacy_threejs(&source_file);
             if let Some(message) = scan.error {
                 return Err(Error::bundle(entry, message));
@@ -1627,11 +1815,16 @@ fn resolve_specifier(parent: &Path, aliases: &[(String, PathBuf)], spec: &str) -
 
 struct DynamicImportFile {
     path: PathBuf,
-    source: tsx_scan::SourceFile,
     imports: Vec<(String, String, String)>,
 }
 
-fn check_legacy_threejs(app: &Path, entry: &Path, config: Option<&Map<String, Value>>) -> Result<(), Error> {
+fn check_legacy_threejs_with_cache(
+    app: &Path,
+    entry: &Path,
+    config: Option<&Map<String, Value>>,
+    files: &mut FxHashMap<PathBuf, Option<tsx_scan::SourceFile>>,
+    scanned: &mut FxHashSet<PathBuf>,
+) -> Result<(), Error> {
     const MAX_LEGACY_SCAN_FILES: usize = 4096;
     let aliases = user_resolve_aliases(config);
     let mut visited = FxHashSet::default();
@@ -1651,13 +1844,15 @@ fn check_legacy_threejs(app: &Path, entry: &Path, config: Option<&Map<String, Va
         if !is_script_file(&key) {
             continue;
         }
-        let Some(source_file) = tsx_scan::SourceFile::read(&key, app) else {
+        let source_file = files.entry(key.clone()).or_insert_with(|| tsx_scan::SourceFile::read(&key, app));
+        let Some(source_file) = source_file.as_ref() else {
             continue;
         };
-        let scan = tsx_scan::scan_legacy_threejs(&source_file);
+        let scan = tsx_scan::scan_legacy_threejs(source_file);
         if let Some(message) = scan.error {
             return Err(Error::bundle(entry, message));
         }
+        scanned.insert(key.clone());
         if !scan.exported_strings.is_empty() {
             exports_by_file.insert(key.clone(), scan.exported_strings);
         }
@@ -1668,7 +1863,7 @@ fn check_legacy_threejs(app: &Path, entry: &Path, config: Option<&Map<String, Va
             }
         }
         if scan.has_unresolved_dynamic_import && !scan.imported_bindings.is_empty() {
-            dynamic_files.push(DynamicImportFile { path: key, source: source_file, imports: scan.imported_bindings });
+            dynamic_files.push(DynamicImportFile { path: key, imports: scan.imported_bindings });
         }
     }
     for entry_file in dynamic_files {
@@ -1682,8 +1877,10 @@ fn check_legacy_threejs(app: &Path, entry: &Path, config: Option<&Map<String, Va
                 }
             }
         }
-        if !external_strings.is_empty() {
-            let scan = tsx_scan::scan_legacy_threejs_with_imports(&entry_file.source, &external_strings);
+        if !external_strings.is_empty()
+            && let Some(Some(source_file)) = files.get(&entry_file.path)
+        {
+            let scan = tsx_scan::scan_legacy_threejs_with_imports(source_file, &external_strings);
             if let Some(message) = scan.error {
                 return Err(Error::bundle(entry, message));
             }
@@ -1702,18 +1899,18 @@ fn fresh_alias(code: &str, prefix: &str, counter: &mut usize) -> String {
     }
 }
 
-fn wrap_audio_pass_imports(code: &str) -> String {
+fn audio_pass_import_edits(code: &str) -> Vec<(usize, usize, String)> {
     if !code.contains("Canvas")
         && !code.contains("bindProp")
         && !code.contains("nsh/canvas")
         && !code.contains("\"nsh\"")
     {
-        return code.to_owned();
+        return Vec::new();
     }
     let allocator = oxc::allocator::Allocator::default();
     let parsed = oxc::parser::Parser::new(&allocator, code, oxc::span::SourceType::mjs()).parse();
     if !parsed.diagnostics.is_empty() {
-        return code.to_owned();
+        return Vec::new();
     }
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut counter = 0usize;
@@ -1770,19 +1967,43 @@ fn wrap_audio_pass_imports(code: &str) -> String {
             edits.push((end, end, wrappers));
         }
     }
+    edits.sort_by_key(|(start, end, _)| (*start, *end));
+    edits
+}
+
+fn push_with_edits(out: &mut String, code: &str, edits: &[(usize, usize, String)]) {
+    let mut cursor = 0usize;
+    for (start, end, replacement) in edits {
+        out.push_str(&code[cursor..*start]);
+        out.push_str(replacement);
+        cursor = *end;
+    }
+    out.push_str(&code[cursor..]);
+}
+
+fn assemble_bundle_code(prelude: &str, code: &str) -> String {
+    let edits = audio_pass_import_edits(code);
+    let extra: usize = edits.iter().map(|(_, _, text)| text.len()).sum();
+    let mut out = String::with_capacity(prelude.len() + 1 + code.len() + extra);
+    out.push_str(prelude);
+    out.push('\n');
+    if edits.is_empty() {
+        out.push_str(code);
+    } else {
+        push_with_edits(&mut out, code, &edits);
+    }
+    out
+}
+
+#[cfg(test)]
+fn wrap_audio_pass_imports(code: &str) -> String {
+    let edits = audio_pass_import_edits(code);
     if edits.is_empty() {
         return code.to_owned();
     }
-    edits.sort_by_key(|(start, end, _)| (*start, *end));
     let extra: usize = edits.iter().map(|(_, _, text)| text.len()).sum();
     let mut out = String::with_capacity(code.len() + extra);
-    let mut cursor = 0usize;
-    for (start, end, replacement) in edits {
-        out.push_str(&code[cursor..start]);
-        out.push_str(&replacement);
-        cursor = end;
-    }
-    out.push_str(&code[cursor..]);
+    push_with_edits(&mut out, code, &edits);
     out
 }
 
@@ -2296,21 +2517,22 @@ mount(() => (
     fn bundled_legacy_threejs_scan_is_minify_safe_without_region_markers() {
         let dir = tempfile::tempdir().unwrap();
         let entry = dir.path().join("video.tsx");
+        let empty = FxHashSet::default();
         let minified =
             r#"const a="three";export async function load(){return import(a);}export const r=new WebGLRenderer();"#;
-        let err = super::check_bundled_legacy_threejs(&[], &[], minified, dir.path(), &entry)
+        let err = super::check_bundled_legacy_threejs(&[], &[], minified, dir.path(), &entry, &empty)
             .expect_err("minified bundle with legacy threejs must be rejected without //#region")
             .to_string();
         assert!(err.contains("ERR_LEGACY_THREEJS_UNSUPPORTED"), "{err}");
 
         let spoofed = "//#region wrapper.tsx\nconst r = new WebGLRenderer();\n//#endregion\n";
-        let err = super::check_bundled_legacy_threejs(&[], &[], spoofed, dir.path(), &entry)
+        let err = super::check_bundled_legacy_threejs(&[], &[], spoofed, dir.path(), &entry, &empty)
             .expect_err("spoofed //#region wrapper.tsx must not hide legacy threejs")
             .to_string();
         assert!(err.contains("ERR_LEGACY_THREEJS_UNSUPPORTED"), "{err}");
 
         let safe_minified = r#"class WebGLRenderer{}export const r=new WebGLRenderer();"#;
-        super::check_bundled_legacy_threejs(&[], &[], safe_minified, dir.path(), &entry)
+        super::check_bundled_legacy_threejs(&[], &[], safe_minified, dir.path(), &entry, &empty)
             .expect("minified local WebGLRenderer must not false positive");
     }
 }

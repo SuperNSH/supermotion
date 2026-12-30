@@ -1,26 +1,47 @@
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, PoisonError, RwLock},
 };
 
 use nsh_core::element::{AssetFile, Registry};
+use rustc_hash::FxHashMap;
 
 use crate::{bundle::strip_verbatim, error::Error, remote, segment_cache::Stamp};
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Reads(Arc<Mutex<BTreeMap<PathBuf, Option<Stamp>>>>);
+pub(crate) struct Reads(Arc<RwLock<FxHashMap<PathBuf, Option<Stamp>>>>);
+
+fn is_clean_absolute(path: &Path) -> bool {
+    path.is_absolute() && path.components().all(|component| !matches!(component, Component::CurDir))
+}
 
 impl Reads {
     pub(crate) fn note(&self, path: &Path) {
-        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        let mut reads = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        reads.entry(path).or_insert_with_key(|path| Stamp::of(path));
+        let clean = is_clean_absolute(path);
+        if clean && self.0.read().unwrap_or_else(PoisonError::into_inner).contains_key(path) {
+            return;
+        }
+        let absolute = if clean {
+            path.to_path_buf()
+        } else {
+            let resolved = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+            if self.0.read().unwrap_or_else(PoisonError::into_inner).contains_key(&resolved) {
+                return;
+            }
+            resolved
+        };
+        let stamp = Stamp::of(&absolute);
+        let mut reads = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        reads.entry(absolute).or_insert(stamp);
     }
 
     pub(crate) fn list(&self) -> Vec<(PathBuf, Option<Stamp>)> {
-        let reads = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        reads.iter().map(|(path, stamp)| (path.clone(), *stamp)).collect()
+        let reads = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        let mut list: Vec<(PathBuf, Option<Stamp>)> =
+            reads.iter().map(|(path, stamp)| (path.clone(), *stamp)).collect();
+        list.sort_by(|(a, _), (b, _)| a.cmp(b));
+        list
     }
 }
 

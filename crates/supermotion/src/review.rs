@@ -123,6 +123,7 @@ pub struct Source {
     pub delay_timeout: Duration,
     pub fps: Option<f64>,
     pub studio: Option<(String, EditDocument)>,
+    pub(crate) bundle: Option<Arc<Bundle>>,
 }
 
 impl Source {
@@ -138,7 +139,13 @@ impl Source {
             delay_timeout: DriverOptions::default().delay_timeout,
             fps: None,
             studio: None,
+            bundle: None,
         }
+    }
+
+    pub(crate) fn with_bundle(mut self, bundle: Arc<Bundle>) -> Self {
+        self.bundle = Some(bundle);
+        self
     }
 }
 
@@ -489,8 +496,10 @@ pub(crate) fn check_watched(
     let warnings = Warnings::collect();
     let (bundle, files) = Session::compile(source)?;
     let unknown = unknown_props::findings(&files);
-    let report = Session::start(source, &bundle, files)
-        .and_then(|session| check_frames(source, options, keep_going, &warnings, session, &unknown));
+    let mut shared_source = source.clone();
+    shared_source.bundle = Some(bundle.clone());
+    let report = Session::start(&shared_source, &bundle, files)
+        .and_then(|session| check_frames(&shared_source, options, keep_going, &warnings, session, &unknown));
     report.map_err(|error| with_unknown_props(error, &unknown))
 }
 
@@ -2186,15 +2195,29 @@ pub fn overlay_ids(
     }
     let mut session = Session::open(source)?;
     let list = session.display_list(frame)?;
-    let unit = session.meta.width as f32 / list.size().width;
+    overlay_ids_with_list(session.meta.width, session.meta.height, &list, image, crop, ratio)
+}
+
+pub(crate) fn overlay_ids_with_list(
+    meta_width: u32,
+    meta_height: u32,
+    list: &DisplayList,
+    image: &Path,
+    crop: Option<Crop>,
+    ratio: f32,
+) -> Result<Vec<ElementId>, Error> {
+    if !is_png(image) {
+        return Err(Error::invalid(format!("--ids draws on a .png still; got {}", image.display())));
+    }
+    let unit = meta_width as f32 / list.size().width;
     let view = crop.map_or(
-        Edges { left: 0.0, top: 0.0, right: session.meta.width as f32, bottom: session.meta.height as f32 },
+        Edges { left: 0.0, top: 0.0, right: meta_width as f32, bottom: meta_height as f32 },
         crop_edges,
     );
     let bitmap = read_png(image)?;
     let mut canvas = Canvas { width: bitmap.width, height: bitmap.height, data: bitmap.rgba.to_vec() };
     let mut ids = Vec::new();
-    for (kind, label, bounds) in element_boxes(&list) {
+    for (kind, label, bounds) in element_boxes(list) {
         let bounds = bounds.scaled(unit);
         let shown = bounds.intersect(view);
         if shown.area() <= 0.0 {
@@ -2303,13 +2326,21 @@ impl Session {
         Self::start(source, &bundle, files)
     }
 
-    fn compile(source: &Source) -> Result<(Bundle, Vec<SourceFile>), Error> {
+    fn compile(source: &Source) -> Result<(Arc<Bundle>, Vec<SourceFile>), Error> {
         if !(source.scale.is_finite() && source.scale > 0.0) {
             return Err(Error::invalid(format!("scale must be positive, got {}", source.scale)));
         }
-        let options =
-            CompileOptions { extensions: source.extensions.clone(), fps: source.fps, ..CompileOptions::default() };
-        let bundle = compile_with(&source.entry, &options)?;
+        let bundle = match &source.bundle {
+            Some(bundle) => Arc::clone(bundle),
+            None => {
+                let options = CompileOptions {
+                    extensions: source.extensions.clone(),
+                    fps: source.fps,
+                    ..CompileOptions::default()
+                };
+                Arc::new(compile_with(&source.entry, &options)?)
+            }
+        };
         let files = tsx_scan::read_all(&bundle.user_files, &app_root(bundle.entry())?);
         Ok((bundle, files))
     }

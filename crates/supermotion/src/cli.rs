@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command as Process, ExitCode},
     sync::{
-        LazyLock,
+        Arc, LazyLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -12,19 +12,18 @@ use std::{
 
 use crate::progress_lines::ProgressLines;
 use crate::remote::{self, RemoteAccess};
-use crate::render::draft_scale;
 use crate::{
     Cancel, CompositionMeta, Crop, Driver, EditDocument, Encoding, Error, Extensions, FrameSpan, FramesJob,
-    ImageFormat, MotionBlur, Progress, RenderJob, Renderer, Scope, Segments, StillJob, audio_qa,
+    ImageFormat, MotionBlur, Progress, RenderJob, Renderer, Scope, Segments, audio_qa,
     batch::{self, BatchJob},
-    bundle::{CompileOptions, compile_with},
+    bundle::{Bundle, CompileOptions, compile_with},
     capture, catalogue, compositions_with, doctor,
     exact::{ExactOptions, Server},
     find::{self, Finder},
     init::{Aspect, Style, Template, listing, scaffold_styled},
     mcp, pdf,
     prep::{self, Filter, SlowMode, Strength},
-    registry, render, render_audio, render_frames, render_still, report, review, runner, scale_to, show, skill,
+    registry, render, report, review, runner, show, skill,
     timespec::{self, TimeList, TimePoint, TimeRange},
     types::{refresh_types, unused_tsconfig},
     voice,
@@ -1579,38 +1578,79 @@ pub fn command() -> clap::Command {
     <Cli as clap::CommandFactory>::command()
 }
 
-pub fn run(extensions: Extensions) -> ExitCode {
-    run_inner(extensions, false).0
+enum MaybeExtensions {
+    Ready(Extensions),
+    Lazy,
 }
 
-pub fn run_for_main(extensions: Extensions) -> (ExitCode, bool) {
-    run_inner(extensions, true)
-}
-
-fn run_inner(extensions: Extensions, allow_fast_exit: bool) -> (ExitCode, bool) {
-    nsh_render::prepare_vulkan_icd();
-    let command = std::thread::Builder::new()
-        .name("supermotion-command".into())
-        .stack_size(crate::render::ENGINE_STACK_BYTES)
-        .spawn(move || run_command(extensions, allow_fast_exit));
-    match command {
-        Ok(thread) => thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-        Err(error) => {
-            say!("supermotion: {}", Error::io("starting the command", error));
-            (ExitCode::FAILURE, false)
+impl MaybeExtensions {
+    fn get(&mut self) -> &Extensions {
+        if matches!(self, Self::Lazy) {
+            *self = Self::Ready(Extensions::default());
+        }
+        match self {
+            Self::Ready(extensions) => extensions,
+            Self::Lazy => unreachable!(),
         }
     }
 }
 
-fn is_fast_exit_command(command: &Cmd) -> bool {
-    matches!(command, Cmd::Render(_) | Cmd::Still(_) | Cmd::Frames(_))
+pub fn run(extensions: Extensions) -> ExitCode {
+    run_inner(MaybeExtensions::Ready(extensions), false).0
 }
 
-fn can_fast_exit(command_eligible: bool, status: ExitCode) -> bool {
-    command_eligible && status == ExitCode::SUCCESS
+pub fn run_for_main(extensions: Extensions) -> (ExitCode, bool) {
+    run_inner(MaybeExtensions::Ready(extensions), true)
 }
 
-fn run_command(extensions: Extensions, allow_fast_exit: bool) -> (ExitCode, bool) {
+pub fn run_default_for_main() -> (ExitCode, bool) {
+    run_inner(MaybeExtensions::Lazy, true)
+}
+
+fn needs_engine_thread(command: &Cmd) -> bool {
+    match command {
+        Cmd::Render(_)
+        | Cmd::Still(_)
+        | Cmd::Handout(_)
+        | Cmd::Frames(_)
+        | Cmd::Strip(_)
+        | Cmd::Check(_)
+        | Cmd::Bench(_)
+        | Cmd::Compositions(_)
+        | Cmd::Timeline(_)
+        | Cmd::Batch(_)
+        | Cmd::Dev(_)
+        | Cmd::Preview3d(_)
+        | Cmd::StudioHost(_)
+        | Cmd::Mcp => true,
+        Cmd::Preview(args) => args.video || args.exact,
+        Cmd::Inspect(args) => is_composition(&args.video),
+        Cmd::Audio { command: AudioCmd::At(_) } => true,
+        Cmd::Audio { command: AudioCmd::Analyze(args) } => audio_qa::is_entry(&args.input),
+        Cmd::Find(_)
+        | Cmd::Show(_)
+        | Cmd::Init { .. }
+        | Cmd::Add(_)
+        | Cmd::Diff(_)
+        | Cmd::Capture(_)
+        | Cmd::Doctor(_)
+        | Cmd::Voice(_)
+        | Cmd::Voices
+        | Cmd::Transcribe(_)
+        | Cmd::Lipsync(_)
+        | Cmd::Prep { .. }
+        | Cmd::Fonts { .. }
+        | Cmd::Cache { .. }
+        | Cmd::Skill(_)
+        | Cmd::Audio { command: AudioCmd::Beats { .. } | AudioCmd::Sfx { .. } } => false,
+    }
+}
+
+fn needs_vulkan_icd(command: &Cmd) -> bool {
+    needs_engine_thread(command) || matches!(command, Cmd::Doctor(_))
+}
+
+fn run_inner(extensions: MaybeExtensions, allow_fast_exit: bool) -> (ExitCode, bool) {
     let cli = Cli::parse();
     let json = command_json(&cli.command);
     let delegated = match &cli.command {
@@ -1624,18 +1664,52 @@ fn run_command(extensions: Extensions, allow_fast_exit: bool) -> (ExitCode, bool
         Ok(None) => {}
         Err(error) => return (failed(error, json), false),
     }
-    let command_eligible = allow_fast_exit && is_fast_exit_command(&cli.command);
-    if command_eligible && matches!(cli.command, Cmd::Render(_) | Cmd::Frames(_)) {
+    if needs_vulkan_icd(&cli.command) {
+        nsh_render::prepare_vulkan_icd();
+    }
+    if needs_engine_thread(&cli.command) {
+        let command = std::thread::Builder::new()
+            .name("supermotion-command".into())
+            .stack_size(crate::render::ENGINE_STACK_BYTES)
+            .spawn(move || execute_command(cli.command, extensions, allow_fast_exit, json));
+        match command {
+            Ok(thread) => thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(error) => {
+                say!("supermotion: {}", Error::io("starting the command", error));
+                (ExitCode::FAILURE, false)
+            }
+        }
+    } else {
+        execute_command(cli.command, extensions, allow_fast_exit, json)
+    }
+}
+
+fn is_fast_exit_command(command: &Cmd) -> bool {
+    matches!(command, Cmd::Render(_) | Cmd::Still(_) | Cmd::Frames(_))
+}
+
+fn can_fast_exit(command_eligible: bool, status: ExitCode) -> bool {
+    command_eligible && status == ExitCode::SUCCESS
+}
+
+fn execute_command(
+    command: Cmd,
+    mut extensions: MaybeExtensions,
+    allow_fast_exit: bool,
+    json: bool,
+) -> (ExitCode, bool) {
+    let command_eligible = allow_fast_exit && is_fast_exit_command(&command);
+    if command_eligible && matches!(command, Cmd::Render(_) | Cmd::Frames(_)) {
         render::enable_fast_exit();
     }
     crate::app_log::print_to_stderr();
     crate::bake::progress::show(true);
-    if !matches!(cli.command, Cmd::Preview(_) | Cmd::Preview3d(_) | Cmd::StudioHost(_) | Cmd::Mcp) {
+    if !matches!(command, Cmd::Preview(_) | Cmd::Preview3d(_) | Cmd::StudioHost(_) | Cmd::Mcp) {
         crate::app_log::hold_uncaught();
     }
     let cancel = Cancel::new();
     let interruptible = matches!(
-        cli.command,
+        command,
         Cmd::Render(_)
             | Cmd::Still(_)
             | Cmd::Handout(_)
@@ -1648,12 +1722,12 @@ fn run_command(extensions: Extensions, allow_fast_exit: bool) -> (ExitCode, bool
         say!("supermotion: {error}");
         return (ExitCode::FAILURE, false);
     }
-    let result = match cli.command {
-        Cmd::Preview(args) if !args.video && !args.exact => match run_player(args, &cancel, &extensions) {
+    let result = match command {
+        Cmd::Preview(args) if !args.video && !args.exact => match run_player(args, &cancel, extensions.get()) {
             Ok(code) => return (ExitCode::from(code), false),
             Err(error) => Err(error),
         },
-        command => dispatch(command, &cancel, &extensions),
+        command => dispatch(command, &cancel, &mut extensions),
     };
     let status = match result {
         Ok(status) => status,
@@ -1785,7 +1859,7 @@ fn install_interrupt(cancel: Cancel) -> Result<(), Error> {
     .map_err(|error| Error::io("installing the Ctrl-C handler", std::io::Error::other(error.to_string())))
 }
 
-fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<ExitCode, Error> {
+fn dispatch(command: Cmd, cancel: &Cancel, extensions: &mut MaybeExtensions) -> Result<ExitCode, Error> {
     if let Some(access) = remote_access(&command, cancel) {
         remote::install(access);
     }
@@ -1799,7 +1873,7 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
             }
             let dir = dir.unwrap_or_else(|| PathBuf::from("."));
             if types {
-                out!("wrote {} in {}", names(&refresh_types(&dir, extensions)?), dir.display());
+                out!("wrote {} in {}", names(&refresh_types(&dir, extensions.get())?), dir.display());
                 if let Some(own) = unused_tsconfig(&dir) {
                     say!(
                         "supermotion: {} does not extend ./.supermotion/tsconfig.json, so it does not use these types: add that path to \"extends\"",
@@ -1814,15 +1888,15 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Add(args) => run_add(args).map(|()| ExitCode::SUCCESS),
-        Cmd::Render(args) => run_render(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
-        Cmd::Still(args) => run_still(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
-        Cmd::Handout(args) => run_handout(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
-        Cmd::Frames(args) => run_frames(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
-        Cmd::Compositions(args) => run_compositions(args, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Render(args) => run_render(args, cancel, extensions.get()).map(|()| ExitCode::SUCCESS),
+        Cmd::Still(args) => run_still(args, cancel, extensions.get()).map(|()| ExitCode::SUCCESS),
+        Cmd::Handout(args) => run_handout(args, cancel, extensions.get()).map(|()| ExitCode::SUCCESS),
+        Cmd::Frames(args) => run_frames(args, cancel, extensions.get()).map(|()| ExitCode::SUCCESS),
+        Cmd::Compositions(args) => run_compositions(args, extensions.get()).map(|()| ExitCode::SUCCESS),
         Cmd::Inspect(args) => run_inspect(args, extensions).map(|()| ExitCode::SUCCESS),
-        Cmd::Timeline(args) => run_timeline(args, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Timeline(args) => run_timeline(args, extensions.get()).map(|()| ExitCode::SUCCESS),
         Cmd::Capture(args) => run_capture(args).map(|()| ExitCode::SUCCESS),
-        Cmd::Preview(args) => run_preview(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Preview(args) => run_preview(args, cancel, extensions.get()).map(|()| ExitCode::SUCCESS),
         Cmd::Preview3d(args) => crate::preview_3d::run(crate::preview_3d::Preview3dConfig {
             entry: args.entry,
             out_dir: args.out_dir,
@@ -1833,15 +1907,15 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         Cmd::StudioHost(args) => crate::studio_host::run(
             crate::studio_host::HostConfig {
                 entry: args.entry,
-                extensions: extensions.clone(),
+                extensions: extensions.get().clone(),
                 cache_bytes: args.cache_bytes,
             },
             cancel,
         )
         .map(|()| ExitCode::SUCCESS),
-        Cmd::Dev(args) => run_dev(args, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Dev(args) => run_dev(args, extensions.get()).map(|()| ExitCode::SUCCESS),
         Cmd::Skill(args) => run_skill(args).map(|()| ExitCode::SUCCESS),
-        Cmd::Batch(args) => run_batch(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Batch(args) => run_batch(args, cancel, extensions.get()).map(|()| ExitCode::SUCCESS),
         Cmd::Doctor(args) => run_doctor(args).map(|()| ExitCode::SUCCESS),
         Cmd::Voice(args) => run_voice(args).map(|()| ExitCode::SUCCESS),
         Cmd::Voices => run_voices().map(|()| ExitCode::SUCCESS),
@@ -1850,11 +1924,11 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         Cmd::Prep { command } => run_prep(command).map(|()| ExitCode::SUCCESS),
         Cmd::Fonts { command } => run_fonts(command).map(|()| ExitCode::SUCCESS),
         Cmd::Cache { command } => run_cache(command).map(|()| ExitCode::SUCCESS),
-        Cmd::Mcp => run_mcp(extensions).map(|()| ExitCode::SUCCESS),
-        Cmd::Strip(args) => run_strip(args, extensions).map(|()| ExitCode::SUCCESS),
-        Cmd::Check(args) => run_check(args, extensions),
+        Cmd::Mcp => run_mcp(extensions.get()).map(|()| ExitCode::SUCCESS),
+        Cmd::Strip(args) => run_strip(args, extensions.get()).map(|()| ExitCode::SUCCESS),
+        Cmd::Check(args) => run_check(args, extensions.get()),
         Cmd::Diff(args) => run_diff(args),
-        Cmd::Bench(args) => run_bench(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Bench(args) => run_bench(args, cancel, extensions.get()).map(|()| ExitCode::SUCCESS),
         Cmd::Audio { command } => run_audio(command, cancel, extensions).map(|()| ExitCode::SUCCESS),
     }
 }
@@ -1951,7 +2025,7 @@ pub(crate) fn add_json(added: &registry::Added, dry_run: bool) -> Value {
     })
 }
 
-fn run_audio(command: AudioCmd, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
+fn run_audio(command: AudioCmd, cancel: &Cancel, extensions: &mut MaybeExtensions) -> Result<(), Error> {
     let (report, json) = match command {
         AudioCmd::Analyze(args) => {
             let entry = audio_qa::is_entry(&args.input);
@@ -1960,6 +2034,7 @@ fn run_audio(command: AudioCmd, cancel: &Cancel, extensions: &Extensions) -> Res
                     return Err(Error::invalid(format!("{flag} applies only to a TSX entry, not an audio file")));
                 }
             }
+            let extensions = extensions.get();
             let source = review_source(
                 args.input,
                 args.composition,
@@ -1981,6 +2056,7 @@ fn run_audio(command: AudioCmd, cancel: &Cancel, extensions: &Extensions) -> Res
             (audio_qa::analyze_job(&job)?, args.json)
         }
         AudioCmd::At(args) => {
+            let extensions = extensions.get();
             let studio = studio_document(args.studio.as_deref(), &args.entry, args.composition.as_deref(), extensions)?;
             let job = audio_qa::AtJob {
                 studio,
@@ -2092,6 +2168,93 @@ fn cancel_at_end_of_stdin(cancel: Cancel) -> Result<(), Error> {
         .map_err(|error| Error::io("watching standard input", error))
 }
 
+struct CompiledEntry<'a> {
+    entry: &'a Path,
+    extensions: &'a Extensions,
+    fps: Option<f64>,
+    studio: bool,
+    bundle: Option<Arc<Bundle>>,
+    metas: Option<Vec<CompositionMeta>>,
+}
+
+impl<'a> CompiledEntry<'a> {
+    fn new(entry: &'a Path, extensions: &'a Extensions, fps: Option<f64>, studio: bool) -> Self {
+        Self { entry, extensions, fps, studio, bundle: None, metas: None }
+    }
+
+    fn bundle(&mut self) -> Result<Arc<Bundle>, Error> {
+        if let Some(bundle) = &self.bundle {
+            return Ok(Arc::clone(bundle));
+        }
+        let bundle = Arc::new(compile_with(
+            self.entry,
+            &CompileOptions {
+                extensions: self.extensions.clone(),
+                fps: self.fps,
+                studio: self.studio,
+                ..CompileOptions::default()
+            },
+        )?);
+        self.bundle = Some(Arc::clone(&bundle));
+        Ok(bundle)
+    }
+
+    fn meta(&mut self, composition: Option<&str>) -> Result<CompositionMeta, Error> {
+        if self.metas.is_none() {
+            let bundle = self.bundle()?;
+            self.metas = Some(render::compositions_from_bundle(&bundle)?);
+        }
+        let metas = self.metas.as_deref().expect("metas loaded");
+        render::find_composition_meta(metas, self.entry, composition).cloned()
+    }
+
+    fn scale_of(
+        &mut self,
+        composition: Option<&str>,
+        size: Option<(u32, u32)>,
+        scale: f32,
+        draft: bool,
+    ) -> Result<f32, Error> {
+        if size.is_none() && !draft {
+            return Ok(scale);
+        }
+        let meta = self.meta(composition)?;
+        let base = match size {
+            Some((width, height)) => render::scale_to_meta(&meta, width, height)?,
+            None => scale,
+        };
+        Ok(if draft { render::draft_scale_meta(&meta, base * 0.5) } else { base })
+    }
+
+    fn studio_document(
+        &mut self,
+        path: Option<&Path>,
+        composition: Option<&str>,
+    ) -> Result<Option<(String, EditDocument)>, Error> {
+        let Some(path) = path else { return Ok(None) };
+        let meta = self.meta(composition)?;
+        studio_document_with_meta(Some(path), &meta)
+    }
+
+    fn review_source(
+        &mut self,
+        composition: Option<String>,
+        props: Option<&str>,
+        scale: f32,
+        studio: Option<&Path>,
+    ) -> Result<review::Source, Error> {
+        let mut source = review::Source::new(self.entry);
+        source.studio = self.studio_document(studio, composition.as_deref())?;
+        source.composition = composition;
+        source.props = parse_props(props)?;
+        source.scale = scale;
+        source.fps = self.fps;
+        source.extensions = self.extensions.clone();
+        source.bundle = Some(self.bundle()?);
+        Ok(source)
+    }
+}
+
 fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
     if args.stop_with_stdin {
         cancel_at_end_of_stdin(cancel.clone())?;
@@ -2113,11 +2276,13 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     {
         say!("{note}");
     }
-    let scale = scale_of(&args.entry, args.composition.as_deref(), extensions, args.size, args.scale, args.draft)?;
+    let use_studio_tracks = !audio_only && args.cache.is_none();
+    let mut compiled = CompiledEntry::new(&args.entry, extensions, args.fps, use_studio_tracks);
+    let scale = compiled.scale_of(args.composition.as_deref(), args.size, args.scale, args.draft)?;
     let encoding = encoding_of(&args)?;
     let mut job = RenderJob::new(&args.entry, &args.output);
-    let source =
-        review_source(args.entry, args.composition, args.props.as_deref(), 1.0, args.studio.as_deref(), extensions)?;
+    let source = compiled.review_source(args.composition, args.props.as_deref(), 1.0, args.studio.as_deref())?;
+    let bundle = compiled.bundle()?;
     job.cancel = cancel.clone();
     job.frames = frame_span(args.frames.as_ref(), &source, args.fps)?;
     job.extensions = source.extensions;
@@ -2147,7 +2312,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.segments = args.segments.unwrap_or_default();
     system_fonts_note(args.system_fonts);
     if audio_only {
-        let summary = render_audio(&job)?;
+        let summary = render::render_audio_with_bundle(&job, bundle)?;
         if args.json {
             report::emit(&report::audio(&summary));
             return Ok(());
@@ -2160,7 +2325,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
         );
         return Ok(());
     }
-    let summary = with_progress(&args.quiet, args.json, |progress| render(&job, progress))?;
+    let summary = with_progress(&args.quiet, args.json, |progress| render::render_with_bundle(&job, bundle, progress))?;
     report_left_out(&summary.left_out);
     if summary.audio_left_out {
         say!("note: {codec} has no sound; the audio is left out");
@@ -2187,20 +2352,21 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
 }
 
 fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
-    let mut source = review_source(
-        args.entry.clone(),
+    let format = still_format(&args.output, args.quality)?;
+    if args.ids && format != ImageFormat::Png {
+        return Err(Error::invalid(format!("--ids draws on a .png still; got {}", args.output.display())));
+    }
+    let motion_blur = motion_blur(args.motion_blur, args.shutter)?;
+    let mut compiled = CompiledEntry::new(&args.entry, extensions, args.fps, true);
+    let source = compiled.review_source(
         args.composition.clone(),
         args.props.as_deref(),
         args.scale.unwrap_or(1.0),
         args.studio.as_deref(),
-        extensions,
     )?;
-    source.fps = args.fps;
     let frames = still_frames(&args.frame, &source, args.fps)?;
-    let mut scale = scale_of(
-        &args.entry,
+    let mut scale = compiled.scale_of(
         args.composition.as_deref(),
-        extensions,
         args.size,
         args.scale.unwrap_or(1.0),
         args.draft,
@@ -2211,38 +2377,53 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
         && args.size.is_none()
         && !args.draft
     {
-        let meta = composition_meta(&args.entry, args.composition.as_deref(), extensions)?;
+        let meta = compiled.meta(args.composition.as_deref())?;
         scale = zoom_for(area.width, meta.width, meta.height);
         crop = Some(zoom_crop(area, scale));
     }
     let view = crop.map(|area| unzoom_crop(area, scale));
-    let format = still_format(&args.output, args.quality)?;
-    if args.ids && format != ImageFormat::Png {
-        return Err(Error::invalid(format!("--ids draws on a .png still; got {}", args.output.display())));
-    }
-    let motion_blur = motion_blur(args.motion_blur, args.shutter)?;
+    let bundle = compiled.bundle()?;
     system_fonts_note(args.system_fonts);
-    for &frame in &frames {
-        let output = if frames.len() > 1 { numbered(&args.output, frame) } else { args.output.clone() };
-        let mut job = StillJob::new(&args.entry, &output);
-        job.cancel = cancel.clone();
-        job.extensions = extensions.clone();
-        job.frame = frame;
-        job.delay_timeout = args.timeout.unwrap_or(job.delay_timeout);
-        job.composition = args.composition.clone();
-        job.scale = scale;
-        job.fps = args.fps;
-        job.props = source.props.clone();
-        job.format = format;
-        job.motion_blur = motion_blur;
-        job.system_fonts = args.system_fonts;
-        job.crop = crop;
-        job.scope = args.scope;
-        job.renderer = args.renderer.into();
-        job.allow_software_gpu = args.allow_software_gpu;
-        job.studio = source.studio.clone();
-        let summary = render_still(&job)?;
-        let ids = if args.ids { review::overlay_ids(&source, frame, &output, view, scale)? } else { Vec::new() };
+    let targets: Vec<render::StillTarget> = frames
+        .iter()
+        .map(|&frame| render::StillTarget {
+            frame,
+            output: if frames.len() > 1 { numbered(&args.output, frame) } else { args.output.clone() },
+            format,
+            crop,
+            scope: args.scope,
+            capture_list: args.ids,
+        })
+        .collect();
+    let captures = render::render_stills(
+        render::StillSessionConfig {
+            entry: args.entry.clone(),
+            bundle: Some(bundle),
+            composition: args.composition,
+            scale,
+            fps: args.fps,
+            props: source.props,
+            motion_blur,
+            system_fonts: args.system_fonts,
+            cancel: cancel.clone(),
+            delay_timeout: args.timeout.unwrap_or_else(|| crate::DriverOptions::default().delay_timeout),
+            extensions: extensions.clone(),
+            renderer: args.renderer.into(),
+            allow_software_gpu: args.allow_software_gpu,
+            studio: source.studio,
+            initial_frame: None,
+            crop,
+        },
+        &targets,
+    )?;
+    for capture in captures {
+        let summary = capture.summary;
+        let ids = if args.ids {
+            let list = capture.list.as_ref().expect("display list captured for ids");
+            review::overlay_ids_with_list(capture.meta_width, capture.meta_height, list, &summary.path, view, scale)?
+        } else {
+            Vec::new()
+        };
         if args.json {
             let mut line = report::still(&summary);
             if args.ids {
@@ -2282,24 +2463,50 @@ fn run_handout(args: HandoutArgs, cancel: &Cancel, extensions: &Extensions) -> R
         return Err(Error::invalid(format!("a handout is written as .pdf; got {}", args.output.display())));
     }
     let scale = args.scale.unwrap_or(1.0);
-    let source = review_source(args.entry, args.composition, args.props.as_deref(), scale, None, extensions)?;
+    let mut compiled = CompiledEntry::new(&args.entry, extensions, None, true);
+    let source = compiled.review_source(args.composition, args.props.as_deref(), scale, None)?;
     let frames = still_frames(&args.at, &source, None)?;
+    let bundle = compiled.bundle()?;
     system_fonts_note(args.system_fonts);
     let dir = tempfile::tempdir().map_err(|error| Error::io("creating a folder for the pages", error))?;
-    let mut job = StillJob::new(&source.entry, dir.path().join("page.jpg"));
-    job.cancel = cancel.clone();
-    job.extensions = extensions.clone();
-    job.composition = source.composition.clone();
-    job.scale = scale;
-    job.props = source.props.clone();
-    job.format = ImageFormat::Jpeg { quality: args.quality };
-    job.system_fonts = args.system_fonts;
-    let mut pages = Vec::with_capacity(frames.len());
-    for &frame in &frames {
-        job.frame = frame;
-        let summary = render_still(&job)?;
-        let jpeg = std::fs::read(&job.output)
-            .map_err(|error| Error::io(format!("reading {}", job.output.display()), error))?;
+    let targets: Vec<render::StillTarget> = frames
+        .iter()
+        .enumerate()
+        .map(|(index, &frame)| render::StillTarget {
+            frame,
+            output: dir.path().join(format!("page-{index:05}.jpg")),
+            format: ImageFormat::Jpeg { quality: args.quality },
+            crop: None,
+            scope: None,
+            capture_list: false,
+        })
+        .collect();
+    let captures = render::render_stills(
+        render::StillSessionConfig {
+            entry: source.entry,
+            bundle: Some(bundle),
+            composition: source.composition,
+            scale,
+            fps: None,
+            props: source.props,
+            motion_blur: None,
+            system_fonts: args.system_fonts,
+            cancel: cancel.clone(),
+            delay_timeout: crate::DriverOptions::default().delay_timeout,
+            extensions: extensions.clone(),
+            renderer: Renderer::Auto,
+            allow_software_gpu: false,
+            studio: None,
+            initial_frame: None,
+            crop: None,
+        },
+        &targets,
+    )?;
+    let mut pages = Vec::with_capacity(captures.len());
+    for capture in captures {
+        let summary = capture.summary;
+        let jpeg = std::fs::read(&summary.path)
+            .map_err(|error| Error::io(format!("reading {}", summary.path.display()), error))?;
         let points = |pixels: u32| f64::from(pixels) / f64::from(scale);
         pages.push(pdf::Page {
             jpeg,
@@ -2403,10 +2610,11 @@ pub(crate) fn numbered(output: &Path, frame: u32) -> PathBuf {
 }
 
 fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
-    let scale = scale_of(&args.entry, args.composition.as_deref(), extensions, args.size, args.scale, args.draft)?;
+    let mut compiled = CompiledEntry::new(&args.entry, extensions, args.fps, true);
+    let scale = compiled.scale_of(args.composition.as_deref(), args.size, args.scale, args.draft)?;
     let mut job = FramesJob::new(&args.entry, &args.output);
-    let source =
-        review_source(args.entry, args.composition, args.props.as_deref(), 1.0, args.studio.as_deref(), extensions)?;
+    let source = compiled.review_source(args.composition, args.props.as_deref(), 1.0, args.studio.as_deref())?;
+    let bundle = compiled.bundle()?;
     job.cancel = cancel.clone();
     job.frames = frame_span(args.frames.as_ref(), &source, args.fps)?;
     job.extensions = source.extensions;
@@ -2429,7 +2637,8 @@ fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     job.system_fonts = args.system_fonts;
     system_fonts_note(args.system_fonts);
-    let summary = with_progress(&args.quiet, args.json, |progress| render_frames(&job, progress))?;
+    let summary =
+        with_progress(&args.quiet, args.json, |progress| render::render_frames_with_bundle(&job, bundle, progress))?;
     if args.json {
         report::emit(&report::frames(&summary));
         return Ok(());
@@ -2443,6 +2652,21 @@ fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     Ok(())
 }
 
+pub(crate) fn studio_document_with_meta(
+    path: Option<&Path>,
+    meta: &CompositionMeta,
+) -> Result<Option<(String, EditDocument)>, Error> {
+    let Some(path) = path else { return Ok(None) };
+    let text =
+        std::fs::read_to_string(path).map_err(|error| Error::io(format!("reading {}", path.display()), error))?;
+    let mut compositions =
+        EditDocument::read_sidecar(&text, |id| if id == meta.id { meta.fps } else { 30.0 }).map_err(Error::invalid)?;
+    let document = compositions
+        .remove(&meta.id)
+        .ok_or_else(|| Error::invalid(format!("{} has no layers for composition {:?}", path.display(), meta.id)))?;
+    Ok(Some((meta.id.clone(), document)))
+}
+
 pub(crate) fn studio_document(
     path: Option<&Path>,
     entry: &Path,
@@ -2451,14 +2675,7 @@ pub(crate) fn studio_document(
 ) -> Result<Option<(String, EditDocument)>, Error> {
     let Some(path) = path else { return Ok(None) };
     let meta = composition_meta(entry, composition, extensions)?;
-    let text =
-        std::fs::read_to_string(path).map_err(|error| Error::io(format!("reading {}", path.display()), error))?;
-    let mut compositions =
-        EditDocument::read_sidecar(&text, |id| if id == meta.id { meta.fps } else { 30.0 }).map_err(Error::invalid)?;
-    let document = compositions
-        .remove(&meta.id)
-        .ok_or_else(|| Error::invalid(format!("{} has no layers for composition {:?}", path.display(), meta.id)))?;
-    Ok(Some((meta.id, document)))
+    studio_document_with_meta(Some(path), &meta)
 }
 
 fn review_source(
@@ -2487,14 +2704,8 @@ fn run_strip(args: StripArgs, extensions: &Extensions) -> Result<(), Error> {
         Some(list) => review::Sampling::At(list),
         None => sampling,
     };
-    let mut source = review_source(
-        args.entry,
-        args.composition,
-        args.props.as_deref(),
-        args.scale,
-        args.studio.as_deref(),
-        extensions,
-    )?;
+    let mut compiled = CompiledEntry::new(&args.entry, extensions, None, true);
+    let mut source = compiled.review_source(args.composition, args.props.as_deref(), args.scale, args.studio.as_deref())?;
     source.renderer = args.renderer.into();
     let job = review::StripJob {
         source,
@@ -2513,14 +2724,8 @@ fn run_strip(args: StripArgs, extensions: &Extensions) -> Result<(), Error> {
 }
 
 fn run_check(args: CheckArgs, extensions: &Extensions) -> Result<ExitCode, Error> {
-    let mut source = review_source(
-        args.entry,
-        args.composition,
-        args.props.as_deref(),
-        args.scale,
-        args.studio.as_deref(),
-        extensions,
-    )?;
+    let mut compiled = CompiledEntry::new(&args.entry, extensions, None, true);
+    let mut source = compiled.review_source(args.composition, args.props.as_deref(), args.scale, args.studio.as_deref())?;
     source.renderer = args.renderer.into();
     source.system_fonts = args.system_fonts;
     source.delay_timeout = args.timeout.unwrap_or(source.delay_timeout);
@@ -2764,9 +2969,9 @@ fn is_composition(path: &Path) -> bool {
     script || path.is_dir()
 }
 
-fn run_inspect(args: InspectArgs, extensions: &Extensions) -> Result<(), Error> {
+fn run_inspect(args: InspectArgs, extensions: &mut MaybeExtensions) -> Result<(), Error> {
     if is_composition(&args.video) {
-        return run_inspect_composition(args, extensions);
+        return run_inspect_composition(args, extensions.get());
     }
     let info = probe(&args.video)?;
     if args.json {
@@ -2795,14 +3000,8 @@ fn run_inspect(args: InspectArgs, extensions: &Extensions) -> Result<(), Error> 
 }
 
 fn run_inspect_composition(args: InspectArgs, extensions: &Extensions) -> Result<(), Error> {
-    let source = review_source(
-        args.video.clone(),
-        args.composition.clone(),
-        args.props.as_deref(),
-        args.scale,
-        args.studio.as_deref(),
-        extensions,
-    )?;
+    let mut compiled = CompiledEntry::new(&args.video, extensions, None, true);
+    let source = compiled.review_source(args.composition.clone(), args.props.as_deref(), args.scale, args.studio.as_deref())?;
     let report = mcp::inspect_composition(&source, &args.frame, args.elements)?;
     if args.json {
         out!("{report}");
@@ -2880,8 +3079,8 @@ fn print_tree(node: &Value, depth: usize) {
 }
 
 fn run_timeline(args: TimelineArgs, extensions: &Extensions) -> Result<(), Error> {
-    let source =
-        review_source(args.entry, args.composition, args.props.as_deref(), 1.0, args.studio.as_deref(), extensions)?;
+    let mut compiled = CompiledEntry::new(&args.entry, extensions, None, true);
+    let source = compiled.review_source(args.composition, args.props.as_deref(), 1.0, args.studio.as_deref())?;
     let loaded = timespec::timeline(&source, None)?;
     let report = timeline_json(&loaded);
     if args.json {
@@ -3234,7 +3433,7 @@ fn remote_access(command: &Cmd, cancel: &Cancel) -> Option<RemoteAccess> {
 fn run_fonts(command: FontsCmd) -> Result<(), Error> {
     match command {
         FontsCmd::List { dir, json } => {
-            let fonts = remote::local_fonts(&dir)?;
+            let fonts = remote::local_font_headers(&dir)?;
             if json {
                 report::emit(&fonts_list_json(&dir, &fonts));
                 return Ok(());
@@ -3247,10 +3446,11 @@ fn run_fonts(command: FontsCmd) -> Result<(), Error> {
         FontsCmd::Add { family, weights, italic, dir, json } => {
             let files = remote::google_font_files(&family, &weights, italic)?;
             std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
+            let urls: Vec<&str> = files.iter().map(|file| file.url.as_str()).collect();
+            let cached_paths = remote::fetch_all(&urls)?;
             let mut written = Vec::with_capacity(files.len());
             let mut bytes = 0;
-            for file in &files {
-                let cached = remote::fetch(&file.url)?;
+            for (file, cached) in files.iter().zip(cached_paths) {
                 let style = if file.italic { "-Italic" } else { "" };
                 let target = dir.join(format!("{}-{}{style}.ttf", family.replace(' ', ""), file.weight));
                 bytes += std::fs::copy(&cached, &target)
@@ -3272,7 +3472,7 @@ fn run_fonts(command: FontsCmd) -> Result<(), Error> {
     }
 }
 
-fn fonts_list_json(dir: &Path, fonts: &[remote::LocalFont]) -> Value {
+fn fonts_list_json(dir: &Path, fonts: &[remote::LocalFontHeader]) -> Value {
     let entries: Vec<Value> =
         fonts.iter().map(|font| json!({ "family": font.family, "path": font.path.display().to_string() })).collect();
     json!({
@@ -3811,21 +4011,6 @@ fn parse_crop(text: &str) -> Result<Crop, String> {
         [x, y, width, height] if *width > 0 && *height > 0 => Ok(Crop::new(*x, *y, *width, *height)),
         _ => Err(invalid()),
     }
-}
-
-fn scale_of(
-    entry: &Path,
-    composition: Option<&str>,
-    extensions: &Extensions,
-    size: Option<(u32, u32)>,
-    scale: f32,
-    draft: bool,
-) -> Result<f32, Error> {
-    let base = match size {
-        Some((width, height)) => scale_to(entry, composition, extensions, width, height)?,
-        None => scale,
-    };
-    if draft { draft_scale(entry, composition, extensions, base * 0.5) } else { Ok(base) }
 }
 
 fn batch_video_only_flag(args: &BatchArgs) -> Option<&'static str> {
