@@ -2,15 +2,18 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-30
+
 - `supermotion`: `Fx.custom({ source, uniforms, maps })` adds custom WGSL post-processing effects with named maps and device-pixel safety limits.
 - `supermotion`: `canvasTexture(name, width, height, draw, options)` creates live procedural canvas textures cached by drawing hash.
 - `supermotion`: `shaderMaterial` and `surfaceMaterial` support `maps` for custom 3D shader material texture sampling (`sample_<name>`, `load_<name>`).
-- `supermotion`: `OffscreenCanvas.convertToBlob` supports PNG image export in headless renders.
-- `supermotion`: `usePixelImage` and `usePixels` provide setup-only pixel data access hooks.
-- `supermotion`: `canvasCompat(cx)` provides enhanced Canvas 2D context compatibility methods and explicit error throwing.
-- `supermotion`: `blending: "multiply"` is supported on 3D materials, sprites, and points.
-- `supermotion`: `Points3D` supports custom shaders (`shade_point`) and per-point attributes.
-- `supermotion`: F10 documentation (`skills/supermotion/reference/porting.md`) added for porting GLSL, Three.js, and Canvas 2D.
+- `supermotion`: `OffscreenCanvas.convertToBlob` supports PNG image export in headless renders, `usePixelImage`/`usePixels` expose setup-only pixel access, and `canvasCompat(cx)` adds Canvas 2D compatibility helpers.
+- `supermotion`: `blending: "multiply"` is supported on 3D materials, sprites, and points; `Points3D` supports custom shaders (`shade_point`) and per-point attributes; `skills/supermotion/reference/porting.md` documents porting GLSL, Three.js, and Canvas 2D.
+- `supermotion`: Added parallel stepping, `TimelinePlan`, `batch`, 360 metadata, hardware decode/QSV/AMF/VAAPI support, resolution-scaled bitrates, `chamferBox` geometry, artistic primitives and overhauled `ripples`/`sakura`/`mecha`/`oil-painting` showcases, `docs/blood-synergy.md`, `tools/sm-qa`, and `bench/run.py`.
+- `supermotion`: Fixed `--fps` overrides in `review`/`mcp` scene resolution, speaker bridging and Windows-1252/VTT diagnostics in captions, `trimEnd` clamping and silent/bounded-loop audio review checks, digit-prefixed/date scene names in `timespec`, persistent `gridSim` worker pool with row/interior fast paths in `smoke`, and `physics` channel/scratch reuse.
+- `supermotion-3d`: Added GPU path tracing with `EXPERIMENTAL_RAY_QUERY` fallback, real GPU `alpha_map`/`light_map`/`gradient_map`, 2-stage `post.wgsl`, GTAO, SSR, sky sun disc, and glTF/external converter extensions; fixed `ssao.wgsl` Naga `enable subgroups;` crash, added `OpaqueNoCoat*` pipelines, uniform-safe `dpdx`/`dpdy` gating, `blake3` static path/BVH/BLAS/TLAS caching, pooled `rays`/`volume` bind groups, analytic `lens.wgsl`, `volume.wgsl` early-outs, Vulkan-only `samples > 1` Early-Z, and 30+ glTF/OBJ/STL/PLY compatibility fixes.
+- `nsh-render`: Added Linux pre-main `.init_array` headless NVIDIA ICD setup (fixing multi-threaded `cargo test`), fixed `gpu_yuv` AB-BA `queue_lock`/`decode_upload_pool` deadlock, added macOS Metal canvas lock around `LottieScene::render_on_gpu`, `Shape::WorldPath`, cached Lottie `RuntimeEffect`s, bounded cross-frame `skia_resident` LRU, `expression.js` prototype/direct compilation, O(1) ASCII + zero-alloc hash + LRU in `text.rs`, bounded `LayoutTracker` and semaphore pool, derived `skia_vk_version`, and SVG motion CSS/bounds/SMIL-transform fixes.
+- `nsh-media`: Added `NvencProbeCache` with live `nvEncOpenEncodeSessionEx` validation, `VtPassthroughEncoder` enhancements, pooled DXGI staging, Linux `/dev/dri` auto-probe gate for QSV/VAAPI, bounded `Converter`/`ToneCurve` caches with persistent worker pool and `ROW_SCRATCH`, and single-buffer strided RGBA-to-NV12 conversion.
 
 ## [0.1.1] - 2026-12-29
 
