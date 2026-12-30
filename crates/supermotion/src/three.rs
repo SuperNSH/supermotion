@@ -308,6 +308,7 @@ struct GpuPicture {
     scene: Arc<LazyScene>,
     width: u32,
     height: u32,
+    window: Option<Window>,
     shared: Option<(Arc<SharedDraw>, Arc<str>)>,
     texture: OnceLock<Result<wgpu::Texture, String>>,
 }
@@ -859,13 +860,19 @@ fn encode_on_gpu<T>(
     Ok(drawn)
 }
 
-fn hold_for_gpu(pixels: &Arc<Pixels>, scene: Arc<LazyScene>, shared: Option<(Arc<SharedDraw>, Arc<str>)>) {
+fn hold_for_gpu(
+    pixels: &Arc<Pixels>,
+    scene: Arc<LazyScene>,
+    window: Option<Window>,
+    shared: Option<(Arc<SharedDraw>, Arc<str>)>,
+) {
     let mut pictures = GPU_PICTURES.lock().unwrap_or_else(PoisonError::into_inner);
     if pictures.held.len() >= pictures.prune_at {
         pictures.held.retain(|_, (held, _)| held.strong_count() > 0);
         pictures.prune_at = (pictures.held.len() * 2).max(FIRST_PRUNE);
     }
-    let picture = GpuPicture { scene, width: pixels.width, height: pixels.height, shared, texture: OnceLock::new() };
+    let picture =
+        GpuPicture { scene, width: pixels.width, height: pixels.height, window, shared, texture: OnceLock::new() };
     pictures.held.insert(Arc::as_ptr(pixels) as usize, (Arc::downgrade(pixels), Arc::new(picture)));
 }
 
@@ -886,6 +893,7 @@ impl<V> Lru<V> {
         self.entries.len()
     }
 
+    #[cfg(test)]
     fn contains_key(&self, key: &str) -> bool {
         self.entries.contains_key(key)
     }
@@ -1540,7 +1548,7 @@ impl ThreeScenes {
         };
         let new_scene = || Arc::new(LazyScene::new(stored, self.scene_assets.clone(), canvases.cloned()));
         let counts = self.counts.clone();
-        let (scene, shared, rgba) = match part {
+        let (scene, window, shared, rgba) = match part {
             Part::Window(window) => {
                 let scene = new_scene();
                 let on_cpu = scene.clone();
@@ -1552,7 +1560,7 @@ impl ThreeScenes {
                         })
                         .map(|image| image.rgba)
                 });
-                (scene, None, rgba)
+                (scene, window, None, rgba)
             }
             Part::Output(name) => {
                 let draw_key = picture_key(&effective_hash, width, height, Part::Window(None));
@@ -1560,11 +1568,11 @@ impl ThreeScenes {
                 let name: Arc<str> = Arc::from(name);
                 let (on_cpu, named) = (draw.clone(), name.clone());
                 let rgba = PixelBytes::lazy(move || on_cpu.pixels(&named, &counts));
-                (draw.scene.clone(), Some((draw, name)), rgba)
+                (draw.scene.clone(), None, Some((draw, name)), rgba)
             }
         };
         let pixels = Arc::new(Pixels { width, height, rgba, premultiplied: false });
-        hold_for_gpu(&pixels, scene, shared);
+        hold_for_gpu(&pixels, scene, window, shared);
         state.rendered.insert(key.clone(), pixels.clone());
         while state.rendered.len() > MAX_RENDERED {
             state.rendered.pop_oldest();
@@ -2178,7 +2186,14 @@ mod tests {
         for (scene, early) in [(traced.as_str(), true), (EMPTY_SCENE, false)] {
             let stored = super::StoredScene::Single(super::SceneText { json: scene.into(), lists: Arc::default() });
             let scene = Arc::new(super::LazyScene::new(stored, assets.clone(), None));
-            let picture = super::GpuPicture { scene, width: 4, height: 4, shared: None, texture: Default::default() };
+            let picture = super::GpuPicture {
+                scene,
+                width: 4,
+                height: 4,
+                window: None,
+                shared: None,
+                texture: Default::default(),
+            };
             let made = Arc::new(AtomicBool::new(false));
             let flag = made.clone();
             let rgba = PixelBytes::lazy(move || {

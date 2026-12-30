@@ -132,7 +132,7 @@ impl Shelf {
     }
 
     fn fails(&mut self, objects: Value) -> String {
-        self.scene(objects, json!([])).err().expect("an error").message().to_owned()
+        self.scene(objects, json!([])).expect_err("an error").message().to_owned()
     }
 }
 

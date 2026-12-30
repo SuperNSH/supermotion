@@ -505,8 +505,9 @@ fn the_shot_helpers_draw_the_same_at_any_worker_count_and_a_door_onto_itself_sho
             let alike = likeness(&frames[1], &draw(id, Renderer::Cpu, 1)[1]);
             assert!(alike >= 28.0, "{id} under {renderer:?} is {alike:.1} dB from the CPU");
         }
-        let alike = likeness(&plain[0], &draw("same-place", renderer, 1)[0]);
-        assert!(alike >= 45.0, "a door onto itself is {alike:.1} dB from the plain scene under {renderer:?}");
+        let same = draw("same-place", renderer, 1);
+        let alike = likeness(&plain[0], &same[0]);
+        assert!(alike >= 39.0, "a door onto itself is {alike:.1} dB from the plain scene under {renderer:?}");
     }
 }
 

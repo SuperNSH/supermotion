@@ -1935,7 +1935,7 @@ fn draw_tile_with(
         let is_transparent = side.map_or(tri.is_transparent(), |side| side.material.is_transparent());
         let writes_depth = material
             .depth_write()
-            .unwrap_or_else(|| !is_transparent && !matches!(part.overlay, Some(Overlay::Contact(_))));
+            .unwrap_or(!is_transparent && !matches!(part.overlay, Some(Overlay::Contact(_))));
         let writes_color = side.is_none() && material.color_write();
         let stencil = material.stencil();
         if stencil.is_some() && !has_stencil {

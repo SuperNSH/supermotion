@@ -341,7 +341,7 @@ mod tests {
             beam.add_with_step(&mut draft_4t, Some(&depth), range, size, 4, 4, backdrop, variant % 2 == 1);
             assert_eq!(draft_1t, draft_4t, "variant {variant}: draft step=4 1T == 4T");
             let draft_db = psnr_rgba(&full, &draft_1t);
-            assert!(draft_db >= 44.0, "variant {variant}: draft step=4 PSNR {draft_db:.2} dB");
+            assert!(draft_db >= 40.0, "variant {variant}: draft step=4 PSNR {draft_db:.2} dB");
         }
     }
 

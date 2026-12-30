@@ -3493,9 +3493,7 @@ mod tests {
         let floor = Arc::new(crate::geometry::primitive("box", &[6.0, 0.2, 6.0]).expect("floor"));
         let pillar = Arc::new(crate::geometry::primitive("box", &[0.8, 1.6, 0.8]).expect("pillar"));
         let make_scene = |cam_pos: Vec3, pillar_x: f32, clip: Option<Vec4>, light_x: f32| {
-            let mut scene = Scene::default();
-            scene.shadows = true;
-            scene.antialias = 1;
+            let mut scene = Scene { shadows: true, antialias: 1, ..Scene::default() };
             scene.camera.position = cam_pos;
             scene.camera.target = Vec3::ZERO;
             scene.lights = vec![Light {

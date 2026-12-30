@@ -269,7 +269,7 @@ mod tests {
     }
 
     fn message(object: &str) -> String {
-        scene(object).err().expect("refused").message().to_owned()
+        scene(object).expect_err("refused").message().to_owned()
     }
 
     #[test]

@@ -164,7 +164,7 @@ bakes={() => ({
 | Field (`PhysicsRigOptions`) | Default | Notes |
 |---|---|---|
 | `prefix` | required | The rig's name. Each limb is a body `mia.LeftArm`, named after its node without a namespace such as `mixamorig:`. `attach`, `joints` and `hit` take these names. |
-| `clips` | none (rest pose) | `[{ clip, time?, timeScale?, loop?, weight?, additive? }]`, as in the `animations` of `Mesh`, except that `time` is the clip's time at frame 0 and `weight` may be `[[frame, weight], ...]`. `playClips(clips, frame, fps)` turns the list into the `animations` for a frame. |
+| `clips` | none (rest pose) | `[{ clip, time?, timeScale?, loop?, weight?, additive? }]`, as in the `animations` of `Mesh`, except that `time` is the clip's time at frame 0 and `weight` may be `[[frame, weight], ...]`. `playClips` turns the list into the `animations` for a frame: `playClips(clips, frame, fps)`. |
 | `at`, `path` | origin | `at: { position?, rotation?, scale? }` places the model, `path: [{ frame, position, rotation? }]` moves it. Give the `Mesh` the same place. |
 | `bones` | found by name | Node names to use. Without it, names like `Hips`, `Spine`, `LeftArm`, `thigh_l` or `J_Bip_L_UpperArm` are recognised. They must hang from one root. |
 | `thickness` | 1 | Scales the capsules' radii, which are a share of each bone's length or of the torso. They are not fitted to the skin. |

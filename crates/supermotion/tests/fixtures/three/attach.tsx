@@ -14,7 +14,7 @@ function Held(props: Props) {
     const matrix = nodes().Hand;
     return matrix === undefined ? [0, 0, 50] : [matrix[12], matrix[13], matrix[14]];
   };
-  const box = () => <Mesh geometry="box" args={[0.5, 0.5, 0.02]} />;
+  const box = () => <Mesh geometry="box" args={[0.5, 0.5, 0.5]} />;
   return (
     <View style={{ width: 320, height: 240, backgroundColor: "#000000" }}>
       <Scene3D width={320} height={240} camera={{ position: [0, 0, 4], target: [0, 0, 0], fov: 40 }} environment="none" antialias={1}>
@@ -26,7 +26,7 @@ function Held(props: Props) {
         ) : (
           <Mesh src="arm.gltf" position={PLACE} reach={reach()} hide={props.mode === "hidden" ? ["Hand"] : undefined} />
         )}
-        {props.mode === "posed" ? <Mesh geometry="box" args={[0.5, 0.5, 0.02]} position={hand()} /> : null}
+        {props.mode === "posed" ? <Mesh geometry="box" args={[0.5, 0.5, 0.5]} position={hand()} /> : null}
         {props.mode === "outside" ? <Group3D node="Hand">{box()}</Group3D> : null}
         {props.mode === "shape" ? <Mesh geometry="box">{box()}</Mesh> : null}
       </Scene3D>

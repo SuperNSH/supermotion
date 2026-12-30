@@ -147,7 +147,64 @@ impl FluidsPipeline {
             dt,
             &gravity,
             &mut self.coupling.as_manager_mut(colliders, bodies),
-        )
+        );
+        self.project_dynamic_contacts(colliders);
+    }
+
+    fn project_dynamic_contacts(&mut self, colliders: &ColliderSet) {
+        let margin = self.liquid_world.particle_radius() * na::convert::<_, math::Real>(0.1);
+        let h = self.liquid_world.h();
+        let active: Vec<_> = self
+            .coupling
+            .ordered_handles()
+            .into_iter()
+            .filter_map(|handle| {
+                let coupling = &self.coupling.entries[&handle];
+                if !matches!(coupling.sampling_method, ColliderSampling::DynamicContactSampling) {
+                    return None;
+                }
+                let collider = colliders.get(handle)?;
+                let boundary = self.liquid_world.boundaries().get(coupling.boundary)?;
+                Some((collider, boundary.interaction_groups))
+            })
+            .collect();
+        if active.is_empty() {
+            return;
+        }
+        let mut hgrid = HGrid::new(h);
+        crate::geometry::insert_fluids_to_grid(self.liquid_world.fluids().as_slice(), &mut hgrid);
+        let fluids = self.liquid_world.fluids_mut().as_mut_slice();
+        for (collider, boundary_groups) in active {
+            let collider_pos = collider.position();
+            let aabb = collider.shape().compute_aabb(&collider_pos).loosened(h);
+            let mins = rapier_to_salva_vector(aabb.mins);
+            let maxs = rapier_to_salva_vector(aabb.maxs);
+            for particle in hgrid.cells_intersecting_aabb(&mins, &maxs).flat_map(|e| e.1) {
+                if let HGridEntry::FluidParticle(fluid_id, particle_id) = particle {
+                    let fluid = &mut fluids[*fluid_id];
+                    if !fluid.interaction_groups.test(boundary_groups) {
+                        continue;
+                    }
+                    let pos = fluid.positions[*particle_id];
+                    let rapier_pos = salva_to_rapier_vector(pos);
+                    if !aabb.contains_local_point(rapier_pos) {
+                        continue;
+                    }
+                    let (proj, _) = collider.shape().project_point_and_get_feature(&collider_pos, rapier_pos);
+                    if !proj.is_inside {
+                        continue;
+                    }
+                    let dpt = pos - rapier_to_salva_vector(proj.point);
+                    if let Some((normal, depth)) = Unit::try_new_and_get(dpt, math::Real::default_epsilon()) {
+                        fluid.positions[*particle_id] -= *normal * (depth + margin);
+                        let vel_err = normal.dot(&fluid.velocities[*particle_id]);
+                        if vel_err > na::zero::<math::Real>() {
+                            fluid.velocities[*particle_id] -= *normal * vel_err;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -326,6 +383,7 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
                                             );
 
                                         let dpt = particle_pos - rapier_to_salva_vector(proj.point);
+                                        let mut boundary_pt = rapier_to_salva_vector(proj.point);
 
                                         if let Some((normal, depth)) = Unit::try_new_and_get(
                                             dpt,
@@ -342,8 +400,11 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
                                                     fluid.velocities[*particle_id] -=
                                                         *normal * vel_err;
                                                 }
+                                                boundary_pt += *normal * particle_radius;
                                             } else if depth > h + prediction {
                                                 continue;
+                                            } else {
+                                                boundary_pt -= *normal * particle_radius;
                                             }
                                         }
 
@@ -353,7 +414,7 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
                                         boundary.velocities.push(rapier_to_salva_vector(
                                             velocity.unwrap_or(RapierVector::ZERO),
                                         ));
-                                        boundary.positions.push(rapier_to_salva_vector(proj.point));
+                                        boundary.positions.push(boundary_pt);
                                         boundary.volumes.push(na::zero::<math::Real>());
                                         coupling.features.push(feature);
                                     }

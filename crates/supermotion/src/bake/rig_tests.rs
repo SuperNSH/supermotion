@@ -187,7 +187,10 @@ fn a_rig_that_cannot_be_built_says_why() {
 fn a_ragdoll_and_its_hair_render_the_same_at_1_and_4_workers() {
     let hashes = |composition: &str, workers: usize| {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bake/fallen.tsx");
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bake");
+        let fixture = dir.path().join("fallen.tsx");
+        std::fs::copy(fixtures.join("fallen.tsx"), &fixture).expect("copies fixture");
+        std::fs::copy(fixtures.join("puppet.gltf"), dir.path().join("puppet.gltf")).expect("copies model");
         let list = dir.path().join("hashes.txt");
         let mut job = RenderJob::new(fixture, dir.path().join("out.mp4"));
         job.composition = Some(composition.to_owned());

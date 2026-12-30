@@ -231,7 +231,7 @@ fn a_batch_column_that_is_no_prop_is_allowed() {
     }
     let dir = scratch("batch-columns");
     let rows = write_rows(dir.path(), "{\"id\":\"red\",\"size\":60,\"customer\":\"Ada\"}\n");
-    let output = batch(dir.path(), &rows, &[]);
+    let output = batch(dir.path(), &rows, &["--hardware", "software"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(!stderr.contains("warning: "), "{stderr}");
