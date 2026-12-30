@@ -219,17 +219,17 @@ tool_hints() {
                 rest=${ffmpeg_ver#*.}
                 minor=${rest%%[^0-9]*}
                 if [ -n "$major" ] && [ -n "$minor" ]; then
-                    if [ "$major" -lt 5 ] || { [ "$major" -eq 5 ] && [ "$minor" -lt 1 ]; }; then
-                        say "warning: ffmpeg $ffmpeg_ver is older than 5.1; <Video> clips need ffmpeg 5.1 or newer"
+                    if [ "$major" -lt 9 ] || { [ "$major" -eq 9 ] && [ "$minor" -lt 1 ]; }; then
+                        say "warning: ffmpeg $ffmpeg_ver is older than 9.1; supermotion needs ffmpeg 9.1 or newer"
                     fi
                 fi
                 ;;
         esac
     else
         if [ -n "${FFMPEG:-}" ]; then
-            say "ffmpeg: FFMPEG='$FFMPEG' was not found or is not executable. Install ffmpeg 5.1 or newer for inspect, <Video> clips and --encoder ffmpeg:"
+            say "ffmpeg: FFMPEG='$FFMPEG' was not found or is not executable. Install ffmpeg 9.1 or newer for inspect, <Video> clips and --encoder ffmpeg:"
         else
-            say "ffmpeg: not found. Install it for inspect, <Video> clips and --encoder ffmpeg. <Video> needs ffmpeg 5.1 or newer, and Ubuntu 22.04 ships 4.4, which is too old; check with ffmpeg -version:"
+            say "ffmpeg: not found. Install it for inspect, <Video> clips and --encoder ffmpeg. It must be 9.1 or newer, and the ones in Ubuntu 24.04 and 26.04 are too old; check with ffmpeg -version:"
         fi
         case "$os" in
             Darwin) say "  brew install ffmpeg" ;;

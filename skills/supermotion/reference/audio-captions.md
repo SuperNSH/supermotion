@@ -8,7 +8,7 @@ Audio mixing, automatic voice ducking, local speech synthesis and transcription,
 
 | Prop | Range / Values | Meaning |
 |---|---|---|
-| `volume` | `0..4` or `(clipFrame) => number` | Gain (`1` = file level). Function sampled per frame (up to 64 control points). |
+| `volume` | `0..4` or `(clipFrame) => number` | Gain (`1` = file level). Function sampled per frame (up to 1024 control points). |
 | `fadeIn`, `fadeOut` | frames (`>= 0`) | Raised-cosine fades folded into gain (`fadeOut` ends at `trimEnd`, sequence end, or composition end). |
 | `pan` | `-1..1` | Stereo pan (constant-power mono, balance stereo). |
 | `playbackRate` | `0.01..100` | Speed (multiplies with enclosing `<Sequence playbackRate>`). |

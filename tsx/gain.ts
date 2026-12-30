@@ -47,7 +47,7 @@ export const RATE_TOLERANCE = 1e-9;
 
 const postedAudio = new Set<string>();
 
-const ENVELOPE_POINTS = 64;
+const ENVELOPE_POINTS = 1024;
 const ENVELOPE_TOLERANCE = 0.002;
 const MAX_LOOP_CLIPS = 1000;
 const MAX_VOLUME = 4;

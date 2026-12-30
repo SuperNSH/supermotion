@@ -39,6 +39,38 @@ pub fn ffmpeg_binary() -> String {
     env_binary("FFMPEG", "ffmpeg")
 }
 
+// why: ffmpeg 6.1 rejects -/filter_complex for large audio graphs; 9.1 handles them.
+pub const MIN_FFMPEG: (u32, u32) = (9, 1);
+
+pub fn ffmpeg_version(line: &str) -> Option<(u32, u32)> {
+    let token = line.strip_prefix("ffmpeg version ")?.split_whitespace().next()?;
+    let mut parts = token.strip_prefix('n').unwrap_or(token).split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+pub(crate) fn require_ffmpeg() -> Result<(), MediaError> {
+    static FOUND: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    let binary = ffmpeg_binary();
+    let found = {
+        let mut cache =
+            FOUND.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .entry(binary.clone())
+            .or_insert_with(|| {
+                let output =
+                    Command::new(&binary).arg("-version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+                String::from_utf8_lossy(&output.stdout).lines().next().map(str::to_owned)
+            })
+            .clone()
+    };
+    match found.as_deref().and_then(ffmpeg_version) {
+        Some(version) if version < MIN_FFMPEG => Err(MediaError::ffmpeg_too_old(&binary, version, MIN_FFMPEG)),
+        _ => Ok(()),
+    }
+}
+
 pub fn ffmpeg_installed() -> bool {
     installed(&ffmpeg_binary())
 }
@@ -525,7 +557,7 @@ impl Loudness {
     }
 }
 
-const MAX_ENVELOPE_POINTS: usize = 64;
+const MAX_ENVELOPE_POINTS: usize = 1024;
 
 impl AudioInput {
     pub fn new(path: impl Into<PathBuf>) -> Self {
@@ -2442,6 +2474,7 @@ pub struct EncodeSummary {
 impl FfmpegEncoder {
     pub fn spawn(config: EncoderConfig) -> Result<Self, MediaError> {
         config.validate()?;
+        require_ffmpeg()?;
         let measured = match &config.loudness {
             Some(loudness) if !config.audio.is_empty() => {
                 Some(measure_loudness(&config.audio, config.duration_s(), loudness)?)
@@ -2710,6 +2743,7 @@ pub fn join_segments_with_audio(
     list: &Path,
     pre_encoded_audio: Option<&Path>,
 ) -> Result<(), MediaError> {
+    require_ffmpeg()?;
     config.validate()?;
     let mut text = String::new();
     for segment in segments {
@@ -2797,6 +2831,7 @@ fn run_cancellable(
     reader_name: &str,
     cancelled: impl Fn() -> bool,
 ) -> Result<(), MediaError> {
+    require_ffmpeg()?;
     let mut command = Command::new(binary);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     #[cfg(unix)]
@@ -3083,7 +3118,7 @@ fn audio_graph_inner(
             chain.push_str(&envelope_filter(input));
         }
         if input.looped {
-            chain.push_str(&loop_filters(input));
+            chain.push_str(&loop_filters(input, shapes.get(index).and_then(|shape| shape.seconds)));
         }
         chain.push_str(",aformat=sample_rates=48000:channel_layouts=stereo");
         if input.pan != 0.0 {
@@ -3236,12 +3271,16 @@ pub(crate) fn pan_gains(pan: f64, mono: bool) -> [f64; 2] {
     if pan < 0.0 { [1.0, far] } else { [far, 1.0] }
 }
 
+fn needs_stream_shape(clip: &AudioInput) -> bool {
+    clip.pan != 0.0 || clip.voice || (clip.looped && clip.trim_end_s.is_none() && clip.changes_speed())
+}
+
 fn stream_shapes(audio: &[AudioInput]) -> Vec<StreamShape> {
     let mut known: HashMap<(&Path, usize), StreamShape> = HashMap::new();
     audio
         .iter()
         .map(|clip| {
-            if clip.pan == 0.0 && !clip.voice {
+            if !needs_stream_shape(clip) {
                 return StreamShape::default();
             }
             *known
@@ -3435,6 +3474,7 @@ fn run_loudness_measure(
     duration_s: f64,
     filter: &str,
 ) -> Result<Option<LoudnessMeasure>, MediaError> {
+    require_ffmpeg()?;
     let binary = ffmpeg_binary();
     let filter = format!("{MASTER_LIMITER},aresample=192000,{filter}{COUNT_ALL_ONCE}");
     let graph = AudioFilter::new(audio_graph_inner(audio, &stream_shapes(audio), duration_s, 0, Some(&filter), false))?;
@@ -3485,8 +3525,21 @@ fn parse_loudness(stderr: &str) -> Result<Option<LoudnessMeasure>, MediaError> {
     Ok(Some(LoudnessMeasure { integrated_lufs: field("input_i")?, true_peak_dbtp: field("input_tp")? }))
 }
 
-fn loop_filters(input: &AudioInput) -> String {
-    let mut filters = String::from(",aformat=sample_rates=48000,aloop=loop=-1:size=2147483647,asetpts=N/SR/TB");
+fn loop_filters(input: &AudioInput, probed_seconds: Option<f64>) -> String {
+    let mut filters = String::from(",aformat=sample_rates=48000");
+    if input.changes_speed()
+        && let Some(end) = input.trim_end_s.or(probed_seconds)
+        && end.is_finite()
+        && end > input.trim_start_s
+    {
+        let samples = ((end - input.trim_start_s) / input.playback_rate * MIX_RATE_HZ).round();
+        if samples.is_finite() && samples >= 1.0 {
+            // why: atempo gives a little less than its share, and every pass of the loop would start that much earlier.
+            let samples = samples as u64;
+            filters.push_str(&format!(",apad=whole_len={samples},atrim=end_sample={samples}"));
+        }
+    }
+    filters.push_str(",aloop=loop=-1:size=2147483647,asetpts=N/SR/TB");
     let offset = input.loop_offset_s;
     match (offset > 0.0, input.loop_length_s) {
         (false, Some(length)) => filters.push_str(&format!(",atrim=end={}", seconds(length))),
@@ -3594,6 +3647,7 @@ fn audio_only_arguments(
 }
 
 pub fn encode_webp(frame: &Frame, quality: u8) -> Result<Vec<u8>, MediaError> {
+    require_ffmpeg()?;
     let binary = ffmpeg_binary();
     let mut child = Command::new(&binary)
         .args(["-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s"])
@@ -4301,6 +4355,16 @@ mod tests {
     }
 
     #[test]
+    fn an_ffmpeg_version_reads_from_its_first_line() {
+        assert_eq!(ffmpeg_version("ffmpeg version 9.1-3ubuntu2 Copyright"), Some((9, 1)));
+        assert_eq!(ffmpeg_version("ffmpeg version n8.1.2 Copyright"), Some((8, 1)));
+        assert_eq!(ffmpeg_version("ffmpeg version 10 Copyright"), Some((10, 0)));
+        assert_eq!(ffmpeg_version("ffmpeg version N-118257-g1234567"), None, "a build from git is let through");
+        let error = MediaError::ffmpeg_too_old("ffmpeg", (6, 1), MIN_FFMPEG).to_string();
+        assert!(error.contains("6.1") && error.contains("9.1"), "it names both versions: {error}");
+    }
+
+    #[test]
     fn rejects_negative_audio_values() {
         let mut config = config(Codec::H264, "out.mp4");
         let mut audio = AudioInput::new("a.wav");
@@ -4322,7 +4386,10 @@ mod tests {
         assert!(with(|audio| audio.envelope = vec![(0.0, 1.0), (0.0, 0.5)]).is_err(), "times increase");
         assert!(with(|audio| audio.envelope = vec![(0.0, f64::NAN)]).is_err(), "gains are finite");
         assert!(with(|audio| audio.envelope = vec![(0.0, -0.5)]).is_err(), "gains are not negative");
-        assert!(with(|audio| audio.envelope = (0..65).map(|i| (f64::from(i), 0.5)).collect()).is_err(), "at most 64");
+        assert!(
+            with(|audio| audio.envelope = (0..1025).map(|i| (f64::from(i), 0.5)).collect()).is_err(),
+            "at most 1024"
+        );
         assert!(with(|audio| audio.loop_offset_s = -1.0).is_err(), "an offset is not negative");
         assert!(with(|audio| audio.loop_length_s = Some(f64::INFINITY)).is_err(), "a loop length is finite");
         assert!(with(|audio| audio.envelope = vec![(0.0, 0.0), (1.0, 1.5)]).is_ok());
@@ -4362,6 +4429,40 @@ mod tests {
              volume=1.000000,afade=t=out:st=0.995000:d=0.005000,adelay=0S:all=1[a0];\
              [a0]amix=inputs=1:normalize=0:dropout_transition=0,alimiter=limit=0.891251:attack=5:release=80:level=disabled:latency=1[aout]"
         );
+    }
+
+    #[test]
+    fn a_loop_at_another_speed_repeats_a_pass_of_the_exact_length() {
+        let mut clip = AudioInput::new("/tmp/a.wav");
+        clip.trim_start_s = 0.5;
+        clip.trim_end_s = Some(4.5);
+        clip.playback_rate = 1.1;
+        clip.looped = true;
+        assert!(!needs_stream_shape(&clip), "a trimmed loop already knows its end");
+        let graph = audio_graph(&[clip.clone()], &[], f64::INFINITY, 1, None);
+        assert!(graph.contains("apad=whole_len=174545,atrim=end_sample=174545,aloop="), "{graph}");
+
+        clip.trim_end_s = None;
+        assert!(needs_stream_shape(&clip), "an untrimmed sped-up loop probes its length");
+        let probed = [StreamShape { channels: None, seconds: Some(4.5) }];
+        let graph = audio_graph(&[clip.clone()], &probed, f64::INFINITY, 1, None);
+        assert!(graph.contains("apad=whole_len=174545,atrim=end_sample=174545,aloop="), "{graph}");
+        assert!(!audio_graph(&[clip.clone()], &[], f64::INFINITY, 1, None).contains("apad"));
+        for bad in [0.5, f64::INFINITY] {
+            let shape = [StreamShape { channels: None, seconds: Some(bad) }];
+            assert!(!audio_graph(&[clip.clone()], &shape, f64::INFINITY, 1, None).contains("apad"));
+        }
+
+        clip.playback_rate = 1.0;
+        clip.pitch_semitones = 2.0;
+        assert!(needs_stream_shape(&clip), "a pitch-shifted untrimmed loop probes its length");
+        let graph = audio_graph(&[clip.clone()], &probed, f64::INFINITY, 1, None);
+        assert!(graph.contains("apad=whole_len=192000,atrim=end_sample=192000,aloop="), "{graph}");
+
+        clip.pitch_semitones = 0.0;
+        assert!(!needs_stream_shape(&clip), "a plain loop does not probe its length");
+        clip.trim_end_s = Some(4.5);
+        assert!(!audio_graph(&[clip], &[], f64::INFINITY, 1, None).contains("apad"), "a plain loop is already exact");
     }
 
     #[test]

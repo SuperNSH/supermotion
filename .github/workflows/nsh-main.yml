@@ -46,7 +46,24 @@ jobs:
             libfontconfig1-dev libfreetype-dev \
             libgl-dev libegl-dev libgles-dev \
             libwayland-dev libx11-dev libvulkan-dev \
-            libzstd-dev fonts-dejavu ffmpeg
+            libzstd-dev fonts-dejavu xz-utils
+      - name: Install ffmpeg 9.1 (Linux)
+        shell: bash
+        env:
+          ARCH: ${{ runner.arch }}
+        run: |
+          set -euo pipefail
+          case "$ARCH" in
+            X64) url="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz" ;;
+            ARM64) url="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-linuxarm64-gpl-9.1.tar.xz" ;;
+            *) echo "unsupported arch: $ARCH" >&2; exit 1 ;;
+          esac
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --retry 3 -o "$tmp/ffmpeg.tar.xz" "$url"
+          tar -xJf "$tmp/ffmpeg.tar.xz" -C "$tmp"
+          sudo install -m 0755 "$tmp"/*/bin/ffmpeg "$tmp"/*/bin/ffprobe /usr/local/bin/
+          ffmpeg -version | head -n 1
       - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
         with:
           version: v2.5.1

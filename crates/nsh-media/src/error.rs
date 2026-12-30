@@ -2,6 +2,7 @@ use std::fmt;
 
 pub mod code {
     pub const FFMPEG_NOT_FOUND: &str = "ERR_MEDIA_FFMPEG_NOT_FOUND";
+    pub const FFMPEG_TOO_OLD: &str = "ERR_MEDIA_FFMPEG_TOO_OLD";
     pub const FFMPEG_FAILED: &str = "ERR_MEDIA_FFMPEG_FAILED";
     pub const FFPROBE_NOT_FOUND: &str = "ERR_MEDIA_FFPROBE_NOT_FOUND";
     pub const FFPROBE_FAILED: &str = "ERR_MEDIA_FFPROBE_FAILED";
@@ -22,6 +23,7 @@ pub struct MediaError(Box<MediaErrorKind>);
 #[derive(Debug)]
 enum MediaErrorKind {
     FfmpegNotFound { binary: String, hint: String },
+    FfmpegTooOld { binary: String, found: (u32, u32), needed: (u32, u32) },
     FfmpegFailed { status: String, stderr_tail: String },
     FfprobeNotFound { binary: String, hint: String },
     FfprobeFailed { message: String, stderr_tail: String },
@@ -40,6 +42,7 @@ impl MediaError {
     pub fn code(&self) -> &'static str {
         match self.0.as_ref() {
             MediaErrorKind::FfmpegNotFound { .. } => code::FFMPEG_NOT_FOUND,
+            MediaErrorKind::FfmpegTooOld { .. } => code::FFMPEG_TOO_OLD,
             MediaErrorKind::FfmpegFailed { .. } => code::FFMPEG_FAILED,
             MediaErrorKind::FfprobeNotFound { .. } => code::FFPROBE_NOT_FOUND,
             MediaErrorKind::FfprobeFailed { .. } => code::FFPROBE_FAILED,
@@ -72,6 +75,10 @@ impl MediaError {
 
     pub(crate) fn ffmpeg_not_found(binary: &str) -> Self {
         Self(Box::new(MediaErrorKind::FfmpegNotFound { binary: binary.to_string(), hint: ffmpeg_hint() }))
+    }
+
+    pub(crate) fn ffmpeg_too_old(binary: &str, found: (u32, u32), needed: (u32, u32)) -> Self {
+        Self(Box::new(MediaErrorKind::FfmpegTooOld { binary: binary.to_string(), found, needed }))
     }
 
     pub(crate) fn gif_needs_ffmpeg(binary: &str) -> Self {
@@ -152,6 +159,12 @@ impl fmt::Display for MediaError {
         let code = self.code();
         match self.0.as_ref() {
             MediaErrorKind::FfmpegNotFound { binary, hint } => write!(f, "{code}: {binary:?} was not found; {hint}"),
+            MediaErrorKind::FfmpegTooOld { binary, found, needed } => write!(
+                f,
+                "{code}: {binary:?} is ffmpeg {}.{}, and Super Motion needs {}.{} or newer; update it (macOS: brew upgrade \
+                 ffmpeg) or set FFMPEG to the path of a newer one",
+                found.0, found.1, needed.0, needed.1
+            ),
             MediaErrorKind::FfmpegFailed { status, stderr_tail } => {
                 write!(f, "{code}: ffmpeg failed ({status})")?;
                 if !stderr_tail.is_empty() {

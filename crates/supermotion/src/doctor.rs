@@ -8,14 +8,13 @@ use std::{
     thread::{self, Thread},
 };
 
-use nsh_media::{ffmpeg_binary, ffprobe_binary};
+use nsh_media::{MIN_FFMPEG, ffmpeg_binary, ffmpeg_version, ffprobe_binary};
 use nsh_render::{GpuAdapterInfo, NO_ADAPTER};
 
 use crate::{prep, voice};
 
 const ENCODERS: [&str; 5] = ["libx264", "libx265", "libvpx-vp9", "prores_ks", "gif"];
 const OPTIONAL_ENCODERS: [&str; 4] = ["h264_nvenc", "hevc_nvenc", "av1_nvenc", "libsvtav1"];
-const MIN_FFMPEG_VERSION: (u32, u32) = (5, 1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Status {
@@ -126,23 +125,14 @@ fn ffmpeg_check(version: Option<&str>) -> Check {
             format!("{} did not run: install ffmpeg or set FFMPEG{NATIVE_MEDIA}", ffmpeg_binary()),
         );
     };
-    match parse_ffmpeg_version(line) {
-        Some(parsed) if parsed < MIN_FFMPEG_VERSION => {
-            Check::new("ffmpeg", Status::Warn, format!("{line} (ffmpeg 5.1+ recommended for <Video>)"))
-        }
+    match ffmpeg_version(line) {
+        Some(found) if found < MIN_FFMPEG => Check::new(
+            "ffmpeg",
+            WITHOUT_FFMPEG,
+            format!("{line} (too old: Super Motion needs ffmpeg {}.{} or newer)", MIN_FFMPEG.0, MIN_FFMPEG.1),
+        ),
         _ => Check::new("ffmpeg", Status::Ok, line.to_owned()),
     }
-}
-
-fn parse_ffmpeg_version(line: &str) -> Option<(u32, u32)> {
-    let token = line.strip_prefix("ffmpeg version ")?.split_whitespace().next()?;
-    let token = token.strip_prefix('n').unwrap_or(token);
-    let mut parts = token.split('.');
-    let major = parts.next()?.parse::<u32>().ok()?;
-    let minor_raw = parts.next()?;
-    let minor_digits = minor_raw.split(|c: char| !c.is_ascii_digit()).next()?;
-    let minor = minor_digits.parse::<u32>().ok()?;
-    Some((major, minor))
 }
 
 fn probe_encoders_listing() -> String {
@@ -445,16 +435,15 @@ mod tests {
     }
 
     #[test]
-    fn ffmpeg_version_warns_below_5_1() {
-        assert_eq!(parse_ffmpeg_version("ffmpeg version 5.1.2-0ubuntu1 Copyright"), Some((5, 1)));
-        assert_eq!(parse_ffmpeg_version("ffmpeg version n6.1.1 Copyright"), Some((6, 1)));
-        assert_eq!(parse_ffmpeg_version("ffmpeg version N-118257-g1234567"), None);
-
-        assert_eq!(ffmpeg_check(Some("ffmpeg version 5.0.3")).status, Status::Warn);
-        assert_eq!(ffmpeg_check(Some("ffmpeg version 4.4.2")).status, Status::Warn);
-        assert_eq!(ffmpeg_check(Some("ffmpeg version 5.1.0")).status, Status::Ok);
-        assert_eq!(ffmpeg_check(Some("ffmpeg version 7.1.1")).status, Status::Ok);
-        assert_eq!(ffmpeg_check(Some("ffmpeg version N-118257-g1234567")).status, Status::Ok);
+    fn an_ffmpeg_that_is_too_old_does_not_pass() {
+        for old in ["ffmpeg version 6.1.1-3ubuntu5 Copyright", "ffmpeg version 9.0.1"] {
+            let check = ffmpeg_check(Some(old));
+            assert_eq!(check.status, super::WITHOUT_FFMPEG);
+            assert!(check.detail.contains("9.1 or newer"), "{}", check.detail);
+        }
+        for new in ["ffmpeg version 9.1-3ubuntu2", "ffmpeg version 10.0", "ffmpeg version N-118257-g1234567"] {
+            assert_eq!(ffmpeg_check(Some(new)).status, Status::Ok, "{new}");
+        }
     }
 
     #[test]
