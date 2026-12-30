@@ -22,6 +22,10 @@
 - `supermotion`: `fracture(src, options)` cuts a model file into solid pieces, its `bodies()` hands them to `physics()`, and `Pieces3D` draws the model whole until the first piece is released.
 - `supermotion`: `physics()` takes `release: { hit, minStrength }`, `supports` with `neighbors`, and `burst`. A body with a `release` that is let go gives a `release` event.
 - `supermotion`: a bake holds 256 tracks instead of 64. Physics bakes saved by earlier versions are baked again.
+- `supermotion`: `supermotion lights scene.tsx --at 96 --target face:0.42,place:0.2 -o moods.png` prints the `intensity` for each `Light` that gives named parts of a 3D picture the brightness asked for, and draws a sheet with each light alone.
+- `supermotion`: `Surface3D` takes up to 512 `steps`, up from 256. In a render, large lists of `Surface3D`, `CustomMesh3D` and `Points3D` no longer count towards the 8 MiB scene limit. The live preview still counts them.
+- `supermotion`: a scene over the 8 MiB limit fails with the names and sizes of its largest components.
+- `supermotion-3d`: `json::Assets` has `stored`, which gives the numbers behind a `{ "stored": id }` list.
 
 ## [0.2.1] - 2026-12-30
 

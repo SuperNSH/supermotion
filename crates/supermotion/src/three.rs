@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
@@ -34,6 +36,8 @@ pub(crate) const RESOLVED: &str = "supermotion-3d:";
 const MAX_DESCRIPTIONS: usize = 128;
 const MAX_DESCRIPTION_BYTES: usize = 64 << 20;
 pub(crate) const MAX_SCENE_BYTES: usize = 8 << 20;
+const MAX_LIST_BYTES: usize = 256 << 20;
+const STORED_LIST: &str = r#"{"stored":""#;
 const MAX_RENDERED: usize = 32;
 const MAX_MESHES: usize = 256;
 const MAX_MODELS: usize = 32;
@@ -61,10 +65,125 @@ struct GpuPictures {
     prune_at: usize,
 }
 
+type Lists = FxHashMap<String, Arc<[f64]>>;
+
+#[derive(Clone)]
+struct SceneText {
+    json: Arc<str>,
+    lists: Arc<Lists>,
+}
+
 #[derive(Clone)]
 enum StoredScene {
-    Single(Arc<str>),
-    Blurred { whole: Arc<str>, subframes: Arc<[Arc<str>]> },
+    Single(SceneText),
+    Blurred { whole: SceneText, subframes: Arc<[SceneText]> },
+}
+
+struct ListStore {
+    held: Lru<Arc<[f64]>>,
+    names: FxHashMap<String, (String, Weak<[f64]>)>,
+    bytes: usize,
+    max_bytes: usize,
+    prune_at: usize,
+}
+
+impl ListStore {
+    fn new(max_bytes: usize) -> Self {
+        Self { held: Lru::default(), names: FxHashMap::default(), bytes: 0, max_bytes, prune_at: FIRST_PRUNE }
+    }
+
+    fn insert(&mut self, id: &str, values: Vec<f64>) {
+        let mut hasher = blake3::Hasher::new();
+        for value in &values {
+            hasher.update(&value.to_le_bytes());
+        }
+        let hash = hasher.finalize().to_hex().to_string();
+        let list = match self.held.get(&hash) {
+            Some(list) => list.clone(),
+            None => {
+                let list: Arc<[f64]> = values.into();
+                self.bytes += size_of_val(&*list);
+                self.held.insert(hash.clone(), list.clone());
+                list
+            }
+        };
+        while self.bytes > self.max_bytes && self.held.len() > 1 {
+            let Some(oldest) = self.held.pop_oldest() else { break };
+            self.bytes -= size_of_val(&*oldest);
+        }
+        if self.names.len() >= self.prune_at {
+            self.names.retain(|_, (_, list)| list.strong_count() > 0);
+            self.prune_at = (self.names.len() * 2).max(FIRST_PRUNE);
+        }
+        self.names.insert(id.to_owned(), (hash, Arc::downgrade(&list)));
+    }
+
+    fn find(&mut self, name: &str) -> Option<(String, Arc<[f64]>)> {
+        if let Some((hash, list)) = self.names.get(name) {
+            let list = self.held.get(hash).cloned().or_else(|| list.upgrade())?;
+            return Some((hash.clone(), list));
+        }
+        self.held.get(name).map(|list| (name.to_owned(), list.clone()))
+    }
+
+    fn collect<'a>(&mut self, scene: &'a str) -> Result<(Cow<'a, str>, Lists), Error> {
+        let mut parts = scene.split(STORED_LIST);
+        let first = parts.next().unwrap_or_default();
+        let mut lists = Lists::default();
+        if first.len() == scene.len() {
+            return Ok((Cow::Borrowed(scene), lists));
+        }
+        let mut text = first.to_owned();
+        for part in parts {
+            let (name, rest) = part.split_once('"').unwrap_or((part, ""));
+            let (hash, list) = self.find(name).ok_or_else(|| {
+                Error::invalid(format!(
+                    "Scene3D: the point lists of one frame are over the {} MB limit. Lower the steps, bake the mesh, or \
+                     load it from a .glb file",
+                    self.max_bytes >> 20
+                ))
+            })?;
+            text.push_str(STORED_LIST);
+            text.push_str(&hash);
+            text.push('"');
+            text.push_str(rest);
+            lists.insert(hash, list);
+        }
+        Ok((Cow::Owned(text), lists))
+    }
+}
+
+fn check_scene_size(scene: &str) -> Result<(), Error> {
+    if scene.len() <= MAX_SCENE_BYTES {
+        return Ok(());
+    }
+    let parts = match largest_parts(scene).as_slice() {
+        [] => String::new(),
+        [part] => format!("; the largest part is {part}"),
+        [first, second, ..] => format!("; the largest parts are {first} and {second}"),
+    };
+    Err(Error::invalid(format!(
+        "Scene3D: a scene of {} bytes is over the {MAX_SCENE_BYTES} limit{parts}. Lower the steps, bake the mesh, or \
+         load it from a .glb file",
+        scene.len()
+    )))
+}
+
+fn largest_parts(scene: &str) -> Vec<String> {
+    let root: Value = serde_json::from_str(scene).unwrap_or_default();
+    let mut sizes: BTreeMap<&str, usize> = BTreeMap::new();
+    for object in root["objects"].as_array().into_iter().flatten() {
+        let name = object["component"].as_str().or(object["kind"].as_str()).unwrap_or("an object");
+        *sizes.entry(name).or_default() += object.to_string().len();
+    }
+    let mut sizes: Vec<(&str, usize)> = sizes.into_iter().collect();
+    sizes.sort_by_key(|&(_, bytes)| Reverse(bytes));
+    sizes
+        .into_iter()
+        .map(|(name, bytes)| (name, format!("{:.1}", bytes as f64 / f64::from(1 << 20))))
+        .filter(|(_, size)| size != "0.0")
+        .map(|(name, size)| format!("{name} ({size} MB)"))
+        .collect()
 }
 
 type CanvasSnapshot = FxHashMap<Arc<str>, ([u8; 32], CanvasItem)>;
@@ -155,27 +274,29 @@ fn parse_stored(
     canvases: Option<&CanvasSnapshot>,
     gpu: Option<&SharedGpuContext>,
 ) -> Result<Arc<[Arc<Scene>]>, String> {
-    let mut loader = SharedLoader { assets, gpu, canvases, depth: 0, max_subtree_depth: 0 };
+    let parse = |text: &SceneText| -> supermotion_3d::Result<Arc<Scene>> {
+        let lists = Some(&*text.lists);
+        let mut loader = SharedLoader { assets, gpu, canvases, lists, depth: 0, max_subtree_depth: 0 };
+        supermotion_3d::parse_scene(&text.json, &mut loader).map(Arc::new)
+    };
     match stored {
-        StoredScene::Single(description) => {
-            let scene = supermotion_3d::parse_scene(description, &mut loader)
-                .map(Arc::new)
-                .map_err(|error| error.message().to_owned())?;
+        StoredScene::Single(text) => {
+            let scene = parse(text).map_err(|error| error.message().to_owned())?;
             Ok(Arc::from([scene]))
         }
         StoredScene::Blurred { whole, subframes } => {
-            let mut parsed: FxHashMap<&str, Arc<Scene>> = FxHashMap::default();
-            let mut scene_of = |description| {
-                if let Some(existing) = parsed.get(description) {
+            let mut parsed: FxHashMap<Arc<str>, Arc<Scene>> = FxHashMap::default();
+            let mut scene_of = |text: &SceneText| -> supermotion_3d::Result<Arc<Scene>> {
+                if let Some(existing) = parsed.get(&text.json) {
                     return Ok(existing.clone());
                 }
-                let scene = Arc::new(supermotion_3d::parse_scene(description, &mut loader)?);
-                parsed.insert(description, scene.clone());
+                let scene = parse(text)?;
+                parsed.insert(text.json.clone(), scene.clone());
                 Ok(scene)
             };
             subframes
                 .iter()
-                .map(|description| scene_of(description).or_else(|_: supermotion_3d::Error| scene_of(whole)))
+                .map(|text| scene_of(text).or_else(|_| scene_of(whole)))
                 .collect::<supermotion_3d::Result<_>>()
                 .map_err(|error| error.message().to_owned())
         }
@@ -535,6 +656,39 @@ impl Drop for GpuPicture {
     }
 }
 
+fn held_picture(pixels: &Arc<Pixels>) -> Option<Arc<GpuPicture>> {
+    GPU_PICTURES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .held
+        .get(&(Arc::as_ptr(pixels) as usize))
+        .filter(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
+        .map(|(_, picture)| picture.clone())
+}
+
+pub(crate) struct HeldScene(Arc<LazyScene>);
+
+impl HeldScene {
+    pub(crate) fn behind(pixels: &Arc<Pixels>) -> Option<Self> {
+        held_picture(pixels).map(|picture| Self(picture.scene.clone()))
+    }
+
+    pub(crate) fn json(&self) -> &str {
+        &self.text().json
+    }
+
+    pub(crate) fn render(&self, json: &str, (width, height): (u32, u32), mode: Renderer) -> Result<Vec<u8>, String> {
+        let kept = Kept { lists: Some(&*self.text().lists), canvases: self.0.canvases.as_deref() };
+        render_scene_rgba(&self.0.assets, kept, json, width, height, mode).map(|(rgba, _)| rgba)
+    }
+
+    fn text(&self) -> &SceneText {
+        match &self.0.stored {
+            StoredScene::Single(text) | StoredScene::Blurred { whole: text, .. } => text,
+        }
+    }
+}
+
 pub(crate) fn prepare_list(list: &DisplayList, gpu: Option<&SharedGpuContext>) -> Result<(), Error> {
     let mut failure: Option<Error> = None;
     list.visit(&mut |item| {
@@ -550,14 +704,7 @@ pub(crate) fn prepare_list(list: &DisplayList, gpu: Option<&SharedGpuContext>) -
         let Some(pixels) = &image.pixels else {
             return;
         };
-        let picture = GPU_PICTURES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .held
-            .get(&(Arc::as_ptr(pixels) as usize))
-            .filter(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
-            .map(|(_, picture)| picture.clone());
-        if let Some(picture) = picture
+        if let Some(picture) = held_picture(pixels)
             && let Err(message) = prepare_picture(&picture, pixels, gpu)
         {
             failure = Some(Error::invalid(message));
@@ -585,13 +732,7 @@ pub(crate) struct ThreeTextures;
 
 impl TextureSource for ThreeTextures {
     fn texture(&self, pixels: &Arc<Pixels>, shared: &SharedGpuContext) -> Option<Result<wgpu::Texture, String>> {
-        let picture = GPU_PICTURES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .held
-            .get(&(Arc::as_ptr(pixels) as usize))
-            .filter(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
-            .map(|(_, picture)| picture.clone())?;
+        let picture = held_picture(pixels)?;
         Some(picture.texture.get_or_init(|| render_on_gpu(&picture, shared)).clone())
     }
 }
@@ -907,6 +1048,23 @@ pub(crate) fn render_preview_rgba(
     height: u32,
     mode: Renderer,
 ) -> Result<(Vec<u8>, &'static str), String> {
+    render_scene_rgba(assets, Kept { lists: None, canvases: None }, scene_json, width, height, mode)
+}
+
+#[derive(Clone, Copy)]
+struct Kept<'a> {
+    lists: Option<&'a Lists>,
+    canvases: Option<&'a CanvasSnapshot>,
+}
+
+fn render_scene_rgba(
+    assets: &SceneAssets,
+    Kept { lists, canvases }: Kept<'_>,
+    scene_json: &str,
+    width: u32,
+    height: u32,
+    mode: Renderer,
+) -> Result<(Vec<u8>, &'static str), String> {
     if mode != Renderer::Cpu {
         match SharedGpuContext::get() {
             Ok(shared) => match RENDERER.get_or_init(|| {
@@ -916,7 +1074,7 @@ pub(crate) fn render_preview_rgba(
             }) {
                 Ok(renderer) => {
                     let mut loader =
-                        SharedLoader { assets, gpu: Some(shared), canvases: None, depth: 0, max_subtree_depth: 0 };
+                        SharedLoader { assets, gpu: Some(shared), canvases, lists, depth: 0, max_subtree_depth: 0 };
                     let scene = supermotion_3d::parse_scene(scene_json, &mut loader)
                         .map_err(|error| error.message().to_owned())?;
                     // why: the encode lock is taken inside the queue lock, never the other way, so Vulkan workers cannot deadlock.
@@ -941,7 +1099,7 @@ pub(crate) fn render_preview_rgba(
                         Err(error) => {
                             let _ = writeln!(
                                 std::io::stderr(),
-                                "supermotion preview-3d: GPU render failed ({}), falling back to CPU",
+                                "supermotion: Scene3D GPU render failed ({}), falling back to CPU",
                                 error.message()
                             );
                         }
@@ -951,7 +1109,7 @@ pub(crate) fn render_preview_rgba(
                 Err(error) => {
                     let _ = writeln!(
                         std::io::stderr(),
-                        "supermotion preview-3d: GPU renderer unavailable ({error}), falling back to CPU"
+                        "supermotion: Scene3D GPU renderer unavailable ({error}), falling back to CPU"
                     );
                 }
             },
@@ -959,12 +1117,12 @@ pub(crate) fn render_preview_rgba(
             Err(error) => {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "supermotion preview-3d: GPU context unavailable ({error}), falling back to CPU"
+                    "supermotion: Scene3D GPU context unavailable ({error}), falling back to CPU"
                 );
             }
         }
     }
-    let mut loader = SharedLoader { assets, gpu: None, canvases: None, depth: 0, max_subtree_depth: 0 };
+    let mut loader = SharedLoader { assets, gpu: None, canvases, lists, depth: 0, max_subtree_depth: 0 };
     let scene = supermotion_3d::parse_scene(scene_json, &mut loader).map_err(|error| error.message().to_owned())?;
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let image = supermotion_3d::render(&scene, width, height, cores).map_err(|error| error.message().to_owned())?;
@@ -973,6 +1131,7 @@ pub(crate) fn render_preview_rgba(
 
 pub(crate) struct ThreeScenes {
     scene_assets: Arc<SceneAssets>,
+    lists: Mutex<ListStore>,
     state: Mutex<State>,
     rendering: Arc<AtomicUsize>,
     cpu_renders: Arc<AtomicUsize>,
@@ -1008,6 +1167,7 @@ impl ThreeScenes {
     pub(crate) fn new(assets: Arc<AssetResolver>) -> Self {
         Self {
             scene_assets: Arc::new(SceneAssets::new(assets)),
+            lists: Mutex::new(ListStore::new(MAX_LIST_BYTES)),
             state: Mutex::new(State::default()),
             rendering: Arc::default(),
             cpu_renders: Arc::default(),
@@ -1019,39 +1179,29 @@ impl ThreeScenes {
     }
 
     pub(crate) fn store(&self, scene: &str) -> Result<String, Error> {
-        if scene.len() > MAX_SCENE_BYTES {
-            return Err(Error::invalid(format!(
-                "Scene3D: a scene of {} bytes is over the {MAX_SCENE_BYTES} limit: lower the Surface3D steps",
-                scene.len()
-            )));
-        }
-        let hash = blake3::hash(scene.as_bytes()).to_hex().to_string();
-        let mut state = self.lock();
-        if state.descriptions.contains_key(&hash) {
-            state.descriptions.touch(&hash);
-        } else {
-            state.add_description(hash.clone(), scene);
-        }
-        Ok(hash)
+        self.intern(scene).map(|(digest, _)| digest.to_hex().to_string())
     }
 
-    pub(crate) fn store_slot(&self, id: &str, scene: &str) -> Result<String, Error> {
-        if scene.len() > MAX_SCENE_BYTES {
-            return Err(Error::invalid(format!(
-                "Scene3D: a scene of {} bytes is over the {MAX_SCENE_BYTES} limit: lower the Surface3D steps",
-                scene.len()
-            )));
-        }
-        let hash = blake3::hash(scene.as_bytes()).to_hex().to_string();
+    fn intern(&self, scene: &str) -> Result<(blake3::Hash, SceneText), Error> {
+        check_scene_size(scene)?;
+        let (scene, lists) = self.lock_lists().collect(scene)?;
+        let digest = blake3::hash(scene.as_bytes());
+        let hash = digest.to_hex().to_string();
         let mut state = self.lock();
-        let description = if let Some(existing) = state.descriptions.get(&hash).cloned() {
+        let json = if let Some(existing) = state.descriptions.get(&hash).cloned() {
             existing
         } else {
             let shared: Arc<str> = Arc::from(scene);
-            state.add_description_arc(hash.clone(), shared.clone());
+            state.add_description(hash, shared.clone());
             shared
         };
-        state.slots.insert(id.to_owned(), (hash.clone(), StoredScene::Single(description)));
+        Ok((digest, SceneText { json, lists: Arc::new(lists) }))
+    }
+
+    pub(crate) fn store_slot(&self, id: &str, scene: &str) -> Result<String, Error> {
+        let (digest, text) = self.intern(scene)?;
+        let hash = digest.to_hex().to_string();
+        self.lock().slots.insert(id.to_owned(), (hash.clone(), StoredScene::Single(text)));
         Ok(hash)
     }
 
@@ -1065,37 +1215,34 @@ impl ThreeScenes {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"supermotion-3d:mb\0");
         hasher.update(&(scenes.len() as u32).to_le_bytes());
-        let mut scene_digests = Vec::with_capacity(scenes.len());
+        let mut interned = Vec::with_capacity(scenes.len());
         for scene in scenes {
-            if scene.len() > MAX_SCENE_BYTES {
-                return Err(Error::invalid(format!(
-                    "Scene3D: a scene of {} bytes is over the {MAX_SCENE_BYTES} limit: lower the Surface3D steps",
-                    scene.len()
-                )));
-            }
-            let digest = blake3::hash(scene.as_bytes());
-            hasher.update(&(scene.len() as u64).to_le_bytes());
+            let (digest, text) = self.intern(scene)?;
+            hasher.update(&(text.json.len() as u64).to_le_bytes());
             hasher.update(digest.as_bytes());
-            scene_digests.push(digest);
+            interned.push(text);
         }
         let hash = hasher.finalize().to_hex().to_string();
-        let mut state = self.lock();
-        let mut interned = Vec::with_capacity(scenes.len());
-        for (scene, digest) in scenes.iter().zip(scene_digests) {
-            let scene_hash = digest.to_hex().to_string();
-            let shared = if let Some(existing) = state.descriptions.get(&scene_hash).cloned() {
-                existing
-            } else {
-                let shared: Arc<str> = Arc::from(*scene);
-                state.add_description_arc(scene_hash, shared.clone());
-                shared
-            };
-            interned.push(shared);
-        }
         let whole = interned.remove(0);
         let stored = StoredScene::Blurred { whole, subframes: Arc::from(interned) };
-        state.slots.insert(id.to_owned(), (hash.clone(), stored));
+        self.lock().slots.insert(id.to_owned(), (hash.clone(), stored));
         Ok(hash)
+    }
+
+    pub(crate) fn store_list(&self, id: &str, json: &str) -> Result<(), Error> {
+        let values = if json.starts_with("[[") {
+            serde_json::from_str::<Vec<Vec<f64>>>(json).map(|rows| rows.concat())
+        } else {
+            serde_json::from_str(json)
+        };
+        let values =
+            values.map_err(|error| Error::invalid(format!("Scene3D: a stored list is not numbers: {error}")))?;
+        self.lock_lists().insert(id, values);
+        Ok(())
+    }
+
+    fn lock_lists(&self) -> std::sync::MutexGuard<'_, ListStore> {
+        self.lists.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn drew_animated_svg(&self) -> bool {
@@ -1220,9 +1367,14 @@ impl ThreeScenes {
         if let Some(pixels) = state.rendered.get(&key) {
             return Ok((effective_hash, pixels.clone()));
         }
-        let stored = slot_description
-            .or_else(|| state.descriptions.get(&hash).cloned().map(StoredScene::Single))
-            .ok_or_else(|| Error::invalid("a 3D picture names a scene that was not stored"))?;
+        let stored = match (slot_description, state.descriptions.get(&hash)) {
+            (Some(stored), _) => stored,
+            (None, Some(json)) => {
+                let (_, lists) = self.lock_lists().collect(json)?;
+                StoredScene::Single(SceneText { json: json.clone(), lists: Arc::new(lists) })
+            }
+            (None, None) => return Err(Error::invalid("a 3D picture names a scene that was not stored")),
+        };
         let scene = Arc::new(LazyScene::new(stored, self.scene_assets.clone(), canvases.cloned()));
         let (rendering, cpu_renders) = (self.rendering.clone(), self.cpu_renders.clone());
         let on_cpu = scene.clone();
@@ -1248,11 +1400,7 @@ impl ThreeScenes {
 }
 
 impl State {
-    fn add_description(&mut self, hash: String, scene: &str) {
-        self.add_description_arc(hash, Arc::from(scene));
-    }
-
-    fn add_description_arc(&mut self, hash: String, scene: Arc<str>) {
+    fn add_description(&mut self, hash: String, scene: Arc<str>) {
         self.has_animated_svg = self.has_animated_svg || has_animated_texture(&scene);
         self.description_bytes += scene.len();
         self.descriptions.insert(hash, scene);
@@ -1345,6 +1493,7 @@ struct SharedLoader<'a> {
     assets: &'a SceneAssets,
     gpu: Option<&'a SharedGpuContext>,
     canvases: Option<&'a CanvasSnapshot>,
+    lists: Option<&'a Lists>,
     depth: u8,
     max_subtree_depth: u8,
 }
@@ -1452,6 +1601,7 @@ impl SharedLoader<'_> {
             assets: self.assets,
             gpu: self.gpu,
             canvases: self.canvases,
+            lists: None,
             depth: self.depth + 1,
             max_subtree_depth: 0,
         };
@@ -1485,6 +1635,13 @@ impl SharedLoader<'_> {
 }
 
 impl Assets for SharedLoader<'_> {
+    fn stored(&mut self, id: &str) -> supermotion_3d::Result<Arc<[f64]>> {
+        self.lists
+            .and_then(|lists| lists.get(id))
+            .cloned()
+            .ok_or_else(|| supermotion_3d::Error::new(format!("the list {id} was not stored")))
+    }
+
     fn bake(&mut self, key: &str) -> supermotion_3d::Result<Arc<Bake>> {
         crate::bake::shared().by_key(key, crate::remote::current().cache()).map_err(supermotion_3d::Error::new)
     }
@@ -1825,7 +1982,7 @@ mod tests {
         let assets = Arc::new(super::SceneAssets::new(assets));
         let traced = EMPTY_SCENE.replacen('{', r#"{"quality":{"mode":"path","samples":1,"bounces":1},"#, 1);
         for (scene, early) in [(traced.as_str(), true), (EMPTY_SCENE, false)] {
-            let stored = super::StoredScene::Single(scene.into());
+            let stored = super::StoredScene::Single(super::SceneText { json: scene.into(), lists: Arc::default() });
             let scene = Arc::new(super::LazyScene::new(stored, assets.clone(), None));
             let picture = super::GpuPicture { scene, width: 4, height: 4, window: None, texture: Default::default() };
             let made = Arc::new(AtomicBool::new(false));
@@ -1898,6 +2055,137 @@ mod tests {
     }
 
     #[test]
+    fn a_scene_over_the_limit_names_its_largest_parts() {
+        let (_dir, scenes) = scenes();
+        let part =
+            |component: &str, bytes: usize| format!(r#"{{"component":"{component}","pad":"{}"}}"#, "x".repeat(bytes));
+        let describe = |parts: &[String]| format!(r#"{{"objects":[{}]}}"#, parts.join(","));
+        let half = 2 << 20;
+        let scene = describe(&[
+            part("Mesh", 100),
+            part("Surface3D", 5 << 19),
+            part("CustomMesh3D", half),
+            part("CustomMesh3D", 2 * half),
+        ]);
+        let wanted = format!(
+            "Scene3D: a scene of {} bytes is over the 8388608 limit; the largest parts are CustomMesh3D (6.0 MB) and \
+             Surface3D (2.5 MB). Lower the steps, bake the mesh, or load it from a .glb file",
+            scene.len()
+        );
+        let error = scenes.store_slot("s1", &scene).expect_err("over the limit").to_string();
+        assert!(error.ends_with(&wanted), "{error}");
+        let blurred = scenes.store_blurred_slot("s1", &[&scene, &scene]).expect_err("over the limit").to_string();
+        assert_eq!(blurred, error);
+        let error = scenes.store(&describe(&[part("Mesh", 9 << 20)])).expect_err("over the limit").to_string();
+        assert!(error.contains("limit; the largest part is Mesh (9.0 MB). Lower"), "{error}");
+    }
+
+    const LIST_OBJECTS: &str = r#"{"camera":{"position":[0,1,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"none","lights":[{"type":"directional","color":[1,1,1],"intensity":2,"position":[1,3,4]}],"objects":[{"kind":"surface","component":"Surface3D","columns":2,"rows":2,"points":SURFACE,"colorBy":"none","matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]},{"kind":"custom","component":"CustomMesh3D","positions":POSITIONS,"indices":INDICES,"normals":NORMALS,"uvs":UVS,"colors":COLORS,"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]},{"kind":"points","component":"Points3D","positions":DOTS,"colors":COLORS,"sizes":SIZES,"size":0.1,"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}]}"#;
+    const LISTS: [(&str, &str); 8] = [
+        ("SURFACE", "[-2,-1,-1,2,-1,-1,-2,-1,1.1,2,-0.7,1]"),
+        ("POSITIONS", "[[-1,0,0],[1,0,0.3],[0,1.4,0]]"),
+        ("INDICES", "[0,1,2]"),
+        ("NORMALS", "[[0,0,1],[0.6,0,0.8],[0,0,1]]"),
+        ("UVS", "[[0,0],[1,0],[0.5,1]]"),
+        ("COLORS", "[[1,0.2,0.1,1],[0.1,0.8,0.3,1],[0.2,0.3,1,1]]"),
+        ("DOTS", "[-1.5,0.5,0,1.5,0.5,0.2,0,1.8,0]"),
+        ("SIZES", "[0.2,0.35,0.15]"),
+    ];
+
+    #[test]
+    fn stored_lists_draw_the_same_picture_as_the_lists_written_out() {
+        let (_dir, scenes) = scenes();
+        let (mut written, mut by_id) = (LIST_OBJECTS.to_owned(), LIST_OBJECTS.to_owned());
+        for (index, (name, values)) in LISTS.iter().enumerate() {
+            written = written.replace(name, values);
+            by_id = by_id.replace(name, &format!(r#"{{"stored":"a{index}"}}"#));
+            scenes.store_list(&format!("a{index}"), values).expect("stores the list");
+        }
+        let load = |id: &str, scene: &str| {
+            scenes.store_slot(id, scene).expect("stores the scene");
+            scenes.picture(&format!("{id}_1"), 64, 48).expect("a picture").rgba.load().expect("renders").clone()
+        };
+        let plain = load("s1", &written);
+        assert!(plain.as_chunks::<4>().0.iter().filter(|pixel| pixel[3] > 0).count() > 100, "the objects are drawn");
+        assert!(plain == load("s2", &by_id), "the stored lists change the picture");
+        let blurred = scenes.store_blurred_slot("s3", &[&by_id, &by_id, &by_id]).expect("stores the sub-frames");
+        assert_ne!(blurred, scenes.store_slot("s2", &by_id).expect("stores the scene"));
+        let named = scenes.store(&by_id).expect("stores the scene");
+        assert!(plain == *scenes.picture(&named, 64, 48).expect("a picture").rgba.load().expect("renders"));
+    }
+
+    #[test]
+    fn a_scene_hash_follows_the_values_of_its_lists_and_not_their_ids() {
+        let (_dir, scenes) = scenes();
+        let hash = |id: &str, values: &str| {
+            scenes.store_list(id, values).expect("stores the list");
+            stored(&scenes, &format!(r#"{{"objects":[{{"points":{{"stored":"{id}"}}}}]}}"#))
+        };
+        let first = hash("a1", "[1,2,3]");
+        assert_eq!(first, hash("a2", "[1,2,3]"));
+        assert_ne!(first, hash("a3", "[1,2,4]"));
+        assert!(scenes.store_list("a4", "[1,null]").is_err());
+        assert!(scenes.store(r#"{"objects":[{"points":{"stored":"gone"}}]}"#).is_err(), "a list that is not held");
+    }
+
+    #[test]
+    fn a_list_that_changes_every_frame_stays_under_the_bound_and_a_mounted_scene_keeps_its_own() {
+        const LIMIT: usize = 64 * 1024;
+        let (_dir, scenes) = scenes();
+        *scenes.lock_lists() = super::ListStore::new(LIMIT);
+        let list = |frame: usize| serde_json::to_string(&vec![frame as f64; 1024]).expect("JSON");
+        let scene =
+            |id: &str, seconds: usize| format!(r#"{{"t":{seconds},"objects":[{{"points":{{"stored":"{id}"}}}}]}}"#);
+        scenes.store_list("still", &list(9999)).expect("stores the list");
+        scenes.store_slot("s1", &scene("still", 0)).expect("stores the scene");
+        for frame in 0..300 {
+            let id = format!("a{frame}");
+            scenes.store_list(&id, &list(frame)).expect("stores the list");
+            scenes.store_slot("s2", &scene(&id, 0)).expect("stores the scene");
+            let lists = scenes.lock_lists();
+            assert!(lists.bytes <= LIMIT, "{} bytes held at frame {frame}", lists.bytes);
+            assert!(lists.names.len() <= 64, "{} ids held at frame {frame}", lists.names.len());
+        }
+        scenes.store_slot("s1", &scene("still", 1)).expect("a mounted scene's list outlives the bound");
+        let error = scenes.store_slot("s2", &scene("a0", 1)).expect_err("a dropped list").to_string();
+        assert!(error.contains("point lists of one frame are over the"), "{error}");
+    }
+
+    #[test]
+    fn a_large_grid_leaves_a_small_scene_text() {
+        use crate::review::{Session, Source};
+
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let entry = dir.path().join("grid.tsx");
+        std::fs::write(
+            &entry,
+            r##"import { mount } from "nsh";
+import { Composition, Scene3D, Surface3D } from "supermotion";
+
+const Grid = () => (
+  <Scene3D width={64} height={36} camera={{ position: [0, 3, 4], target: [0, 0, 0] }}>
+    <Surface3D steps={256} fn={(u, v) => [u * 4 - 2, Math.sin(u * 9) * Math.cos(v * 7) * 0.3, v * 4 - 2]} />
+  </Scene3D>
+);
+
+mount(() => <Composition id="grid" width={64} height={36} fps={10} durationInFrames={1} component={Grid} />);
+"##,
+        )
+        .expect("writes the entry");
+        let list = Session::open(&Source::new(&entry)).expect("a session").display_list(0).expect("a list");
+        let mut texts = Vec::new();
+        list.visit(&mut |item| {
+            if let DisplayItem::Image(image) = item
+                && let Some(scene) = image.pixels.as_ref().and_then(super::HeldScene::behind)
+            {
+                texts.push(scene.json().to_owned());
+            }
+        });
+        let [text] = texts.as_slice() else { panic!("{} scenes", texts.len()) };
+        assert!(text.len() < 10 * 1024 && text.contains(super::STORED_LIST), "{} bytes", text.len());
+    }
+
+    #[test]
     fn workers_that_want_the_same_derived_texture_build_it_once() {
         use supermotion_3d::{Assets, Texture};
 
@@ -1910,6 +2198,7 @@ mod tests {
                         assets: &scenes.scene_assets,
                         gpu: None,
                         canvases: None,
+                        lists: None,
                         depth: 0,
                         max_subtree_depth: 0,
                     };
@@ -2083,6 +2372,7 @@ mod tests {
             assets: &scenes.scene_assets,
             gpu: None,
             canvases: None,
+            lists: None,
             depth: 0,
             max_subtree_depth: 0,
         };
@@ -2109,6 +2399,7 @@ mod tests {
                 assets: &scenes.scene_assets,
                 gpu: None,
                 canvases: None,
+                lists: None,
                 depth: 0,
                 max_subtree_depth: 0,
             };
@@ -2137,6 +2428,7 @@ mod tests {
             assets: &scenes.scene_assets,
             gpu: None,
             canvases: None,
+            lists: None,
             depth: 0,
             max_subtree_depth: 0,
         };
@@ -2195,8 +2487,14 @@ mod tests {
 
         let assets = Arc::new(AssetResolver::new(dir.path(), &[]).expect("resolver"));
         let scene_assets = super::SceneAssets::new(assets);
-        let mut loader =
-            super::SharedLoader { assets: &scene_assets, gpu: None, canvases: None, depth: 0, max_subtree_depth: 0 };
+        let mut loader = super::SharedLoader {
+            assets: &scene_assets,
+            gpu: None,
+            canvases: None,
+            lists: None,
+            depth: 0,
+            max_subtree_depth: 0,
+        };
 
         for name in ["tex.png", "tex.jpg", "tex.webp"] {
             let loaded = loader.texture(name).expect("decodes encoded texture");
@@ -2220,8 +2518,14 @@ mod tests {
 
         let assets = Arc::new(AssetResolver::new(dir.path(), &[]).expect("resolver"));
         let scene_assets = super::SceneAssets::new(assets);
-        let mut loader =
-            super::SharedLoader { assets: &scene_assets, gpu: None, canvases: None, depth: 0, max_subtree_depth: 0 };
+        let mut loader = super::SharedLoader {
+            assets: &scene_assets,
+            gpu: None,
+            canvases: None,
+            lists: None,
+            depth: 0,
+            max_subtree_depth: 0,
+        };
         let hdr = loader.env_map("studio.hdr").expect("decodes the Radiance map");
         assert_eq!((hdr.width, hdr.height), (2, 1));
         let fixture = supermotion_3d::EnvMap::from_radiance(include_bytes!("../tests/fixtures/three/studio.hdr"))
@@ -2254,8 +2558,14 @@ mod tests {
         let (dir, _scenes) = scenes();
         let assets = Arc::new(AssetResolver::new(dir.path(), &[]).expect("resolver"));
         let scene_assets = super::SceneAssets::new(assets);
-        let mut loader =
-            super::SharedLoader { assets: &scene_assets, gpu: None, canvases: None, depth: 0, max_subtree_depth: 0 };
+        let mut loader = super::SharedLoader {
+            assets: &scene_assets,
+            gpu: None,
+            canvases: None,
+            lists: None,
+            depth: 0,
+            max_subtree_depth: 0,
+        };
         let mut sky = |elevation: f32| {
             let json = format!(
                 r#"{{"camera":{{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":40,"near":0.1,"far":100}},"environment":{{"sky":{{"sunElevation":{elevation},"sunAzimuth":0}}}},"objects":[]}}"#
@@ -2535,8 +2845,14 @@ mod tests {
 
         let assets = Arc::new(AssetResolver::new(&root, &[]).expect("resolver"));
         let scene_assets = super::SceneAssets::new(assets);
-        let mut loader =
-            super::SharedLoader { assets: &scene_assets, gpu: None, canvases: None, depth: 0, max_subtree_depth: 0 };
+        let mut loader = super::SharedLoader {
+            assets: &scene_assets,
+            gpu: None,
+            canvases: None,
+            lists: None,
+            depth: 0,
+            max_subtree_depth: 0,
+        };
 
         for blocked in [
             "../secret.png".to_owned(),
@@ -2800,6 +3116,7 @@ mod tests {
             assets: &scenes.scene_assets,
             gpu: None,
             canvases: snapshot.as_deref(),
+            lists: None,
             depth: 0,
             max_subtree_depth: 0,
         };

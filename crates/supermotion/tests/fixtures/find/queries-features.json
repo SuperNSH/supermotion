@@ -67,5 +67,6 @@
   ["shake the camera when it lands",["shake3","Shake3D"]],
   ["fly the camera along a path",["cameraPath3D"]],
   ["sparks that bounce on the ground in 3d",["Emitter3D"]],
-  ["smoke cut by the floor in 3d",["Emitter3D.soft","Sprite3D.soft"]]
+  ["smoke cut by the floor in 3d",["Emitter3D.soft","Sprite3D.soft"]],
+  ["balance the lamps in my 3d scene",["cli:lights"]]
 ]

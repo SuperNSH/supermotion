@@ -1287,6 +1287,15 @@
     "example": "supermotion handout main.tsx --at 2s,5s,9s -o deck.pdf"
   },
   {
+    "name": "cli:lights",
+    "kind": "cli",
+    "one_line": "Works out the intensity of every Light in a 3D scene from how bright you want each part to be.",
+    "plain": ["work out lamp strengths for me", "balance my 3d lamps", "pick how bright the face is", "how strong should each lamp be", "see each lamp on its own"],
+    "technical": ["light mixer", "light balance", "key to fill ratio"],
+    "related": ["Light.intensity", "Light", "cli:still"],
+    "example": "supermotion lights video.tsx --at 96 --target face:0.42,place:0.2 -o moods.png"
+  },
+  {
     "name": "DOMMatrix2D",
     "kind": "function",
     "one_line": "A 2D affine matrix class matching the browser DOMMatrix API for canvas transforms.",

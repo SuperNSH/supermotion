@@ -7,6 +7,7 @@ use crate::{
     AudioSummary, CompositionMeta, FramesSummary, RenderSummary, StillSummary,
     batch::{Outcome, Status, Summary},
     doctor::Check,
+    light_mix::Mixed,
 };
 
 pub(crate) fn emit(value: &Value) {
@@ -15,6 +16,48 @@ pub(crate) fn emit(value: &Value) {
 
 pub(crate) fn left_out(left_out: &[(String, u64)]) -> Value {
     Value::Array(left_out.iter().map(|(kind, count)| json!({ "kind": kind, "count": count })).collect())
+}
+
+pub(crate) fn lights(mixed: &Mixed, output: Option<&Path>) -> Value {
+    let level = |value: f32| (f64::from(value) * 1e4).round() / 1e4;
+    let targets: Vec<Value> = mixed
+        .targets
+        .iter()
+        .map(|target| {
+            json!({
+                "name": target.name,
+                "asked": level(target.asked),
+                "before": level(target.before),
+                "after": level(target.after),
+                "reached": target.reached(),
+            })
+        })
+        .collect();
+    let lights: Vec<Value> = mixed
+        .lights
+        .iter()
+        .map(|light| {
+            json!({
+                "type": light.kind,
+                "color": light.color,
+                "position": light.position,
+                "before": light.before,
+                "intensity": light.intensity,
+            })
+        })
+        .collect();
+    json!({
+        "type": "result",
+        "command": "lights",
+        "composition": mixed.composition,
+        "frame": mixed.frame,
+        "time": mixed.seconds,
+        "scenes": mixed.scenes,
+        "targets": targets,
+        "lights": lights,
+        "notAdditive": mixed.drawn_once,
+        "output": output.map(|path| path.display().to_string()),
+    })
 }
 
 pub(crate) fn render(summary: &RenderSummary) -> Value {

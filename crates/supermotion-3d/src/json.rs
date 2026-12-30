@@ -97,6 +97,9 @@ pub trait Assets {
     fn outline(&mut self, id: &str) -> Result<Arc<[Vec<Vec2>]>> {
         Err(Error::new(format!("the outline {id} was not stored")))
     }
+    fn stored(&mut self, id: &str) -> Result<Arc<[f64]>> {
+        Err(Error::new(format!("the list {id} was not stored")))
+    }
     fn mesh(&mut self, _key: MeshKey, build: &mut dyn FnMut() -> Result<Mesh>) -> Result<Arc<Mesh>> {
         build().map(Arc::new)
     }
@@ -1497,7 +1500,11 @@ fn shapes(
         "surface" => {
             let columns = count(fields.get("columns"), "surface columns").map_err(fail)?;
             let rows = count(fields.get("rows"), "surface rows").map_err(fail)?;
-            let points = points(fields.get("points"), "surface points").map_err(fail)?;
+            let points = match stored_numbers(fields.get("points"), "surface points", assets).map_err(fail)? {
+                Some(values) => triples(&values, "surface points"),
+                None => points(fields.get("points"), "surface points"),
+            }
+            .map_err(fail)?;
             let colors = match text(fields.get("colorBy"), "colorBy").map_err(fail)? {
                 "none" => None,
                 "height" => Some(height_colors(&points)),
@@ -1609,12 +1616,12 @@ fn shapes(
         }
         "points" => {
             let positions = positions(fields.get("positions"), "positions", assets).map_err(fail)?;
-            let colors = match fields.get("colors").filter(|v| !v.is_null()) {
-                Some(v) => rgba_list(v, "colors").map_err(fail)?,
-                None => Vec::new(),
-            };
+            let colors = colors_or_none(fields.get("colors"), "colors", assets).map_err(fail)?;
             let sizes = match fields.get("sizes").filter(|v| !v.is_null()) {
-                Some(v) => numbers(Some(v), "sizes").map_err(fail)?,
+                Some(v) => match stored_numbers(Some(v), "sizes", assets).map_err(fail)? {
+                    Some(sizes) => sizes,
+                    None => numbers(Some(v), "sizes").map_err(fail)?,
+                },
                 None => Vec::new(),
             };
             let size = match fields.get("size").filter(|v| !v.is_null()) {
@@ -3126,8 +3133,35 @@ fn baked_of(value: Option<&Value>) -> Option<&Value> {
     value.and_then(|value| value.get("baked")).filter(|value| !value.is_null())
 }
 
+fn stored_list(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Option<Arc<[f64]>>> {
+    match value.and_then(|value| value.get("stored")) {
+        Some(id) => assets.stored(text(Some(id), "stored list")?).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn stored_numbers(value: Option<&Value>, what: &str, assets: &mut dyn Assets) -> Result<Option<Vec<f32>>> {
+    let Some(list) = stored_list(value, assets)? else { return Ok(None) };
+    list.iter().map(|&item| single(item, what)).collect::<Result<_>>().map(Some)
+}
+
+fn vectors(value: Option<&Value>, what: &str, assets: &mut dyn Assets) -> Result<Vec<Vec3>> {
+    match stored_numbers(value, what, assets)? {
+        Some(values) => triples(&values, what),
+        None => points3_any(value, what),
+    }
+}
+
+fn colors_or_none(value: Option<&Value>, what: &str, assets: &mut dyn Assets) -> Result<Vec<Vec4>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else { return Ok(Vec::new()) };
+    match stored_numbers(Some(value), what, assets)? {
+        Some(values) => rgba_groups(&values, what),
+        None => rgba_list(value, what),
+    }
+}
+
 fn positions(value: Option<&Value>, what: &str, assets: &mut dyn Assets) -> Result<Vec<Vec3>> {
-    let Some(baked) = baked_of(value) else { return points3_any(value, what) };
+    let Some(baked) = baked_of(value) else { return vectors(value, what, assets) };
     let points = BakedPoses::read(object(baked, "positions.baked")?, assets)?;
     let track = points.track(TrackKind::Points)?;
     Ok(baked_points(&points, track, points.at))
@@ -3158,29 +3192,34 @@ fn parse_custom_mesh(fields: &Map<String, Value>, assets: &mut dyn Assets) -> Re
     let indices: Vec<u32> = match fields.get("indices").filter(|v| !v.is_null()) {
         Some(v) if baked_of(Some(v)).is_some() => baked_triangles(&v["baked"], frame.unwrap_or(0.0), assets)?,
         Some(v) => {
-            let arr = v.as_array().ok_or_else(|| Error::new("custom indices must be an array of integers"))?;
-            arr.iter()
-                .map(|item| {
-                    item.as_u64()
-                        .and_then(|n| u32::try_from(n).ok())
-                        .ok_or_else(|| Error::new(format!("custom index must be a non-negative integer, not {item}")))
-                })
-                .collect::<Result<_>>()?
+            let refused = |item: String| Error::new(format!("custom index must be a non-negative integer, not {item}"));
+            if let Some(list) = stored_list(Some(v), assets)? {
+                list.iter()
+                    .map(|&item| index_of(item).ok_or_else(|| refused(item.to_string())))
+                    .collect::<Result<_>>()?
+            } else {
+                let arr = v.as_array().ok_or_else(|| Error::new("custom indices must be an array of integers"))?;
+                arr.iter()
+                    .map(|item| {
+                        item.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| refused(item.to_string()))
+                    })
+                    .collect::<Result<_>>()?
+            }
         }
         None => (0..positions.len() as u32).collect(),
     };
     let normals: Vec<Vec3> = match fields.get("normals").filter(|v| !v.is_null()) {
-        Some(v) => points3_any(Some(v), "custom normals")?,
+        Some(v) => vectors(Some(v), "custom normals", assets)?,
         None => compute_vertex_normals(&positions, &indices),
     };
     let uvs: Vec<Vec2> = match fields.get("uvs").filter(|v| !v.is_null()) {
-        Some(v) => points2(Some(v), "custom uvs")?,
+        Some(v) => match stored_numbers(Some(v), "custom uvs", assets)? {
+            Some(values) => pairs(&values, "custom uvs")?,
+            None => points2(Some(v), "custom uvs")?,
+        },
         None => Vec::new(),
     };
-    let colors: Vec<Vec4> = match fields.get("colors").filter(|v| !v.is_null()) {
-        Some(v) => rgba_list(v, "custom colors")?,
-        None => Vec::new(),
-    };
+    let colors = colors_or_none(fields.get("colors"), "custom colors", assets)?;
     let mesh = Mesh { positions, normals, uvs, colors, indices, ..Mesh::default() };
     mesh.check()?;
     Ok(mesh)
@@ -3219,12 +3258,15 @@ fn points2(value: Option<&Value>, what: &str) -> Result<Vec<Vec2>> {
     if arr[0].is_array() {
         arr.iter().map(|item| vec2_pair(Some(item), what)).collect()
     } else {
-        let vals = numbers(value, what)?;
-        if !vals.len().is_multiple_of(2) {
-            return Err(Error::new(format!("{what} need two numbers per point, not {}", vals.len())));
-        }
-        Ok(vals.as_chunks::<2>().0.iter().map(|p| Vec2::new(p[0], p[1])).collect())
+        pairs(&numbers(value, what)?, what)
     }
+}
+
+fn pairs(values: &[f32], what: &str) -> Result<Vec<Vec2>> {
+    if !values.len().is_multiple_of(2) {
+        return Err(Error::new(format!("{what} need two numbers per point, not {}", values.len())));
+    }
+    Ok(values.as_chunks::<2>().0.iter().map(|p| Vec2::new(p[0], p[1])).collect())
 }
 
 fn draw_range(value: Option<&Value>) -> Result<[f32; 2]> {
@@ -3252,12 +3294,15 @@ fn rgba_list(value: &Value, what: &str) -> Result<Vec<Vec4>> {
     if arr[0].is_array() {
         arr.iter().map(|item| color4(Some(item), what)).collect()
     } else {
-        let vals = numbers(Some(value), what)?;
-        if !vals.len().is_multiple_of(4) {
-            return Err(Error::new(format!("{what} need four numbers per color, not {}", vals.len())));
-        }
-        Ok(vals.as_chunks::<4>().0.iter().map(|c| srgb_color(c[0], c[1], c[2]).extend(c[3])).collect())
+        rgba_groups(&numbers(Some(value), what)?, what)
     }
+}
+
+fn rgba_groups(values: &[f32], what: &str) -> Result<Vec<Vec4>> {
+    if !values.len().is_multiple_of(4) {
+        return Err(Error::new(format!("{what} need four numbers per color, not {}", values.len())));
+    }
+    Ok(values.as_chunks::<4>().0.iter().map(|c| srgb_color(c[0], c[1], c[2]).extend(c[3])).collect())
 }
 
 fn u32_range(value: Option<&Value>, what: &str, min: u32, max: u32) -> Result<u32> {
@@ -3965,7 +4010,10 @@ fn outlines(value: Option<&Value>, what: &str) -> Result<Vec<Vec<Vec2>>> {
 }
 
 fn points(value: Option<&Value>, what: &str) -> Result<Vec<Vec3>> {
-    let values = numbers(value, what)?;
+    triples(&numbers(value, what)?, what)
+}
+
+fn triples(values: &[f32], what: &str) -> Result<Vec<Vec3>> {
     if !values.len().is_multiple_of(3) {
         return Err(Error::new(format!("{what} need three numbers per point, not {}", values.len())));
     }
@@ -4512,6 +4560,20 @@ fn color4(value: Option<&Value>, what: &str) -> Result<Vec4> {
     }
 }
 
+fn single(number: f64, what: &str) -> Result<f32> {
+    let narrowed = number as f32;
+    if narrowed.is_finite() {
+        Ok(narrowed)
+    } else {
+        Err(Error::new(format!("{what} must be a finite number, not {number}")))
+    }
+}
+
+fn index_of(number: f64) -> Option<u32> {
+    let index = number as u32;
+    (f64::from(index) == number).then_some(index)
+}
+
 fn number(value: Option<&Value>, what: &str) -> Result<f32> {
     match value.and_then(Value::as_f64) {
         Some(number) if number.is_finite() && (number as f32).is_finite() => Ok(number as f32),
@@ -4873,6 +4935,47 @@ mod tests {
             assert_eq!(error.message(), format!("Scene3D: path mode does not draw {name}"));
             parse("", object)?;
             parse(r#","quality":{"mode":"path"},"output":"normal""#, object)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stored_list_is_read_as_the_list_written_out() -> Result<()> {
+        struct Lists;
+        impl Assets for Lists {
+            fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>> {
+                StubAssets.model(src)
+            }
+            fn texture(&mut self, src: &str) -> Result<Arc<Texture>> {
+                StubAssets.texture(src)
+            }
+            fn stored(&mut self, id: &str) -> Result<Arc<[f64]>> {
+                match id {
+                    "positions" => Ok(Arc::from([0.0, 0.0, 0.0, 1.0, 0.0, 0.1, 0.0, 1.0, 0.0])),
+                    "indices" => Ok(Arc::from([0.0, 1.0, 2.0])),
+                    "half" => Ok(Arc::from([0.0, 1.5, 2.0])),
+                    "short" => Ok(Arc::from([0.0, 1.0])),
+                    _ => Err(Error::new(format!("no list {id}"))),
+                }
+            }
+        }
+        let parse = |positions: &str, indices: &str| {
+            let object = format!(
+                r#"{{"kind":"custom","component":"CustomMesh3D","positions":{positions},"indices":{indices},"matrix":{IDENTITY_M}}}"#
+            );
+            parse_scene(&format!(r#"{{{SCENE_HEAD},"objects":[{object}]}}"#), &mut Lists)
+        };
+        let by_id = parse(r#"{"stored":"positions"}"#, r#"{"stored":"indices"}"#)?;
+        let written = parse("[[0,0,0],[1,0,0.1],[0,1,0]]", "[0,1,2]")?;
+        assert_eq!(format!("{:?}", by_id.objects), format!("{:?}", written.objects));
+        for (positions, indices, wanted) in [
+            ("positions", "half", "custom index must be a non-negative integer, not 1.5"),
+            ("short", "indices", "need three numbers per point, not 2"),
+            ("gone", "indices", "no list gone"),
+        ] {
+            let stored = |id: &str| format!(r#"{{"stored":"{id}"}}"#);
+            let error = parse(&stored(positions), &stored(indices)).expect_err(wanted);
+            assert!(error.message().contains(wanted), "{}", error.message());
         }
         Ok(())
     }

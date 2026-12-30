@@ -225,6 +225,40 @@ fn a_sweeping_panel_given_in_tsx_lights_a_chrome_ball() {
 }
 
 #[test]
+fn a_grid_of_400_steps_renders_the_same_at_any_worker_count() {
+    let stage = Stage::new();
+    std::fs::write(
+        stage.entry("grid.tsx"),
+        r##"import { mount } from "nsh";
+import { Composition, Scene3D, Surface3D, useCurrentFrame } from "supermotion";
+
+const wave = (u: number, v: number, time: number): [number, number, number] => [
+  u * 4 - 2,
+  Math.sin(u * 9 + time) * Math.cos(v * 7) * 0.3,
+  v * 4 - 2,
+];
+
+function Grid() {
+  const frame = useCurrentFrame();
+  return (
+    <Scene3D width={96} height={54} background="#000000" camera={{ position: [0, 3, 4], target: [0, 0, 0] }}>
+      <Surface3D steps={400} fn={(u, v) => wave(u, v, frame() * 0.4)} material={{ color: "#e07050" }} />
+    </Scene3D>
+  );
+}
+
+mount(() => <Composition id="grid" width={96} height={54} fps={10} durationInFrames={3} component={Grid} />);
+"##,
+    )
+    .expect("writes the entry");
+    let frames = |workers| stage.render("grid.tsx", "grid", |job| job.concurrency = Some(workers)).expect("renders");
+    let one = frames(1);
+    assert_eq!(one.len(), 3);
+    assert!(one[0] != one[2], "the grid moves");
+    assert!(one == frames(3), "the frames depend on the worker count");
+}
+
+#[test]
 fn a_triplanar_map_and_moving_caustics_given_in_tsx_render_on_both_renderers() {
     let stage = Stage::new();
     let renderers = if have_gpu() { vec![Renderer::Cpu, Renderer::Gpu] } else { vec![Renderer::Cpu] };
