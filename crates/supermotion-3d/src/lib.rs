@@ -5,6 +5,7 @@ mod contact;
 mod data;
 mod decal;
 mod deform;
+mod emitter;
 mod env_map;
 mod equirect;
 mod error;
@@ -86,4 +87,4 @@ pub use sdf::{
 };
 pub use surface_maps::{SurfaceMap, SurfaceMaps};
 pub use text3d::{FontBook, Glyph3D, Text3DOptions, TextAlign, text_contours, text_glyphs, text_mesh};
-pub use volume::{Volume, VolumeKind};
+pub use volume::{Ramp, Volume, VolumeKind};

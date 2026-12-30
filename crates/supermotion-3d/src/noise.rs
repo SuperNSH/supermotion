@@ -350,8 +350,16 @@ pub fn curl2d(x: f64, y: f64, z: f64, seed: &Seed) -> [f64; 2] {
     curl2d_u32(x, y, z, seed_of(seed))
 }
 
-pub fn curl3d(x: f64, y: f64, z: f64, seed: &Seed) -> [f64; 3] {
+pub(crate) fn curl_seeds(seed: &Seed) -> [u32; 3] {
     let (a, b, c) = curl3d_seeds(seed);
+    [a, b, c]
+}
+
+pub fn curl3d(x: f64, y: f64, z: f64, seed: &Seed) -> [f64; 3] {
+    seeded_curl3d(x, y, z, curl_seeds(seed))
+}
+
+pub(crate) fn seeded_curl3d(x: f64, y: f64, z: f64, [a, b, c]: [u32; 3]) -> [f64; 3] {
     let h = CURL_STEP;
     let two_h = 2.0 * h;
     let (dz_a, dy_a) = with_perm(a, |perm| {

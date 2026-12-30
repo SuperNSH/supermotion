@@ -10,6 +10,8 @@ struct Volume {
     light: vec4f,
     ambient: vec4f,
     info: vec4u,
+    albedo: vec4f,
+    stops: array<vec4f, 4>,
 }
 
 @group(0) @binding(0) var<uniform> volume: Volume;
@@ -119,11 +121,15 @@ fn extinction() -> f32 {
 fn glow(q: vec3f, amount: f32) -> vec3f {
     if volume.info.x == FIRE {
         let heat = clamp(amount * (1.2 - 0.6 * (q.y * 0.5 + 0.5)), 0.0, 1.0);
-        return vec3f(4.0 * heat, 1.6 * heat * heat, 0.5 * heat * heat * heat * heat);
-    }
-    var albedo = vec3f(0.22, 0.22, 0.24);
-    if volume.info.x == CLOUD {
-        albedo = vec3f(0.9, 0.9, 0.92);
+        let brightness = volume.albedo.w;
+        if volume.info.z > 0u {
+            let last = volume.info.z - 1u;
+            let along = heat * f32(last);
+            let low = min(u32(along), last);
+            let high = min(low + 1u, last);
+            return mix(volume.stops[low].xyz, volume.stops[high].xyz, along - f32(low)) * (heat * brightness);
+        }
+        return vec3f(4.0 * heat, 1.6 * heat * heat, 0.5 * heat * heat * heat * heat) * brightness;
     }
     var shade = 0.0;
     if any(volume.light.xyz != vec3f(0.0)) {
@@ -131,7 +137,7 @@ fn glow(q: vec3f, amount: f32) -> vec3f {
             shade += thickness(q + volume.to_light.xyz * (LIGHT_STEP * (f32(i) + 0.5)));
         }
     }
-    return albedo * (volume.light.xyz * exp(-shade * extinction() * LIGHT_STEP) + volume.ambient.xyz);
+    return volume.albedo.xyz * (volume.light.xyz * exp(-shade * extinction() * LIGHT_STEP) + volume.ambient.xyz);
 }
 
 @fragment

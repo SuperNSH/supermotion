@@ -130,7 +130,7 @@ pub(crate) fn check_lights(lights: &[Light]) -> Result<()> {
     let count = lights.iter().filter(|light| light.kind != LightKind::Ambient).count();
     if count > MAX_LIGHTS {
         return Err(Error::new(format!(
-            "Scene3D: a scene takes up to {MAX_LIGHTS} lights besides ambient ones, this one has {count}; remove some or merge them"
+            "Scene3D: a scene takes up to {MAX_LIGHTS} lights besides ambient ones, this one has {count}; remove some or merge them (the light of a Volume3D counts)"
         )));
     }
     for light in lights {
@@ -1181,6 +1181,7 @@ pub(crate) struct MaterialExtras {
     pub(crate) stencil: Option<StencilState>,
     pub(crate) data: Option<Box<crate::data::DataShade>>,
     pub(crate) light_mask: u128,
+    pub(crate) soft: f32,
 }
 
 impl MaterialExtras {
@@ -1200,6 +1201,7 @@ impl MaterialExtras {
             && self.stencil.is_none()
             && self.data.is_none()
             && self.light_mask == u128::MAX
+            && self.soft == 0.0
     }
 }
 
@@ -1221,6 +1223,7 @@ impl Default for MaterialExtras {
             stencil: None,
             data: None,
             light_mask: u128::MAX,
+            soft: 0.0,
         }
     }
 }
@@ -1355,6 +1358,7 @@ impl Material {
             || matches!(self.blending, Blending::Additive | Blending::Multiply)
             || self.point_disc
             || self.transmission > 0.0
+            || self.soft() > 0.0
             || self.shader.as_ref().is_some_and(|shader| shader.transparent)
         {
             return true;
@@ -1415,6 +1419,18 @@ impl Material {
             return;
         }
         self.extras_mut().light_mask = light_mask;
+        self.compact_extras();
+    }
+
+    pub fn soft(&self) -> f32 {
+        self.extras.as_deref().map_or(0.0, |e| e.soft)
+    }
+
+    pub fn set_soft(&mut self, soft: f32) {
+        if soft == 0.0 && self.extras.is_none() {
+            return;
+        }
+        self.extras_mut().soft = soft;
         self.compact_extras();
     }
 
@@ -1702,6 +1718,21 @@ impl Material {
                 self.light_map_intensity()
             )));
         }
+        let soft = self.soft();
+        if !(soft.is_finite() && soft >= 0.0) {
+            return Err(Error::new(format!("material soft must be a finite number 0 or above, not {soft}")));
+        }
+        if soft > 0.0 {
+            for (name, present) in [
+                ("transmission", self.transmission > 0.0),
+                ("shadowCatcher", self.shadow_catcher.is_some()),
+                ("a shader", self.shader.is_some()),
+            ] {
+                if present {
+                    return Err(Error::new(format!("Material: soft cannot be combined with {name}")));
+                }
+            }
+        }
         if self.clip_planes().len() > MAX_CLIP_PLANES {
             return Err(Error::new(format!(
                 "material accepts at most {MAX_CLIP_PLANES} clipPlanes, not {}",
@@ -1794,8 +1825,16 @@ pub fn check_transform(matrix: &Mat4) -> Result<()> {
     Ok(())
 }
 
+fn check_soft(component: &str, soft: f32) -> Result<()> {
+    if soft.is_finite() && soft >= 0.0 {
+        return Ok(());
+    }
+    Err(Error::new(format!("{component}: soft must be a finite number 0 or above, not {soft}")))
+}
+
 pub(crate) fn check_points(
     positions: &[Vec3],
+    tails: &[Vec3],
     colors: &[Vec4],
     sizes: &[f32],
     size: f32,
@@ -1804,8 +1843,10 @@ pub(crate) fn check_points(
     matrix: &Mat4,
     shader: Option<&ShaderMaterial>,
     attributes: &[(String, Vec<f32>)],
+    soft: f32,
 ) -> Result<()> {
     check_transform(matrix).map_err(|error| Error::new(format!("Points3D: {}", error.message())))?;
+    check_soft("Points3D", soft)?;
     if !(size.is_finite() && size > 0.0) {
         return Err(Error::new(format!("Points3D: size must be a finite number above 0, not {size}")));
     }
@@ -1814,6 +1855,16 @@ pub(crate) fn check_points(
     }
     if positions.iter().any(|point| !point.is_finite()) {
         return Err(Error::new("Points3D: positions must be finite numbers"));
+    }
+    if !tails.is_empty() && tails.len() != positions.len() {
+        return Err(Error::new(format!(
+            "Points3D: tails length {} must match positions length {}",
+            tails.len(),
+            positions.len()
+        )));
+    }
+    if tails.iter().any(|tail| !tail.is_finite()) {
+        return Err(Error::new("Points3D: tails must be finite numbers"));
     }
     if !colors.is_empty() && colors.len() != positions.len() {
         return Err(Error::new(format!(
@@ -1866,6 +1917,9 @@ pub(crate) fn check_points(
         attr_names.push(name.as_str());
     }
     if let Some(shader) = shader {
+        if soft > 0.0 {
+            return Err(Error::new("Points3D: soft cannot be combined with a shader"));
+        }
         shader.check_point(&attr_names)?;
     }
     Ok(())
@@ -1879,8 +1933,10 @@ pub(crate) fn check_sprite(
     color: Vec4,
     texture: Option<&Texture>,
     matrix: &Mat4,
+    soft: f32,
 ) -> Result<()> {
     check_transform(matrix).map_err(|error| Error::new(format!("Sprite3D: {}", error.message())))?;
+    check_soft("Sprite3D", soft)?;
     if !position.is_finite() {
         return Err(Error::new("Sprite3D: position must be finite numbers"));
     }
@@ -2035,6 +2091,7 @@ pub enum Object {
     },
     Points {
         positions: Vec<Vec3>,
+        tails: Vec<Vec3>,
         colors: Vec<Vec4>,
         sizes: Vec<f32>,
         size: f32,
@@ -2045,6 +2102,7 @@ pub enum Object {
         matrix: Mat4,
         shader: Option<Box<ShaderMaterial>>,
         attributes: Vec<(String, Vec<f32>)>,
+        soft: f32,
     },
     Sprite {
         position: Vec3,
@@ -2058,6 +2116,7 @@ pub enum Object {
         texture: Option<Arc<Texture>>,
         matrix: Mat4,
         axis_lock_y: bool,
+        soft: f32,
     },
     Reflector {
         width: f32,
@@ -2301,7 +2360,12 @@ pub struct Dof {
     pub blades: u32,
     pub blade_rotation: f32,
     pub squeeze: f32,
+    pub samples: u32,
 }
+
+pub(crate) const MIN_DOF_SAMPLES: u32 = 8;
+pub(crate) const MAX_DOF_SAMPLES: u32 = 128;
+pub(crate) const DEFAULT_DOF_SAMPLES: u32 = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -2338,7 +2402,15 @@ impl GodRays {
 
 impl Default for Dof {
     fn default() -> Self {
-        Self { focus_distance: 5.0, aperture: 1.0, max_blur: 0.02, blades: 0, blade_rotation: 0.0, squeeze: 1.0 }
+        Self {
+            focus_distance: 5.0,
+            aperture: 1.0,
+            max_blur: 0.02,
+            blades: 0,
+            blade_rotation: 0.0,
+            squeeze: 1.0,
+            samples: DEFAULT_DOF_SAMPLES,
+        }
     }
 }
 
@@ -2370,6 +2442,12 @@ impl Dof {
         }
         if !(1.0..=4.0).contains(&self.squeeze) {
             return Err(Error::new(format!("Scene3D: dof squeeze must be from 1 to 4, not {}", self.squeeze)));
+        }
+        if !(MIN_DOF_SAMPLES..=MAX_DOF_SAMPLES).contains(&self.samples) {
+            return Err(Error::new(format!(
+                "Scene3D: dof samples must be a whole number from {MIN_DOF_SAMPLES} to {MAX_DOF_SAMPLES}, not {}",
+                self.samples
+            )));
         }
         Ok(())
     }

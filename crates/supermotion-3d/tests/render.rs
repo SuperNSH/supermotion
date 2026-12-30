@@ -435,6 +435,7 @@ fn invalid_clip_plane_fails_naming_clip_plane() {
 fn points_render_soft_circular_billboards_with_perspective_attenuation_and_uniform_mode() -> Result<()> {
     let mut scene = lit_scene(vec![Object::Points {
         positions: vec![Vec3::new(-0.8, 0.0, 2.0), Vec3::new(0.8, 0.0, -2.0)],
+        tails: Vec::new(),
         colors: Vec::new(),
         sizes: Vec::new(),
         size: 0.6,
@@ -445,6 +446,7 @@ fn points_render_soft_circular_billboards_with_perspective_attenuation_and_unifo
         matrix: Mat4::IDENTITY,
         shader: None,
         attributes: Vec::new(),
+        soft: 0.0,
     }]);
     scene.antialias = 2;
     let img = render(&scene, 160, 120, 1)?;
@@ -459,6 +461,7 @@ fn points_render_soft_circular_billboards_with_perspective_attenuation_and_unifo
 
     let mut no_atten = lit_scene(vec![Object::Points {
         positions: vec![Vec3::new(-0.8, 0.0, 2.0), Vec3::new(0.8, 0.0, -2.0)],
+        tails: Vec::new(),
         colors: Vec::new(),
         sizes: Vec::new(),
         size: 20.0,
@@ -469,6 +472,7 @@ fn points_render_soft_circular_billboards_with_perspective_attenuation_and_unifo
         matrix: Mat4::IDENTITY,
         shader: None,
         attributes: Vec::new(),
+        soft: 0.0,
     }]);
     no_atten.antialias = 1;
     let fixed_img = render(&no_atten, 160, 120, 1)?;
@@ -485,6 +489,7 @@ fn points_render_soft_circular_billboards_with_perspective_attenuation_and_unifo
 fn points_support_per_point_colors_sizes_additive_blending_occlusion_and_textures() -> Result<()> {
     let normal_scene = lit_scene(vec![Object::Points {
         positions: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)],
+        tails: Vec::new(),
         colors: vec![Vec4::new(0.0, 0.0, 1.0, 1.0), Vec4::new(0.4, 0.1, 0.0, 0.5)],
         sizes: vec![0.4, 0.9],
         size: 0.2,
@@ -495,6 +500,7 @@ fn points_support_per_point_colors_sizes_additive_blending_occlusion_and_texture
         matrix: Mat4::IDENTITY,
         shader: None,
         attributes: Vec::new(),
+        soft: 0.0,
     }]);
     let normal_img = render(&normal_scene, 64, 64, 1)?;
     let center = pixel(&normal_img, 32, 32);
@@ -502,6 +508,7 @@ fn points_support_per_point_colors_sizes_additive_blending_occlusion_and_texture
 
     let additive_scene = lit_scene(vec![Object::Points {
         positions: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)],
+        tails: Vec::new(),
         colors: vec![Vec4::new(0.5, 0.1, 0.0, 1.0), Vec4::new(0.5, 0.1, 0.0, 1.0)],
         sizes: vec![0.8, 0.8],
         size: 0.2,
@@ -512,10 +519,12 @@ fn points_support_per_point_colors_sizes_additive_blending_occlusion_and_texture
         matrix: Mat4::IDENTITY,
         shader: None,
         attributes: Vec::new(),
+        soft: 0.0,
     }]);
     let add_img = render(&additive_scene, 64, 64, 1)?;
     let single_scene = lit_scene(vec![Object::Points {
         positions: vec![Vec3::new(0.0, 0.0, 0.0)],
+        tails: Vec::new(),
         colors: vec![Vec4::new(0.5, 0.1, 0.0, 1.0)],
         sizes: vec![0.8],
         size: 0.2,
@@ -526,6 +535,7 @@ fn points_support_per_point_colors_sizes_additive_blending_occlusion_and_texture
         matrix: Mat4::IDENTITY,
         shader: None,
         attributes: Vec::new(),
+        soft: 0.0,
     }]);
     let single_img = render(&single_scene, 64, 64, 1)?;
     assert!(
@@ -539,6 +549,7 @@ fn points_support_per_point_colors_sizes_additive_blending_occlusion_and_texture
         cube_at(0.0, 1.5, Vec4::new(0.0, 0.0, 1.0, 1.0))?,
         Object::Points {
             positions: vec![Vec3::new(-0.35, 0.0, -1.5), Vec3::new(0.35, 0.0, 1.5)],
+            tails: Vec::new(),
             colors: vec![Vec4::new(1.0, 0.0, 0.0, 1.0), Vec4::new(0.0, 1.0, 0.0, 1.0)],
             sizes: Vec::new(),
             size: 0.5,
@@ -549,6 +560,7 @@ fn points_support_per_point_colors_sizes_additive_blending_occlusion_and_texture
             matrix: Mat4::IDENTITY,
             shader: None,
             attributes: Vec::new(),
+            soft: 0.0,
         },
     ]);
     let occ_img = render(&occluded_scene, 80, 80, 1)?;
@@ -564,6 +576,7 @@ fn points_support_per_point_colors_sizes_additive_blending_occlusion_and_texture
     ));
     let tex_scene = lit_scene(vec![Object::Points {
         positions: vec![Vec3::ZERO],
+        tails: Vec::new(),
         colors: Vec::new(),
         sizes: Vec::new(),
         size: 1.5,
@@ -574,6 +587,7 @@ fn points_support_per_point_colors_sizes_additive_blending_occlusion_and_texture
         matrix: Mat4::IDENTITY,
         shader: None,
         attributes: Vec::new(),
+        soft: 0.0,
     }]);
     let tex_img = render(&tex_scene, 64, 64, 1)?;
     assert!(pixel(&tex_img, 24, 32)[0] > 200 && pixel(&tex_img, 24, 32)[1] < 20);
@@ -586,6 +600,7 @@ fn points_validation_errors_name_points3d_and_cpu_determinism_holds() -> Result<
     let invalid = [
         Object::Points {
             positions: vec![Vec3::ZERO, Vec3::X],
+            tails: Vec::new(),
             colors: vec![Vec4::ONE],
             sizes: Vec::new(),
             size: 0.1,
@@ -596,9 +611,11 @@ fn points_validation_errors_name_points3d_and_cpu_determinism_holds() -> Result<
             matrix: Mat4::IDENTITY,
             shader: None,
             attributes: Vec::new(),
+            soft: 0.0,
         },
         Object::Points {
             positions: vec![Vec3::ZERO, Vec3::X],
+            tails: Vec::new(),
             colors: Vec::new(),
             sizes: vec![0.1],
             size: 0.1,
@@ -609,9 +626,11 @@ fn points_validation_errors_name_points3d_and_cpu_determinism_holds() -> Result<
             matrix: Mat4::IDENTITY,
             shader: None,
             attributes: Vec::new(),
+            soft: 0.0,
         },
         Object::Points {
             positions: vec![Vec3::ZERO],
+            tails: Vec::new(),
             colors: Vec::new(),
             sizes: Vec::new(),
             size: -0.1,
@@ -622,9 +641,11 @@ fn points_validation_errors_name_points3d_and_cpu_determinism_holds() -> Result<
             matrix: Mat4::IDENTITY,
             shader: None,
             attributes: Vec::new(),
+            soft: 0.0,
         },
         Object::Points {
             positions: vec![Vec3::new(f32::NAN, 0.0, 0.0)],
+            tails: Vec::new(),
             colors: Vec::new(),
             sizes: Vec::new(),
             size: 0.1,
@@ -635,6 +656,7 @@ fn points_validation_errors_name_points3d_and_cpu_determinism_holds() -> Result<
             matrix: Mat4::IDENTITY,
             shader: None,
             attributes: Vec::new(),
+            soft: 0.0,
         },
     ];
     for obj in invalid {
@@ -646,6 +668,7 @@ fn points_validation_errors_name_points3d_and_cpu_determinism_holds() -> Result<
         positions: (0..24)
             .map(|i| Vec3::new((i % 6) as f32 * 0.3 - 0.75, (i / 6) as f32 * 0.3 - 0.45, (i % 5) as f32 * 0.2))
             .collect(),
+        tails: Vec::new(),
         colors: (0..24).map(|i| Vec4::new((i as f32) / 24.0, 0.4, 1.0 - (i as f32) / 24.0, 0.75)).collect(),
         sizes: (0..24).map(|i| 0.25 + (i % 3) as f32 * 0.1).collect(),
         size: 0.3,
@@ -656,9 +679,171 @@ fn points_validation_errors_name_points3d_and_cpu_determinism_holds() -> Result<
         matrix: Mat4::from_rotation_y(0.35),
         shader: None,
         attributes: Vec::new(),
+        soft: 0.0,
     }]);
     det_scene.antialias = 2;
     assert_eq!(render(&det_scene, 96, 72, 1)?.rgba, render(&det_scene, 96, 72, 4)?.rgba);
+    Ok(())
+}
+
+fn soft_card(position: Vec3, size: f32, soft: f32, depth_test: bool) -> Object {
+    Object::Sprite {
+        position,
+        size: glam::Vec2::splat(size),
+        center: glam::Vec2::splat(0.5),
+        rotation: 0.0,
+        color: Vec4::ONE,
+        size_attenuation: true,
+        blending: Blending::Normal,
+        depth_test,
+        texture: None,
+        axis_lock_y: false,
+        matrix: Mat4::IDENTITY,
+        soft,
+    }
+}
+
+fn over_black_floor(object: Object) -> Result<Scene> {
+    let mut black = Material::default();
+    black.color = Vec4::new(0.0, 0.0, 0.0, 1.0);
+    black.unlit = true;
+    let mesh = Arc::new(primitive("box", &[40.0, 0.2, 40.0])?);
+    let floor = Object::Mesh { mesh, matrix: Mat4::from_translation(Vec3::new(0.0, -0.1, 0.0)), material: black };
+    let mut scene = lit_scene(vec![floor, object]);
+    scene.camera.position = Vec3::new(0.0, 4.0, 4.0);
+    scene.camera.target = Vec3::ZERO;
+    Ok(scene)
+}
+
+fn largest_step_at_the_floor(image: &Image) -> u8 {
+    let red = |y: u32| pixel(image, 120, y)[0];
+    (90..200).map(|y| red(y).abs_diff(red(y + 1))).max().unwrap_or(0)
+}
+
+#[test]
+fn a_soft_card_fades_into_the_floor_it_passes_through() -> Result<()> {
+    let through =
+        |soft: f32| render(&over_black_floor(soft_card(Vec3::new(0.0, 0.3, 0.0), 2.0, soft, true))?, 240, 240, 1);
+    let (hard, soft) = (through(0.0)?, through(0.5)?);
+    let (cut, fade) = (largest_step_at_the_floor(&hard), largest_step_at_the_floor(&soft));
+    assert!(cut > 200, "a hard card is cut in one step: {cut}");
+    assert!(fade < cut / 4, "the fade steps by {fade}, the cut by {cut}");
+    assert_eq!(pixel(&soft, 120, 80), pixel(&hard, 120, 80), "above the fade the card is at full strength");
+    Ok(())
+}
+
+#[test]
+fn soft_changes_nothing_far_from_a_surface_or_without_the_depth_test() -> Result<()> {
+    for (position, size, depth_test) in [(Vec3::new(0.0, 2.0, 2.0), 1.0, true), (Vec3::new(0.0, 0.3, 0.0), 2.0, false)]
+    {
+        let draw = |soft: f32| render(&over_black_floor(soft_card(position, size, soft, depth_test))?, 160, 160, 1);
+        let hard = draw(0.0)?;
+        assert!(hard.rgba.as_chunks::<4>().0.iter().any(|texel| texel[0] > 200), "the card shows at {position}");
+        assert!(draw(0.5)? == hard, "soft changed a card at {position}, depth test {depth_test}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_soft_material_fades_at_full_opacity_and_ignores_see_through_depth() -> Result<()> {
+    let upright = |soft: f32| -> Result<u8> {
+        let mut material = Material::default();
+        material.color = Vec4::ONE;
+        material.unlit = true;
+        material.set_soft(soft);
+        let mesh = Arc::new(primitive("box", &[2.0, 2.0, 0.02])?);
+        let scene = over_black_floor(Object::Mesh { mesh, matrix: Mat4::IDENTITY, material })?;
+        Ok(largest_step_at_the_floor(&render(&scene, 240, 240, 1)?))
+    };
+    let (cut, fade) = (upright(0.0)?, upright(0.8)?);
+    assert!(cut > 200 && fade < cut / 4, "the fade steps by {fade}, the cut by {cut}");
+
+    let behind = |depth_write: bool| -> Result<Image> {
+        let mut pane = Material::default();
+        pane.color = Vec4::new(0.9, 0.3, 0.1, 0.3);
+        pane.unlit = true;
+        pane.set_depth_write(Some(depth_write));
+        let mesh = Arc::new(primitive("box", &[3.0, 3.0, 0.02])?);
+        let toward_camera = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_4);
+        let mut scene = over_black_floor(soft_card(Vec3::new(0.0, 2.0, 2.0), 1.0, 0.5, true))?;
+        let matrix = Mat4::from_translation(Vec3::new(0.0, 1.9, 1.9)) * toward_camera;
+        scene.objects.push(Object::Mesh { mesh, matrix, material: pane });
+        render(&scene, 160, 160, 1)
+    };
+    assert!(behind(true)? == behind(false)?, "a card fades against opaque depth only");
+    Ok(())
+}
+
+#[test]
+fn soft_cards_are_the_same_at_any_thread_count() -> Result<()> {
+    let mut scene = over_black_floor(soft_card(Vec3::new(0.0, 0.3, 0.0), 2.0, 0.5, true))?;
+    scene.antialias = 2;
+    let mut veil = Material::default();
+    veil.color = Vec4::new(0.2, 0.4, 0.9, 0.4);
+    veil.set_depth_write(Some(true));
+    let mesh = Arc::new(primitive("sphere", &[0.6])?);
+    scene.objects.push(Object::Mesh { mesh, matrix: Mat4::from_translation(Vec3::new(0.4, 0.5, 0.6)), material: veil });
+    let one = render(&scene, 160, 120, 1)?;
+    for threads in [2, 5, 8] {
+        assert!(render(&scene, 160, 120, threads)? == one, "{threads} threads paint other bytes than one");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_streak_reaches_back_to_its_tail_and_is_a_disc_when_it_points_at_the_camera() -> Result<()> {
+    let draw = |position: Vec3, tails: Vec<Vec3>| {
+        let mut scene = lit_scene(vec![Object::Points {
+            positions: vec![position],
+            tails,
+            colors: Vec::new(),
+            sizes: Vec::new(),
+            size: 0.5,
+            color: Vec4::ONE,
+            size_attenuation: true,
+            blending: Blending::Normal,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+            shader: None,
+            attributes: Vec::new(),
+            soft: 0.0,
+        }]);
+        scene.camera.position = Vec3::new(0.0, 0.0, 5.0);
+        scene.camera.target = Vec3::ZERO;
+        scene.camera.fov_y_degrees = 45.0;
+        render(&scene, 240, 240, 1)
+    };
+    let streak = draw(Vec3::new(1.0, 0.0, 0.0), vec![Vec3::new(-0.5, 0.0, 0.0)])?;
+    let middle = 120 + (0.25f32 * 57.94) as u32;
+    let wide = (0..240).filter(|&x| pixel(&streak, x, 120)[3] > 0).count();
+    let tall = (0..240).filter(|&y| pixel(&streak, middle, y)[3] > 0).count();
+    assert!((111..=118).contains(&wide), "1.5 of trail and 0.5 of disc is 116 pixels, not {wide}");
+    assert!((26..=30).contains(&tall), "0.5 of disc is 29 pixels, not {tall}");
+
+    let head_on = draw(Vec3::Z, vec![-Vec3::Z])?;
+    assert!(head_on == draw(Vec3::Z, Vec::new())?, "a streak straight at the camera is a disc");
+    Ok(())
+}
+
+#[test]
+fn a_bad_soft_or_tail_is_named() -> Result<()> {
+    let sprite = lit_scene(vec![soft_card(Vec3::ZERO, 1.0, -1.0, true)]);
+    let error = render(&sprite, 16, 16, 1).expect_err("a negative soft");
+    assert_eq!(error.message(), "Sprite3D: soft must be a finite number 0 or above, not -1");
+    let mut material = Material::default();
+    material.set_soft(f32::NAN);
+    let mesh = Arc::new(primitive("box", &[1.0, 1.0, 1.0])?);
+    let scene = lit_scene(vec![Object::Mesh { mesh, matrix: Mat4::IDENTITY, material }]);
+    let error = render(&scene, 16, 16, 1).expect_err("a soft that is not a number");
+    assert!(error.message().contains("material soft must be a finite number 0 or above"), "{}", error.message());
+
+    let mut glass = Material::default();
+    glass.transmission = 1.0;
+    glass.set_soft(0.5);
+    let mesh = Arc::new(primitive("box", &[1.0, 1.0, 1.0])?);
+    let scene = lit_scene(vec![Object::Mesh { mesh, matrix: Mat4::IDENTITY, material: glass }]);
+    let error = render(&scene, 16, 16, 1).expect_err("soft glass");
+    assert_eq!(error.message(), "Material: soft cannot be combined with transmission");
     Ok(())
 }
 
@@ -680,6 +865,7 @@ fn sprite_faces_camera_anchors_center_and_rolls_in_plane() -> Result<()> {
         texture: Some(quad_tex.clone()),
         axis_lock_y: false,
         matrix: Mat4::IDENTITY,
+        soft: 0.0,
     }]);
     angled.camera.position = Vec3::new(3.0, 2.0, 4.0);
     angled.camera.target = Vec3::ZERO;
@@ -705,6 +891,7 @@ fn sprite_faces_camera_anchors_center_and_rolls_in_plane() -> Result<()> {
         texture: None,
         axis_lock_y: false,
         matrix: Mat4::IDENTITY,
+        soft: 0.0,
     }]);
     let corner_img = render(&corner_scene, 64, 64, 1)?;
     assert_eq!(pixel(&corner_img, 24, 40)[3], 0, "bottom-left outside center=[0,0] stays empty");
@@ -724,6 +911,7 @@ fn sprite_faces_camera_anchors_center_and_rolls_in_plane() -> Result<()> {
             texture: None,
             axis_lock_y: false,
             matrix: Mat4::IDENTITY,
+            soft: 0.0,
         }])
     };
     let span = |img: &Image| {
@@ -781,6 +969,7 @@ fn sprite_supports_map_depth_test_blending_and_size_attenuation() -> Result<()> 
             texture: None,
             axis_lock_y: false,
             matrix: Mat4::IDENTITY,
+            soft: 0.0,
         },
         Object::Sprite {
             position: Vec3::new(0.35, 0.0, -1.5),
@@ -794,6 +983,7 @@ fn sprite_supports_map_depth_test_blending_and_size_attenuation() -> Result<()> 
             texture: Some(tex),
             axis_lock_y: false,
             matrix: Mat4::IDENTITY,
+            soft: 0.0,
         },
     ]);
     let occ_img = render(&occ_scene, 96, 96, 1)?;
@@ -823,6 +1013,7 @@ fn sprite_supports_map_depth_test_blending_and_size_attenuation() -> Result<()> 
             texture: None,
             axis_lock_y: false,
             matrix: Mat4::IDENTITY,
+            soft: 0.0,
         },
         Object::Sprite {
             position: Vec3::new(0.9, 0.0, -2.0),
@@ -836,6 +1027,7 @@ fn sprite_supports_map_depth_test_blending_and_size_attenuation() -> Result<()> 
             texture: None,
             axis_lock_y: false,
             matrix: Mat4::IDENTITY,
+            soft: 0.0,
         },
     ]);
     let fixed = render(&no_atten, 160, 120, 1)?;
@@ -867,6 +1059,7 @@ fn sprite_supports_map_depth_test_blending_and_size_attenuation() -> Result<()> 
             texture: None,
             axis_lock_y: false,
             matrix: Mat4::IDENTITY,
+            soft: 0.0,
         },
         Object::Sprite {
             position: Vec3::new(0.0, 0.0, 0.5),
@@ -880,6 +1073,7 @@ fn sprite_supports_map_depth_test_blending_and_size_attenuation() -> Result<()> 
             texture: None,
             axis_lock_y: false,
             matrix: Mat4::IDENTITY,
+            soft: 0.0,
         },
     ]);
     let add_single = lit_scene(vec![add_pair.objects[0].clone()]);
@@ -903,6 +1097,7 @@ fn sprite_validation_errors_name_sprite3d_and_cpu_determinism_holds() -> Result<
         texture: None,
         axis_lock_y: false,
         matrix: Mat4::IDENTITY,
+        soft: 0.0,
     };
     let mut bad_size = base();
     if let Object::Sprite { size, .. } = &mut bad_size {
@@ -951,6 +1146,7 @@ fn sprite_validation_errors_name_sprite3d_and_cpu_determinism_holds() -> Result<
             texture: None,
             axis_lock_y: false,
             matrix: Mat4::from_rotation_y(0.2),
+            soft: 0.0,
         },
     ]);
     det_scene.antialias = 2;

@@ -2,7 +2,7 @@ struct Bloom {
     params: vec4f,
     dir_step: vec4f,
     flags: vec4u,
-    taps: array<vec4f, 8>,
+    taps: array<vec4f, 4>,
 }
 
 @group(0) @binding(0) var<uniform> bloom: Bloom;
@@ -119,4 +119,33 @@ fn fs_blur(@builtin(position) position: vec4f) -> @location(0) vec4f {
         }
     }
     return vec4f(sum, 0.0);
+}
+
+fn halving(at: i32, side: i32) -> vec3f {
+    if side % 2 == 0 {
+        return vec3f(0.0, 0.5, 0.5);
+    }
+    let half_side = (side + 1) / 2;
+    return vec3f(f32(at), f32(half_side), f32(half_side - 1 - at)) / f32(side);
+}
+
+fn weighed_row(columns: vec3i, y: i32, weights: vec3f) -> vec3f {
+    return textureLoad(source, vec2i(columns.x, y), 0).xyz * weights.x
+        + textureLoad(source, vec2i(columns.y, y), 0).xyz * weights.y
+        + textureLoad(source, vec2i(columns.z, y), 0).xyz * weights.z;
+}
+
+@fragment
+fn fs_halve(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let side = vec2i(textureDimensions(source));
+    let at = vec2i(floor(position.xy));
+    let first = at * 2;
+    let columns = vec3i(max(first.x - 1, 0), first.x, min(first.x + 1, side.x - 1));
+    let rows = vec3i(max(first.y - 1, 0), first.y, min(first.y + 1, side.y - 1));
+    let across = halving(at.x, side.x);
+    let down = halving(at.y, side.y);
+    let light = weighed_row(columns, rows.x, across) * down.x
+        + weighed_row(columns, rows.y, across) * down.y
+        + weighed_row(columns, rows.z, across) * down.z;
+    return vec4f(light, 0.0);
 }

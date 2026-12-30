@@ -35,6 +35,7 @@ struct Frame {
     clip_params: vec4f,
     sun_dir: vec4f,
     sun_disc: vec4f,
+    depth_range: vec4f,
 }
 
 struct Draw {
@@ -97,6 +98,8 @@ struct SurfaceMap {
 @group(1) @binding(12) var<uniform> surface_maps: array<SurfaceMap, 15>;
 @group(2) @binding(0) var transmission_map: texture_2d<f32>;
 @group(2) @binding(1) var transmission_sampler: sampler;
+@group(2) @binding(2) var soft_depth_ms: texture_depth_multisampled_2d;
+@group(2) @binding(3) var soft_depth: texture_depth_2d;
 
 struct VertexIn {
     @location(0) position: vec3f,
@@ -2915,4 +2918,73 @@ fn fs_contact(input: VertexOut) -> @location(0) vec4f {
         rgb = mix(rgb, frame.fog.xyz, fog_amount(input.world));
     }
     return vec4f(rgb * alpha, alpha);
+}
+
+fn view_distance(stored: f32) -> f32 {
+    let near = frame.depth_range.x;
+    let far = frame.depth_range.y;
+    let d = clamp(stored, 0.0, 1.0);
+    if frame.depth_range.z > 0.5 {
+        return near + d * (far - near);
+    }
+    return near * far / max(far - d * (far - near), 1e-6);
+}
+
+fn soft_step(stored: f32, at: f32) -> f32 {
+    let t = clamp((view_distance(stored) - at) / draw.extra_params.y, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn soft_fade_ms(clip: vec4f, mask: u32) -> f32 {
+    let at = view_distance(clip.z);
+    var sum = 0.0;
+    var count = 0.0;
+    for (var i = 0u; i < textureNumSamples(soft_depth_ms); i++) {
+        let stored = textureLoad(soft_depth_ms, vec2i(clip.xy), i32(i));
+        if ((mask >> i) & 1u) == 1u && stored > clip.z {
+            sum += soft_step(stored, at);
+            count += 1.0;
+        }
+    }
+    return sum / max(count, 1.0);
+}
+
+fn soft_fade(clip: vec4f) -> f32 {
+    return soft_step(textureLoad(soft_depth, vec2i(clip.xy), 0), view_distance(clip.z));
+}
+
+fn soft_focus(out: vec4f, world: vec3f) -> SceneFocusOut {
+    // why: DirectX hands the fragment position's w over as it is, where Metal and Vulkan give its reciprocal.
+    let seen = frame.view_projection * vec4f(world, 1.0);
+    return SceneFocusOut(out, focus_layer(out.w, seen, frame.lens));
+}
+
+@fragment
+fn fs_soft(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    return apply_dither(shade_main(input, front_facing).out, input.clip) * soft_fade(input.clip);
+}
+
+@fragment
+fn fs_soft_ms(
+    input: VertexOut,
+    @builtin(front_facing) front_facing: bool,
+    @builtin(sample_mask) mask: u32,
+) -> @location(0) vec4f {
+    return apply_dither(shade_main(input, front_facing).out, input.clip) * soft_fade_ms(input.clip, mask);
+}
+
+@fragment
+fn fs_soft_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> SceneFocusOut {
+    let color = apply_dither(shade_main(input, front_facing).out, input.clip);
+    return soft_focus(color * soft_fade(input.clip), input.world);
+}
+
+@fragment
+fn fs_soft_focus_ms(
+    input: VertexOut,
+    @builtin(front_facing) front_facing: bool,
+    @builtin(sample_mask) mask: u32,
+) -> SceneFocusOut {
+    let color = apply_dither(shade_main(input, front_facing).out, input.clip);
+    return soft_focus(color * soft_fade_ms(input.clip, mask), input.world);
 }

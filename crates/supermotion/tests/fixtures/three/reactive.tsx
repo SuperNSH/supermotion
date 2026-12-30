@@ -5,6 +5,7 @@ import {
   ContactShadows3D,
   CustomMesh3D,
   Edges3D,
+  Emitter3D,
   Extrude3D,
   GridHelper3D,
   Group3D,
@@ -32,6 +33,7 @@ import {
   type ContactShadows3DProps,
   type CustomMesh3DProps,
   type Edges3DProps,
+  type Emitter3DProps,
   type Extrude3DProps,
   type GridHelper3DProps,
   type GroupProps,
@@ -118,6 +120,7 @@ const castShadow = step(true, false);
 const receiveShadow: Change = { ...step(true, false), base: { position: [0.6, -0.25, 0.3], scale: 0.8 } };
 const color = step<ColorInput3D>("#ef4444", "#22c55e");
 const lightGroup = step("other", "cast");
+const soft: Change = { ...ramp(0, 1.5), base: { position: [0, -0.7, 0] } };
 const place = { position, rotation, scale };
 const solid = { ...place, material, castShadow, receiveShadow, lightGroup };
 
@@ -231,6 +234,10 @@ const SUBJECTS: Subject[] = [
     seed: step(0, 5),
     time: ramp(0, 1),
     steps: step(2, 48),
+    color: { ...color, base: { kind: "smoke" } },
+    colors: step(["#ef4444"], ["#38bdf8", "#ffffff"]),
+    glow: ramp(0.5, 8),
+    light: step<boolean | number>(false, 4),
   }),
   subject<Line3DProps>("Line3D", "object", Line3D, { points: PATH, width: 0.1 }, {
     ...place,
@@ -275,6 +282,36 @@ const SUBJECTS: Subject[] = [
     opacity: ramp(0.2, 1),
     sizeAttenuation: { ...step(true, false), base: { size: 4 } },
     blending: { ...step("normal", "additive"), base: { color: "#7f1d1d" } },
+    soft,
+    map,
+  }),
+  subject<Emitter3DProps>("Emitter3D", "object", Emitter3D, { rate: 40, life: 2, time: 0.8, size: 0.3, opacity: 1, colors: ["#38bdf8"] }, {
+    ...place,
+    rate: step(4, 60),
+    burst: step(1, 30),
+    duration: step(0.1, 0.8),
+    life: step(0.3, 2),
+    time: ramp(0.2, 1.4),
+    origin: {
+      at: (t): Vec3 => [t - 0.5, 0, 0],
+      closure: (t) => (): Vec3 => [t() - 0.5, 0, 0],
+    },
+    direction: { at: (t): Vec3 => [t * 2 - 1, 1, 0], base: { spread: 10 } },
+    spread: ramp(0, 180),
+    speed: { at: (t): Vec2 => [0.2 + t, 0.5 + t * 1.5] },
+    gravity: ramp(0, 4),
+    drag: ramp(0, 6),
+    turbulence: { at: (t) => ({ scale: 1, strength: t }) },
+    toward: { at: (t) => ({ position: [0.8, 0.6, 0], strength: t }) },
+    floor: { at: (t) => ({ y: t * 0.5 - 0.5, bounce: 0.5 }), base: { gravity: 6 } },
+    size: ramp(0.1, 0.6),
+    opacity: ramp(0.2, 1),
+    colors: { at: (t) => [[t, 1 - t, 0.3]] },
+    colorOverLife: { at: (t) => ["#ffffff", [1 - t, t, 0]] },
+    shape: { ...step("disc", "streak"), base: { speed: 3 } },
+    blending: { ...step("normal", "additive"), base: { colors: ["#7f1d1d"] } },
+    soft,
+    seed: step(1, 5),
     map,
   }),
   subject<Sprite3DProps>("Sprite3D", "object", Sprite3D, { size: [1.2, 0.6], color: "#38bdf8" }, {
@@ -287,6 +324,7 @@ const SUBJECTS: Subject[] = [
     opacity: ramp(0.2, 1),
     sizeAttenuation: { ...step(true, false), base: { size: 5 } },
     blending: { ...step("normal", "additive"), base: { color: "#7f1d1d" } },
+    soft,
     depthTest: { ...step(true, false), base: { position: [0, -1.2, 0] } },
     map,
   }),
@@ -376,6 +414,9 @@ const SUBJECTS: Subject[] = [
     position: { at: (t): Vec3 => [t * 6 - 3, 0.2, 0] },
     rotation: { at: (t): Vec3 => [0, t * 400, 0] },
     material: { at: (t): Material3D => ({ color: [t, 1 - t, 0] }) },
+  }),
+  subject<MeshProps, "material">("SoftMaterial", "object", Mesh, { geometry: "plane", args: [1.6, 1.6], position: [0, -0.7, 0], material: BLUE }, {
+    material: { at: (t): Material3D => ({ ...BLUE, opacity: 0.8, soft: t * 1.5 }) },
   }),
 ];
 

@@ -27,16 +27,17 @@ use crate::raster::{WVertex, ordered_bits};
 use crate::rays::Beam;
 use crate::refraction::{Refraction, attenuation_ratio};
 use crate::render::{
-    BLOOM_TAPS, DOF_TAPS, Image, MAX_SIDE, aperture_taps, bloom_weights, camera_basis, camera_up, casts_shadow,
-    check_material, face_normal, halation_steps, line_material, line_quads, point_quads_indexed, points_material,
-    reflection_matrix, reflector_plane, reflector_quad, render_path_with, render_scenes, sprite_material, sprite_quad,
+    BloomKernel, Image, MAX_BLOOM_REACH, MAX_SIDE, bloom_level, camera_basis, camera_up, casts_shadow, check_material,
+    coarse_side, custom_dof_taps, dof_use_half, face_normal, halation_steps, halved, line_material, line_quads,
+    point_quads_indexed, points_material, reflection_matrix, reflector_plane, reflector_quad, render_path_with,
+    render_scenes, sprite_material, sprite_quad, ssao_use_half,
 };
 use crate::scene::{
-    AlphaMode, Blending, Dof, Environment, Fog, Instance, LensBend, LightKind, MAX_CLIP_PLANES, MAX_GOBOS, MAX_LIGHTS,
-    MAX_SHADER_MAPS, MAX_SHADER_UNIFORMS, Material, Mesh, Object, Output, OutputColorSpace, PathTrace, PostFx, Scene,
-    ShaderMaterial, ShaderUniformKind, ShadowMapType, Ssao, StencilFunc, StencilOp, StencilState, Texture,
-    TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_lights, check_points, check_sprite,
-    check_transform, linear_to_srgb, rect_area_basis,
+    AlphaMode, Blending, Dof, Environment, Fog, Instance, LensBend, LightKind, MAX_CLIP_PLANES, MAX_DOF_SAMPLES,
+    MAX_GOBOS, MAX_LIGHTS, MAX_SHADER_MAPS, MAX_SHADER_UNIFORMS, Material, Mesh, Object, Output, OutputColorSpace,
+    PathTrace, PostFx, Scene, ShaderMaterial, ShaderUniformKind, ShadowMapType, Ssao, StencilFunc, StencilOp,
+    StencilState, Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_lights, check_points,
+    check_sprite, check_transform, linear_to_srgb, rect_area_basis,
 };
 use crate::shade::project;
 use crate::shadow::{self, DepthBias, MAX_LAYERS};
@@ -119,7 +120,7 @@ const SHADOWS_OFFSET: usize = FRAME_HEAD_BYTES;
 const SHADOW_LAYER_FRAME_BYTES: usize = 96;
 const LIGHTS_OFFSET: usize = SHADOWS_OFFSET + SHADOW_LAYER_FRAME_BYTES * MAX_LAYERS;
 const FRAME_TAIL_OFFSET: usize = LIGHTS_OFFSET + LIGHT_BYTES * MAX_LIGHTS;
-const FRAME_TAIL_BYTES: usize = 64 + 16 + 16 + 32;
+const FRAME_TAIL_BYTES: usize = 64 + 16 + 16 + 32 + 16;
 const FRAME_BYTES: usize = FRAME_TAIL_OFFSET + FRAME_TAIL_BYTES;
 const RADIANCE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const GLOW: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -132,10 +133,10 @@ const DRAW_BYTES: u64 = 592;
 const SURFACE_MAP_BYTES: usize = 48;
 const SHADER_PARAMS_BYTES: u64 = 16 + 16 * (MAX_SHADER_MAPS as u64) * 2 + 16 * MAX_SHADER_UNIFORMS as u64;
 const MAX_CUSTOM_PIPELINES: usize = 64;
-const BLOOM_BYTES: usize = 16 * 3 + 16 * 8;
+const BLOOM_BYTES: usize = 16 * 3 + MAX_BLOOM_REACH * 4;
 const DOWN_BRIGHT_BYTES: usize = 32;
 const SSAO_BYTES: usize = 64;
-const DOF_BYTES: usize = 32 + DOF_TAPS * 16;
+const DOF_BYTES: usize = 32 + MAX_DOF_SAMPLES as usize * 16;
 const POST_BYTES: usize = 176;
 const TONE_BYTES: usize = 48 + 16 * 5;
 const MAX_TARGETS: usize = 8;
@@ -162,12 +163,12 @@ type GoboKey = [usize; SurfaceMap::COUNT];
 type SurfaceTextures = [Option<Arc<Texture>>; MATERIAL_SURFACE_COUNT];
 type SurfaceKey = [usize; MATERIAL_SURFACE_COUNT];
 type DrawGroupEntry = ([Option<Weak<Texture>>; 5], wgpu::BindGroup, u64);
-type BloomGroupKey = (u32, u32, u32, u32, u32, u8);
-type AccumBloomGroupKey = ((u32, u32), (u32, u32));
+type GlowKey = ((u32, u32), usize);
+type BloomPassKey = (BloomSource, GlowKey);
 type DofGroupKey = ((u32, u32, u32), bool, bool);
 type DofLayeredGroupKey = ((u32, u32, u32), bool);
-type ToneGroupKey = (u32, u32, u32, Option<(u32, u32)>, bool, u8);
-type AccumToneGroupKey = ((u32, u32), Option<(u32, u32)>);
+type ToneGroupKey = (u32, u32, u32, Option<GlowKey>, bool, u8);
+type AccumToneGroupKey = ((u32, u32), Option<GlowKey>);
 type PostGroupKey = (u32, u32, bool, [u8; 32]);
 type PostGroupEntry = (Option<Weak<Lut3D>>, wgpu::BindGroup);
 
@@ -259,9 +260,12 @@ pub struct GpuRenderer {
     ssao_blur_layout: wgpu::BindGroupLayout,
     dof_single_layout: wgpu::BindGroupLayout,
     dof_layered_layout: wgpu::BindGroupLayout,
+    dof_upsample_single_layout: wgpu::BindGroupLayout,
+    dof_upsample_layered_layout: wgpu::BindGroupLayout,
     post_layout: wgpu::BindGroupLayout,
     transmission_layout: wgpu::BindGroupLayout,
     refraction_layout: wgpu::PipelineLayout,
+    soft_layouts: [(wgpu::BindGroupLayout, wgpu::PipelineLayout); 2],
     mip_layout: wgpu::BindGroupLayout,
     mip_pipeline: OnceLock<wgpu::RenderPipeline>,
     backdrop_pipeline: wgpu::RenderPipeline,
@@ -269,9 +273,9 @@ pub struct GpuRenderer {
     down_bright: OnceLock<Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>>,
     deform_pipelines: OnceLock<Option<DeformPipelines>>,
     glow_format: wgpu::TextureFormat,
-    bloom_pipelines: OnceLock<[wgpu::RenderPipeline; 2]>,
+    bloom_pipelines: OnceLock<[wgpu::RenderPipeline; 4]>,
     ssao_pipelines: OnceLock<[wgpu::RenderPipeline; 4]>,
-    dof_pipelines: OnceLock<[wgpu::RenderPipeline; 3]>,
+    dof_pipelines: OnceLock<[wgpu::RenderPipeline; 7]>,
     ray_passes: OnceLock<rays::RayPasses>,
     lens_pass: OnceLock<lens::LensPass>,
     volume_pass: OnceLock<volume::VolumePass>,
@@ -396,6 +400,13 @@ impl PipelineKind {
         self.is_transparent() && !non_layer
     }
 
+    fn takes_soft(self) -> bool {
+        matches!(
+            self,
+            Self::Transparent | Self::Additive | Self::AdditiveInstanced | Self::Multiply | Self::MultiplyInstanced
+        )
+    }
+
     fn sort_key(self) -> u8 {
         self as u8
     }
@@ -411,6 +422,13 @@ struct PipelineKey {
     polygon_offset: Option<(i32, i32)>,
     stencil: Option<StencilState>,
     depth_format: wgpu::TextureFormat,
+    soft: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SoftDepth {
+    Attached,
+    Copied,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -490,8 +508,9 @@ struct Lane {
     point_shadow_layer_keys: Vec<u64>,
     targets: FxHashMap<(u32, u32, u32), TargetEntry>,
     accums: FxHashMap<(u32, u32), wgpu::TextureView>,
-    glows: FxHashMap<(u32, u32), [wgpu::TextureView; 2]>,
+    glows: FxHashMap<(u32, u32), Vec<[wgpu::TextureView; 2]>>,
     dof_radiances: FxHashMap<(u32, u32), wgpu::TextureView>,
+    dof_coarse_radiances: FxHashMap<(u32, u32), wgpu::TextureView>,
     dof_focus_maps: FxHashMap<(u32, u32), wgpu::TextureView>,
     ray_radiances: FxHashMap<(u32, u32), wgpu::TextureView>,
     down_rads: FxHashMap<(u32, u32), wgpu::TextureView>,
@@ -516,22 +535,22 @@ struct Lane {
     bloom_buffers: Option<[wgpu::Buffer; 3]>,
     down_bright_buffer: Option<wgpu::Buffer>,
     dof_buffer: Option<wgpu::Buffer>,
-    bloom_groups: FxHashMap<BloomGroupKey, [wgpu::BindGroup; 3]>,
-    accum_bloom_groups: FxHashMap<AccumBloomGroupKey, [wgpu::BindGroup; 3]>,
+    bloom_passes: FxHashMap<BloomPassKey, Vec<BloomPass>>,
     down_bright_groups: FxHashMap<(u32, u32, u32, u8), wgpu::BindGroup>,
     dof_groups: FxHashMap<DofGroupKey, wgpu::BindGroup>,
     dof_layered_groups: FxHashMap<DofLayeredGroupKey, wgpu::BindGroup>,
+    dof_upsample_single_groups: FxHashMap<DofLayeredGroupKey, wgpu::BindGroup>,
+    dof_upsample_layered_groups: FxHashMap<DofLayeredGroupKey, wgpu::BindGroup>,
     focus_layers: Option<((u32, u32, u32), FocusLayers)>,
     transmission: Option<TransmissionCache>,
     reflect_slots: Vec<ReflectSlot>,
     contact_slots: Vec<ContactSlot>,
-    blur_storage_groups: FxHashMap<(u32, u32), [wgpu::BindGroup; 2]>,
     ssao_depths: FxHashMap<(u32, u32), wgpu::TextureView>,
     ssao_occs: FxHashMap<(u32, u32), wgpu::TextureView>,
     ssao_buffer: Option<wgpu::Buffer>,
     ssao_depth_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
     ssao_occ_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
-    ssao_blur_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
+    ssao_blur_groups: FxHashMap<((u32, u32, u32), bool), wgpu::BindGroup>,
     ssr_radiances: FxHashMap<(u32, u32), wgpu::TextureView>,
     ssr_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
     tone_buffer: Option<wgpu::Buffer>,
@@ -555,6 +574,7 @@ struct Targets {
     multisampled: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
     sampled_depth: wgpu::TextureView,
+    copied_depth: Option<wgpu::TextureView>,
 }
 
 #[derive(Clone)]
@@ -565,6 +585,7 @@ struct TargetEntry {
     depth_transient: Option<wgpu::TextureView>,
     depth_retained: Option<wgpu::TextureView>,
     depth_stencil: Option<(wgpu::TextureView, wgpu::TextureView)>,
+    depth_copy: Option<wgpu::TextureView>,
     sampled_with_stencil: bool,
 }
 
@@ -698,8 +719,30 @@ impl PreparedDraw {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum BloomSource {
+    Frame { target: (u32, u32, u32), radiance_source: u8 },
+    Accum((u32, u32)),
+    BrightStorage,
+}
+
+#[derive(Clone, Copy)]
+enum BloomStage {
+    Bright,
+    Halve,
+    Blur,
+    SmallBlur,
+}
+
+#[derive(Clone)]
+struct BloomPass {
+    stage: BloomStage,
+    group: wgpu::BindGroup,
+    target: wgpu::TextureView,
+}
+
 struct PreparedBloom {
-    glow_size: (u32, u32),
+    glow: GlowKey,
     bytes: [[u8; BLOOM_BYTES]; 3],
     down_bright_bytes: Option<[u8; DOWN_BRIGHT_BYTES]>,
 }
@@ -723,12 +766,15 @@ struct PreparedFrame {
     env: Option<GpuEnv>,
     gobos: GpuSurface,
     ssao_bytes: Option<[u8; SSAO_BYTES]>,
+    ssao_half: bool,
     ssr_bytes: Option<[u8; SSAO_BYTES]>,
     dof: Option<[u8; DOF_BYTES]>,
+    dof_half: bool,
     rays: Option<([u8; TONE_BYTES], [u8; rays::RAYS_BYTES])>,
     volumes: Vec<[u8; volume::VOLUME_BYTES]>,
     bloom: Option<PreparedBloom>,
     refraction_levels: Option<u32>,
+    soft: Option<SoftDepth>,
     reflectors: Vec<PreparedReflector>,
     contacts: Vec<PreparedContact>,
     tone_bytes: [u8; TONE_BYTES],
@@ -1059,6 +1105,34 @@ impl GpuRenderer {
                 ),
             ],
         });
+        let dof_upsample_single_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("supermotion-3d dof upsample"),
+            entries: &[
+                entry(0, fragment, uniform(false)),
+                entry(1, fragment, filtered),
+                entry(2, fragment, filtering_sampler),
+                entry(3, fragment, depth_1x),
+                entry(6, fragment, filtered),
+            ],
+        });
+        let dof_upsample_layered_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("supermotion-3d dof upsample layered"),
+            entries: &[
+                entry(0, fragment, uniform(false)),
+                entry(1, fragment, filtered),
+                entry(2, fragment, filtering_sampler),
+                entry(
+                    5,
+                    fragment,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+                entry(6, fragment, filtered),
+            ],
+        });
         let contact_layouts = [(1, depth_1x), (2, filtered)].map(|(binding, source)| {
             if contact_immediates {
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1162,6 +1236,22 @@ impl GpuRenderer {
         let scene_layout = layout(&[&frame_layout, &draw_layout]);
         let custom_pipeline_layout = layout(&[&frame_layout, &draw_layout, &shader_params_layout]);
         let refraction_layout = layout(&[&frame_layout, &draw_layout, &transmission_layout]);
+        let soft_layouts = [(3, false), (2, true)].map(|(binding, multisampled)| {
+            let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("supermotion-3d soft depth"),
+                entries: &[entry(
+                    binding,
+                    fragment,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled,
+                    },
+                )],
+            });
+            let pipeline = layout(&[&frame_layout, &draw_layout, &group]);
+            (group, pipeline)
+        });
         let shadow_layout = layout(&[&shadow_frame_layout, &draw_layout]);
         let custom_shadow_layout = layout(&[&shadow_frame_layout, &draw_layout, &shader_params_layout]);
         let tone_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1486,9 +1576,12 @@ impl GpuRenderer {
             ssao_blur_layout,
             dof_single_layout,
             dof_layered_layout,
+            dof_upsample_single_layout,
+            dof_upsample_layered_layout,
             post_layout,
             transmission_layout,
             refraction_layout,
+            soft_layouts,
             mip_layout,
             mip_pipeline: OnceLock::new(),
             backdrop_pipeline,
@@ -1710,7 +1803,17 @@ impl GpuRenderer {
             .as_ref()
     }
 
-    fn bloom_pipelines(&self) -> &[wgpu::RenderPipeline; 2] {
+    fn bloom_pipeline(&self, stage: BloomStage) -> &wgpu::RenderPipeline {
+        let [bright, halve, blur, small_blur] = self.bloom_pipelines();
+        match stage {
+            BloomStage::Bright => bright,
+            BloomStage::Halve => halve,
+            BloomStage::Blur => blur,
+            BloomStage::SmallBlur => small_blur,
+        }
+    }
+
+    fn bloom_pipelines(&self) -> &[wgpu::RenderPipeline; 4] {
         self.bloom_pipelines.get_or_init(|| {
             let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("supermotion-3d bloom"),
@@ -1719,7 +1822,9 @@ impl GpuRenderer {
             let pipeline_layout = self.pipeline_layout(&[&self.bloom_layout]);
             let pipelines = [
                 self.fullscreen_pipeline(&module, "fs_bright", &pipeline_layout, self.glow_format),
+                self.fullscreen_pipeline(&module, "fs_halve", &pipeline_layout, RADIANCE),
                 self.fullscreen_pipeline(&module, "fs_blur", &pipeline_layout, self.glow_format),
+                self.fullscreen_pipeline(&module, "fs_blur", &pipeline_layout, RADIANCE),
             ];
             self.save_pipeline_cache();
             pipelines
@@ -1809,7 +1914,7 @@ impl GpuRenderer {
         })
     }
 
-    fn dof_pipelines(&self) -> &[wgpu::RenderPipeline; 3] {
+    fn dof_pipelines(&self) -> &[wgpu::RenderPipeline; 7] {
         self.dof_pipelines.get_or_init(|| {
             let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("supermotion-3d dof"),
@@ -1817,10 +1922,16 @@ impl GpuRenderer {
             });
             let single_layout = self.pipeline_layout(&[&self.dof_single_layout]);
             let layered_layout = self.pipeline_layout(&[&self.dof_layered_layout]);
+            let upsample_single_layout = self.pipeline_layout(&[&self.dof_upsample_single_layout]);
+            let upsample_layered_layout = self.pipeline_layout(&[&self.dof_upsample_layered_layout]);
             let pipelines = [
                 self.fullscreen_pipeline(&module, "fs_single", &single_layout, RADIANCE),
                 self.fullscreen_pipeline(&module, "fs_focus_map", &single_layout, wgpu::TextureFormat::Rg16Float),
                 self.fullscreen_pipeline(&module, "fs_single_layered", &layered_layout, RADIANCE),
+                self.fullscreen_pipeline(&module, "fs_single_coarse", &single_layout, RADIANCE),
+                self.fullscreen_pipeline(&module, "fs_single_layered_coarse", &layered_layout, RADIANCE),
+                self.fullscreen_pipeline(&module, "fs_upsample_single", &upsample_single_layout, RADIANCE),
+                self.fullscreen_pipeline(&module, "fs_upsample_layered", &upsample_layered_layout, RADIANCE),
             ];
             self.save_pipeline_cache();
             pipelines
@@ -2245,32 +2356,9 @@ impl GpuRenderer {
         }
         let mut finish_encoder =
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("supermotion-3d") });
-        let glow_size_and_view = final_bloom.as_ref().map(|bloom| {
-            let [first, second] = lane.glows(&self.device, self.glow_format, bloom.glow_size);
-            let buffers = lane.bloom_buffers(&self.device).clone();
-            for (buffer, bytes) in buffers.iter().zip(&bloom.bytes) {
-                lane.write_buffer(
-                    &self.device,
-                    &self.queue,
-                    &mut finish_encoder,
-                    self.direct_mappable_ring,
-                    buffer,
-                    bytes,
-                );
-            }
-            let groups = lane.accum_bloom_groups(self, (width, height), bloom.glow_size, &accum_view, &first, &second);
-            let [bright_pipeline, blur_pipeline] = self.bloom_pipelines();
-            for (pipeline, group, target) in [
-                (bright_pipeline, &groups[0], &first),
-                (blur_pipeline, &groups[1], &second),
-                (blur_pipeline, &groups[2], &first),
-            ] {
-                let mut pass = fullscreen_pass(&mut finish_encoder, "supermotion-3d bloom", target);
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, group, &[]);
-                pass.draw(0..3, 0..1);
-            }
-            (bloom.glow_size, first)
+        let glow_key_and_view = final_bloom.as_ref().map(|bloom| {
+            let source = BloomSource::Accum((width, height));
+            self.encode_bloom(&mut finish_encoder, &mut lane, bloom, (source, &accum_view))
         });
         let post_source_view = final_post.is_some().then(|| lane.post_source(&self.device, (width, height)));
         if !self.supports_immediates(TONE_BYTES) {
@@ -2285,8 +2373,8 @@ impl GpuRenderer {
             );
         }
         {
-            let (glow_key, glow_view) = match glow_size_and_view {
-                Some((size, view)) => (Some(size), view),
+            let (glow_key, glow_view) = match glow_key_and_view {
+                Some((key, view)) => (Some(key), view),
                 None => (None, self.no_glow.clone()),
             };
             let tone_group = lane.accum_tone_group(self, (width, height), glow_key, &accum_view, &glow_view);
@@ -2337,25 +2425,48 @@ impl GpuRenderer {
 
     fn prepare_bloom(&self, scene: &Scene, (width, height): (u32, u32), factor: u32) -> Option<PreparedBloom> {
         scene.bloom.map(|bloom| {
+            let radius_px = bloom.radius * height as f32;
             let half = width >= 512
                 && height >= 512
                 && width.is_multiple_of(2)
                 && height.is_multiple_of(2)
-                && bloom.radius * height as f32 >= 8.0;
+                && radius_px >= 8.0;
             let glow_scale = if half { 2u32 } else { 1u32 };
             let glow_size = (width / glow_scale, height / glow_scale);
-            let radius_px = bloom.radius * glow_size.1 as f32;
-            let taps = bloom_taps(radius_px);
+            let halvings = bloom_level(radius_px).saturating_sub(glow_scale - 1);
+            let small = (0..halvings).fold(glow_size, |size, _| halved(size));
+            let taps = bloom_taps(radius_px / (glow_scale << halvings) as f32);
             let bytes = [
                 bloom_bright_uniform(scene.exposure, bloom.threshold, factor, glow_scale),
-                bloom_blur_uniform(scene.exposure, bloom.threshold, glow_size, true, factor, glow_scale, &taps),
-                bloom_blur_uniform(scene.exposure, bloom.threshold, glow_size, false, factor, glow_scale, &taps),
+                bloom_blur_uniform(scene.exposure, bloom.threshold, small, true, factor, glow_scale, &taps),
+                bloom_blur_uniform(scene.exposure, bloom.threshold, small, false, factor, glow_scale, &taps),
             ];
             let down_bright_bytes = (self.down_bright().is_some() && factor == 2 && glow_scale == 2).then(|| {
                 down_bright_uniform(scene.exposure, bloom.threshold, (width * factor, height * factor), glow_size)
             });
-            PreparedBloom { glow_size, bytes, down_bright_bytes }
+            PreparedBloom { glow: (glow_size, halvings as usize), bytes, down_bright_bytes }
         })
+    }
+
+    fn encode_bloom(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        lane: &mut Lane,
+        bloom: &PreparedBloom,
+        (source, light): (BloomSource, &wgpu::TextureView),
+    ) -> (GlowKey, wgpu::TextureView) {
+        let buffers = lane.bloom_buffers(&self.device).clone();
+        for (buffer, bytes) in buffers.iter().zip(&bloom.bytes) {
+            lane.write_buffer(&self.device, &self.queue, encoder, self.direct_mappable_ring, buffer, bytes);
+        }
+        let passes = lane.bloom_passes(self, (source, light), bloom.glow);
+        for BloomPass { stage, group, target } in &passes {
+            let mut pass = fullscreen_pass(encoder, "supermotion-3d bloom", target);
+            pass.set_pipeline(self.bloom_pipeline(*stage));
+            pass.set_bind_group(0, group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        (bloom.glow, passes[passes.len() - 1].target.clone())
     }
 
     fn post_lut(&self, post: Option<&PostFx>) -> Option<([u8; 32], Weak<Lut3D>, wgpu::TextureView)> {
@@ -2614,32 +2725,9 @@ impl GpuRenderer {
         let final_post =
             scene.post.as_ref().filter(|post| post_is_active(post)).map(|post| post_uniform(post, (width, height)));
         let final_post_lut = self.post_lut(scene.post.as_ref());
-        let glow_size_and_view = final_bloom.as_ref().map(|bloom| {
-            let [first, second] = lane.glows(&self.device, self.glow_format, bloom.glow_size);
-            let buffers = lane.bloom_buffers(&self.device).clone();
-            for (buffer, bytes) in buffers.iter().zip(&bloom.bytes) {
-                lane.write_buffer(
-                    &self.device,
-                    &self.queue,
-                    &mut finish_encoder,
-                    self.direct_mappable_ring,
-                    buffer,
-                    bytes,
-                );
-            }
-            let groups = lane.accum_bloom_groups(self, (width, height), bloom.glow_size, accum_view, &first, &second);
-            let [bright_pipeline, blur_pipeline] = self.bloom_pipelines();
-            for (pipeline, group, target) in [
-                (bright_pipeline, &groups[0], &first),
-                (blur_pipeline, &groups[1], &second),
-                (blur_pipeline, &groups[2], &first),
-            ] {
-                let mut pass = fullscreen_pass(&mut finish_encoder, "supermotion-3d bloom", target);
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, group, &[]);
-                pass.draw(0..3, 0..1);
-            }
-            (bloom.glow_size, first)
+        let glow_key_and_view = final_bloom.as_ref().map(|bloom| {
+            let source = BloomSource::Accum((width, height));
+            self.encode_bloom(&mut finish_encoder, &mut lane, bloom, (source, accum_view))
         });
         let post_source_view = final_post.is_some().then(|| lane.post_source(&self.device, (width, height)));
         if !self.supports_immediates(TONE_BYTES) {
@@ -2658,8 +2746,8 @@ impl GpuRenderer {
             cached.unwrap_or_else(|| self.cache_write().env_map(self, map)).tone_group
         });
         {
-            let (glow_key, glow_view) = match glow_size_and_view {
-                Some((size, view)) => (Some(size), view),
+            let (glow_key, glow_view) = match glow_key_and_view {
+                Some((key, view)) => (Some(key), view),
                 None => (None, self.no_glow.clone()),
             };
             let tone_group = lane.accum_tone_group(self, (width, height), glow_key, accum_view, &glow_view);
@@ -3066,6 +3154,7 @@ impl GpuRenderer {
                     Object::Line { .. } | Object::LineSegments { .. } => {}
                     Object::Points {
                         positions,
+                        tails,
                         colors,
                         sizes,
                         size,
@@ -3074,10 +3163,12 @@ impl GpuRenderer {
                         matrix,
                         shader,
                         attributes,
+                        soft,
                         ..
                     } => {
                         check_points(
                             positions,
+                            tails,
                             colors,
                             sizes,
                             *size,
@@ -3086,10 +3177,11 @@ impl GpuRenderer {
                             matrix,
                             shader.as_deref(),
                             attributes,
+                            *soft,
                         )?;
                     }
-                    Object::Sprite { position, size, center, rotation, color, texture, matrix, .. } => {
-                        check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix)?;
+                    Object::Sprite { position, size, center, rotation, color, texture, matrix, soft, .. } => {
+                        check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix, *soft)?;
                     }
                     Object::Reflector { .. } | Object::ContactShadows { .. } | Object::Volume(_) => {}
                 }
@@ -3335,6 +3427,7 @@ impl GpuRenderer {
                     Object::Line { .. } | Object::LineSegments { .. } => {}
                     Object::Points {
                         positions,
+                        tails,
                         colors,
                         sizes,
                         size,
@@ -3343,10 +3436,12 @@ impl GpuRenderer {
                         matrix,
                         shader,
                         attributes,
+                        soft,
                         ..
                     } => {
                         check_points(
                             positions,
+                            tails,
                             colors,
                             sizes,
                             *size,
@@ -3355,10 +3450,11 @@ impl GpuRenderer {
                             matrix,
                             shader.as_deref(),
                             attributes,
+                            *soft,
                         )?;
                     }
-                    Object::Sprite { position, size, center, rotation, color, texture, matrix, .. } => {
-                        check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix)?;
+                    Object::Sprite { position, size, center, rotation, color, texture, matrix, soft, .. } => {
+                        check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix, *soft)?;
                     }
                     Object::Reflector { .. } | Object::ContactShadows { .. } | Object::Volume(_) => {}
                 }
@@ -3398,6 +3494,7 @@ impl GpuRenderer {
                 }
                 Object::Points {
                     positions,
+                    tails,
                     colors,
                     sizes,
                     size,
@@ -3408,11 +3505,12 @@ impl GpuRenderer {
                     matrix,
                     shader,
                     attributes,
+                    soft,
                 } => {
                     if positions.is_empty() {
                         continue;
                     }
-                    let mut material = points_material(*color, *blending, texture);
+                    let mut material = points_material(*color, *blending, texture, *soft);
                     if let Some(s) = shader {
                         let mut ps = (**s).clone();
                         let names: Vec<String> = attributes.iter().map(|(n, _)| n.clone()).collect();
@@ -3426,6 +3524,7 @@ impl GpuRenderer {
                         &camera,
                         layout_height,
                         positions,
+                        tails,
                         colors,
                         sizes,
                         *size,
@@ -3456,8 +3555,9 @@ impl GpuRenderer {
                     texture,
                     matrix,
                     axis_lock_y,
+                    soft,
                 } => {
-                    let material = sprite_material(*color, *blending, *depth_test, texture);
+                    let material = sprite_material(*color, *blending, *depth_test, texture, *soft);
                     let index = world.material(&material, Mat4::IDENTITY);
                     sprite_quad(
                         &camera,
@@ -3674,6 +3774,7 @@ impl GpuRenderer {
             polygon_offset: None,
             stencil: None,
             depth_format,
+            soft: false,
         };
         if !reflector_quads.is_empty() {
             let (forward, right, up) = camera_basis(&scene.camera);
@@ -3753,6 +3854,7 @@ impl GpuRenderer {
             polygon_offset: None,
             stencil: None,
             depth_format,
+            soft: false,
         };
         if !contacts.is_empty() {
             let mut cache = self.cache_write();
@@ -3795,15 +3897,26 @@ impl GpuRenderer {
             .iter()
             .any(|draw| draw.pipeline == PipelineKind::Refractive)
             .then(|| Refraction::mip_count((width, height)));
-        let refracts = refraction_levels.is_some();
+        let writes_depth = |draw: &PreparedDraw| {
+            draw.custom.map_or(draw.pipeline_key.depth_write, |(index, _)| custom_shaders[index].0.depth_write)
+        };
+        let soft = draws.iter().any(|draw| draw.pipeline_key.soft).then(|| {
+            // why: WebGPU samples a bound depth attachment only when the pass leaves its depth and stencil read-only.
+            if has_stencil || draws.iter().any(|draw| draw.pipeline.is_transparent() && writes_depth(draw)) {
+                SoftDepth::Copied
+            } else {
+                SoftDepth::Attached
+            }
+        });
+        let split = refraction_levels.is_some() || soft.is_some();
         let mut focus_pipelines: FxHashMap<PipelineKey, wgpu::RenderPipeline> = FxHashMap::default();
         let mut custom_focus_pipelines: Vec<Option<wgpu::RenderPipeline>> = vec![None; custom_pipelines.len()];
         let active_dof = scene.dof.filter(Dof::is_active);
         let layered = active_dof.is_some() && draws.iter().any(|draw| draw.pipeline.is_layer());
         if layered {
             let mut need_write = false;
-            let need_draw = |draw: &PreparedDraw| !refracts || draw.pipeline.is_transparent();
-            let extra_keys: &[PipelineKey] = if refracts {
+            let need_draw = |draw: &PreparedDraw| !split || draw.pipeline.is_transparent();
+            let extra_keys: &[PipelineKey] = if split {
                 &[]
             } else {
                 match (!reflectors.is_empty(), !contacts.is_empty()) {
@@ -3867,7 +3980,9 @@ impl GpuRenderer {
                 }
             }
         }
-        let dof = active_dof.map(|dof| dof_uniform(dof, &camera, (height * factor) as f32, layered));
+        let full_dims = (width * factor, height * factor);
+        let dof_half = active_dof.is_some_and(|dof| dof_use_half(dof, full_dims));
+        let dof = active_dof.map(|dof| dof_uniform(dof, &camera, full_dims.1 as f32, layered));
         let bloom = self.prepare_bloom(scene, (width, height), factor);
         let rays = scene.god_rays.map(|rays| {
             let beam = Beam::new(rays, &camera, view_projection, width as f32 / height as f32);
@@ -3877,10 +3992,11 @@ impl GpuRenderer {
         let (volume_rays, marched) = crate::volume::prepare(scene, width as f32 / height as f32)?;
         let volumes = marched.iter().map(|marched| volume::uniform(&volume_rays, marched)).collect();
         let gtao = scene.post.as_ref().is_some_and(|post| post.gtao);
-        let ssao_bytes =
-            scene.ssao.or_else(|| gtao.then(Ssao::default)).filter(|ssao| ssao.intensity > 0.0).map(|ssao| {
-                ssao_uniform(ssao, gtao, projection, camera.ortho_height.is_some(), (width * factor, height * factor))
-            });
+        let active_ssao = scene.ssao.or_else(|| gtao.then(Ssao::default)).filter(|ssao| ssao.intensity > 0.0);
+        let ssao_half = active_ssao.is_some_and(|ssao| ssao_use_half(ssao, projection, &camera, full_dims));
+        let ssao_bytes = active_ssao.map(|ssao| {
+            ssao_uniform(ssao, gtao, projection, camera.ortho_height.is_some(), full_dims, ssao_half)
+        });
         let ssr_bytes = scene.post.as_ref().filter(|post| post.ssr_strength > 0.0).map(|post| {
             ssr_uniform(
                 post.ssr_strength,
@@ -3915,12 +4031,15 @@ impl GpuRenderer {
             env,
             gobos,
             ssao_bytes,
+            ssao_half,
             ssr_bytes,
             dof,
+            dof_half,
             rays,
             volumes,
             bloom,
             refraction_levels,
+            soft,
             reflectors,
             contacts,
             tone_bytes,
@@ -3972,8 +4091,7 @@ impl GpuRenderer {
         );
         let mut tone_radiance = post_radiance.clone();
         let mut downsampled = false;
-        let glow_size_and_view = prepared.bloom.as_ref().map(|bloom| {
-            let [first, second] = lane.glows(&self.device, self.glow_format, bloom.glow_size);
+        let glow_key_and_view = prepared.bloom.as_ref().map(|bloom| {
             if let (Some((down_layout, down_pipeline)), Some(down_bytes)) =
                 (self.down_bright(), &bloom.down_bright_bytes)
             {
@@ -3989,25 +4107,9 @@ impl GpuRenderer {
                         down_bytes,
                     );
                 }
-                let buffers = lane.bloom_buffers(&self.device).clone();
-                lane.write_buffer(
-                    &self.device,
-                    &self.queue,
-                    &mut encoder,
-                    self.direct_mappable_ring,
-                    &buffers[1],
-                    &bloom.bytes[1],
-                );
-                lane.write_buffer(
-                    &self.device,
-                    &self.queue,
-                    &mut encoder,
-                    self.direct_mappable_ring,
-                    &buffers[2],
-                    &bloom.bytes[2],
-                );
+                let (glow_size, _) = bloom.glow;
                 let down_rad = lane.down_rad(&self.device, (width, height));
-                let bright_storage = lane.bright_storage(&self.device, bloom.glow_size);
+                let bright_storage = lane.bright_storage(&self.device, glow_size);
                 let down_group = lane.down_bright_group(
                     self,
                     down_layout,
@@ -4027,90 +4129,20 @@ impl GpuRenderer {
                         pass.set_immediates(0, down_bytes);
                     }
                     pass.set_bind_group(0, &down_group, &[]);
-                    pass.dispatch_workgroups(bloom.glow_size.0.div_ceil(16), bloom.glow_size.1.div_ceil(8), 1);
-                }
-                let blur_groups = lane.blur_storage_groups(self, bloom.glow_size, &bright_storage, &second);
-                for (group, target) in [(&blur_groups[0], &second), (&blur_groups[1], &first)] {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("supermotion-3d bloom"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: target,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                // SAFETY: fullscreen triangle writes every pixel with blend disabled.
-                                load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    pass.set_pipeline(&self.bloom_pipelines()[1]);
-                    pass.set_bind_group(0, group, &[]);
-                    pass.draw(0..3, 0..1);
+                    pass.dispatch_workgroups(glow_size.0.div_ceil(16), glow_size.1.div_ceil(8), 1);
                 }
                 tone_radiance = down_rad;
                 downsampled = true;
-                (bloom.glow_size, first)
+                self.encode_bloom(&mut encoder, lane, bloom, (BloomSource::BrightStorage, &bright_storage))
             } else {
-                let buffers = lane.bloom_buffers(&self.device).clone();
-                for (buffer, bytes) in buffers.iter().zip(&bloom.bytes) {
-                    lane.write_buffer(
-                        &self.device,
-                        &self.queue,
-                        &mut encoder,
-                        self.direct_mappable_ring,
-                        buffer,
-                        bytes,
-                    );
-                }
-                let groups = lane.bloom_groups(
-                    self,
-                    target_key,
-                    bloom.glow_size,
-                    radiance_source,
-                    &post_radiance,
-                    &first,
-                    &second,
-                );
-                let [bright_pipeline, blur_pipeline] = self.bloom_pipelines();
-                let passes = [
-                    (bright_pipeline, &groups[0], &first),
-                    (blur_pipeline, &groups[1], &second),
-                    (blur_pipeline, &groups[2], &first),
-                ];
-                for (pipeline, group, target) in passes {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("supermotion-3d bloom"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: target,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                // SAFETY: fullscreen triangle writes every pixel with blend disabled.
-                                load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, group, &[]);
-                    pass.draw(0..3, 0..1);
-                }
-                (bloom.glow_size, first)
+                let source = BloomSource::Frame { target: target_key, radiance_source };
+                self.encode_bloom(&mut encoder, lane, bloom, (source, &post_radiance))
             }
         });
         let post_source_view = prepared.post.is_some().then(|| lane.post_source(&self.device, (width, height)));
         {
-            let (glow_key, glow_view) = match glow_size_and_view {
-                Some((size, view)) => (Some(size), view),
+            let (glow_key, glow_view) = match glow_key_and_view {
+                Some((key, view)) => (Some(key), view),
                 None => (None, self.no_glow.clone()),
             };
             let tone_group =
@@ -4428,10 +4460,17 @@ impl GpuRenderer {
         let dof_active = prepared.dof.is_some();
         let ssr_active = prepared.ssr_bytes.is_some();
         let refracts = prepared.refraction_levels.is_some();
+        let split = refracts || prepared.soft.is_some();
         let depth_read = dof_active || prepared.ssao_bytes.is_some() || ssr_active || !prepared.volumes.is_empty();
         let target_key = (width * factor, height * factor, samples);
-        let Targets { radiance: radiance_view, multisampled, depth, sampled_depth } =
-            lane.targets(&self.device, target_key, refracts, depth_read, prepared.has_stencil);
+        let Targets { radiance: radiance_view, multisampled, depth, sampled_depth, copied_depth } = lane.targets(
+            &self.device,
+            target_key,
+            split,
+            depth_read,
+            prepared.has_stencil,
+            prepared.soft == Some(SoftDepth::Copied),
+        );
         let mut reflect_groups: Vec<wgpu::BindGroup> = Vec::with_capacity(prepared.reflectors.len());
         for (index, reflector) in prepared.reflectors.iter().enumerate() {
             while lane.reflect_slots.len() <= index {
@@ -4720,10 +4759,10 @@ impl GpuRenderer {
                 ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store },
             }
         }
-        let scene_mrt = !refracts && layers.is_some();
+        let scene_mrt = !split && layers.is_some();
         {
             let (view, resolve_target, store) = match &multisampled {
-                Some(view) if refracts => (view, Some(&radiance_view), wgpu::StoreOp::Store),
+                Some(view) if split => (view, refracts.then_some(&radiance_view), wgpu::StoreOp::Store),
                 Some(view) => (view, Some(&radiance_view), wgpu::StoreOp::Discard),
                 None => (&radiance_view, None, wgpu::StoreOp::Store),
             };
@@ -4739,7 +4778,7 @@ impl GpuRenderer {
                 if scene_mrt { mrt.as_ref().map_or(&single, |pair| pair.as_slice()) } else { &single };
             let stencil_ops = prepared.has_stencil.then_some(wgpu::Operations {
                 load: wgpu::LoadOp::Clear(0),
-                store: if refracts { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                store: if split { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
             });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("supermotion-3d scene"),
@@ -4748,7 +4787,7 @@ impl GpuRenderer {
                     view: &depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: if refracts || depth_read { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                        store: if split || depth_read { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
                     }),
                     stencil_ops,
                 }),
@@ -4801,7 +4840,7 @@ impl GpuRenderer {
                             );
                         }
                     }
-                    if transparent && refracts {
+                    if transparent && split {
                         break;
                     }
                     let mut active: Option<PipelineKey> = None;
@@ -4862,7 +4901,7 @@ impl GpuRenderer {
                 }
             }
         }
-        if let Some(levels) = prepared.refraction_levels {
+        let transmission = prepared.refraction_levels.map(|levels| {
             let transmission = lane.transmission(self, (width, height), levels);
             {
                 let group = lane.tone_group(self, target_key, None, false, 0, &radiance_view, &self.no_glow.clone());
@@ -4882,6 +4921,25 @@ impl GpuRenderer {
                 pass.set_bind_group(0, group, &[]);
                 pass.draw(0..3, 0..1);
             }
+            transmission
+        });
+        let soft_group = prepared.soft.map(|_| {
+            if let Some(copy) = &copied_depth {
+                encoder.copy_texture_to_texture(
+                    depth.texture().as_image_copy(),
+                    copy.texture().as_image_copy(),
+                    depth.texture().size(),
+                );
+            }
+            let (layout, binding) = (&self.soft_layouts[usize::from(samples > 1)].0, if samples > 1 { 2 } else { 3 });
+            let view = copied_depth.as_ref().unwrap_or(&sampled_depth);
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("supermotion-3d soft depth"),
+                layout,
+                entries: &[wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) }],
+            })
+        });
+        if split {
             let (view, resolve_target, store) = match &multisampled {
                 Some(view) => (view, Some(&radiance_view), wgpu::StoreOp::Discard),
                 None => (&radiance_view, None, wgpu::StoreOp::Store),
@@ -4900,15 +4958,16 @@ impl GpuRenderer {
             let stencil_ops = prepared
                 .has_stencil
                 .then_some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard });
+            let depth_ops = (prepared.soft != Some(SoftDepth::Attached)).then_some(wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: if depth_read { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+            });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("supermotion-3d transmission"),
+                label: Some("supermotion-3d see-through"),
                 color_attachments,
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: if depth_read { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
-                    }),
+                    depth_ops,
                     stencil_ops,
                 }),
                 timestamp_writes: None,
@@ -4959,8 +5018,15 @@ impl GpuRenderer {
                         pass.set_stencil_reference(sref);
                         active_stencil_ref = Some(sref);
                     }
-                    if draw.pipeline == PipelineKind::Refractive {
-                        pass.set_bind_group(2, &transmission.group, &[]);
+                    let behind = if draw.pipeline == PipelineKind::Refractive {
+                        transmission.as_ref().map(|transmission| &transmission.group)
+                    } else if draw.pipeline_key.soft {
+                        soft_group.as_ref()
+                    } else {
+                        None
+                    };
+                    if let Some(group) = behind {
+                        pass.set_bind_group(2, group, &[]);
                     }
                     let bind_group = group.as_ref().unwrap_or(default_group);
                     record(
@@ -5001,7 +5067,9 @@ impl GpuRenderer {
             } else {
                 sampled_depth.clone()
             };
-            let ssao_occ = lane.ssao_occ(&self.device, full_size);
+            let occ_size =
+                if prepared.ssao_half { (coarse_side(full_size.0), coarse_side(full_size.1)) } else { full_size };
+            let ssao_occ = lane.ssao_occ(&self.device, occ_size);
             let occ_group = lane.ssao_occ_group(self, target_key, &depth_1x);
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -5027,7 +5095,7 @@ impl GpuRenderer {
                 pass.set_bind_group(0, &occ_group, &[]);
                 pass.draw(0..3, 0..1);
             }
-            let blur_group = lane.ssao_blur_group(self, target_key, &depth_1x, &ssao_occ);
+            let blur_group = lane.ssao_blur_group(self, (target_key, prepared.ssao_half), &depth_1x, &ssao_occ);
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("supermotion-3d ssao blur"),
@@ -5130,8 +5198,16 @@ impl GpuRenderer {
             let layers = layers.as_ref().map_or(&self.no_glow, |layers| &layers.resolved);
             let dof_group =
                 lane.dof_group(self, (target_key, prepared.layered, ssr_active), &scene_radiance, &depth_1x, layers);
-            let [dof_single, dof_focus, dof_layered] = self.dof_pipelines();
-            let (pipeline, bind_group) = if prepared.layered {
+            let [
+                dof_single,
+                dof_focus,
+                dof_layered,
+                dof_single_coarse,
+                dof_layered_coarse,
+                dof_upsample_single,
+                dof_upsample_layered,
+            ] = self.dof_pipelines();
+            let focus_map = prepared.layered.then(|| {
                 let focus_map = lane.dof_focus_map(&self.device, full_size);
                 let mut focus_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("supermotion-3d dof focus"),
@@ -5154,31 +5230,107 @@ impl GpuRenderer {
                 focus_pass.set_bind_group(0, &dof_group, &[]);
                 focus_pass.draw(0..3, 0..1);
                 drop(focus_pass);
-                let layered_group = lane.dof_layered_group(self, (target_key, ssr_active), &scene_radiance, &focus_map);
-                (dof_layered, layered_group)
-            } else {
-                (dof_single, dof_group)
-            };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("supermotion-3d dof"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &dof_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        // SAFETY: fullscreen triangle writes every pixel with blend disabled.
-                        load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
+                focus_map
             });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            if prepared.dof_half {
+                let coarse_size = (coarse_side(full_size.0), coarse_side(full_size.1));
+                let coarse_view = lane.dof_coarse_radiance(&self.device, coarse_size);
+                let (coarse_pipe, coarse_group, upsample_pipe, upsample_group) = match &focus_map {
+                    Some(focus_map) => {
+                        let layered_group =
+                            lane.dof_layered_group(self, (target_key, ssr_active), &scene_radiance, focus_map);
+                        let upsample_group = lane.dof_upsample_layered_group(
+                            self,
+                            (target_key, ssr_active),
+                            &scene_radiance,
+                            focus_map,
+                            &coarse_view,
+                        );
+                        (dof_layered_coarse, layered_group, dof_upsample_layered, upsample_group)
+                    }
+                    None => {
+                        let upsample_group = lane.dof_upsample_single_group(
+                            self,
+                            (target_key, ssr_active),
+                            &scene_radiance,
+                            &depth_1x,
+                            &coarse_view,
+                        );
+                        (dof_single_coarse, dof_group, dof_upsample_single, upsample_group)
+                    }
+                };
+                {
+                    let mut coarse_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("supermotion-3d dof coarse"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &coarse_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                // SAFETY: fullscreen triangle writes every pixel with blend disabled.
+                                load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    coarse_pass.set_pipeline(coarse_pipe);
+                    coarse_pass.set_bind_group(0, &coarse_group, &[]);
+                    coarse_pass.draw(0..3, 0..1);
+                }
+                let mut upsample_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("supermotion-3d dof upsample"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &dof_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            // SAFETY: fullscreen triangle writes every pixel with blend disabled.
+                            load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                upsample_pass.set_pipeline(upsample_pipe);
+                upsample_pass.set_bind_group(0, &upsample_group, &[]);
+                upsample_pass.draw(0..3, 0..1);
+            } else {
+                let (pipeline, bind_group) = match &focus_map {
+                    Some(focus_map) => {
+                        let layered_group =
+                            lane.dof_layered_group(self, (target_key, ssr_active), &scene_radiance, focus_map);
+                        (dof_layered, layered_group)
+                    }
+                    None => (dof_single, dof_group),
+                };
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("supermotion-3d dof"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &dof_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            // SAFETY: fullscreen triangle writes every pixel with blend disabled.
+                            load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
             dof_view
         } else {
             scene_radiance
@@ -5452,6 +5604,14 @@ impl GpuRenderer {
         } else {
             fs_entry
         };
+        let soft = key.soft && !reflected;
+        let fs_entry = match (soft, mrt && kind.is_layer(), samples > 1) {
+            (false, ..) => fs_entry,
+            (true, false, false) => "fs_soft",
+            (true, false, true) => "fs_soft_ms",
+            (true, true, false) => "fs_soft_focus",
+            (true, true, true) => "fs_soft_focus_ms",
+        };
         let allow_unclipped = samples == 1 || (self.is_vulkan && !kind.is_transparent());
         // why: Metal diverges along MSAA quad diagonals between fragment shaders with and without discard.
         let fs_entry = if !clipped && !reflected && allow_unclipped { unclipped_fs_entry(fs_entry) } else { fs_entry };
@@ -5474,6 +5634,8 @@ impl GpuRenderer {
             layout: Some(
                 if matches!(kind, PipelineKind::Refractive | PipelineKind::Reflector | PipelineKind::Contact) {
                     &self.refraction_layout
+                } else if soft {
+                    &self.soft_layouts[usize::from(samples > 1)].1
                 } else {
                     &self.scene_layout
                 },
@@ -6673,7 +6835,7 @@ impl Lane {
     fn accum_view(&mut self, device: &wgpu::Device, size: (u32, u32)) -> wgpu::TextureView {
         if self.accums.len() >= MAX_TARGETS && !self.accums.contains_key(&size) {
             self.accums.clear();
-            self.accum_bloom_groups.clear();
+            self.bloom_passes.clear();
             self.accum_tone_groups.clear();
         }
         self.accums
@@ -6695,44 +6857,11 @@ impl Lane {
             .clone()
     }
 
-    fn accum_bloom_groups(
-        &mut self,
-        renderer: &GpuRenderer,
-        size: (u32, u32),
-        glow_size: (u32, u32),
-        accum: &wgpu::TextureView,
-        first: &wgpu::TextureView,
-        second: &wgpu::TextureView,
-    ) -> [wgpu::BindGroup; 3] {
-        let key = (size, glow_size);
-        if let Some(groups) = self.accum_bloom_groups.get(&key) {
-            return groups.clone();
-        }
-        let buffers = self.bloom_buffers(&renderer.device).clone();
-        let sources = [accum, first, second];
-        let groups = [0, 1, 2].map(|index| {
-            renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("supermotion-3d bloom"),
-                layout: &renderer.bloom_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: buffers[index].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(sources[index]) },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler),
-                    },
-                ],
-            })
-        });
-        self.accum_bloom_groups.insert(key, groups.clone());
-        groups
-    }
-
     fn accum_tone_group(
         &mut self,
         renderer: &GpuRenderer,
         size: (u32, u32),
-        glow_key: Option<(u32, u32)>,
+        glow_key: Option<GlowKey>,
         accum: &wgpu::TextureView,
         glow: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
@@ -6764,39 +6893,34 @@ impl Lane {
         group
     }
 
-    fn glows(
-        &mut self,
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        (width, height): (u32, u32),
-    ) -> [wgpu::TextureView; 2] {
-        if self.glows.len() >= MAX_TARGETS && !self.glows.contains_key(&(width, height)) {
+    fn glows(&mut self, renderer: &GpuRenderer, (size, halvings): GlowKey) -> Vec<[wgpu::TextureView; 2]> {
+        if self.glows.len() >= MAX_TARGETS && !self.glows.contains_key(&size) {
             self.glows.clear();
-            self.bloom_groups.clear();
-            self.accum_bloom_groups.clear();
-            self.blur_storage_groups.clear();
+            self.bloom_passes.clear();
             self.tone_groups.clear();
             self.accum_tone_groups.clear();
         }
-        self.glows
-            .entry((width, height))
-            .or_insert_with(|| {
-                [0, 1].map(|_| {
-                    device
-                        .create_texture(&wgpu::TextureDescriptor {
-                            label: Some("supermotion-3d glow"),
-                            size: extent(width, height),
-                            mip_level_count: 1,
-                            sample_count: 1,
-                            dimension: wgpu::TextureDimension::D2,
-                            format,
-                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                            view_formats: &[],
-                        })
-                        .create_view(&Default::default())
-                })
-            })
-            .clone()
+        let levels = self.glows.entry(size).or_default();
+        while levels.len() <= halvings {
+            let (width, height) = (0..levels.len()).fold(size, |size, _| halved(size));
+            let format = if levels.is_empty() { renderer.glow_format } else { RADIANCE };
+            levels.push([0, 1].map(|_| {
+                renderer
+                    .device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("supermotion-3d glow"),
+                        size: extent(width, height),
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default())
+            }));
+        }
+        levels[..=halvings].to_vec()
     }
 
     fn transmission(&mut self, renderer: &GpuRenderer, size: (u32, u32), levels: u32) -> TransmissionCache {
@@ -6840,7 +6964,7 @@ impl Lane {
         if self.bright_storages.len() >= MAX_TARGETS && !self.bright_storages.contains_key(&(width, height)) {
             self.bright_storages.clear();
             self.down_bright_groups.clear();
-            self.blur_storage_groups.clear();
+            self.bloom_passes.clear();
         }
         self.bright_storages
             .entry((width, height))
@@ -6899,7 +7023,9 @@ impl Lane {
         if self.dof_radiances.len() >= MAX_TARGETS && !self.dof_radiances.contains_key(&(width, height)) {
             self.dof_radiances.clear();
             self.dof_groups.clear();
-            self.bloom_groups.clear();
+            self.dof_upsample_single_groups.clear();
+            self.dof_upsample_layered_groups.clear();
+            self.bloom_passes.clear();
             self.down_bright_groups.clear();
             self.tone_groups.clear();
         }
@@ -6922,10 +7048,36 @@ impl Lane {
             .clone()
     }
 
+    fn dof_coarse_radiance(&mut self, device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::TextureView {
+        if self.dof_coarse_radiances.len() >= MAX_TARGETS && !self.dof_coarse_radiances.contains_key(&(width, height)) {
+            self.dof_coarse_radiances.clear();
+            self.dof_upsample_single_groups.clear();
+            self.dof_upsample_layered_groups.clear();
+        }
+        self.dof_coarse_radiances
+            .entry((width, height))
+            .or_insert_with(|| {
+                device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("supermotion-3d dof coarse radiance"),
+                        size: extent(width, height),
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: RADIANCE,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default())
+            })
+            .clone()
+    }
+
     fn dof_focus_map(&mut self, device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::TextureView {
         if self.dof_focus_maps.len() >= MAX_TARGETS && !self.dof_focus_maps.contains_key(&(width, height)) {
             self.dof_focus_maps.clear();
             self.dof_layered_groups.clear();
+            self.dof_upsample_layered_groups.clear();
         }
         self.dof_focus_maps
             .entry((width, height))
@@ -7039,6 +7191,60 @@ impl Lane {
         group
     }
 
+    fn dof_upsample_single_group(
+        &mut self,
+        renderer: &GpuRenderer,
+        key: DofLayeredGroupKey,
+        radiance: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        coarse: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        if let Some(group) = self.dof_upsample_single_groups.get(&key) {
+            return group.clone();
+        }
+        let buffer = self.dof_buffer(&renderer.device).clone();
+        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("supermotion-3d dof upsample"),
+            layout: &renderer.dof_upsample_single_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(depth) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(coarse) },
+            ],
+        });
+        self.dof_upsample_single_groups.insert(key, group.clone());
+        group
+    }
+
+    fn dof_upsample_layered_group(
+        &mut self,
+        renderer: &GpuRenderer,
+        key: DofLayeredGroupKey,
+        radiance: &wgpu::TextureView,
+        focus_map: &wgpu::TextureView,
+        coarse: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        if let Some(group) = self.dof_upsample_layered_groups.get(&key) {
+            return group.clone();
+        }
+        let buffer = self.dof_buffer(&renderer.device).clone();
+        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("supermotion-3d dof upsample layered"),
+            layout: &renderer.dof_upsample_layered_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(focus_map) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(coarse) },
+            ],
+        });
+        self.dof_upsample_layered_groups.insert(key, group.clone());
+        group
+    }
+
     fn down_bright_group(
         &mut self,
         renderer: &GpuRenderer,
@@ -7078,36 +7284,6 @@ impl Lane {
         });
         self.down_bright_groups.insert(key, group.clone());
         group
-    }
-
-    fn blur_storage_groups(
-        &mut self,
-        renderer: &GpuRenderer,
-        glow_size: (u32, u32),
-        bright_storage: &wgpu::TextureView,
-        second: &wgpu::TextureView,
-    ) -> [wgpu::BindGroup; 2] {
-        if let Some(groups) = self.blur_storage_groups.get(&glow_size) {
-            return groups.clone();
-        }
-        let buffers = self.bloom_buffers(&renderer.device).clone();
-        let sources = [bright_storage, second];
-        let groups = [0, 1].map(|index| {
-            renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("supermotion-3d blur storage"),
-                layout: &renderer.bloom_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: buffers[index + 1].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(sources[index]) },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler),
-                    },
-                ],
-            })
-        });
-        self.blur_storage_groups.insert(glow_size, groups.clone());
-        groups
     }
 
     fn shadow_maps(&mut self, device: &wgpu::Device, layers: u32, size: u32) -> &ShadowMaps {
@@ -7154,9 +7330,10 @@ impl Lane {
         &mut self,
         device: &wgpu::Device,
         key: (u32, u32, u32),
-        refracts: bool,
+        split: bool,
         depth_read: bool,
         has_stencil: bool,
+        copies_depth: bool,
     ) -> Targets {
         let (width, height, samples) = key;
         if !self.targets.contains_key(&key) {
@@ -7164,7 +7341,9 @@ impl Lane {
                 self.targets.clear();
                 self.dof_groups.clear();
                 self.dof_layered_groups.clear();
-                self.bloom_groups.clear();
+                self.dof_upsample_single_groups.clear();
+                self.dof_upsample_layered_groups.clear();
+                self.bloom_passes.clear();
                 self.down_bright_groups.clear();
                 self.ssao_depth_groups.clear();
                 self.ssao_occ_groups.clear();
@@ -7193,6 +7372,7 @@ impl Lane {
                     depth_transient: None,
                     depth_retained: None,
                     depth_stencil: None,
+                    depth_copy: None,
                     sampled_with_stencil: false,
                 },
             );
@@ -7213,7 +7393,7 @@ impl Lane {
                 .create_view(&Default::default())
         };
         let multisampled = (samples > 1).then(|| {
-            if refracts {
+            if split {
                 entry
                     .multisampled_retained
                     .get_or_insert_with(|| color_ms(wgpu::TextureUsages::RENDER_ATTACHMENT))
@@ -7230,6 +7410,7 @@ impl Lane {
         if depth_read && entry.sampled_with_stencil != has_stencil {
             entry.sampled_with_stencil = has_stencil;
             self.dof_groups.clear();
+            self.dof_upsample_single_groups.clear();
             self.ssao_depth_groups.clear();
             self.ssao_occ_groups.clear();
             self.ssao_blur_groups.clear();
@@ -7249,7 +7430,7 @@ impl Lane {
                 })
                 .clone()
         } else {
-            let depth = if refracts || depth_read {
+            let depth = if split || depth_read {
                 entry.depth_retained.get_or_insert_with(|| {
                     depth_target(device, "supermotion-3d depth", width, height, samples, true, false, DEPTH)
                 })
@@ -7260,7 +7441,32 @@ impl Lane {
             };
             (depth.clone(), depth.clone())
         };
-        Targets { radiance: entry.radiance.clone(), multisampled, depth, sampled_depth }
+        let copied_depth = copies_depth.then(|| {
+            let format = depth.texture().format();
+            let held = entry.depth_copy.take().filter(|copy| copy.texture().format() == format);
+            let view = held.unwrap_or_else(|| {
+                device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("supermotion-3d opaque depth"),
+                        size: extent(width, height),
+                        mip_level_count: 1,
+                        sample_count: samples,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        // why: WebGPU rejects a multisampled texture that cannot be a render attachment.
+                        usage: wgpu::TextureUsages::COPY_DST
+                            | wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        view_formats: &[],
+                    })
+                    .create_view(&wgpu::TextureViewDescriptor {
+                        aspect: wgpu::TextureAspect::DepthOnly,
+                        ..Default::default()
+                    })
+            });
+            entry.depth_copy.insert(view).clone()
+        });
+        Targets { radiance: entry.radiance.clone(), multisampled, depth, sampled_depth, copied_depth }
     }
 
     fn staging_belt(&mut self, device: &wgpu::Device, direct_mappable_ring: bool) -> &mut wgpu::util::StagingBelt {
@@ -7679,38 +7885,51 @@ impl Lane {
         })
     }
 
-    fn bloom_groups(
+    fn bloom_passes(
         &mut self,
         renderer: &GpuRenderer,
-        target_key: (u32, u32, u32),
-        glow_size: (u32, u32),
-        radiance_source: u8,
-        radiance: &wgpu::TextureView,
-        first: &wgpu::TextureView,
-        second: &wgpu::TextureView,
-    ) -> [wgpu::BindGroup; 3] {
-        let key = (target_key.0, target_key.1, target_key.2, glow_size.0, glow_size.1, radiance_source);
-        if let Some(groups) = self.bloom_groups.get(&key) {
-            return groups.clone();
+        (source, light): (BloomSource, &wgpu::TextureView),
+        glow: GlowKey,
+    ) -> Vec<BloomPass> {
+        const BRIGHT: usize = 0;
+        const ACROSS: usize = 1;
+        const DOWN: usize = 2;
+        let glows = self.glows(renderer, glow);
+        if let Some(passes) = self.bloom_passes.get(&(source, glow)) {
+            return passes.clone();
         }
         let buffers = self.bloom_buffers(&renderer.device).clone();
-        let sources = [radiance, first, second];
-        let groups = [0, 1, 2].map(|index| {
-            renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let pass = |stage: BloomStage, uniform: usize, from: &wgpu::TextureView, target: &wgpu::TextureView| {
+            let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("supermotion-3d bloom"),
                 layout: &renderer.bloom_layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: buffers[index].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(sources[index]) },
+                    wgpu::BindGroupEntry { binding: 0, resource: buffers[uniform].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(from) },
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::Sampler(&renderer.linear_sampler),
                     },
                 ],
-            })
-        });
-        self.bloom_groups.insert(key, groups.clone());
-        groups
+            });
+            BloomPass { stage, group, target: target.clone() }
+        };
+        let mut passes = Vec::with_capacity(glows.len() + 2);
+        let mut sharp = light;
+        if source != BloomSource::BrightStorage {
+            passes.push(pass(BloomStage::Bright, BRIGHT, light, &glows[0][0]));
+            sharp = &glows[0][0];
+        }
+        for [smaller, _] in &glows[1..] {
+            passes.push(pass(BloomStage::Halve, BRIGHT, sharp, smaller));
+            sharp = smaller;
+        }
+        let blur = if glows.len() == 1 { BloomStage::Blur } else { BloomStage::SmallBlur };
+        let [first, second] = &glows[glow.1];
+        passes.push(pass(blur, ACROSS, sharp, second));
+        passes.push(pass(blur, DOWN, second, first));
+        self.bloom_passes.insert((source, glow), passes.clone());
+        passes
     }
 
     fn ssao_buffer(&mut self, device: &wgpu::Device) -> &wgpu::Buffer {
@@ -7731,6 +7950,7 @@ impl Lane {
             self.ssao_blur_groups.clear();
             self.ssr_groups.clear();
             self.dof_groups.clear();
+            self.dof_upsample_single_groups.clear();
         }
         self.ssao_depths
             .entry((width, height))
@@ -7810,7 +8030,7 @@ impl Lane {
     fn ssao_blur_group(
         &mut self,
         renderer: &GpuRenderer,
-        key: (u32, u32, u32),
+        key: ((u32, u32, u32), bool),
         depth_1x: &wgpu::TextureView,
         occ: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
@@ -7844,7 +8064,9 @@ impl Lane {
             self.ssr_radiances.clear();
             self.dof_groups.clear();
             self.dof_layered_groups.clear();
-            self.bloom_groups.clear();
+            self.dof_upsample_single_groups.clear();
+            self.dof_upsample_layered_groups.clear();
+            self.bloom_passes.clear();
             self.down_bright_groups.clear();
             self.tone_groups.clear();
         }
@@ -7914,7 +8136,7 @@ impl Lane {
         &mut self,
         renderer: &GpuRenderer,
         target_key: (u32, u32, u32),
-        glow_key: Option<(u32, u32)>,
+        glow_key: Option<GlowKey>,
         downsampled: bool,
         radiance_source: u8,
         radiance: &wgpu::TextureView,
@@ -8087,13 +8309,13 @@ fn ssao_wgsl(use_imm: bool, use_subgroups: bool) -> Cow<'static, str> {
         source = replace_once(
             &source,
             "    let dl = select(1.0, load_depth(px - 1, py), valid_l);\n    let dr = select(1.0, load_depth(px + 1, py), valid_r);",
-            "    var dl = 1.0;\n    var dr = 1.0;\n    if (px & 1) != 0 {\n        dl = qx;\n        if valid_r {\n            dr = load_depth(px + 1, py);\n        }\n    } else {\n        dr = select(1.0, qx, valid_r);\n        if valid_l {\n            dl = load_depth(px - 1, py);\n        }\n    }",
+            "    var dl = 1.0;\n    var dr = 1.0;\n    if is_half {\n        dl = select(1.0, load_depth(px - 1, py), valid_l);\n        dr = select(1.0, load_depth(px + 1, py), valid_r);\n    } else if (px & 1) != 0 {\n        dl = qx;\n        if valid_r {\n            dr = load_depth(px + 1, py);\n        }\n    } else {\n        dr = select(1.0, qx, valid_r);\n        if valid_l {\n            dl = load_depth(px - 1, py);\n        }\n    }",
             "horizontal neighbor depth loads",
         );
         source = replace_once(
             &source,
             "    let du = select(1.0, load_depth(px, py - 1), valid_u);\n    let dd = select(1.0, load_depth(px, py + 1), valid_d);",
-            "    var du = 1.0;\n    var dd = 1.0;\n    if (py & 1) != 0 {\n        du = qy;\n        if valid_d {\n            dd = load_depth(px, py + 1);\n        }\n    } else {\n        dd = select(1.0, qy, valid_d);\n        if valid_u {\n            du = load_depth(px, py - 1);\n        }\n    }",
+            "    var du = 1.0;\n    var dd = 1.0;\n    if is_half {\n        du = select(1.0, load_depth(px, py - 1), valid_u);\n        dd = select(1.0, load_depth(px, py + 1), valid_d);\n    } else if (py & 1) != 0 {\n        du = qy;\n        if valid_d {\n            dd = load_depth(px, py + 1);\n        }\n    } else {\n        dd = select(1.0, qy, valid_d);\n        if valid_u {\n            du = load_depth(px, py - 1);\n        }\n    }",
             "vertical neighbor depth loads",
         );
         source.insert_str(0, "enable subgroups;\n");
@@ -8864,7 +9086,7 @@ fn depth_target(
     let usage = if transient {
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
     } else if sampled {
-        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC
     } else {
         wgpu::TextureUsages::RENDER_ATTACHMENT
     };
@@ -9018,6 +9240,7 @@ fn draw_pipeline_key(
         polygon_offset: material_polygon_offset(material),
         stencil: material.stencil(),
         depth_format,
+        soft: material.soft() > 0.0 && kind.takes_soft(),
     }
 }
 
@@ -9446,6 +9669,7 @@ fn pipeline_kind(
             && !matches!(material.alpha_mode, AlphaMode::Mask { .. })
             && material.shadow_catcher.is_none()
             && material.alpha_mode != AlphaMode::Opaque
+            && material.soft() <= 0.0
         {
             return if material.double_sided { PipelineKind::TransparentDouble } else { PipelineKind::TransparentBack };
         }
@@ -9593,6 +9817,7 @@ fn same_material(a: &Material, b: &Material) -> bool {
         && a.render_order() == b.render_order()
         && a.dithering() == b.dithering()
         && a.light_map_intensity().to_bits() == b.light_map_intensity().to_bits()
+        && a.soft().to_bits() == b.soft().to_bits()
         && a.transmission.to_bits() == b.transmission.to_bits()
         && a.ior.to_bits() == b.ior.to_bits()
         && a.thickness.to_bits() == b.thickness.to_bits()
@@ -9956,48 +10181,27 @@ struct BloomTaps {
     center_weight: f32,
     max_delta: f32,
     tap_count: u32,
-    pairs: [f32; 32],
+    pairs: [f32; MAX_BLOOM_REACH],
 }
 
 fn bloom_taps(radius_px: f32) -> BloomTaps {
-    let mut pairs = [0.0f32; 32];
-    if radius_px <= 0.0 {
-        return BloomTaps { center_weight: 1.0, max_delta: 0.0, tap_count: 0, pairs };
+    let BloomKernel { weights, reach } = BloomKernel::new(radius_px);
+    let mut pairs = [0.0f32; MAX_BLOOM_REACH];
+    let tap_count = reach.div_ceil(2);
+    let mut max_delta = 0.0f32;
+    for (index, slot) in pairs.as_chunks_mut::<2>().0.iter_mut().take(tap_count).enumerate() {
+        let near = 2 * index + 1;
+        let (near_weight, far_weight) = (weights[near], weights[near + 1]);
+        let weight = near_weight + far_weight;
+        let delta = if weight > 0.0 {
+            (near as f32 * near_weight + (near + 1) as f32 * far_weight) / weight
+        } else {
+            near as f32
+        };
+        *slot = [delta, weight];
+        max_delta = max_delta.max(delta);
     }
-    if radius_px <= BLOOM_TAPS as f32 {
-        let n = (radius_px.ceil() as usize).clamp(1, BLOOM_TAPS as usize);
-        let mut raw = [0.0f32; BLOOM_TAPS as usize + 1];
-        let mut total = 0.0f32;
-        for (k, slot) in raw.iter_mut().take(n + 1).enumerate() {
-            let x = k as f32 / radius_px;
-            *slot = (-4.5 * x * x).exp();
-            total += if k == 0 { *slot } else { *slot * 2.0 };
-        }
-        let inv_total = 1.0 / total;
-        let center_weight = raw[0] * inv_total;
-        let tap_count = n.div_ceil(2);
-        let mut max_delta = 0.0f32;
-        for j in 0..tap_count {
-            let i1 = 2 * j + 1;
-            let i2 = 2 * j + 2;
-            let w1 = raw[i1] * inv_total;
-            let w2 = if i2 <= n { raw[i2] * inv_total } else { 0.0 };
-            let weight = w1 + w2;
-            let delta = if weight > 0.0 { (i1 as f32 * w1 + i2 as f32 * w2) / weight } else { i1 as f32 };
-            pairs[j * 2] = delta;
-            pairs[j * 2 + 1] = weight;
-            max_delta = max_delta.max(delta);
-        }
-        return BloomTaps { center_weight, max_delta, tap_count: tap_count as u32, pairs };
-    }
-    let step = radius_px / BLOOM_TAPS as f32;
-    let weights = bloom_weights();
-    let center_weight = weights[BLOOM_TAPS as usize];
-    for tap in 1..=BLOOM_TAPS as usize {
-        pairs[(tap - 1) * 2] = tap as f32 * step;
-        pairs[(tap - 1) * 2 + 1] = weights[BLOOM_TAPS as usize + tap];
-    }
-    BloomTaps { center_weight, max_delta: BLOOM_TAPS as f32 * step, tap_count: BLOOM_TAPS as u32, pairs }
+    BloomTaps { center_weight: weights[0], max_delta, tap_count: tap_count as u32, pairs }
 }
 
 fn down_bright_uniform(
@@ -10194,7 +10398,7 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         | flip_y_flag(material.roughness_map.as_ref(), 3)
         | flip_y_flag(material.ao_map.as_ref(), 4);
     draw.u32s(&[extra_count, u32::from(material.dithering()), flip_y_flags, 0]);
-    draw.f32s(&[material.light_map_intensity(), 0.0, 0.0, 0.0]);
+    draw.f32s(&[material.light_map_intensity(), material.soft(), 0.0, 0.0]);
     let mask = material.light_mask();
     draw.u32s(&[mask as u32, (mask >> 32) as u32, (mask >> 64) as u32, (mask >> 96) as u32]);
 }
@@ -10382,11 +10586,20 @@ fn frame_uniform_with(
     };
     tail.vec4(sun_dir);
     tail.vec4(sun_disc);
+    let camera = &scene.camera;
+    tail.f32s(&[camera.near, camera.far, f32::from(u8::from(camera.ortho_height.is_some())), 0.0]);
     let write_len = FRAME_BYTES;
     Ok((out, write_len))
 }
 
-fn ssao_uniform(ssao: Ssao, gtao: bool, projection: Mat4, ortho: bool, size: (u32, u32)) -> [u8; SSAO_BYTES] {
+fn ssao_uniform(
+    ssao: Ssao,
+    gtao: bool,
+    projection: Mat4,
+    ortho: bool,
+    size: (u32, u32),
+    half: bool,
+) -> [u8; SSAO_BYTES] {
     let mut out = [0u8; SSAO_BYTES];
     let mut bytes = SliceBytes::new(&mut out);
     let p00 = projection.col(0).x;
@@ -10396,7 +10609,7 @@ fn ssao_uniform(ssao: Ssao, gtao: bool, projection: Mat4, ortho: bool, size: (u3
     bytes.f32s(&[p00, p11, p22, p32]);
     bytes.f32s(&[1.0 / p00, 1.0 / p11, 0.0, 0.0]);
     bytes.f32s(&[ssao.radius, ssao.intensity, ssao.bias, if ortho { 1.0 } else { 0.0 }]);
-    bytes.u32s(&[size.0, size.1, u32::from(gtao), 0]);
+    bytes.u32s(&[size.0, size.1, u32::from(gtao), u32::from(half)]);
     out
 }
 
@@ -10419,8 +10632,9 @@ fn dof_uniform(dof: Dof, camera: &crate::scene::Camera, viewport_height: f32, la
     let mut w = SliceBytes::new(&mut out);
     let ortho = if camera.ortho_height.is_some() { 1.0 } else { 0.0 };
     w.f32s(&[dof.focus_distance, dof.aperture, dof.max_blur * viewport_height, camera.near]);
-    let taps = aperture_taps(dof);
-    w.f32s(&[camera.far, ortho, f32::from(u8::from(taps.is_some())), f32::from(u8::from(layered))]);
+    let taps = custom_dof_taps(dof);
+    let custom_count = taps.as_ref().map_or(0, Vec::len);
+    w.f32s(&[camera.far, ortho, custom_count as f32, f32::from(u8::from(layered))]);
     for (x, y, r) in taps.iter().flatten() {
         w.f32s(&[*x, *y, *r, 0.0]);
     }
@@ -11410,10 +11624,11 @@ fn build_path_scene(
                 axis_lock_y,
                 texture,
                 matrix,
+                soft,
             } => {
-                check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix)?;
+                check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix, *soft)?;
                 let material_index = materials.len() as u32;
-                materials.push(sprite_material(*color, *blending, *depth_test, texture));
+                materials.push(sprite_material(*color, *blending, *depth_test, texture, *soft));
                 sprite_quad(
                     &camera,
                     layout_height,
@@ -11716,7 +11931,7 @@ mod tests {
                 lane.frame_buffer.clone().expect("frame buffer"),
                 lane.draw_buffer.as_ref().expect("draw buffer").0.clone(),
                 lane.draw_groups.len(),
-                lane.bloom_groups.len(),
+                lane.bloom_passes.len(),
                 lane.tone_groups.len(),
             )
         };
@@ -11728,7 +11943,7 @@ mod tests {
                 lane.frame_buffer.clone().expect("frame buffer"),
                 lane.draw_buffer.as_ref().expect("draw buffer").0.clone(),
                 lane.draw_groups.len(),
-                lane.bloom_groups.len(),
+                lane.bloom_passes.len(),
                 lane.tone_groups.len(),
             )
         };
@@ -11923,8 +12138,8 @@ mod tests {
     }
 
     #[test]
-    fn bloom_taps_pairs_sub_radius_and_falls_back_above_max_taps() {
-        for (radius_px, max_taps) in [(0.0f32, 0u32), (6.0, 3), (13.5, 7), (16.0, 8), (32.0, 16)] {
+    fn bloom_taps_pair_up_and_weigh_one_together() {
+        for (radius_px, max_taps) in [(0.0f32, 0u32), (0.5, 1), (6.0, 3), (13.5, 7), (16.0, 8)] {
             let taps = super::bloom_taps(radius_px);
             assert_eq!(taps.tap_count, max_taps, "tap count for radius {radius_px}");
             let mut sum = taps.center_weight;
@@ -12357,6 +12572,7 @@ mod tests {
             1,
         );
         for (label, source, caps) in [
+            ("bloom.wgsl", include_str!("bloom.wgsl"), wgpu::naga::valid::Capabilities::empty()),
             ("dof.wgsl", include_str!("dof.wgsl"), wgpu::naga::valid::Capabilities::empty()),
             ("volume.wgsl", include_str!("volume.wgsl"), wgpu::naga::valid::Capabilities::empty()),
             ("lens.wgsl", include_str!("lens.wgsl"), wgpu::naga::valid::Capabilities::empty()),
@@ -12748,6 +12964,7 @@ mod tests {
         scene.light_probe_sh = None;
         scene.objects.push(Object::Points {
             positions: vec![Vec3::ZERO],
+            tails: Vec::new(),
             colors: Vec::new(),
             sizes: Vec::new(),
             size: 1.0,
@@ -12758,6 +12975,7 @@ mod tests {
             matrix: Mat4::IDENTITY,
             shader: None,
             attributes: Vec::new(),
+            soft: 0.0,
         });
         assert_eq!(super::explain_scene_gpu_path(&scene, settings), Some(super::PathFallbackReason::UnsupportedObject));
         let mut material = Material::default();

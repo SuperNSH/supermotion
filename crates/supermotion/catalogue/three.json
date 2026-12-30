@@ -1683,6 +1683,15 @@
     "example": "<Points3D positions={[[0, 0, 0], [1, 0, 0]]} blending=\"additive\" />"
   },
   {
+    "name": "Points3D.soft",
+    "kind": "setting",
+    "one_line": "How near a surface, in world units, the points start to fade into it; default 0, a hard cut.",
+    "plain": ["dots cut by the floor", "point cloud clips into wall", "fade dots near a surface", "blend point cloud with floor"],
+    "technical": ["soft point fade"],
+    "related": ["Sprite3D.soft", "material.soft"],
+    "example": "<Points3D positions={[[0, 0, 0], [1, 0, 0]]} size={0.6} soft={0.3} />"
+  },
+  {
     "name": "Points3D.sizeAttenuation",
     "kind": "setting",
     "one_line": "Whether size shrinks with distance (true) or is fixed in pixels (false).",
@@ -1699,6 +1708,15 @@
     "technical": ["billboard additive blending"],
     "related": ["Sprite3D"],
     "example": "<Sprite3D blending=\"additive\" />"
+  },
+  {
+    "name": "Sprite3D.soft",
+    "kind": "setting",
+    "one_line": "How near a surface, in world units, the card starts to fade into it; default 0, a hard cut.",
+    "plain": ["smoke card cut by the floor", "hard edge where billboard meets ground", "billboard clips into wall", "blend billboard with floor"],
+    "technical": ["soft sprite", "soft particles"],
+    "related": ["Points3D.soft", "material.soft", "Sprite3D.depthTest"],
+    "example": "<Sprite3D map=\"assets/smoke.png\" size={2} soft={0.5} />"
   },
   {
     "name": "Sprite3D.sizeAttenuation",
@@ -4131,6 +4149,15 @@
     "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} dof={{ focusDistance: 5, aperture: 0.8, squeeze: 2 }}><Mesh geometry=\"box\" /></Scene3D>"
   },
   {
+    "name": "dof.samples",
+    "kind": "setting",
+    "one_line": "How many samples blur each pixel, 8 to 128; more is smoother and slower.",
+    "plain": ["dots in the blur", "grainy background blur", "smoother background blur", "speckled blurred lights"],
+    "technical": ["bokeh sample count"],
+    "related": ["Scene3D.dof", "dof.maxBlur"],
+    "example": "dof={{ focusDistance: 5, samples: 96 }}"
+  },
+  {
     "name": "Water3D",
     "kind": "component",
     "one_line": "Makes a moving 3D sea that mirrors the sky.",
@@ -4617,6 +4644,42 @@
     "example": "<Volume3D kind=\"cloud\" steps={96} />"
   },
   {
+    "name": "Volume3D.color",
+    "kind": "setting",
+    "one_line": "Color of a cloud or smoke.",
+    "plain": ["pink cloud", "tinted smoke", "darker smoke", "white smoke"],
+    "technical": ["scattering albedo"],
+    "related": ["Volume3D.colors", "Volume3D.kind"],
+    "example": "<Volume3D kind=\"smoke\" color=\"#c46a5a\" />"
+  },
+  {
+    "name": "Volume3D.colors",
+    "kind": "setting",
+    "one_line": "One to four fire colors, from the coolest part to the hottest.",
+    "plain": ["blue flames", "green fire", "magic fire", "gas burner flame"],
+    "technical": ["emission color ramp"],
+    "related": ["Volume3D.glow", "Volume3D.color"],
+    "example": "<Volume3D kind=\"fire\" colors={[\"#1a0a5a\", \"#3a7bff\", \"#e8fbff\"]} />"
+  },
+  {
+    "name": "Volume3D.glow",
+    "kind": "setting",
+    "one_line": "How bright the hottest part of a fire is.",
+    "plain": ["brighter flames", "dimmer flames", "hotter looking fire", "fire too bright"],
+    "technical": ["emission strength"],
+    "related": ["Volume3D.light", "Volume3D.colors"],
+    "example": "<Volume3D kind=\"fire\" glow={6} />"
+  },
+  {
+    "name": "Volume3D.light",
+    "kind": "setting",
+    "one_line": "Lets a fire light the meshes around it.",
+    "plain": ["fire lights the room", "campfire lights up faces", "flickering fire light", "firelight on the walls"],
+    "technical": ["emissive volume light"],
+    "related": ["Volume3D.glow", "Light.only"],
+    "example": "<Volume3D kind=\"fire\" light={{ intensity: 1.5, castShadow: true }} time={() => frame() / fps} />"
+  },
+  {
     "name": "Volume3D.position",
     "kind": "setting",
     "one_line": "Where the middle of the box is.",
@@ -4840,6 +4903,269 @@
     "technical": ["segment gap size"],
     "related": ["LineSegments3D.dashSize", "LineSegments3D.dashOffset"],
     "example": "<LineSegments3D points={[[0, 0, 0], [2, 0, 0]]} dashSize={0.2} gapSize={0.1} />"
+  },
+  {
+    "name": "Emitter3D",
+    "kind": "component",
+    "one_line": "Throws out particles inside a 3D scene: sparks that bounce, smoke that rises, a trail behind a moving object.",
+    "plain": ["sparks bouncing on the ground", "3d particle fountain", "smoke puffs rising in 3d", "trail behind a flying ship"],
+    "technical": ["3d particle emitter", "particle system"],
+    "related": ["Points3D", "Emitter", "Volume3D"],
+    "example": "<Emitter3D rate={120} life={1.5} speed={[2, 5]} gravity={9.8} floor={{ y: 0 }} shape=\"streak\" colors={[\"#ffd27a\"]} />"
+  },
+  {
+    "name": "Emitter3D.rate",
+    "kind": "setting",
+    "one_line": "How many particles are born each second, default 60; 0 with burst gives a single puff.",
+    "plain": ["more particles per second in 3d", "thicker 3d spray", "fewer sparks in 3d", "denser 3d particle stream"],
+    "technical": ["3d birth rate"],
+    "related": ["Emitter3D.burst", "Emitter3D.life"],
+    "example": "<Emitter3D rate={200} />"
+  },
+  {
+    "name": "Emitter3D.burst",
+    "kind": "setting",
+    "one_line": "How many extra particles are born together at time 0.",
+    "plain": ["explosion of sparks in 3d", "all particles at once", "one puff of dust", "3d confetti pop"],
+    "technical": ["particle burst count"],
+    "related": ["Emitter3D.rate", "Emitter3D.duration"],
+    "example": "<Emitter3D burst={80} rate={0} />"
+  },
+  {
+    "name": "Emitter3D.duration",
+    "kind": "setting",
+    "one_line": "How many seconds new particles keep coming; without it they never stop.",
+    "plain": ["stop the sparks after a second", "3d particles stop coming", "short spray in 3d", "turn the 3d emitter off"],
+    "technical": ["emission duration"],
+    "related": ["Emitter3D.time", "Emitter3D.burst"],
+    "example": "<Emitter3D duration={0.5} />"
+  },
+  {
+    "name": "Emitter3D.life",
+    "kind": "setting",
+    "one_line": "How many seconds each particle lasts, 0.01 to 600, default 2.",
+    "plain": ["3d particles vanish too soon", "longer lasting sparks in 3d", "longer 3d trail", "particles that die quickly"],
+    "technical": ["particle lifetime"],
+    "related": ["Emitter3D.rate", "Emitter3D.opacity"],
+    "example": "<Emitter3D life={0.8} />"
+  },
+  {
+    "name": "Emitter3D.time",
+    "kind": "setting",
+    "one_line": "Seconds since the emitter started; default the frame divided by fps.",
+    "plain": ["start the sparks later", "slow motion 3d particles", "freeze the 3d particles", "3d particles already flying at start"],
+    "technical": ["emitter time"],
+    "related": ["Emitter3D.duration"],
+    "example": "<Emitter3D time={() => frame() / fps - 1} />"
+  },
+  {
+    "name": "Emitter3D.origin",
+    "kind": "setting",
+    "one_line": "Where particles are born: a point, or a function of the frame for a source that moves.",
+    "plain": ["trail behind a moving 3d object", "sparks follow the sword", "3d particles from another place", "moving particle source"],
+    "technical": ["emitter origin"],
+    "related": ["Emitter3D.position", "Emitter3D.life"],
+    "example": "<Emitter3D origin={(at) => [at * 0.05, 1, 0]} />"
+  },
+  {
+    "name": "Emitter3D.direction",
+    "kind": "setting",
+    "one_line": "Which way particles start out, as [x, y, z]; default up.",
+    "plain": ["spray sideways in 3d", "aim the sparks", "3d particles going down", "jet pointing at the camera"],
+    "technical": ["emission direction"],
+    "related": ["Emitter3D.spread", "Emitter3D.speed"],
+    "example": "<Emitter3D direction={[1, 0.5, 0]} />"
+  },
+  {
+    "name": "Emitter3D.spread",
+    "kind": "setting",
+    "one_line": "Full angle in degrees of the cone particles leave in, 0 to 360, default 40.",
+    "plain": ["narrow jet in 3d", "sparks in every direction", "wider 3d spray", "tight particle beam"],
+    "technical": ["emission cone angle"],
+    "related": ["Emitter3D.direction"],
+    "example": "<Emitter3D spread={360} />"
+  },
+  {
+    "name": "Emitter3D.speed",
+    "kind": "setting",
+    "one_line": "Starting speed in world units a second: one number, or [slowest, fastest], default [1, 3].",
+    "plain": ["faster sparks in 3d", "3d particles fly further", "slow drifting smoke puffs", "harder 3d explosion"],
+    "technical": ["launch velocity"],
+    "related": ["Emitter3D.drag", "Emitter3D.gravity"],
+    "example": "<Emitter3D speed={[2, 6]} />"
+  },
+  {
+    "name": "Emitter3D.gravity",
+    "kind": "setting",
+    "one_line": "Pull on particles: a number pulls down, a negative one lifts, or give [x, y, z].",
+    "plain": ["sparks fall down in 3d", "3d smoke floats up", "heavier particles", "wind pushing 3d particles"],
+    "technical": ["particle acceleration"],
+    "related": ["Emitter3D.floor", "Emitter3D.speed"],
+    "example": "<Emitter3D gravity={9.8} />"
+  },
+  {
+    "name": "Emitter3D.drag",
+    "kind": "setting",
+    "one_line": "How fast the air slows particles, 0 to 100, default 0.",
+    "plain": ["3d particles slow down", "burst that stops in mid air", "sparks lose speed", "air resistance on dust"],
+    "technical": ["linear drag"],
+    "related": ["Emitter3D.speed"],
+    "example": "<Emitter3D drag={3} />"
+  },
+  {
+    "name": "Emitter3D.turbulence",
+    "kind": "setting",
+    "one_line": "Pushes particles off their path in swirls: { scale, strength }.",
+    "plain": ["swirling 3d smoke puffs", "wobbly particle paths", "sparks that dance about", "less straight 3d particles"],
+    "technical": ["curl noise displacement"],
+    "related": ["curlNoise3D", "Emitter3D.toward"],
+    "example": "<Emitter3D turbulence={{ scale: 0.8, strength: 0.4 }} />"
+  },
+  {
+    "name": "Emitter3D.toward",
+    "kind": "setting",
+    "one_line": "Pulls particles to a point by the end of their life: { position, strength } with strength 0 to 1.",
+    "plain": ["3d particles gather at a point", "suck sparks into a portal", "energy charging up", "dust pulled to the centre"],
+    "technical": ["particle attractor"],
+    "related": ["Emitter3D.turbulence"],
+    "example": "<Emitter3D toward={{ position: [0, 2, 0], strength: 1 }} />"
+  },
+  {
+    "name": "Emitter3D.floor",
+    "kind": "setting",
+    "one_line": "Ground that particles bounce on: { y, bounce, friction }, default 0, 0.4 and 0.2; needs gravity that is not upward.",
+    "plain": ["sparks bounce on the floor", "3d particles fall through ground", "debris lands and stays", "bouncing droplets"],
+    "technical": ["ground collision"],
+    "related": ["Emitter3D.gravity"],
+    "example": "<Emitter3D gravity={9.8} floor={{ y: 0, bounce: 0.5 }} />"
+  },
+  {
+    "name": "Emitter3D.size",
+    "kind": "setting",
+    "one_line": "Particle size in world units: one number, or [at birth, at death], default [0.1, 0].",
+    "plain": ["bigger sparks in 3d", "smoke puffs that grow", "3d particles shrink away", "tiny dust in 3d"],
+    "technical": ["size over life"],
+    "related": ["Emitter3D.opacity"],
+    "example": "<Emitter3D size={[0.2, 1.2]} />"
+  },
+  {
+    "name": "Emitter3D.opacity",
+    "kind": "setting",
+    "one_line": "How solid particles are: one number, or [at birth, at death], default [1, 0].",
+    "plain": ["3d particles fade out", "fainter smoke puffs", "sparks stay bright until gone", "see through 3d particles"],
+    "technical": ["opacity over life"],
+    "related": ["Emitter3D.size", "Emitter3D.colorOverLife"],
+    "example": "<Emitter3D opacity={[0.4, 0]} />"
+  },
+  {
+    "name": "Emitter3D.colors",
+    "kind": "setting",
+    "one_line": "Colours that particles pick from at random, default white.",
+    "plain": ["orange and yellow sparks", "3d particles in brand colours", "mixed colour 3d confetti", "colour the 3d sparks"],
+    "technical": ["particle palette"],
+    "related": ["Emitter3D.colorOverLife"],
+    "example": "<Emitter3D colors={[\"#ffd27a\", \"#ff7a2f\"]} />"
+  },
+  {
+    "name": "Emitter3D.colorOverLife",
+    "kind": "setting",
+    "one_line": "Colours each particle runs through from birth to death, multiplied with its own colour.",
+    "plain": ["sparks cool from white to red", "particle changes colour as it ages", "fire to smoke colour change", "3d particles darken over time"],
+    "technical": ["colour over life"],
+    "related": ["Emitter3D.colors", "Emitter3D.opacity"],
+    "example": "<Emitter3D colorOverLife={[\"#ffffff\", \"#ff8a2a\", \"#5a1000\"]} />"
+  },
+  {
+    "name": "Emitter3D.shape",
+    "kind": "setting",
+    "one_line": "\"disc\" is a soft dot; \"streak\" is drawn out along the way it moves.",
+    "plain": ["sparks as lines in 3d", "long thin 3d sparks", "stretched particles when fast", "round 3d particles"],
+    "technical": ["velocity stretched billboard"],
+    "related": ["Emitter3D.map", "Emitter3D.speed"],
+    "example": "<Emitter3D shape=\"streak\" />"
+  },
+  {
+    "name": "Emitter3D.map",
+    "kind": "setting",
+    "one_line": "A picture drawn on each particle in place of the soft disc; not for streaks.",
+    "plain": ["leaves flying in 3d", "picture on 3d particles", "smoke puff image", "my logo as 3d confetti"],
+    "technical": ["particle texture"],
+    "related": ["Emitter3D.shape", "svgTexture"],
+    "example": "<Emitter3D map=\"assets/puff.png\" />"
+  },
+  {
+    "name": "Emitter3D.blending",
+    "kind": "setting",
+    "one_line": "\"normal\" covers what is behind; \"additive\" adds light, so overlaps glow.",
+    "plain": ["glowing sparks in 3d", "3d particles that add light", "fiery overlap of particles", "smoke should not glow"],
+    "technical": ["particle additive blending"],
+    "related": ["Scene3D.bloom", "Emitter3D.colors"],
+    "example": "<Emitter3D blending=\"additive\" />"
+  },
+  {
+    "name": "Emitter3D.soft",
+    "kind": "setting",
+    "one_line": "How near a surface, in world units, particles start to fade into it; default 0, a hard cut.",
+    "plain": ["smoke puffs cut by the floor", "hard line where dust meets ground", "3d particles clip into wall", "blend smoke puffs with floor"],
+    "technical": ["soft particle fade"],
+    "related": ["Points3D.soft", "Sprite3D.soft", "material.soft"],
+    "example": "<Emitter3D size={1} soft={0.5} />"
+  },
+  {
+    "name": "Emitter3D.seed",
+    "kind": "setting",
+    "one_line": "A whole number that picks another set of random paths, default 1.",
+    "plain": ["different 3d spark pattern", "two emitters look the same", "reshuffle 3d particles", "another random burst"],
+    "technical": ["particle seed"],
+    "related": ["Emitter3D.spread"],
+    "example": "<Emitter3D seed={7} />"
+  },
+  {
+    "name": "Emitter3D.position",
+    "kind": "setting",
+    "one_line": "Where the whole emitter sits, as [x, y, z] in world units; its floor and gravity move with it.",
+    "plain": ["move the 3d emitter", "place the 3d emitter", "3d emitter left or right", "3d emitter higher or lower"],
+    "technical": ["3d emitter position"],
+    "related": ["Emitter3D.origin"],
+    "example": "<Emitter3D position={[1, 0.5, 0]} />"
+  },
+  {
+    "name": "Emitter3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the emitter with its gravity and floor, as [x, y, z] angles in degrees.",
+    "plain": ["turn the 3d emitter", "tilt the 3d emitter", "spin the 3d emitter", "3d emitter facing another way"],
+    "technical": ["3d emitter rotation"],
+    "related": ["Emitter3D.direction"],
+    "example": "<Emitter3D rotation={[0, 45, 0]} />"
+  },
+  {
+    "name": "Emitter3D.scale",
+    "kind": "setting",
+    "one_line": "Sizes the whole emitter: one number, or [x, y, z] to stretch it.",
+    "plain": ["make the 3d emitter bigger", "shrink the 3d emitter", "resize the 3d emitter", "stretch the 3d emitter"],
+    "technical": ["3d emitter scale"],
+    "related": ["Emitter3D.size"],
+    "example": "<Emitter3D scale={1.5} />"
+  },
+  {
+    "name": "Emitter3D.objectId",
+    "kind": "setting",
+    "one_line": "Numbers the particles from 1 to 255 so Scene3D.output can pick them out.",
+    "plain": ["number the 3d emitter", "pick out the 3d particles", "select the 3d emitter alone", "matte just the 3d particles"],
+    "technical": ["3d emitter object id"],
+    "related": ["Scene3D.output", "Emitter3D"],
+    "example": "<Emitter3D objectId={1} />"
+  },
+  {
+    "name": "Emitter3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Accepted and ignored: no light shines on the particles.",
+    "plain": [],
+    "technical": [],
+    "related": ["Mesh.lightGroup"],
+    "example": "<Emitter3D lightGroup=\"cast\" />",
+    "hidden": true,
+    "why": "has no effect on Emitter3D"
   },
   {
     "name": "Points3D.attributes",
@@ -5119,6 +5445,15 @@
     "technical": ["per material clip planes"],
     "related": ["material.clipPlane", "Scene3D.clipPlanes"],
     "example": "material={{ clipPlanes: [[0, -1, 0, 0.5], [1, 0, 0, 0.5]] }}"
+  },
+  {
+    "name": "material.soft",
+    "kind": "setting",
+    "one_line": "How near an opaque surface, in world units, this see-through one starts to fade into it; default 0.",
+    "plain": ["glow plane cut by the floor", "hard line where planes cross", "fade surface near another object", "fog card meets the ground"],
+    "technical": ["depth fade", "soft intersection"],
+    "related": ["Sprite3D.soft", "material.opacity"],
+    "example": "material={{ opacity: 0.5, unlit: true, soft: 0.5 }}"
   },
   {
     "name": "material.colorWrite",

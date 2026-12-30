@@ -4,7 +4,7 @@ import { parseColor, type Rgba } from "./color-parse";
 import type { LiveBaker } from "./bake";
 import type { Cut3D } from "./cut";
 import type { Deform3D } from "./deform";
-import { type BakedData, ConfigContext, isAudioPass, isLive, isPreview, rootFrame, send, wholeNumber, withSubframe } from "./host";
+import { type BakedData, ConfigContext, FrameContext, isAudioPass, isLive, isPreview, rootFrame, send, wholeNumber, withSubframe } from "./host";
 import { type LiveKit, useKit } from "./kit";
 import { hashSeed, shownNumber } from "./math";
 import { cageReader, cutJson, deformJson, noCage } from "./shape-json";
@@ -217,6 +217,7 @@ export type Material3D = {
   doubleSided?: boolean;
   unlit?: boolean;
   blending?: Blending3D;
+  soft?: number;
   depthWrite?: boolean;
   colorWrite?: boolean;
   polygonOffset?: boolean;
@@ -470,12 +471,15 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & Shaped3D & {
   opacity?: number;
   sizeAttenuation?: boolean;
   blending?: Blending3D;
+  soft?: number;
   depthTest?: boolean;
   center?: Vec2;
   map?: TextureSource3D;
   text?: string;
   size?: number | Vec2 | Vec3;
   type?: VolumeKind3D;
+  glow?: number;
+  light?: VolumeLight3D;
   density?: number;
   steps?: number;
   waves?: number;
@@ -583,6 +587,7 @@ export type Dof3D = {
   blades?: number;
   bladeRotation?: number;
   squeeze?: number;
+  samples?: number;
 };
 export type Lens3D = { type: "radial"; k1?: number; k2?: number } | { type: "panini"; amount: number };
 export type GodRays3D = { position: Vec3; intensity?: number; decay?: number; samples?: number };
@@ -784,12 +789,21 @@ export type Water3DProps = Reactive3D<Solid3D & WaterValues>;
 
 export type VolumeKind3D = "cloud" | "smoke" | "fire";
 
+export type VolumeLight3D =
+  | boolean
+  | number
+  | { intensity?: number; castShadow?: boolean; only?: string | string[]; except?: string | string[] };
+
 type VolumeValues = {
   size?: number | Vec3;
   density?: number;
   seed?: number;
   time?: number;
   steps?: number;
+  color?: ColorInput3D;
+  colors?: ColorInput3D[];
+  glow?: number;
+  light?: VolumeLight3D;
 };
 
 export type Volume3DProps = Reactive3D<VolumeValues & { kind: VolumeKind3D; position?: Vec3; rotation?: Vec3; scale?: number | Vec3 }>;
@@ -853,6 +867,7 @@ export type Points3DProps = Reactive3D<
     opacity?: number;
     sizeAttenuation?: boolean;
     blending?: Blending3D;
+    soft?: number;
     map?: TextureSource3D;
     shader?: string | ShaderMaterial3D;
     attributes?: Record<string, number[]>;
@@ -861,6 +876,33 @@ export type Points3DProps = Reactive3D<
     maps?: Record<string, TextureSource3D>;
   }
 >;
+
+type EmitterValues = Transform3D & {
+  rate?: number;
+  burst?: number;
+  duration?: number;
+  life?: number;
+  time?: number;
+  direction?: Vec3;
+  spread?: number;
+  speed?: number | Vec2;
+  gravity?: number | Vec3;
+  drag?: number;
+  turbulence?: { scale: number; strength: number };
+  toward?: { position: Vec3; strength: number };
+  floor?: { y?: number; bounce?: number; friction?: number };
+  size?: number | Vec2;
+  opacity?: number | Vec2;
+  colors?: ColorInput3D[];
+  colorOverLife?: ColorInput3D[];
+  shape?: "disc" | "streak";
+  map?: TextureSource3D;
+  blending?: Blending3D;
+  soft?: number;
+  seed?: number;
+};
+
+export type Emitter3DProps = Reactive3D<EmitterValues> & { origin?: Vec3 | ((frame: number) => Vec3) };
 
 export type Sprite3DProps = Reactive3D<{
   position?: Vec3;
@@ -871,6 +913,7 @@ export type Sprite3DProps = Reactive3D<{
   opacity?: number;
   sizeAttenuation?: boolean;
   blending?: Blending3D;
+  soft?: number;
   depthTest?: boolean;
   axisLock?: "none" | "y";
   map?: TextureSource3D;
@@ -1058,6 +1101,13 @@ function boolean(component: string, prop: string, value: unknown): boolean {
 function positive(component: string, prop: string, value: number): number {
   if (!(Number.isFinite(value) && value > 0)) {
     throw new Error(`${component}: ${prop} must be a finite number above 0, got ${value}`);
+  }
+  return value;
+}
+
+function softDistance(component: string, prop: string, value: number): number {
+  if (!(Number.isFinite(value) && value >= 0)) {
+    throw new Error(`${component}: ${prop} must be a finite number 0 or above, not ${value}`);
   }
   return value;
 }
@@ -1864,6 +1914,7 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     if (obj.opacity !== undefined) out.opacity = finite(label, "opacity", obj.opacity);
     if (obj.sizeAttenuation !== undefined) out.sizeAttenuation = Boolean(obj.sizeAttenuation);
     if (obj.blending !== undefined) out.blending = obj.blending;
+    if (obj.soft !== undefined) out.soft = softDistance(label, "soft", obj.soft);
     if (obj.depthTest !== undefined) out.depthTest = Boolean(obj.depthTest);
     if (obj.center !== undefined) out.center = vec2(label, "center", obj.center);
     if (spriteRotation) out.rotation = (finite(label, "rotation", obj.rotation as number) * Math.PI) / 180;
@@ -2267,6 +2318,7 @@ function materialJson(component: string, material: Material3D | null | undefined
     doubleSided: material.doubleSided ?? null,
     unlit: material.unlit ?? null,
     blending,
+    soft: material.soft === undefined || material.soft === null ? null : softDistance(component, "material soft", material.soft),
     depthWrite: material.depthWrite === undefined ? null : boolean(component, "material depthWrite", material.depthWrite),
     colorWrite: material.colorWrite === undefined ? null : boolean(component, "material colorWrite", material.colorWrite),
     polygonOffset:
@@ -2391,6 +2443,7 @@ function dofJson(
     blades: optionalFinite(component, "dof blades", dof.blades),
     bladeRotation: optionalFinite(component, "dof bladeRotation", dof.bladeRotation),
     squeeze: optionalFinite(component, "dof squeeze", dof.squeeze),
+    samples: optionalFinite(component, "dof samples", dof.samples),
   };
   if (lens === undefined || size === undefined) return out;
   if (out.aperture !== null) throw new Error("dof: give aperture or camera.fStop, not both");
@@ -4297,6 +4350,18 @@ export function Water3D(props: Water3DProps): null {
   return addObject(component, values, () => localMatrix(component, values), [shape, ...solidParts(component, values)]);
 }
 
+function volumeLightJson(component: string, light: VolumeLight3D): boolean | number | Record<string, unknown> {
+  if (typeof light === "boolean") return light;
+  if (typeof light === "number") return finite(component, "light", light);
+  if (typeof light !== "object" || light === null || Array.isArray(light)) {
+    throw new Error(`${component}: light must be true, false, a number or an object, got ${JSON.stringify(light)}`);
+  }
+  const out: Record<string, unknown> = { ...audienceJson(component, light) };
+  if (light.intensity !== undefined) out.intensity = finite(component, "light intensity", light.intensity);
+  if (light.castShadow !== undefined) out.castShadow = boolean(component, "light castShadow", light.castShadow);
+  return out;
+}
+
 function volumeFields(component: string, kind: unknown, values: VolumeValues): Record<string, unknown> {
   if (kind !== "cloud" && kind !== "smoke" && kind !== "fire") {
     throw new Error(`${component}: kind must be cloud, smoke or fire, got ${JSON.stringify(kind)}`);
@@ -4308,10 +4373,15 @@ function volumeFields(component: string, kind: unknown, values: VolumeValues): R
         ? [values.size, values.size, values.size].map((side) => positive(component, "size", side))
         : vec3(component, "size", values.size);
   }
-  for (const prop of ["density", "seed", "time", "steps"] as const) {
+  for (const prop of ["density", "seed", "time", "steps", "glow"] as const) {
     const value = values[prop];
     if (value !== undefined) out[prop] = finite(component, prop, value);
   }
+  if (values.color !== undefined) out.color = colorInputJson(component, values.color).slice(0, 3);
+  if (values.colors !== undefined) {
+    out.colors = colorListJson(component, "colors", values.colors)?.map((color) => color.slice(0, 3));
+  }
+  if (values.light !== undefined) out.light = volumeLightJson(component, values.light);
   return out;
 }
 
@@ -4541,6 +4611,90 @@ export function Points3D(props: Points3DProps): null {
   ]);
 }
 
+const MAX_ORIGIN_FRAMES = 600;
+
+function bornAndEnd(component: string, prop: string, value: number | Vec2): Vec2 {
+  return typeof value === "number" ? vec2(component, prop, [value, value]) : vec2(component, prop, value);
+}
+
+function emitterOrigin(
+  component: string,
+  origin: Vec3 | ((frame: number) => Vec3),
+  values: EmitterValues,
+  time: number,
+  fps: number,
+): Vec3 | { from: number; step: number; points: Vec3[] } {
+  if (typeof origin !== "function") return vec3(component, "origin", origin);
+  const life = finite(component, "life", values.life ?? 2);
+  const ends = values.duration === undefined ? time : Math.min(time, finite(component, "duration", values.duration));
+  const last = Math.ceil(Math.max(0, ends) * fps);
+  const first = Math.min(last, Math.floor(Math.max(0, time - life) * fps));
+  if (last - first > MAX_ORIGIN_FRAMES) {
+    throw new Error(`${component}: life spans ${last - first} frames of a moving origin, at most ${MAX_ORIGIN_FRAMES}`);
+  }
+  const points = Array.from({ length: last - first + 1 }, (_, index) => vec3(component, "origin", origin(first + index)));
+  const still = points.every((point) => point.every((value, axis) => value === points[0][axis]));
+  return still ? points[0] : { from: first / fps, step: 1 / fps, points };
+}
+
+function emitterFields(component: string, values: EmitterValues): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const prop of ["rate", "burst", "duration", "life", "spread", "drag", "seed"] as const) {
+    const value = values[prop];
+    if (value !== undefined) out[prop] = finite(component, prop, value);
+  }
+  for (const prop of ["speed", "size", "opacity"] as const) {
+    const value = values[prop];
+    if (value !== undefined) out[prop] = bornAndEnd(component, prop, value);
+  }
+  const { direction, gravity, turbulence, toward, floor } = values;
+  if (direction !== undefined) out.direction = vec3(component, "direction", direction);
+  if (gravity !== undefined) {
+    out.gravity = typeof gravity === "number" ? [0, -finite(component, "gravity", gravity), 0] : vec3(component, "gravity", gravity);
+  }
+  if (turbulence !== undefined) {
+    out.turbulence = {
+      scale: finite(component, "turbulence scale", turbulence.scale),
+      strength: finite(component, "turbulence strength", turbulence.strength),
+    };
+  }
+  if (toward !== undefined) {
+    out.toward = {
+      position: vec3(component, "toward position", toward.position),
+      strength: finite(component, "toward strength", toward.strength),
+    };
+  }
+  if (floor !== undefined) {
+    out.floor = {
+      y: optionalFinite(component, "floor y", floor.y),
+      bounce: optionalFinite(component, "floor bounce", floor.bounce),
+      friction: optionalFinite(component, "floor friction", floor.friction),
+    };
+  }
+  if (values.soft !== undefined) out.soft = softDistance(component, "soft", values.soft);
+  return {
+    ...out,
+    colors: colorListJson(component, "colors", values.colors),
+    colorOverLife: colorListJson(component, "colorOverLife", values.colorOverLife),
+    shape: values.shape,
+    blending: values.blending,
+    map: textureSourceJson(component, "map", values.map),
+  };
+}
+
+export function Emitter3D(props: Emitter3DProps): null {
+  const component = "Emitter3D";
+  const values = current<EmitterValues>(props);
+  const { fps } = ConfigContext();
+  const { frame } = FrameContext();
+  const source: Part = () => {
+    const time = finite(component, "time", values.time ?? frame() / fps);
+    const origin = emitterOrigin(component, props.origin ?? [0, 0, 0], values, time, fps);
+    return JSON.stringify({ kind: "emitter", component, ...emitterFields(component, values), time, origin }).slice(1, -1);
+  };
+  return addObject(component, values, () => localMatrix(component, values), [source]);
+}
+
 function sizeListJson(component: string, sizes: number[]): number[] {
   if (!Array.isArray(sizes)) throw new Error(`${component}: sizes must be an array of numbers`);
   return sizes.map((size) => {
@@ -4561,7 +4715,7 @@ function spriteSize(component: string, raw: number | Vec2): Vec2 {
 
 function billboardJson(
   component: string,
-  values: { color?: ColorInput3D; opacity?: number; sizeAttenuation?: boolean; blending?: Blending3D; map?: TextureSource3D },
+  values: { color?: ColorInput3D; opacity?: number; sizeAttenuation?: boolean; blending?: Blending3D; soft?: number; map?: TextureSource3D },
 ): string {
   const color = values.color === undefined ? [1, 1, 1, 1] : colorInputJson(component, values.color);
   const opacity = unit(component, "opacity", values.opacity ?? 1);
@@ -4570,8 +4724,9 @@ function billboardJson(
   if (blending !== "normal" && blending !== "additive" && blending !== "multiply") {
     throw new Error(`${component}: blending must be normal, additive, or multiply, not ${String(blending)}`);
   }
+  const soft = values.soft === undefined ? "" : `,"soft":${softDistance(component, "soft", values.soft)}`;
   const map = textureSourceJson(component, "map", values.map);
-  return `"color":${JSON.stringify(color)},"opacity":${opacity},"sizeAttenuation":${sizeAttenuation},"blending":${JSON.stringify(blending)},"map":${JSON.stringify(map)}`;
+  return `"color":${JSON.stringify(color)},"opacity":${opacity},"sizeAttenuation":${sizeAttenuation},"blending":${JSON.stringify(blending)}${soft},"map":${JSON.stringify(map)}`;
 }
 
 export type LensFlare3DProps = Reactive3D<{

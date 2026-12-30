@@ -91,7 +91,7 @@ fn red_pixels((width, rgba): &Image, left: usize, size: usize) -> usize {
 fn every_3d_prop_animates_the_same_inline_spread_conditional_and_as_a_function() {
     let stage = Stage::new();
     let pages = compositions(&stage.entry("reactive.tsx")).expect("lists the pages");
-    assert_eq!(pages.len(), 25);
+    assert_eq!(pages.len(), 27);
     let mut wrong = Vec::new();
     for page in &pages {
         let frames = match stage.render("reactive.tsx", &page.id, |job| job.every = 10) {
@@ -292,6 +292,43 @@ fn moving_volumes_are_the_same_at_any_worker_count_and_from_any_start_frame() {
     assert!(all.windows(2).all(|pair| pair[0] != pair[1]), "the flames move every frame");
     assert!(all == draw(4, None), "the worker count changes nothing");
     assert!(draw(1, Some((4, 4))) == all[4..5], "a frame alone is the frame inside the range");
+}
+
+#[test]
+fn an_emitter_with_a_moving_origin_leaves_a_trail_at_any_worker_count_and_start_frame() {
+    let stage = Stage::new();
+    let draw = |workers: usize, range: Option<(u32, u32)>| {
+        stage
+            .render("emitter.tsx", "comet", |job| {
+                job.concurrency = Some(workers);
+                job.frames = range.map(|(start, end)| FrameRange::new(start, end).expect("a range").into());
+            })
+            .expect("renders")
+    };
+    let all = draw(1, None);
+    assert_eq!(all.len(), 11);
+    let (passed, ahead) = ((38, 32), (76, 32));
+    assert!(pixel(&all[0], passed.0, passed.1)[0] < 20, "nothing is there yet: {:?}", pixel(&all[0], 38, 32));
+    let trail = pixel(&all[10], passed.0, passed.1);
+    assert!(trail[0] > 128 && trail[1] < 40, "the trail stays where the source was: {trail:?}");
+    assert!(pixel(&all[10], ahead.0, ahead.1)[0] < 20, "nothing is born ahead of the source");
+    assert!(all == draw(4, None), "the worker count changes nothing");
+    assert!(draw(1, Some((7, 7))) == all[7..8], "a frame alone is the frame inside the range");
+    let error = stage.render("emitter.tsx", "long", |_| {}).expect_err("25 seconds of origins");
+    assert!(error.contains("Emitter3D: life spans 750 frames of a moving origin, at most 600"), "{error}");
+}
+
+#[test]
+fn a_soft_distance_below_zero_is_refused_in_tsx() {
+    let stage = Stage::new();
+    for (name, setting) in
+        [("Points3D", "soft"), ("Sprite3D", "soft"), ("Emitter3D", "soft"), ("Mesh", "material soft")]
+    {
+        let error = stage
+            .render("emitter.tsx", "bad", |job| job.props = Some(serde_json::json!({ "name": name })))
+            .expect_err(name);
+        assert!(error.contains(&format!("{name}: {setting} must be a finite number 0 or above, not -1")), "{error}");
+    }
 }
 
 #[test]
@@ -695,7 +732,18 @@ fn a_path_traced_scene_takes_a_nested_shader_scene_from_the_gpu() {
 #[test]
 fn path_mode_names_the_component_it_cannot_draw() {
     let stage = Stage::new();
-    for name in ["Edges3D", "GridHelper3D", "AxesHelper3D", "LensFlare3D", "Line3D", "LineSegments3D", "Sprite3D"] {
+    let undrawn = [
+        "Edges3D",
+        "Emitter3D",
+        "GridHelper3D",
+        "AxesHelper3D",
+        "LensFlare3D",
+        "Line3D",
+        "LineSegments3D",
+        "Points3D",
+        "Sprite3D",
+    ];
+    for name in undrawn {
         let error = stage
             .render("path.tsx", "undrawn", |job| {
                 job.allow_slow_cpu = true;

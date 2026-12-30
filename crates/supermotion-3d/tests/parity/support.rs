@@ -1,7 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
 use supermotion_3d::gpu::GpuRenderer;
-use supermotion_3d::{Image, Result, Scene, render};
+use supermotion_3d::{Assets, Error, Image, ModelPart, Result, Scene, Texture, render};
 
 use crate::graphics_card::device;
 
@@ -19,6 +19,18 @@ pub fn gpu() -> Option<&'static Gpu> {
         Some(Gpu { device, queue, renderer })
     })
     .as_ref()
+}
+
+pub struct NoAssets;
+
+impl Assets for NoAssets {
+    fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>> {
+        Err(Error::new(format!("no model {src}")))
+    }
+
+    fn texture(&mut self, src: &str) -> Result<Arc<Texture>> {
+        Err(Error::new(format!("no texture {src}")))
+    }
 }
 
 impl Gpu {

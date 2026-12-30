@@ -1,13 +1,13 @@
 use std::sync::OnceLock;
 
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
 use super::{RADIANCE, extent};
 use crate::noise::{self, TABLE_SIDE};
-use crate::volume::{Marched, Rays, VolumeKind};
+use crate::volume::{DEFAULT_FIRE_GLOW, MAX_FIRE_COLORS, Marched, Rays, VolumeKind};
 
-pub(super) const VOLUME_BYTES: usize = 224;
+pub(super) const VOLUME_BYTES: usize = 304;
 
 pub(super) fn uniform(rays: &Rays, volume: &Marched) -> [u8; VOLUME_BYTES] {
     let flag = if rays.ortho { 1.0 } else { 0.0 };
@@ -28,7 +28,15 @@ pub(super) fn uniform(rays: &Rays, volume: &Marched) -> [u8; VOLUME_BYTES] {
         volume.ambient.extend(0.0),
     ];
     let floats = Mat4::to_cols_array(&volume.inverse).into_iter().chain(vectors.iter().flat_map(|v| v.to_array()));
-    let words = floats.map(f32::to_bits).chain([kind, volume.steps, 0, 0]);
+    let (count, stops, brightness) =
+        volume.ramp.map_or((0, [Vec3::ZERO; MAX_FIRE_COLORS], volume.glow / DEFAULT_FIRE_GLOW), |ramp| {
+            (ramp.count(), ramp.stops(), volume.glow)
+        });
+    let colors = std::iter::once(volume.albedo.extend(brightness)).chain(stops.map(|stop| stop.extend(0.0)));
+    let words = floats
+        .map(f32::to_bits)
+        .chain([kind, volume.steps, count, 0])
+        .chain(colors.flat_map(|color| color.to_array()).map(f32::to_bits));
     let mut out = [0u8; VOLUME_BYTES];
     for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
         *bytes = word.to_le_bytes();

@@ -112,6 +112,7 @@ fn check_material_flags(material: &Material) -> Result<()> {
         ("clipPlanes", !material.clip_planes().is_empty()),
         ("lightMap", material.light_map().is_some()),
         ("gradientMap", material.gradient_map().is_some()),
+        ("material.soft", material.soft() > 0.0),
     ] {
         if present {
             return refuse(name);

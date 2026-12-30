@@ -3,11 +3,13 @@ import {
   AxesHelper3D,
   Composition,
   Edges3D,
+  Emitter3D,
   GridHelper3D,
   LensFlare3D,
   Line3D,
   LineSegments3D,
   Mesh,
+  Points3D,
   Scene3D,
   Sprite3D,
   sceneDesc,
@@ -81,11 +83,13 @@ const nested = () => {
 const undrawn = (props: { name: string }) => (
   <Scene3D width={64} height={48} camera={camera} quality={traced}>
     {props.name === "Edges3D" ? <Edges3D geometry="box" /> : null}
+    {props.name === "Emitter3D" ? <Emitter3D /> : null}
     {props.name === "GridHelper3D" ? <GridHelper3D /> : null}
     {props.name === "AxesHelper3D" ? <AxesHelper3D /> : null}
     {props.name === "LensFlare3D" ? <LensFlare3D light={[0, 0, 0]} camera={camera} width={64} height={48} /> : null}
     {props.name === "Line3D" ? <Line3D points={[[0, 0, 0], [1, 1, 0]]} /> : null}
     {props.name === "LineSegments3D" ? <LineSegments3D segments={[[[0, 0, 0], [1, 1, 0]]]} /> : null}
+    {props.name === "Points3D" ? <Points3D positions={[[0, 0, 0]]} /> : null}
     {props.name === "Sprite3D" ? <Sprite3D /> : null}
   </Scene3D>
 );

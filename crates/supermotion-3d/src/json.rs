@@ -11,6 +11,7 @@ use crate::bake::{Bake, Track, TrackKind};
 use crate::cache::MeshKey;
 use crate::decal::Decal;
 use crate::deform::{self, Deform, Lattice, Route, Streaks, Warp};
+use crate::emitter::{Emitted, Emitter, Floor, MAX_EMITTED, Origin, Toward, Turbulence};
 use crate::env_map::{EnvMap, MAX_PANELS, Panel};
 use crate::error::{Error, Result};
 use crate::extrude;
@@ -23,11 +24,11 @@ use crate::path;
 use crate::procedural::{self, Kind, Procedural};
 use crate::scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, LensBend, Light, LightKind,
-    MAX_CLIP_PLANES, MAX_GOBOS, MAX_IOR, MAX_PATH_BOUNCES, MAX_PATH_SAMPLES, MAX_POINT_ATTRIBUTES, MAX_SHADER_MAPS,
-    MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur, Object, Output, OutputColorSpace, PathTrace, PostFx,
-    Scene, ShaderMaterial, ShaderUniformKind, ShadowMapType, Ssao, StencilFunc, StencilOp, StencilState, Texture,
-    TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_contact_shadows, check_points, check_reflector,
-    check_sprite, check_transform, rect_area_basis, srgb_color,
+    MAX_CLIP_PLANES, MAX_DOF_SAMPLES, MAX_GOBOS, MAX_IOR, MAX_PATH_BOUNCES, MAX_PATH_SAMPLES, MAX_POINT_ATTRIBUTES,
+    MAX_SHADER_MAPS, MAX_SHADER_UNIFORMS, MIN_DOF_SAMPLES, MIN_IOR, Material, Mesh, MotionBlur, Object, Output,
+    OutputColorSpace, PathTrace, PostFx, Scene, ShaderMaterial, ShaderUniformKind, ShadowMapType, Ssao, StencilFunc,
+    StencilOp, StencilState, Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_contact_shadows,
+    check_points, check_reflector, check_sprite, check_transform, rect_area_basis, srgb_color,
 };
 use crate::sdf::{
     self, DEFAULT_SDF_RESOLUTION, MAX_SDF_RESOLUTION, MIN_SDF_RESOLUTION, SdfColor, SdfColorZone, SdfNode, SdfOptions,
@@ -37,7 +38,7 @@ use crate::sky::Sky;
 use crate::slice::{self, Cut, Fill, Tool};
 use crate::surface_maps::{SurfaceMap, normal_from_height, texture_digest};
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
-use crate::volume::{MAX_STEPS, Volume, VolumeKind};
+use crate::volume::{MAX_STEPS, Ramp, Volume, VolumeKind};
 use crate::water::Water;
 
 #[derive(Clone, Default)]
@@ -199,8 +200,7 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
             audiences.push(audience);
         }
     }
-    let masked = audiences.iter().any(Option::is_some);
-    if masked && scene.traced_path().is_some_and(|path| path.caustics) {
+    if audiences.iter().any(Option::is_some) && scene.traced_path().is_some_and(|path| path.caustics) {
         return Err(path::caustics_with_masked_light());
     }
     let mut grouped = Vec::new();
@@ -229,11 +229,19 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
             let groups = group_names(fields.get("lightGroup"), "lightGroup")
                 .map_err(|error| Error::new(format!("{}: {}", component_of(fields), error.message())))?;
             grouped.push((start..scene.objects.len(), groups.unwrap_or_default()));
+            if let Some(Object::Volume(volume)) = scene.objects.get(start)
+                && let Some((light, audience)) = fire_light(fields, volume)
+                    .map_err(|error| Error::new(format!("{}: {}", component_of(fields), error.message())))?
+            {
+                audiences.resize_with(scene.lights.len(), || None);
+                scene.lights.push(light);
+                audiences.push(audience);
+            }
             model_lights(value, assets, &mut scene.lights)
                 .map_err(|error| Error::new(format!("Mesh: {}", error.message())))?;
         }
     }
-    if masked {
+    if audiences.iter().any(Option::is_some) {
         for (drawn, groups) in grouped {
             let mask = light_mask(&scene.lights, &audiences, &groups);
             for object in &mut scene.objects[drawn] {
@@ -275,6 +283,33 @@ fn light_audience(value: &Value) -> Result<Option<Audience<'_>>> {
         (None, Some(names)) => Ok(Some(Audience { names, except: true })),
         (None, None) => Ok(None),
     }
+}
+
+fn fire_light<'a>(fields: &'a Map<String, Value>, volume: &Volume) -> Result<Option<(Light, Option<Audience<'a>>)>> {
+    let value = match fields.get("light") {
+        None | Some(Value::Null | Value::Bool(false)) => return Ok(None),
+        Some(value) => value,
+    };
+    if volume.kind != VolumeKind::Fire {
+        return Err(Error::new("light is for fire"));
+    }
+    let (scale, cast_shadow, audience) = match value {
+        Value::Bool(_) => (1.0, false, None),
+        Value::Number(_) => (positive_or_zero(Some(value), "light")?, false, None),
+        Value::Object(options) => (
+            match options.get("intensity").filter(|value| !value.is_null()) {
+                Some(value) => positive_or_zero(Some(value), "light intensity")?,
+                None => 1.0,
+            },
+            flag(options.get("castShadow"), "light castShadow", false)?,
+            light_audience(value)?,
+        ),
+        _ => return Err(Error::new("light must be true, false, a number or an object")),
+    };
+    Ok(volume
+        .lamp()
+        .filter(|_| scale > 0.0)
+        .map(|lamp| (Light { intensity: lamp.intensity * scale, cast_shadow, ..lamp }, audience)))
 }
 
 fn light_mask(lights: &[Light], audiences: &[Option<Audience>], groups: &[&str]) -> u128 {
@@ -441,6 +476,7 @@ fn component_of(fields: &Map<String, Value>) -> &str {
     let kind_name = fields.get("kind").and_then(Value::as_str);
     fields.get("component").and_then(Value::as_str).unwrap_or(match kind_name {
         Some("points") => "Points3D",
+        Some("emitter") => "Emitter3D",
         Some("sprite") => "Sprite3D",
         Some("reflector") => "Reflector3D",
         Some("contactShadows") => "ContactShadows3D",
@@ -1608,8 +1644,10 @@ fn shapes(
                 Some(_) => return Err(fail(Error::new("attributes must be an object"))),
             };
             let shader = parse_shader_field(fields.get("shader"), assets, false).map_err(fail)?;
+            let soft = soft_distance(fields, "soft").map_err(fail)?.unwrap_or(0.0);
             check_points(
                 &positions,
+                &[],
                 &colors,
                 &sizes,
                 size,
@@ -1618,9 +1656,11 @@ fn shapes(
                 &matrix,
                 shader.as_ref(),
                 &attributes,
+                soft,
             )?;
             out.push(Object::Points {
                 positions,
+                tails: Vec::new(),
                 colors,
                 sizes,
                 size,
@@ -1631,6 +1671,33 @@ fn shapes(
                 matrix,
                 shader: shader.map(Box::new),
                 attributes,
+                soft,
+            });
+            Ok(())
+        }
+        "emitter" => {
+            let emitter = parse_emitter(fields).map_err(fail)?;
+            emitter.check()?;
+            let blending = billboard_blending(fields).map_err(fail)?;
+            if emitter.streak && fields.get("map").is_some_and(|map| !map.is_null()) {
+                return Err(fail(Error::new("map is for the disc shape")));
+            }
+            let texture = texture_field(fields.get("map"), "map", false, assets).map_err(fail)?;
+            let Emitted { positions, tails, colors, sizes } = emitter.emit();
+            out.push(Object::Points {
+                positions,
+                tails,
+                colors,
+                sizes,
+                size: 1.0,
+                color: Vec4::ONE,
+                size_attenuation: true,
+                blending,
+                texture,
+                matrix,
+                shader: None,
+                attributes: Vec::new(),
+                soft: soft_distance(fields, "soft").map_err(fail)?.unwrap_or(0.0),
             });
             Ok(())
         }
@@ -1673,7 +1740,8 @@ fn shapes(
                 },
             };
             let (color, size_attenuation, blending, texture) = billboard_appearance(fields, assets).map_err(fail)?;
-            check_sprite(position, size, center, rotation, color, texture.as_deref(), &matrix)?;
+            let soft = soft_distance(fields, "soft").map_err(fail)?.unwrap_or(0.0);
+            check_sprite(position, size, center, rotation, color, texture.as_deref(), &matrix, soft)?;
             out.push(Object::Sprite {
                 position,
                 size,
@@ -1686,6 +1754,7 @@ fn shapes(
                 axis_lock_y: axis_lock,
                 texture,
                 matrix,
+                soft,
             });
             Ok(())
         }
@@ -1744,6 +1813,23 @@ fn shapes(
                 Some(value) => u32_range(Some(value), key, min, max).map_err(fail),
                 None => Ok(default),
             };
+            let given = |key: &str| fields.get(key).filter(|v| !v.is_null());
+            let is_fire = kind == VolumeKind::Fire;
+            let albedo = match given("color") {
+                Some(_) if is_fire => {
+                    return Err(fail(Error::new("color is for cloud and smoke; fire takes colors")));
+                }
+                color @ Some(_) => color3(color, "color").map_err(fail)?,
+                None => kind.albedo(),
+            };
+            let ramp = match given("colors") {
+                Some(_) if !is_fire => return Err(fail(Error::new("colors is for fire"))),
+                Some(value) => Some(fire_colors(value).map_err(fail)?),
+                None => None,
+            };
+            if given("glow").is_some() && !is_fire {
+                return Err(fail(Error::new("glow is for fire")));
+            }
             let volume = Volume {
                 kind,
                 matrix,
@@ -1752,6 +1838,9 @@ fn shapes(
                 seed: whole("seed", defaults.seed, 0, u32::MAX)?,
                 time: or("time", defaults.time)?,
                 steps: whole("steps", defaults.steps, 1, MAX_STEPS)?,
+                albedo,
+                ramp,
+                glow: or("glow", defaults.glow)?,
             };
             volume.check()?;
             out.push(Object::Volume(volume));
@@ -1888,6 +1977,12 @@ fn shapes(
     }
 }
 
+fn fire_colors(value: &Value) -> Result<Ramp> {
+    let list = value.as_array().ok_or_else(|| Error::new("colors must be a list of colors"))?;
+    let colors = list.iter().map(|color| color3(Some(color), "colors")).collect::<Result<Vec<_>>>()?;
+    Ramp::new(&colors)
+}
+
 fn billboard_appearance(
     fields: &Map<String, Value>,
     assets: &mut dyn Assets,
@@ -1902,19 +1997,118 @@ fn billboard_appearance(
     };
     let color = Vec4::new(base_color.x, base_color.y, base_color.z, base_color.w * opacity);
     let size_attenuation = flag(fields.get("sizeAttenuation"), "sizeAttenuation", true)?;
-    let blending = match fields.get("blending").filter(|v| !v.is_null()) {
-        None => Blending::Normal,
-        Some(v) => match text(Some(v), "blending")? {
-            "normal" => Blending::Normal,
-            "additive" => Blending::Additive,
-            "multiply" => Blending::Multiply,
-            other => {
-                return Err(Error::new(format!("blending must be normal, additive, or multiply, not \"{other}\"")));
-            }
-        },
-    };
+    let blending = billboard_blending(fields)?;
     let texture = texture_field(fields.get("map"), "map", false, assets)?;
     Ok((color, size_attenuation, blending, texture))
+}
+
+fn billboard_blending(fields: &Map<String, Value>) -> Result<Blending> {
+    match fields.get("blending").filter(|v| !v.is_null()) {
+        None => Ok(Blending::Normal),
+        Some(v) => match text(Some(v), "blending")? {
+            "normal" => Ok(Blending::Normal),
+            "additive" => Ok(Blending::Additive),
+            "multiply" => Ok(Blending::Multiply),
+            other => Err(Error::new(format!("blending must be normal, additive, or multiply, not \"{other}\""))),
+        },
+    }
+}
+
+fn soft_distance(fields: &Map<String, Value>, what: &str) -> Result<Option<f32>> {
+    let Some(value) = fields.get("soft").filter(|value| !value.is_null()) else { return Ok(None) };
+    let soft = number(Some(value), what)?;
+    if soft >= 0.0 {
+        Ok(Some(soft))
+    } else {
+        Err(Error::new(format!("{what} must be a finite number 0 or above, not {soft}")))
+    }
+}
+
+fn double(value: &Value, what: &str) -> Result<f64> {
+    value
+        .as_f64()
+        .filter(|number| number.is_finite())
+        .ok_or_else(|| Error::new(format!("{what} must be a finite number, not {value}")))
+}
+
+fn born_and_end(value: &Value, what: &str) -> Result<[f64; 2]> {
+    match value.as_array().map(Vec::as_slice) {
+        Some([born, end]) => Ok([double(born, what)?, double(end, what)?]),
+        _ => Err(Error::new(format!("{what} must be a list of 2 numbers, not {value}"))),
+    }
+}
+
+fn emitter_origin(value: &Value) -> Result<Origin> {
+    let Some(fields) = value.as_object() else {
+        return Ok(Origin::still(vec3(Some(value), "origin")?.as_dvec3()));
+    };
+    Ok(Origin {
+        from: double(field(fields, "from", "origin")?, "origin from")?,
+        step: double(field(fields, "step", "origin")?, "origin step")?,
+        points: points3_any(fields.get("points"), "origin")?.into_iter().map(|point| point.as_dvec3()).collect(),
+    })
+}
+
+fn parse_emitter(fields: &Map<String, Value>) -> Result<Emitter> {
+    let given = |name: &str| fields.get(name).filter(|value| !value.is_null());
+    let real = |name: &str, fallback: f64| given(name).map_or(Ok(fallback), |value| double(value, name));
+    let vector = |name: &str, fallback: DVec3| {
+        given(name).map_or(Ok(fallback), |value| vec3(Some(value), name).map(|vector| vector.as_dvec3()))
+    };
+    let pair = |name: &str, fallback: [f64; 2]| given(name).map_or(Ok(fallback), |value| born_and_end(value, name));
+    let colors = |name: &str| given(name).map(|value| rgba_list(value, name)).transpose();
+    let defaults = Emitter::default();
+    Ok(Emitter {
+        rate: real("rate", defaults.rate)?,
+        burst: given("burst").map_or(Ok(0), |value| u32_range(Some(value), "burst", 0, MAX_EMITTED))?,
+        duration: given("duration").map(|value| double(value, "duration")).transpose()?,
+        life: real("life", defaults.life)?,
+        time: real("time", defaults.time)?,
+        origin: given("origin").map(emitter_origin).transpose()?.unwrap_or(defaults.origin),
+        direction: vector("direction", defaults.direction)?,
+        spread_degrees: real("spread", defaults.spread_degrees)?,
+        speed: pair("speed", defaults.speed)?,
+        gravity: vector("gravity", defaults.gravity)?,
+        drag: real("drag", defaults.drag)?,
+        turbulence: given("turbulence").map(emitter_turbulence).transpose()?,
+        toward: given("toward").map(emitter_toward).transpose()?,
+        floor: given("floor").map(emitter_floor).transpose()?,
+        size: pair("size", defaults.size)?,
+        opacity: pair("opacity", defaults.opacity)?,
+        colors: colors("colors")?.unwrap_or(defaults.colors),
+        color_over_life: colors("colorOverLife")?.unwrap_or_default(),
+        streak: match given("shape").map_or(Ok("disc"), |value| text(Some(value), "shape"))? {
+            "disc" => false,
+            "streak" => true,
+            other => return Err(Error::new(format!("shape must be disc or streak, not \"{other}\""))),
+        },
+        seed: given("seed").map_or(Ok(defaults.seed), |value| u32_range(Some(value), "seed", 0, u32::MAX))?,
+    })
+}
+
+fn emitter_turbulence(value: &Value) -> Result<Turbulence> {
+    let fields = object(value, "turbulence")?;
+    Ok(Turbulence {
+        scale: double(field(fields, "scale", "turbulence")?, "turbulence scale")?,
+        strength: double(field(fields, "strength", "turbulence")?, "turbulence strength")?,
+    })
+}
+
+fn emitter_toward(value: &Value) -> Result<Toward> {
+    let fields = object(value, "toward")?;
+    Ok(Toward {
+        position: vec3(fields.get("position"), "toward position")?.as_dvec3(),
+        strength: double(field(fields, "strength", "toward")?, "toward strength")?,
+    })
+}
+
+fn emitter_floor(value: &Value) -> Result<Floor> {
+    let fields = object(value, "floor")?;
+    let real = |name: &str, fallback: f64| match fields.get(name).filter(|value| !value.is_null()) {
+        Some(value) => double(value, &format!("floor {name}")),
+        None => Ok(fallback),
+    };
+    Ok(Floor { y: real("y", 0.0)?, bounce: real("bounce", 0.4)?, friction: real("friction", 0.2)? })
 }
 
 fn with_primitive_args<T>(
@@ -2272,6 +2466,9 @@ fn material_over(base: Material, value: Option<&Value>, assets: &mut dyn Assets)
     }
     if let Some(value) = fields.get("clipPlanes").filter(|value| !value.is_null()) {
         material.set_clip_planes(clip_planes(Some(value), "material clipPlanes")?);
+    }
+    if let Some(soft) = soft_distance(fields, "material soft")? {
+        material.set_soft(soft);
     }
     if let Some(value) = fields.get("depthWrite").filter(|value| !value.is_null()) {
         material.set_depth_write(Some(flag(Some(value), "material depthWrite", true)?));
@@ -3450,6 +3647,16 @@ fn dof(value: Option<&Value>) -> Result<Option<Dof>> {
     }
     if let Some(value) = fields.get("squeeze").filter(|value| !value.is_null()) {
         dof.squeeze = positive(Some(value), "dof squeeze")?;
+    }
+    if let Some(value) = fields.get("samples").filter(|value| !value.is_null()) {
+        let (least, most) = (MIN_DOF_SAMPLES, MAX_DOF_SAMPLES);
+        dof.samples = value
+            .as_f64()
+            .filter(|count| count.fract() == 0.0 && (f64::from(least)..=f64::from(most)).contains(count))
+            .map(|count| count as u32)
+            .ok_or_else(|| {
+                Error::new(format!("dof samples must be a whole number from {least} to {most}, not {value}"))
+            })?;
     }
     Ok(Some(dof))
 }
@@ -4659,6 +4866,8 @@ mod tests {
             (segments, "GridHelper3D"),
             (r#""kind":"edges","geometry":"box""#, "Edges3D"),
             (r#""kind":"sprite""#, "Sprite3D"),
+            (r#""kind":"emitter""#, "Emitter3D"),
+            (r#""kind":"mesh","geometry":"box","material":{"soft":0.5}"#, "material.soft"),
         ] {
             let error = parse(r#","quality":{"mode":"path"}"#, object).expect_err(name);
             assert_eq!(error.message(), format!("Scene3D: path mode does not draw {name}"));
@@ -5050,6 +5259,75 @@ mod tests {
             assert!(err.contains("Points3D"), "error for {label} should name Points3D: {err}");
         }
         Ok(())
+    }
+
+    fn objects_of(object: &str) -> Result<Vec<Object>> {
+        Ok(parse_scene(&format!(r#"{{{SCENE_HEAD},"objects":[{object}]}}"#), &mut StubAssets)?.objects)
+    }
+
+    #[test]
+    fn soft_is_read_on_points_sprites_and_materials_and_a_bad_one_is_named() -> Result<()> {
+        let objects = objects_of(
+            r#"{"kind":"points","positions":[0,0,0],"soft":0.3},{"kind":"sprite","soft":0.5},{"kind":"mesh","geometry":"box","material":{"soft":0.4}}"#,
+        )?;
+        let [Object::Points { soft: points, .. }, Object::Sprite { soft: sprite, .. }, Object::Mesh { material, .. }] =
+            objects.as_slice()
+        else {
+            panic!("points, a sprite and a mesh")
+        };
+        assert_eq!((*points, *sprite, material.soft()), (0.3, 0.5, 0.4));
+        assert!(material.is_transparent(), "a soft material is see-through at full opacity");
+        for (object, expected) in [
+            (
+                r#"{"kind":"points","positions":[0,0,0],"soft":-1}"#,
+                "Points3D: soft must be a finite number 0 or above, not -1",
+            ),
+            (r#"{"kind":"sprite","soft":-1}"#, "Sprite3D: soft must be a finite number 0 or above, not -1"),
+            (
+                r#"{"kind":"mesh","geometry":"box","material":{"soft":-1}}"#,
+                "soft must be a finite number 0 or above, not -1",
+            ),
+        ] {
+            let error = objects_of(object).expect_err(expected).to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_emitter_becomes_the_points_alive_at_its_time() -> Result<()> {
+        let alive = |settings: &str| -> Result<(Vec<Vec3>, Vec<Vec3>)> {
+            let mut objects = objects_of(&format!(r#"{{"kind":"emitter"{settings}}}"#))?;
+            let Some(Object::Points { positions, tails, .. }) = objects.pop() else { panic!("points") };
+            Ok((positions, tails))
+        };
+        assert_eq!(alive(r#","time":1"#)?.0.len(), 61);
+        assert_eq!(alive(r#","time":-1"#)?.0.len(), 0);
+        let (positions, tails) = alive(r#","burst":5,"rate":0,"time":0.5,"shape":"streak""#)?;
+        assert_eq!((positions.len(), tails.len()), (5, 5));
+        let trail = r#","rate":2,"time":1,"speed":[0,0],"origin":{"from":0,"step":0.5,"points":[0,0,0,1,0,0,2,0,0]}"#;
+        assert_eq!(alive(trail)?.0, [Vec3::ZERO, Vec3::X, Vec3::X * 2.0]);
+        let full = r#","time":0.4,"duration":3,"direction":[1,1,0],"spread":90,"gravity":[0,-9.81,0],"drag":0.4,"turbulence":{"scale":1,"strength":0.2},"toward":{"position":[1,1,1],"strength":0.5},"floor":{},"size":[0.2,0.1],"opacity":[0.5,1],"colors":[[1,0,0],[0,1,0]],"colorOverLife":[[1,1,1],[0.5,0.5,0.5]],"soft":0.2,"seed":9,"blending":"additive""#;
+        assert!(!alive(full)?.0.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_bad_emitter_setting_is_named() {
+        for (settings, expected) in [
+            (r#""rate":4000,"burst":1000"#, "rate x life plus burst must be at most 5000 particles, got 9000"),
+            (r#""gravity":[0,1,0],"floor":{}"#, "floor needs gravity that points down"),
+            (r#""burst":2.5"#, "burst"),
+            (r#""size":[1]"#, "size must be a list of 2 numbers"),
+            (r#""turbulence":{"scale":1}"#, "turbulence"),
+            (r#""shape":"square""#, "shape must be disc or streak, not \"square\""),
+            (r#""shape":"streak","map":{"src":"n.png"}"#, "map is for the disc shape"),
+            (r#""soft":-1"#, "soft must be a finite number 0 or above, not -1"),
+            (r#""blending":"screen""#, "blending"),
+        ] {
+            let error = objects_of(&format!(r#"{{"kind":"emitter",{settings}}}"#)).expect_err(expected).to_string();
+            assert!(error.contains("Emitter3D: ") && error.contains(expected), "{error}");
+        }
     }
 
     #[test]

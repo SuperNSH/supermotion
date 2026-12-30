@@ -74,3 +74,25 @@ fn a_bad_aperture_shape_is_refused() {
         assert!(message.contains("dof "), "{shape}: {message}");
     }
 }
+
+#[test]
+fn thirty_two_samples_are_the_blur_without_the_field() -> Result<()> {
+    let plain = picture("", 1)?;
+    assert_eq!(picture(r#","samples":32"#, 1)?.rgba, plain.rgba);
+    for samples in [8, 128] {
+        let shape = format!(r#","samples":{samples}"#);
+        let one = picture(&shape, 1)?;
+        assert_ne!(one.rgba, plain.rgba, "{samples}");
+        assert_eq!(one.rgba, picture(&shape, 4)?.rgba, "{samples}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_bad_sample_count_is_refused() {
+    for samples in ["7", "129", "32.5"] {
+        let message = scene(&format!(r#","samples":{samples}"#)).err().map(|error| error.message().to_owned());
+        let wanted = format!("dof samples must be a whole number from 8 to 128, not {samples}");
+        assert!(message.as_ref().is_some_and(|message| message.contains(&wanted)), "{samples}: {message:?}");
+    }
+}

@@ -423,6 +423,7 @@ mod gpu_path_tests {
                 texture: Some(sprite_tex),
                 matrix: Mat4::IDENTITY,
                 axis_lock_y: false,
+                soft: 0.0,
             },
         ];
         scene.camera.position = Vec3::new(0.0, 0.8, 3.6);
