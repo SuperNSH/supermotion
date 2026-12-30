@@ -20,6 +20,10 @@ const ALPHA_OPAQUE: u32 = 0u;
 const ALPHA_MASK: u32 = 1u;
 const ALPHA_BLEND: u32 = 2u;
 
+const WRAP_REPEAT: u32 = 0u;
+const WRAP_CLAMP: u32 = 1u;
+const WRAP_MIRROR: u32 = 2u;
+
 const MAT_FLAG_DOUBLE_SIDED: u32 = 1u;
 const MAT_FLAG_UNLIT: u32 = 2u;
 const MAT_FLAG_HAS_CLIP: u32 = 4u;
@@ -30,6 +34,7 @@ const PARAM_FLAG_ORTHO: u32 = 1u;
 const PARAM_FLAG_HAS_BVH: u32 = 2u;
 const PARAM_FLAG_SHADOW_ANY_OPAQUE: u32 = 4u;
 const PARAM_FLAG_SHADOW_ANY_ALL: u32 = 8u;
+const PARAM_FLAG_DENOISE: u32 = 16u;
 
 const ARRIVAL_CAMERA: u32 = 0u;
 const ARRIVAL_SCATTER: u32 = 1u;
@@ -65,6 +70,12 @@ struct PathParams {
     focus_radius_aperture: vec4<f32>,
     background: vec4<f32>,
     ambient: vec4<f32>,
+    env_meta: vec4<u32>,
+    bg_params: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun_disc: vec4<f32>,
+    fog_color: vec4<f32>,
+    fog_params: vec4<f32>,
 }
 
 struct BvhNode {
@@ -94,6 +105,14 @@ struct Vertex {
     position: vec4<f32>,
     normal: vec4<f32>,
     color: vec4<f32>,
+    uv_uv1: vec4<f32>,
+}
+
+struct TexSlot {
+    rect_info: vec4<u32>,
+    uv_flags: vec4<u32>,
+    xform: vec4<f32>,
+    rot_scale: vec4<f32>,
 }
 
 struct Material {
@@ -111,6 +130,10 @@ struct Material {
     pad0: f32,
     pad1: f32,
     pad2: f32,
+    base_tex: TexSlot,
+    normal_tex: TexSlot,
+    roughness_tex: TexSlot,
+    emissive_tex: TexSlot,
 }
 
 struct Light {
@@ -203,6 +226,13 @@ struct PassResult {
     crossed: bool,
 }
 
+struct GuideSample {
+    albedo: vec3<f32>,
+    depth: f32,
+    normal: vec3<f32>,
+    has_surface: f32,
+}
+
 @group(0) @binding(0) var<uniform> params: PathParams;
 @group(0) @binding(1) var<storage, read> bvh_nodes: array<BvhNode>;
 @group(0) @binding(2) var<storage, read> bvh_tris: array<BvhTri>;
@@ -212,6 +242,9 @@ struct PassResult {
 @group(0) @binding(6) var<storage, read> lights: array<Light>;
 @group(0) @binding(7) var<storage, read> hemispheres: array<Hemisphere>;
 @group(0) @binding(8) var<storage, read_write> accum: array<vec4<f32>>;
+
+@group(1) @binding(0) var tex_atlas: texture_2d<f32>;
+@group(1) @binding(1) var env_tex: texture_2d<f32>;
 
 // why: WGSL core lacks 64-bit integers, so the CPU u64 RNG state is emulated as (low, high) u32 limbs.
 fn u64_add(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
@@ -388,11 +421,167 @@ fn attenuation(mat: Material, thickness: f32) -> vec3<f32> {
     return exp(log(col) * scale);
 }
 
+fn wrap_nearest_coord(coord: f32, size: u32, mode: u32) -> i32 {
+    var u = 0.0;
+    if (mode == WRAP_REPEAT) {
+        let frac = coord - floor(coord);
+        u = select(frac, 0.0, frac >= 1.0);
+    } else if (mode == WRAP_CLAMP) {
+        u = clamp(coord, 0.0, 1.0);
+    } else {
+        let period = coord - floor(coord * 0.5) * 2.0;
+        u = select(2.0 - period, period, period <= 1.0);
+    }
+    return min(i32(floor(u * f32(size))), i32(size) - 1);
+}
+
+fn wrap_linear_coord(coord: f32, size: u32, mode: u32) -> vec3<f32> {
+    let size_i = i32(size);
+    let size_f = f32(size);
+    if (mode == WRAP_REPEAT) {
+        let frac = coord - floor(coord);
+        let u = select(frac, 0.0, frac >= 1.0);
+        let pos = u * size_f - 0.5;
+        let base = floor(pos);
+        let i0 = i32(base);
+        var i0w = i0;
+        if (i0w < 0) {
+            i0w = size_i - 1;
+        } else if (i0w >= size_i) {
+            i0w = 0;
+        }
+        var i1w = i0 + 1;
+        if (i1w < 0) {
+            i1w = size_i - 1;
+        } else if (i1w >= size_i) {
+            i1w = 0;
+        }
+        return vec3<f32>(f32(i0w), f32(i1w), pos - base);
+    }
+    if (mode == WRAP_CLAMP) {
+        let pos = clamp(coord, 0.0, 1.0) * size_f - 0.5;
+        let base = floor(pos);
+        let i0 = i32(base);
+        let max_i = size_i - 1;
+        return vec3<f32>(f32(clamp(i0, 0, max_i)), f32(clamp(i0 + 1, 0, max_i)), pos - base);
+    }
+    let period_f = coord - floor(coord * 0.5) * 2.0;
+    let pos = period_f * size_f - 0.5;
+    let base = floor(pos);
+    let i0 = i32(base);
+    let p2 = size_i * 2;
+    let w0 = ((i0 % p2) + p2) % p2;
+    let w1 = (((i0 + 1) % p2) + p2) % p2;
+    let m0 = select(p2 - 1 - w0, w0, w0 < size_i);
+    let m1 = select(p2 - 1 - w1, w1, w1 < size_i);
+    return vec3<f32>(f32(m0), f32(m1), pos - base);
+}
+
+fn transform_uv(slot: TexSlot, uv_in: vec2<f32>) -> vec2<f32> {
+    let flip_y = (slot.uv_flags.w & 2u) != 0u;
+    let raw_v = select(0.0, uv_in.y, abs(uv_in.y) < 1e30);
+    let v_coord = select(raw_v, 1.0 - raw_v, flip_y);
+    let u = select(0.0, uv_in.x * slot.xform.x, abs(uv_in.x) < 1e30);
+    let v = v_coord * slot.xform.y;
+    let c = slot.rot_scale.x;
+    let s = slot.rot_scale.y;
+    return vec2<f32>(u * c - v * s + slot.xform.z, u * s + v * c + slot.xform.w);
+}
+
+fn sample_tex_slot(slot: TexSlot, uv0: vec2<f32>, uv1: vec2<f32>) -> vec4<f32> {
+    let uv_in = select(uv1, uv0, slot.uv_flags.x == 0u);
+    let uv = transform_uv(slot, uv_in);
+    let ox = i32(slot.rect_info.x);
+    let oy = i32(slot.rect_info.y);
+    let tw = slot.rect_info.z;
+    let th = slot.rect_info.w;
+    let nearest = (slot.uv_flags.w & 1u) != 0u;
+    if (nearest) {
+        let tx = wrap_nearest_coord(uv.x, tw, slot.uv_flags.y);
+        let ty = wrap_nearest_coord(uv.y, th, slot.uv_flags.z);
+        return textureLoad(tex_atlas, vec2<i32>(ox + tx, oy + ty), 0);
+    }
+    let wx = wrap_linear_coord(uv.x, tw, slot.uv_flags.y);
+    let wy = wrap_linear_coord(uv.y, th, slot.uv_flags.z);
+    let x0 = ox + i32(wx.x);
+    let x1 = ox + i32(wx.y);
+    let y0 = oy + i32(wy.x);
+    let y1 = oy + i32(wy.y);
+    let c00 = textureLoad(tex_atlas, vec2<i32>(x0, y0), 0);
+    let c10 = textureLoad(tex_atlas, vec2<i32>(x1, y0), 0);
+    let c01 = textureLoad(tex_atlas, vec2<i32>(x0, y1), 0);
+    let c11 = textureLoad(tex_atlas, vec2<i32>(x1, y1), 0);
+    return mix(mix(c00, c10, wx.z), mix(c01, c11, wx.z), wy.z);
+}
+
+fn perturb_normal_tri(
+    p0: vec3<f32>,
+    p1: vec3<f32>,
+    p2: vec3<f32>,
+    uv0: vec2<f32>,
+    uv1: vec2<f32>,
+    uv2: vec2<f32>,
+    normal: vec3<f32>,
+    map_sample: vec3<f32>,
+    scale: f32,
+) -> vec3<f32> {
+    let dp1 = p1 - p0;
+    let dp2 = p2 - p0;
+    let duv1 = uv1 - uv0;
+    let duv2 = uv2 - uv0;
+    let det = duv1.x * duv2.y - duv1.y * duv2.x;
+    if (abs(det) < 1e-12) {
+        return normal;
+    }
+    let inv_det = 1.0 / det;
+    let raw_t = (dp1 * duv2.y - dp2 * duv1.y) * inv_det;
+    let raw_b = (dp2 * duv1.x - dp1 * duv2.x) * inv_det;
+    let tn = try_normalize(raw_t - normal * dot(normal, raw_t));
+    let t = select(vec3<f32>(1.0, 0.0, 0.0), tn.xyz, tn.w > 0.0);
+    let sign = select(1.0, -1.0, dot(cross(normal, t), raw_b) > 0.0);
+    let b = cross(normal, t) * sign;
+    let ts = (map_sample * 2.0 - vec3<f32>(1.0)) * vec3<f32>(scale, scale, 1.0);
+    return safe_normalize(t * ts.x + b * ts.y + normal * ts.z, normal);
+}
+
+fn sample_env_map(direction: vec3<f32>) -> vec3<f32> {
+    let u = atan2(direction.z, direction.x) / TAU + 0.5;
+    let v = acos(clamp(direction.y, -1.0, 1.0)) / PI;
+    let w = params.env_meta.x;
+    let h = params.env_meta.y;
+    let wx = wrap_linear_coord(u, w, WRAP_REPEAT);
+    let wy = wrap_linear_coord(v, h, WRAP_CLAMP);
+    let x0 = i32(wx.x);
+    let x1 = i32(wx.y);
+    let y0 = i32(wy.x);
+    let y1 = i32(wy.y);
+    let c00 = textureLoad(env_tex, vec2<i32>(x0, y0), 0).xyz;
+    let c10 = textureLoad(env_tex, vec2<i32>(x1, y0), 0).xyz;
+    let c01 = textureLoad(env_tex, vec2<i32>(x0, y1), 0).xyz;
+    let c11 = textureLoad(env_tex, vec2<i32>(x1, y1), 0).xyz;
+    return mix(mix(c00, c10, wx.z), mix(c01, c11, wx.z), wy.z);
+}
+
+fn sun_disc_radiance(direction: vec3<f32>) -> vec3<f32> {
+    if (params.sun_dir.w <= params.sun_disc.w) {
+        return vec3<f32>(0.0);
+    }
+    return params.sun_disc.xyz * smoothstep_range(params.sun_disc.w, params.sun_dir.w, dot(direction, params.sun_dir.xyz));
+}
+
 fn rotate_env(d: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(
         d.x * params.env_cos - d.z * params.env_sin,
         d.y,
         d.x * params.env_sin + d.z * params.env_cos,
+    );
+}
+
+fn rotate_bg(d: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        d.x * params.bg_params.x - d.z * params.bg_params.y,
+        d.y,
+        d.x * params.bg_params.y + d.z * params.bg_params.x,
     );
 }
 
@@ -422,6 +611,9 @@ fn sky_radiance(direction_in: vec3<f32>) -> vec3<f32> {
         return vec3<f32>(0.0);
     }
     let direction = rotate_env(direction_in);
+    if (params.env_meta.z != 0u) {
+        return (sample_env_map(direction) + sun_disc_radiance(direction)) * params.env_intensity;
+    }
     let up = clamp(direction.y, -1.0, 1.0);
     var radiance = vec3<f32>(0.0);
     if (params.env_kind == ENV_STUDIO) {
@@ -464,6 +656,32 @@ fn sky_radiance(direction_in: vec3<f32>) -> vec3<f32> {
         radiance = sky + vec3<f32>(0.7, 0.8, 1.0) * pow(max(dot(direction, moon_dir), 0.0), 60.0) * 3.0;
     }
     return radiance * params.env_intensity;
+}
+
+fn fog_amount(p0: vec3<f32>, p1: vec3<f32>) -> f32 {
+    let mode = params.fog_color.w;
+    if (mode <= 0.0) {
+        return 0.0;
+    }
+    let d = distance(p0, p1);
+    if (mode < 1.5) {
+        return clamp((d - params.fog_params.x) / max(params.fog_params.y - params.fog_params.x, 1e-6), 0.0, 1.0);
+    }
+    if (mode < 2.5) {
+        let depth = params.fog_params.x * d;
+        return 1.0 - exp(-depth * depth);
+    }
+    let density = params.fog_params.x;
+    if (density <= 0.0 || d <= 0.0) {
+        return 0.0;
+    }
+    let base_y = params.fog_params.y;
+    let falloff = params.fog_params.z;
+    let min_h = clamp(falloff * (min(p0.y, p1.y) - base_y), -60.0, 60.0);
+    let abs_k = falloff * abs(p1.y - p0.y);
+    let factor = select((1.0 - exp(-min(abs_k, 60.0))) / max(abs_k, 1e-12), 1.0 - 0.5 * abs_k, abs_k < 1e-4);
+    let optical = max(density * d * exp(-min_h) * factor, 0.0);
+    return clamp(1.0 - exp(-optical), 0.0, 1.0);
 }
 
 fn matte_fill(direction: vec3<f32>) -> vec3<f32> {
@@ -678,10 +896,18 @@ fn eval_point(ray: Ray, hit: Hit, primary: bool, state: ptr<function, vec2<u32>>
     if ((flags & MAT_FLAG_HAS_CLIP) != 0u && dot(mat.clip_plane.xyz, position) + mat.clip_plane.w < 0.0) {
         return empty_point();
     }
+    let uv = va.uv_uv1.xy * w0 + vb.uv_uv1.xy * w1 + vc.uv_uv1.xy * w2;
+    let uv1 = va.uv_uv1.zw * w0 + vb.uv_uv1.zw * w1 + vc.uv_uv1.zw * w2;
     let color = va.color * w0 + vb.color * w1 + vc.color * w2;
-    let albedo = mat.color.xyz * color.xyz;
-    let opaque_alpha = mat.color.w == 1.0 && va.color.w == 1.0 && vb.color.w == 1.0 && vc.color.w == 1.0;
-    let alpha = select(mat.color.w * color.w, 1.0, opaque_alpha);
+    var albedo = mat.color.xyz * color.xyz;
+    let has_base_tex = mat.base_tex.rect_info.z > 0u;
+    let opaque_alpha = !has_base_tex && mat.color.w == 1.0 && va.color.w == 1.0 && vb.color.w == 1.0 && vc.color.w == 1.0;
+    var alpha = select(mat.color.w * color.w, 1.0, opaque_alpha);
+    if (has_base_tex) {
+        let texel = sample_tex_slot(mat.base_tex, uv, uv1);
+        albedo *= texel.xyz;
+        alpha *= texel.w;
+    }
     let alpha_mode = mat.flags_alpha.y;
     var faded = false;
     if (alpha_mode == ALPHA_MASK) {
@@ -714,19 +940,48 @@ fn eval_point(ray: Ray, hit: Hit, primary: bool, state: ptr<function, vec2<u32>>
         return pt;
     }
     let smooth_n = safe_normalize(va.normal.xyz * w0 + vb.normal.xyz * w1 + vc.normal.xyz * w2, geometric);
-    let nrm = select(smooth_n, -smooth_n, back);
+    var nrm = select(smooth_n, -smooth_n, back);
+    if (mat.normal_tex.rect_info.z > 0u) {
+        let use_uv0 = mat.normal_tex.uv_flags.x == 0u;
+        let t_uv0 = select(va.uv_uv1.zw, va.uv_uv1.xy, use_uv0);
+        let t_uv1 = select(vb.uv_uv1.zw, vb.uv_uv1.xy, use_uv0);
+        let t_uv2 = select(vc.uv_uv1.zw, vc.uv_uv1.xy, use_uv0);
+        let n_sample = sample_tex_slot(mat.normal_tex, uv, uv1).xyz;
+        nrm = perturb_normal_tri(
+            va.position.xyz,
+            vb.position.xyz,
+            vc.position.xyz,
+            t_uv0,
+            t_uv1,
+            t_uv2,
+            nrm,
+            n_sample,
+            mat.normal_tex.rot_scale.z,
+        );
+    }
     if (dot(nrm, view) > 0.0) {
         pt.normal = nrm;
     }
-    let metalness = mat.pbr0.x;
-    let roughness = mat.pbr0.y;
+    var metalness = mat.pbr0.x;
+    var roughness = mat.pbr0.y;
+    if (mat.roughness_tex.rect_info.z > 0u) {
+        let r_sample = sample_tex_slot(mat.roughness_tex, uv, uv1);
+        roughness *= r_sample.y;
+        if (mat.roughness_tex.rot_scale.w > 0.5) {
+            metalness *= r_sample.z;
+        }
+    }
     let specular = mat.pbr0.z;
     let specular_color = mat.specular_color.xyz;
     pt.diffuse = albedo * (1.0 - metalness);
     let die_f0 = min(specular_color * material_f0(mat), vec3<f32>(1.0)) * specular;
     pt.f0 = mix(die_f0, albedo, metalness);
     pt.coat_normal = pt.normal;
-    pt.emissive = mat.emissive.xyz + albedo * mat.emissive.w;
+    var emissive = mat.emissive.xyz;
+    if (mat.emissive_tex.rect_info.z > 0u) {
+        emissive *= sample_tex_slot(mat.emissive_tex, uv, uv1).xyz;
+    }
+    pt.emissive = emissive + albedo * mat.emissive.w;
     pt.f90 = 1.0 - (1.0 - specular) * (1.0 - metalness);
     pt.roughness = clamp(roughness, 0.04, 1.0);
     pt.frost = select(0.0, pt.roughness, roughness > SMOOTH_GLASS);
@@ -1106,7 +1361,17 @@ fn lens_legs(ndc: vec2<f32>, state: ptr<function, vec2<u32>>) -> array<Leg, 3> {
     );
 }
 
-fn trace_path(legs: array<Leg, 3>, bounces: u32, state: ptr<function, vec2<u32>>) -> vec4<f32> {
+fn bg_sky_radiance(direction_in: vec3<f32>) -> vec3<f32> {
+    let dir = rotate_bg(direction_in);
+    return (sample_env_map(dir) + sun_disc_radiance(dir)) * params.env_intensity;
+}
+
+fn trace_path(
+    legs: array<Leg, 3>,
+    bounces: u32,
+    state: ptr<function, vec2<u32>>,
+    guide: ptr<function, GuideSample>,
+) -> vec4<f32> {
     var leg_idx = 0u;
     while (leg_idx < 3u && !legs[leg_idx].valid) {
         leg_idx += 1u;
@@ -1129,6 +1394,7 @@ fn trace_path(legs: array<Leg, 3>, bounces: u32, state: ptr<function, vec2<u32>>
     var interfaces = 0u;
     var primary = true;
     var transmitted = true;
+    var travelled = 0.0;
     let max_iters = bounces + MAX_PATH_BOUNCES + 8u;
 
     for (var iter = 0u; iter < max_iters; iter++) {
@@ -1148,15 +1414,34 @@ fn trace_path(legs: array<Leg, 3>, bounces: u32, state: ptr<function, vec2<u32>>
                     continue;
                 }
             }
-            if (transmitted && interfaces > 0u && params.has_background != 0u) {
-                return vec4<f32>(light + throughput * params.background.xyz, params.background.w);
+            if (transmitted && interfaces > 0u) {
+                if (params.env_meta.w != 0u && params.env_meta.z != 0u) {
+                    return vec4<f32>(light + throughput * bg_sky_radiance(ray.direction), 1.0);
+                }
+                if (params.has_background != 0u) {
+                    return vec4<f32>(light + throughput * params.background.xyz, params.background.w);
+                }
             }
             if (transmitted) {
                 return select(vec4<f32>(0.0), vec4<f32>(light, 1.0), any(light != vec3<f32>(0.0)));
             }
-            light += throughput * sky_radiance(ray.direction);
-            light += fill * matte_fill(ray.direction);
+            if (params.fog_color.w > 0.0) {
+                let sky_far = ray.origin + ray.direction * params.spread_near_far.w;
+                let ff = fog_amount(ray.origin, sky_far);
+                let sky = sky_radiance(ray.direction);
+                light += throughput * (sky * (1.0 - ff) + params.fog_color.xyz * ff);
+                light += fill * matte_fill(ray.direction) * (1.0 - ff);
+            } else {
+                light += throughput * sky_radiance(ray.direction);
+                light += fill * matte_fill(ray.direction);
+            }
             return vec4<f32>(light, 1.0);
+        }
+        if (params.fog_color.w > 0.0) {
+            let ff = fog_amount(ray.origin, pt.position);
+            light += throughput * params.fog_color.xyz * ff;
+            throughput *= (1.0 - ff);
+            fill *= (1.0 - ff);
         }
         if (pt.back && pt.solid) {
             let absorbed = attenuation(materials[pt.mat_idx], pt.t);
@@ -1180,6 +1465,7 @@ fn trace_path(legs: array<Leg, 3>, bounces: u32, state: ptr<function, vec2<u32>>
                 if (arrival == ARRIVAL_SCATTER) {
                     arrival = ARRIVAL_BENT;
                 }
+                travelled += pt.t;
                 leg_idx = 3u;
                 ray = pr.ray;
                 near = 0.0;
@@ -1191,9 +1477,17 @@ fn trace_path(legs: array<Leg, 3>, bounces: u32, state: ptr<function, vec2<u32>>
             } else {
                 arrival = ARRIVAL_MIRROR;
             }
+            travelled += pt.t;
             ray = pr.ray;
             transmitted = transmitted && (pr.crossed || (pt.solid && pt.back));
         } else {
+            if (scattered == 0u && (*guide).has_surface == 0.0) {
+                let unlit = all(pt.diffuse == vec3<f32>(0.0)) && all(pt.f0 == vec3<f32>(0.0));
+                (*guide).albedo = max(select(pt.diffuse + pt.f0, pt.tint, unlit), vec3<f32>(0.02));
+                (*guide).depth = travelled + pt.t;
+                (*guide).normal = pt.normal;
+                (*guide).has_surface = 1.0;
+            }
             if (scattered == bounces) {
                 return vec4<f32>(light, 1.0);
             }
@@ -1229,8 +1523,14 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (y >= params.height) {
         return;
     }
+    let pixel_count = params.width * params.height;
     let pixel = y * params.width + x;
+    let denoise = (params.flags & PARAM_FLAG_DENOISE) != 0u;
     var sum = select(vec4<f32>(0.0), accum[pixel], params.start_sample > 0u);
+    var sum_albedo = select(vec3<f32>(0.0), accum[pixel_count + pixel].xyz, denoise && params.start_sample > 0u);
+    var sum_depth = select(0.0, accum[pixel_count + pixel].w, denoise && params.start_sample > 0u);
+    var sum_normal = select(vec3<f32>(0.0), accum[2u * pixel_count + pixel].xyz, denoise && params.start_sample > 0u);
+    var sum_luma_sq = select(0.0, accum[2u * pixel_count + pixel].w, denoise && params.start_sample > 0u);
     let inv_w = 1.0 / f32(params.width);
     let inv_h = 1.0 / f32(params.height);
     for (var s = 0u; s < params.sample_count; s++) {
@@ -1240,7 +1540,20 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         let at_y = f32(y) + rng_next(&state);
         let ndc = vec2<f32>(at_x * inv_w * 2.0 - 1.0, 1.0 - at_y * inv_h * 2.0);
         let legs = lens_legs(ndc, &state);
-        sum += trace_path(legs, params.bounces, &state);
+        var guide = GuideSample(vec3<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0);
+        let traced = trace_path(legs, params.bounces, &state, &guide);
+        sum += traced;
+        if (denoise && traced.w > 0.0 && guide.has_surface > 0.0) {
+            sum_albedo += guide.albedo * traced.w;
+            sum_depth += guide.depth * traced.w;
+            sum_normal += guide.normal * traced.w;
+            let lum = luminance(traced.xyz);
+            sum_luma_sq += lum * lum / traced.w;
+        }
     }
     accum[pixel] = sum;
+    if (denoise) {
+        accum[pixel_count + pixel] = vec4<f32>(sum_albedo, sum_depth);
+        accum[2u * pixel_count + pixel] = vec4<f32>(sum_normal, sum_luma_sq);
+    }
 }

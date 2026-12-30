@@ -1,15 +1,20 @@
+use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec3, Vec4};
 
 use super::RADIANCE;
+use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::path::Lens;
 use crate::path::bvh::Bvh;
 use crate::refraction::attenuation_ratio;
-use crate::scene::{AlphaMode, Environment, Light, LightKind, Material, PathTrace, Scene, rect_area_basis};
+use crate::scene::{
+    AlphaMode, Environment, Fog, Light, LightKind, Material, PathTrace, Scene, Texture, TextureFilter, TextureWrap,
+    rect_area_basis,
+};
 use crate::world::World;
 
 const ENV_NONE: u32 = 0;
@@ -26,6 +31,10 @@ const ALPHA_OPAQUE: u32 = 0;
 const ALPHA_MASK: u32 = 1;
 const ALPHA_BLEND: u32 = 2;
 
+const WRAP_REPEAT: u32 = 0;
+const WRAP_CLAMP: u32 = 1;
+const WRAP_MIRROR: u32 = 2;
+
 const MAT_FLAG_DOUBLE_SIDED: u32 = 1;
 const MAT_FLAG_UNLIT: u32 = 2;
 const MAT_FLAG_HAS_CLIP: u32 = 4;
@@ -36,9 +45,11 @@ const PARAM_FLAG_ORTHO: u32 = 1;
 const PARAM_FLAG_HAS_BVH: u32 = 2;
 const PARAM_FLAG_SHADOW_ANY_OPAQUE: u32 = 4;
 const PARAM_FLAG_SHADOW_ANY_ALL: u32 = 8;
+const PARAM_FLAG_DENOISE: u32 = 16;
 
 const WORKGROUP: u32 = 8;
 const STORAGE_BUFFERS: u32 = 8;
+const MAX_ATLAS_DIM: u32 = 4096;
 // why: Windows TDR resets the GPU if a single compute submission runs past roughly 2 s.
 const MAX_SAMPLES_PER_SUBMIT_TDR: u32 = 16;
 const MAX_ROWS_PER_SUBMIT_TDR: u32 = 64;
@@ -68,6 +79,216 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let y = u32(pos.y);
     let pixel = accum[y * resolve.width + x] * resolve.scale;
     return clamp(pixel, vec4<f32>(0.0), vec4<f32>(65504.0));
+}
+"#;
+
+const DENOISE_WGSL: &str = r#"
+struct DenoiseParams {
+    width: u32,
+    height: u32,
+    samples: u32,
+    reach: u32,
+}
+
+@group(0) @binding(0) var<uniform> dparams: DenoiseParams;
+@group(0) @binding(1) var<storage, read_write> accum: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> buf_a: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> buf_b: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> guide_buf: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> meta_buf: array<vec4<f32>>;
+
+fn d_luminance(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn d_safe_norm(v: vec3<f32>) -> vec3<f32> {
+    let l2 = dot(v, v);
+    if (l2 > 1e-24 && l2 < 1e24) {
+        return v * inverseSqrt(l2);
+    }
+    return vec3<f32>(0.0, 0.0, 1.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_denoise_setup(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= dparams.width || gid.y >= dparams.height) {
+        return;
+    }
+    let count = dparams.width * dparams.height;
+    let idx = gid.y * dparams.width + gid.x;
+    let sum = accum[idx];
+    let g0 = accum[count + idx];
+    let g1 = accum[2u * count + idx];
+    if (sum.w <= 0.0 || g0.w <= 0.0 || dot(g1.xyz, g1.xyz) <= 1e-12) {
+        buf_a[idx] = vec4<f32>(0.0);
+        guide_buf[idx] = vec4<f32>(0.0);
+        meta_buf[idx] = vec4<f32>(0.0);
+        return;
+    }
+    let inv_s = 1.0 / f32(dparams.samples);
+    let mean = sum * inv_s;
+    let albedo = max(g0.xyz / sum.w, vec3<f32>(0.02));
+    let depth = g0.w / sum.w;
+    let normal = d_safe_norm(g1.xyz);
+    let lum_mean = d_luminance(mean.xyz) / mean.w;
+    let luma_var = select(
+        max(g1.w / sum.w - lum_mean * lum_mean, 0.0) / max(sum.w - 1.0, 1.0),
+        lum_mean * lum_mean,
+        sum.w < 2.0,
+    );
+    let shade = max(d_luminance(albedo), 1e-4);
+    let demod = mean.xyz / (albedo * mean.w);
+    buf_a[idx] = vec4<f32>(demod, luma_var / (shade * shade));
+    guide_buf[idx] = vec4<f32>(normal, depth);
+    meta_buf[idx] = vec4<f32>(albedo, 0.0);
+}
+
+fn depth_step(x: i32, y: i32, center_d: f32) -> f32 {
+    if (x < 0 || y < 0 || u32(x) >= dparams.width || u32(y) >= dparams.height) {
+        return -1.0;
+    }
+    let other_d = guide_buf[u32(y) * dparams.width + u32(x)].w;
+    if (other_d <= 0.0) {
+        return -1.0;
+    }
+    return abs(other_d - center_d);
+}
+
+fn min_valid(a: f32, b: f32) -> f32 {
+    if (a >= 0.0 && b >= 0.0) {
+        return min(a, b);
+    }
+    if (a >= 0.0) {
+        return a;
+    }
+    if (b >= 0.0) {
+        return b;
+    }
+    return 0.0;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_denoise_slope(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= dparams.width || gid.y >= dparams.height) {
+        return;
+    }
+    let idx = gid.y * dparams.width + gid.x;
+    let g = guide_buf[idx];
+    if (g.w <= 0.0) {
+        return;
+    }
+    let ix = i32(gid.x);
+    let iy = i32(gid.y);
+    let sx = min_valid(depth_step(ix - 1, iy, g.w), depth_step(ix + 1, iy, g.w));
+    let sy = min_valid(depth_step(ix, iy - 1, g.w), depth_step(ix, iy + 1, g.w));
+    var m = meta_buf[idx];
+    m.w = max(sx, sy);
+    meta_buf[idx] = m;
+}
+
+fn atrous_kernel(d: u32) -> f32 {
+    if (d == 0u) {
+        return 3.0 / 8.0;
+    }
+    if (d == 1u) {
+        return 1.0 / 4.0;
+    }
+    return 1.0 / 16.0;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_denoise_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= dparams.width || gid.y >= dparams.height) {
+        return;
+    }
+    let w = i32(dparams.width);
+    let h = i32(dparams.height);
+    let ix = i32(gid.x);
+    let iy = i32(gid.y);
+    let idx = gid.y * dparams.width + gid.x;
+    let center = buf_a[idx];
+    let surf = guide_buf[idx];
+    if (surf.w <= 0.0) {
+        buf_b[idx] = center;
+        return;
+    }
+    let slope = meta_buf[idx].w;
+    var noise = 0.0;
+    var around = 0.0;
+    for (var dy = -1; dy <= 1; dy++) {
+        let ny = iy + dy;
+        if (ny < 0 || ny >= h) {
+            continue;
+        }
+        let wy = f32(2 - abs(dy));
+        for (var dx = -1; dx <= 1; dx++) {
+            let nx = ix + dx;
+            if (nx < 0 || nx >= w) {
+                continue;
+            }
+            let wt = f32(2 - abs(dx)) * wy;
+            noise += buf_a[u32(ny) * dparams.width + u32(nx)].w * wt;
+            around += wt;
+        }
+    }
+    let tolerance = 4.0 * sqrt(max(noise / max(around, 1.0), 0.0)) + 1e-4;
+    let center_luma = d_luminance(center.xyz);
+    let reach = i32(dparams.reach);
+    var sum_light = vec3<f32>(0.0);
+    var sum_var = 0.0;
+    var sum_w = 0.0;
+    for (var dy = -2; dy <= 2; dy++) {
+        let ny = iy + dy * reach;
+        if (ny < 0 || ny >= h) {
+            continue;
+        }
+        let ky = atrous_kernel(u32(abs(dy)));
+        for (var dx = -2; dx <= 2; dx++) {
+            let nx = ix + dx * reach;
+            if (nx < 0 || nx >= w) {
+                continue;
+            }
+            let near_idx = u32(ny) * dparams.width + u32(nx);
+            let other = guide_buf[near_idx];
+            if (other.w <= 0.0) {
+                continue;
+            }
+            let ndot = max(dot(surf.xyz, other.xyz), 0.0);
+            let nearness = ky * atrous_kernel(u32(abs(dx))) * pow(ndot, 64.0);
+            if (nearness < 1e-7) {
+                continue;
+            }
+            let dist = sqrt(f32(dx * dx + dy * dy)) * f32(reach);
+            let step_d = abs(other.w - surf.w) / (slope * dist + 0.005 * surf.w + 1e-6);
+            let val = buf_a[near_idx];
+            let shade = abs(d_luminance(val.xyz) - center_luma) / tolerance;
+            let weight = nearness * exp(-step_d - shade);
+            sum_light += val.xyz * weight;
+            sum_var += val.w * weight * weight;
+            sum_w += weight;
+        }
+    }
+    if (sum_w > 0.0) {
+        buf_b[idx] = vec4<f32>(sum_light / sum_w, sum_var / (sum_w * sum_w));
+    } else {
+        buf_b[idx] = center;
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_denoise_remodulate(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= dparams.width || gid.y >= dparams.height) {
+        return;
+    }
+    let idx = gid.y * dparams.width + gid.x;
+    let g = guide_buf[idx];
+    if (g.w <= 0.0) {
+        return;
+    }
+    let filtered = buf_b[idx].xyz;
+    let albedo = meta_buf[idx].xyz;
+    let sum = accum[idx];
+    accum[idx] = vec4<f32>(filtered * albedo * sum.w, sum.w);
 }
 "#;
 
@@ -173,6 +394,12 @@ pub(crate) struct GpuPathParams {
     pub focus_radius_aperture: [f32; 4],
     pub background: [f32; 4],
     pub ambient: [f32; 4],
+    pub env_meta: [u32; 4],
+    pub bg_params: [f32; 4],
+    pub sun_dir: [f32; 4],
+    pub sun_disc: [f32; 4],
+    pub fog_color: [f32; 4],
+    pub fog_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -182,6 +409,15 @@ struct GpuResolveParams {
     height: u32,
     scale: f32,
     pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuDenoiseParams {
+    width: u32,
+    height: u32,
+    samples: u32,
+    reach: u32,
 }
 
 #[repr(C)]
@@ -219,6 +455,16 @@ struct GpuVertex {
     position: [f32; 4],
     normal: [f32; 4],
     color: [f32; 4],
+    uv_uv1: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+struct GpuTexSlot {
+    rect_info: [u32; 4],
+    uv_flags: [u32; 4],
+    xform: [f32; 4],
+    rot_scale: [f32; 4],
 }
 
 #[repr(C)]
@@ -235,6 +481,10 @@ struct GpuMaterial {
     coat_sheen: [f32; 4],
     flags_alpha: [u32; 4],
     alpha_cutoff: [f32; 4],
+    base_tex: GpuTexSlot,
+    normal_tex: GpuTexSlot,
+    roughness_tex: GpuTexSlot,
+    emissive_tex: GpuTexSlot,
 }
 
 #[repr(C)]
@@ -299,10 +549,17 @@ pub(crate) fn device_supports(device: &wgpu::Device) -> bool {
         && limits.max_compute_workgroup_size_x >= WORKGROUP
         && limits.max_compute_workgroup_size_y >= WORKGROUP
         && limits.max_storage_buffer_binding_size >= 16
+        && limits.max_bind_groups >= 2
+        && limits.max_sampled_textures_per_shader_stage >= 2
 }
 
-pub(crate) fn frame_fits(device: &wgpu::Device, (width, height): (u32, u32)) -> bool {
-    let Some(bytes) = u64::from(width).checked_mul(u64::from(height)).and_then(|n| n.checked_mul(16)) else {
+pub(crate) fn frame_fits_settings(device: &wgpu::Device, (width, height): (u32, u32), denoise: bool) -> bool {
+    let factor = if denoise { 3u64 } else { 1u64 };
+    let Some(bytes) = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|n| n.checked_mul(16))
+        .and_then(|n| n.checked_mul(factor))
+    else {
         return false;
     };
     bytes <= device.limits().max_storage_buffer_binding_size
@@ -313,32 +570,20 @@ pub(crate) fn explain_unsupported(
     materials: &[Material],
     settings: PathTrace,
 ) -> Option<super::PathFallbackReason> {
-    if settings.denoise {
-        return Some(super::PathFallbackReason::Denoise);
-    }
     if settings.caustics {
         return Some(super::PathFallbackReason::Caustics);
     }
-    if scene.env_map.is_some() {
-        return Some(super::PathFallbackReason::EnvMap);
-    }
     if !scene.gobos.is_empty() {
         return Some(super::PathFallbackReason::Gobos);
-    }
-    if scene.background_environment {
-        return Some(super::PathFallbackReason::BackgroundEnvironment);
     }
     if scene.light_probe_sh.is_some() && scene.light_probe_intensity != 0.0 {
         return Some(super::PathFallbackReason::LightProbe);
     }
     for material in materials {
-        if material.texture.is_some()
-            || material.normal_map.is_some()
-            || material.roughness_map.is_some()
-            || material.emissive_map.is_some()
-            || material.ao_map.is_some()
-            || material.surface_maps.is_some()
-        {
+        if material.ao_map.is_some() {
+            return Some(super::PathFallbackReason::AoMap);
+        }
+        if material.surface_maps.is_some() {
             return Some(super::PathFallbackReason::MaterialTextures);
         }
     }
@@ -358,7 +603,43 @@ fn env_kind(env: Environment) -> u32 {
     }
 }
 
-fn pack_material(material: &Material, opaque_blocker: bool) -> GpuMaterial {
+fn wrap_code(wrap: TextureWrap) -> u32 {
+    match wrap {
+        TextureWrap::Repeat => WRAP_REPEAT,
+        TextureWrap::ClampToEdge => WRAP_CLAMP,
+        TextureWrap::MirroredRepeat => WRAP_MIRROR,
+    }
+}
+
+fn make_tex_slot(
+    tex: Option<&Arc<Texture>>,
+    atlas_rects: &HashMap<(usize, [u8; 32], bool), [u32; 4]>,
+    extra_scale: f32,
+    extra_flag: f32,
+) -> GpuTexSlot {
+    let Some(tex) = tex else {
+        return GpuTexSlot::default();
+    };
+    let key = (Arc::as_ptr(tex) as usize, tex.pixel_digest(), tex.linear);
+    let Some(&rect) = atlas_rects.get(&key) else {
+        return GpuTexSlot::default();
+    };
+    let (sin_r, cos_r) = tex.rotation.sin_cos();
+    let filter_bit = u32::from(matches!(tex.filter, TextureFilter::Nearest));
+    let flip_bit = u32::from(tex.flip_y) << 1;
+    GpuTexSlot {
+        rect_info: rect,
+        uv_flags: [u32::from(tex.uv_set), wrap_code(tex.wrap_u), wrap_code(tex.wrap_v), filter_bit | flip_bit],
+        xform: [tex.repeat.x, tex.repeat.y, tex.offset.x, tex.offset.y],
+        rot_scale: [cos_r, sin_r, extra_scale, extra_flag],
+    }
+}
+
+fn pack_material(
+    material: &Material,
+    opaque_blocker: bool,
+    atlas_rects: &HashMap<(usize, [u8; 32], bool), [u32; 4]>,
+) -> GpuMaterial {
     let mut flags = 0u32;
     if material.double_sided {
         flags |= MAT_FLAG_DOUBLE_SIDED;
@@ -393,6 +674,15 @@ fn pack_material(material: &Material, opaque_blocker: bool) -> GpuMaterial {
         coat_sheen: [material.clearcoat, material.clearcoat_roughness, material.sheen, material.sheen_roughness],
         flags_alpha: [flags, alpha_mode, 0, 0],
         alpha_cutoff: [alpha_cutoff, 0.0, 0.0, 0.0],
+        base_tex: make_tex_slot(material.texture.as_ref(), atlas_rects, 1.0, 0.0),
+        normal_tex: make_tex_slot(material.normal_map.as_ref(), atlas_rects, material.normal_scale, 0.0),
+        roughness_tex: make_tex_slot(
+            material.roughness_map.as_ref(),
+            atlas_rects,
+            1.0,
+            f32::from(u8::from(material.metalness_from_roughness)),
+        ),
+        emissive_tex: make_tex_slot(material.emissive_map.as_ref(), atlas_rects, 1.0, 0.0),
     }
 }
 
@@ -498,6 +788,160 @@ fn pack_lights(lights: &[Light]) -> Result<(Vec<GpuLight>, Vec<GpuHemisphere>, V
     Ok((gpu_lights, hemispheres, ambient))
 }
 
+type TexKey = (usize, [u8; 32], bool);
+
+fn collect_textures(materials: &[Material]) -> Vec<(TexKey, Arc<Texture>)> {
+    let mut seen: HashMap<TexKey, usize> = HashMap::new();
+    let mut list = Vec::new();
+    for mat in materials {
+        for slot in [&mat.texture, &mat.normal_map, &mat.roughness_map, &mat.emissive_map] {
+            let Some(tex) = slot else { continue };
+            if tex.width == 0 || tex.height == 0 {
+                continue;
+            }
+            let key = (Arc::as_ptr(tex) as usize, tex.pixel_digest(), tex.linear);
+            if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(key) {
+                e.insert(list.len());
+                list.push((key, Arc::clone(tex)));
+            }
+        }
+    }
+    list
+}
+
+fn build_atlas(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    textures: &[(TexKey, Arc<Texture>)],
+) -> Result<(wgpu::TextureView, HashMap<TexKey, [u32; 4]>)> {
+    let mut rects = HashMap::new();
+    if textures.is_empty() {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("supermotion-3d path dummy atlas"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let zero = [0.0f32; 4];
+        queue.write_texture(
+            tex.as_image_copy(),
+            bytemuck::bytes_of(&zero),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(1) },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        return Ok((tex.create_view(&Default::default()), rects));
+    }
+    let limit = device.limits().max_texture_dimension_2d.min(MAX_ATLAS_DIM);
+    let mut ordered: Vec<_> = textures.iter().collect();
+    ordered.sort_by_key(|(_, tex)| std::cmp::Reverse(tex.height));
+    let mut x = 0u32;
+    let mut y = 0u32;
+    let mut row_h = 0u32;
+    let mut atlas_w = 1u32;
+    for (key, tex) in &ordered {
+        if tex.width > limit || tex.height > limit {
+            return Err(Error::new(format!(
+                "Scene3D: texture {}x{} exceeds GPU path atlas limit {limit}",
+                tex.width, tex.height
+            )));
+        }
+        if x + tex.width > limit {
+            y = y.saturating_add(row_h);
+            x = 0;
+            row_h = 0;
+        }
+        if y + tex.height > limit {
+            return Err(Error::new(format!("Scene3D: GPU path texture atlas exceeds {limit}x{limit}")));
+        }
+        rects.insert(*key, [x, y, tex.width, tex.height]);
+        atlas_w = atlas_w.max(x + tex.width);
+        x += tex.width;
+        row_h = row_h.max(tex.height);
+    }
+    let atlas_h = (y + row_h).max(1);
+    let mut pixels = vec![[0.0f32; 4]; atlas_w as usize * atlas_h as usize];
+    for (key, tex) in &ordered {
+        let [ox, oy, tw, th] = rects[key];
+        let texels = tex.texels();
+        for row in 0..th {
+            let src = &texels[(row * tw) as usize..((row + 1) * tw) as usize];
+            let dst_start = ((oy + row) * atlas_w + ox) as usize;
+            for (dst, &val) in pixels[dst_start..dst_start + tw as usize].iter_mut().zip(src) {
+                *dst = val.to_array();
+            }
+        }
+    }
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("supermotion-3d path atlas"),
+        size: wgpu::Extent3d { width: atlas_w, height: atlas_h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        tex.as_image_copy(),
+        bytemuck::cast_slice(&pixels),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(atlas_w * 16), rows_per_image: Some(atlas_h) },
+        wgpu::Extent3d { width: atlas_w, height: atlas_h, depth_or_array_layers: 1 },
+    );
+    Ok((tex.create_view(&Default::default()), rects))
+}
+
+fn upload_env_texture(device: &wgpu::Device, queue: &wgpu::Queue, env_map: Option<&Arc<EnvMap>>) -> wgpu::TextureView {
+    let Some(map) = env_map else {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("supermotion-3d path dummy env"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let zero = [0.0f32; 4];
+        queue.write_texture(
+            tex.as_image_copy(),
+            bytemuck::bytes_of(&zero),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(1) },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        return tex.create_view(&Default::default());
+    };
+    let mut pixels = Vec::with_capacity(map.texels.len());
+    for &t in &map.texels {
+        pixels.push([t.x, t.y, t.z, 1.0f32]);
+    }
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("supermotion-3d path env"),
+        size: wgpu::Extent3d { width: map.width, height: map.height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        tex.as_image_copy(),
+        bytemuck::cast_slice(&pixels),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(map.width * 16),
+            rows_per_image: Some(map.height),
+        },
+        wgpu::Extent3d { width: map.width, height: map.height, depth_or_array_layers: 1 },
+    );
+    tex.create_view(&Default::default())
+}
+
 struct PooledBuffer {
     buffer: wgpu::Buffer,
     cap: u64,
@@ -560,11 +1004,28 @@ struct RtPipeline {
     pipeline: wgpu::ComputePipeline,
 }
 
+struct CachedAtlas {
+    keys: Vec<TexKey>,
+    rects: HashMap<TexKey, [u32; 4]>,
+    view: wgpu::TextureView,
+}
+
+struct CachedEnv {
+    held: Option<(Weak<EnvMap>, usize)>,
+    view: wgpu::TextureView,
+}
+
 struct PathBufferPool {
     accum: Option<PooledBuffer>,
     readback: Option<PooledBuffer>,
     params_buf: wgpu::Buffer,
     resolve_buf: wgpu::Buffer,
+    denoise_params_bufs: [wgpu::Buffer; 5],
+    denoise_a: Option<PooledBuffer>,
+    denoise_b: Option<PooledBuffer>,
+    denoise_guide: Option<PooledBuffer>,
+    denoise_meta: Option<PooledBuffer>,
+    denoise_groups: Option<[wgpu::BindGroup; 5]>,
     nodes_buf: Option<PooledBuffer>,
     tris_buf: Option<PooledBuffer>,
     faces_buf: Option<PooledBuffer>,
@@ -572,6 +1033,9 @@ struct PathBufferPool {
     mats_buf: Option<PooledBuffer>,
     lights_buf: Option<PooledBuffer>,
     hemi_buf: Option<PooledBuffer>,
+    atlas: Option<CachedAtlas>,
+    env: Option<CachedEnv>,
+    tex_group: Option<wgpu::BindGroup>,
     trace_group: Option<wgpu::BindGroup>,
     resolve_group: Option<wgpu::BindGroup>,
     rt_indices_buf: Option<PooledBuffer>,
@@ -594,11 +1058,25 @@ impl PathBufferPool {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let denoise_params_bufs = std::array::from_fn(|_| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("supermotion-3d path denoise params"),
+                size: std::mem::size_of::<GpuDenoiseParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
         Self {
             accum: None,
             readback: None,
             params_buf,
             resolve_buf,
+            denoise_params_bufs,
+            denoise_a: None,
+            denoise_b: None,
+            denoise_guide: None,
+            denoise_meta: None,
+            denoise_groups: None,
             nodes_buf: None,
             tris_buf: None,
             faces_buf: None,
@@ -606,6 +1084,9 @@ impl PathBufferPool {
             mats_buf: None,
             lights_buf: None,
             hemi_buf: None,
+            atlas: None,
+            env: None,
+            tex_group: None,
             trace_group: None,
             resolve_group: None,
             rt_indices_buf: None,
@@ -627,8 +1108,14 @@ pub(crate) struct PathTraceInputs<'a> {
 
 pub(crate) struct GpuPathTracer {
     layout: wgpu::BindGroupLayout,
+    tex_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
     rt: Option<RtPipeline>,
+    denoise_layout: wgpu::BindGroupLayout,
+    denoise_setup: wgpu::ComputePipeline,
+    denoise_slope: wgpu::ComputePipeline,
+    denoise_atrous: wgpu::ComputePipeline,
+    denoise_remodulate: wgpu::ComputePipeline,
     resolve_layout: wgpu::BindGroupLayout,
     resolve_replace: wgpu::RenderPipeline,
     resolve_add: wgpu::RenderPipeline,
@@ -665,6 +1152,16 @@ impl GpuPathTracer {
             },
             count: None,
         };
+        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("supermotion-3d path tracer"),
             entries: &[
@@ -679,9 +1176,13 @@ impl GpuPathTracer {
                 storage_entry(8, false),
             ],
         });
+        let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("supermotion-3d path tracer textures"),
+            entries: &[tex_entry(0), tex_entry(1)],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("supermotion-3d path tracer"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&layout), Some(&tex_layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -718,7 +1219,7 @@ impl GpuPathTracer {
             });
             let rt_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("supermotion-3d path tracer rt"),
-                bind_group_layouts: &[Some(&rt_layout)],
+                bind_group_layouts: &[Some(&rt_layout), Some(&tex_layout)],
                 immediate_size: 0,
             });
             let rt_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -731,6 +1232,41 @@ impl GpuPathTracer {
             });
             RtPipeline { layout: rt_layout, pipeline: rt_pipeline }
         });
+
+        let denoise_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("supermotion-3d path denoise"),
+            source: wgpu::ShaderSource::Wgsl(DENOISE_WGSL.into()),
+        });
+        let denoise_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("supermotion-3d path denoise"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                storage_entry(1, false),
+                storage_entry(2, false),
+                storage_entry(3, false),
+                storage_entry(4, false),
+                storage_entry(5, false),
+            ],
+        });
+        let denoise_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("supermotion-3d path denoise"),
+            bind_group_layouts: &[Some(&denoise_layout)],
+            immediate_size: 0,
+        });
+        let make_denoise = |entry| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&denoise_pipeline_layout),
+                module: &denoise_module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache,
+            })
+        };
+        let denoise_setup = make_denoise("cs_denoise_setup");
+        let denoise_slope = make_denoise("cs_denoise_slope");
+        let denoise_atrous = make_denoise("cs_denoise_atrous");
+        let denoise_remodulate = make_denoise("cs_denoise_remodulate");
 
         let resolve_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("supermotion-3d path resolve"),
@@ -799,7 +1335,21 @@ impl GpuPathTracer {
         let resolve_replace = make_resolve("supermotion-3d path resolve", None);
         let resolve_add = make_resolve("supermotion-3d path resolve add", Some(add_blend));
 
-        Self { layout, pipeline, rt, resolve_layout, resolve_replace, resolve_add, pool: Mutex::new(None) }
+        Self {
+            layout,
+            tex_layout,
+            pipeline,
+            rt,
+            denoise_layout,
+            denoise_setup,
+            denoise_slope,
+            denoise_atrous,
+            denoise_remodulate,
+            resolve_layout,
+            resolve_replace,
+            resolve_add,
+            pool: Mutex::new(None),
+        }
     }
 
     fn trace_into_pool(
@@ -830,18 +1380,62 @@ impl GpuPathTracer {
                     position: v.world.extend(0.0).to_array(),
                     normal: v.normal.extend(0.0).to_array(),
                     color: v.color.to_array(),
+                    uv_uv1: [v.uv.x, v.uv.y, v.uv1.x, v.uv1.y],
                 }
             })
             .collect();
+
+        let textures = collect_textures(materials);
+        let tex_keys: Vec<TexKey> = textures.iter().map(|(k, _)| *k).collect();
+        let atlas_changed = pool.atlas.as_ref().is_none_or(|a| a.keys != tex_keys);
+        if atlas_changed {
+            let (view, rects) = build_atlas(device, queue, &textures)?;
+            pool.atlas = Some(CachedAtlas { keys: tex_keys, rects, view });
+            pool.tex_group = None;
+        }
+        let atlas_rects = &pool.atlas.as_ref().expect("atlas").rects;
+
+        let env_changed = match (&pool.env, &scene.env_map) {
+            (None, _) => true,
+            (Some(cached), None) => cached.held.is_some(),
+            (Some(cached), Some(map)) => {
+                !cached.held.as_ref().is_some_and(|(w, ptr)| *ptr == Arc::as_ptr(map) as usize && w.upgrade().is_some())
+            }
+        };
+        if env_changed {
+            let view = upload_env_texture(device, queue, scene.env_map.as_ref());
+            let held = scene.env_map.as_ref().map(|m| (Arc::downgrade(m), Arc::as_ptr(m) as usize));
+            pool.env = Some(CachedEnv { held, view });
+            pool.tex_group = None;
+        }
+
+        if pool.tex_group.is_none() {
+            pool.tex_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("supermotion-3d path tracer textures"),
+                layout: &self.tex_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&pool.atlas.as_ref().expect("atlas").view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&pool.env.as_ref().expect("env").view),
+                    },
+                ],
+            }));
+        }
+
         let (has_stochastic_alpha, has_non_opaque_shadow, opaque_blocker) = classify_shadow_materials(world, materials);
         let gpu_materials: Vec<GpuMaterial> =
-            materials.iter().enumerate().map(|(i, mat)| pack_material(mat, opaque_blocker[i])).collect();
+            materials.iter().enumerate().map(|(i, mat)| pack_material(mat, opaque_blocker[i], atlas_rects)).collect();
         let (gpu_lights, hemispheres, ambient) = pack_lights(&scene.lights)?;
 
         let pixel_count = (width as usize)
             .checked_mul(height as usize)
             .ok_or_else(|| Error::new("Scene3D: path trace frame size overflow"))?;
-        let accum_bytes = (pixel_count * std::mem::size_of::<[f32; 4]>()) as u64;
+        let single_bytes = (pixel_count * std::mem::size_of::<[f32; 4]>()) as u64;
+        let accum_bytes = if settings.denoise { single_bytes * 3 } else { single_bytes };
         let max_storage = device.limits().max_storage_buffer_binding_size;
         let max_buffer = device.limits().max_buffer_size;
 
@@ -860,6 +1454,7 @@ impl GpuPathTracer {
         )?;
         if accum_changed {
             pool.resolve_group = None;
+            pool.denoise_groups = None;
         }
 
         let storage_rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
@@ -1107,6 +1702,44 @@ impl GpuPathTracer {
             }
         }
 
+        if settings.denoise {
+            let da_changed = PooledBuffer::ensure(
+                &mut pool.denoise_a,
+                device,
+                "supermotion-3d path denoise a",
+                single_bytes,
+                wgpu::BufferUsages::STORAGE,
+                max_storage,
+            )?;
+            let db_changed = PooledBuffer::ensure(
+                &mut pool.denoise_b,
+                device,
+                "supermotion-3d path denoise b",
+                single_bytes,
+                wgpu::BufferUsages::STORAGE,
+                max_storage,
+            )?;
+            let dg_changed = PooledBuffer::ensure(
+                &mut pool.denoise_guide,
+                device,
+                "supermotion-3d path denoise guide",
+                single_bytes,
+                wgpu::BufferUsages::STORAGE,
+                max_storage,
+            )?;
+            let dm_changed = PooledBuffer::ensure(
+                &mut pool.denoise_meta,
+                device,
+                "supermotion-3d path denoise meta",
+                single_bytes,
+                wgpu::BufferUsages::STORAGE,
+                max_storage,
+            )?;
+            if da_changed || db_changed || dg_changed || dm_changed {
+                pool.denoise_groups = None;
+            }
+        }
+
         let (has_bg, bg) = match scene.background {
             Some(color) => (1u32, (color.truncate() * color.w).extend(color.w).to_array()),
             None => (0u32, [0.0; 4]),
@@ -1126,14 +1759,39 @@ impl GpuPathTracer {
                 flags |= PARAM_FLAG_SHADOW_ANY_OPAQUE;
             }
         }
+        if settings.denoise {
+            flags |= PARAM_FLAG_DENOISE;
+        }
+
+        let env_meta = match &scene.env_map {
+            Some(map) => [map.width, map.height, 1, u32::from(scene.background_environment)],
+            None => [1, 1, 0, 0],
+        };
+        let (bg_sin, bg_cos) = scene.sky_rotation().sin_cos();
+        let bg_params = [bg_cos, bg_sin, scene.sky_level(), 0.0];
+        let (sun_dir, sun_disc) = match scene.env_map.as_ref().and_then(|map| map.sun_disc()) {
+            Some(disc) => {
+                (disc.direction.extend(disc.inner_cos).to_array(), disc.radiance.extend(disc.outer_cos).to_array())
+            }
+            None => ([0.0; 4], [0.0; 4]),
+        };
+        let (fog_color, fog_params) = match scene.fog.filter(Fog::is_active) {
+            None => ([0.0; 4], [0.0; 4]),
+            Some(Fog::Linear { near, far, color }) => ([color.x, color.y, color.z, 1.0], [near, far, 0.0, 0.0]),
+            Some(Fog::Exp2 { density, color }) => ([color.x, color.y, color.z, 2.0], [density, 0.0, 0.0, 0.0]),
+            Some(Fog::Height { density, base_y, falloff, color }) => {
+                ([color.x, color.y, color.z, 3.0], [density, base_y, falloff, 0.0])
+            }
+        };
 
         let (max_samples, max_rows) = submit_chunk(device.adapter_info().backend);
         let pipeline = if use_rt { &self.rt.as_ref().expect("rt pipeline").pipeline } else { &self.pipeline };
         let group = if use_rt {
-            pool.rt_group.as_ref().expect("rt bind group")
+            pool.rt_group.as_ref().expect("rt bind group").clone()
         } else {
-            pool.trace_group.as_ref().expect("trace bind group")
+            pool.trace_group.as_ref().expect("trace bind group").clone()
         };
+        let tex_group = pool.tex_group.as_ref().expect("tex bind group").clone();
 
         let mut start_sample = 0u32;
         while start_sample < settings.samples {
@@ -1168,6 +1826,12 @@ impl GpuPathTracer {
                     focus_radius_aperture: [lens.focus, lens.radius, lens.aperture, 0.0],
                     background: bg,
                     ambient: ambient.extend(0.0).to_array(),
+                    env_meta,
+                    bg_params,
+                    sun_dir,
+                    sun_disc,
+                    fog_color,
+                    fog_params,
                 };
                 queue.write_buffer(&pool.params_buf, 0, bytemuck::bytes_of(&params));
 
@@ -1204,8 +1868,12 @@ impl GpuPathTracer {
                         timestamp_writes: None,
                     });
                     pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, group, &[]);
+                    pass.set_bind_group(0, &group, &[]);
+                    pass.set_bind_group(1, &tex_group, &[]);
                     pass.dispatch_workgroups(width.div_ceil(WORKGROUP), row_count.div_ceil(WORKGROUP), 1);
+                }
+                if is_last_chunk && settings.denoise {
+                    self.encode_denoise(pool, device, queue, encoder, width, height, settings.samples);
                 }
                 if let Some(encoder) = temp_encoder {
                     queue.submit([encoder.finish()]);
@@ -1214,7 +1882,73 @@ impl GpuPathTracer {
             }
             start_sample += sample_count;
         }
-        Ok(accum_bytes)
+        Ok(single_bytes)
+    }
+
+    fn encode_denoise(
+        &self,
+        pool: &mut PathBufferPool,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        width: u32,
+        height: u32,
+        samples: u32,
+    ) {
+        let accum_buf = &pool.accum.as_ref().expect("accum").buffer;
+        let buf_a = &pool.denoise_a.as_ref().expect("denoise a").buffer;
+        let buf_b = &pool.denoise_b.as_ref().expect("denoise b").buffer;
+        let guide_buf = &pool.denoise_guide.as_ref().expect("denoise guide").buffer;
+        let meta_buf = &pool.denoise_meta.as_ref().expect("denoise meta").buffer;
+
+        for (i, reach) in [1u32, 2, 4, 8, 16].into_iter().enumerate() {
+            let dp = GpuDenoiseParams { width, height, samples, reach };
+            queue.write_buffer(&pool.denoise_params_bufs[i], 0, bytemuck::bytes_of(&dp));
+        }
+
+        let make_group = |pbuf: &wgpu::Buffer, a: &wgpu::Buffer, b: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("supermotion-3d path denoise"),
+                layout: &self.denoise_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: pbuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: accum_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: a.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: b.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: guide_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: meta_buf.as_entire_binding() },
+                ],
+            })
+        };
+        let wg_x = width.div_ceil(WORKGROUP);
+        let wg_y = height.div_ceil(WORKGROUP);
+
+        let groups = pool.denoise_groups.get_or_insert_with(|| {
+            [
+                make_group(&pool.denoise_params_bufs[0], buf_a, buf_b),
+                make_group(&pool.denoise_params_bufs[1], buf_b, buf_a),
+                make_group(&pool.denoise_params_bufs[2], buf_a, buf_b),
+                make_group(&pool.denoise_params_bufs[3], buf_b, buf_a),
+                make_group(&pool.denoise_params_bufs[4], buf_a, buf_b),
+            ]
+        });
+
+        for (label, pipeline, group) in [
+            ("denoise setup", &self.denoise_setup, &groups[0]),
+            ("denoise slope", &self.denoise_slope, &groups[0]),
+            ("denoise atrous 1", &self.denoise_atrous, &groups[0]),
+            ("denoise atrous 2", &self.denoise_atrous, &groups[1]),
+            ("denoise atrous 4", &self.denoise_atrous, &groups[2]),
+            ("denoise atrous 8", &self.denoise_atrous, &groups[3]),
+            ("denoise atrous 16", &self.denoise_atrous, &groups[4]),
+            ("denoise remodulate", &self.denoise_remodulate, &groups[0]),
+        ] {
+            let mut pass =
+                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
     }
 
     pub(crate) fn render_to_radiance_texture(
@@ -1279,7 +2013,9 @@ impl GpuPathTracer {
     ) -> Result<Vec<[f32; 4]>> {
         let mut guard = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
         let pool = guard.get_or_insert_with(|| PathBufferPool::new(device));
-        let accum_bytes = self.trace_into_pool(pool, device, queue, None, inputs)?;
+        let mut encoder = device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("supermotion-3d path render") });
+        let accum_bytes = self.trace_into_pool(pool, device, queue, Some(&mut encoder), inputs)?;
         let max_buffer = device.limits().max_buffer_size;
         PooledBuffer::ensure(
             &mut pool.readback,
@@ -1291,8 +2027,6 @@ impl GpuPathTracer {
         )?;
         let accum = &pool.accum.as_ref().expect("accum").buffer;
         let readback = &pool.readback.as_ref().expect("readback").buffer;
-        let mut encoder =
-            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("supermotion-3d path copy") });
         encoder.copy_buffer_to_buffer(accum, 0, readback, 0, accum_bytes);
         let submission = queue.submit([encoder.finish()]);
         let slice = readback.slice(..accum_bytes);
@@ -1417,29 +2151,44 @@ mod tests {
 
     #[test]
     fn gpu_path_struct_sizes_match_wgsl_layout() {
-        assert_eq!(std::mem::size_of::<GpuPathParams>(), 192);
+        assert_eq!(std::mem::size_of::<GpuPathParams>(), 288);
         assert_eq!(std::mem::size_of::<GpuResolveParams>(), 16);
+        assert_eq!(std::mem::size_of::<GpuDenoiseParams>(), 16);
         assert_eq!(std::mem::size_of::<GpuBvhNode>(), 32);
         assert_eq!(std::mem::size_of::<GpuBvhTri>(), 48);
         assert_eq!(std::mem::size_of::<GpuFace>(), 16);
-        assert_eq!(std::mem::size_of::<GpuVertex>(), 48);
-        assert_eq!(std::mem::size_of::<GpuMaterial>(), 176);
+        assert_eq!(std::mem::size_of::<GpuVertex>(), 64);
+        assert_eq!(std::mem::size_of::<GpuTexSlot>(), 64);
+        assert_eq!(std::mem::size_of::<GpuMaterial>(), 432);
         assert_eq!(std::mem::size_of::<GpuLight>(), 128);
         assert_eq!(std::mem::size_of::<GpuHemisphere>(), 48);
     }
 
     #[test]
-    fn can_trace_rejects_unsupported_features() {
+    fn can_trace_supports_textures_env_map_denoise_and_rejects_caustics_gobos_probe() {
         let scene = Scene::default();
         let plain = [Material::default()];
         let base = PathTrace::default();
         assert!(can_trace(&scene, &plain, base));
-        assert!(!can_trace(&scene, &plain, PathTrace { denoise: true, ..base }));
+        assert!(can_trace(&scene, &plain, PathTrace { denoise: true, ..base }));
         assert!(!can_trace(&scene, &plain, PathTrace { caustics: true, ..base }));
         let bg_env = Scene { background_environment: true, ..Scene::default() };
-        assert!(!can_trace(&bg_env, &plain, base));
+        assert!(can_trace(&bg_env, &plain, base));
         let probed = Scene { light_probe_sh: Some([Vec3::ONE; 9]), light_probe_intensity: 1.0, ..Scene::default() };
         assert!(!can_trace(&probed, &plain, base));
+        let textured = Material {
+            texture: Some(Arc::new(Texture::from_srgb_rgba8(1, 1, &[255; 4]).expect("tex"))),
+            normal_map: Some(Arc::new(Texture::from_linear_rgba8(1, 1, &[128, 128, 255, 255]).expect("nrm"))),
+            roughness_map: Some(Arc::new(Texture::from_linear_rgba8(1, 1, &[255; 4]).expect("rgh"))),
+            emissive_map: Some(Arc::new(Texture::from_srgb_rgba8(1, 1, &[255; 4]).expect("em"))),
+            ..Material::default()
+        };
+        assert!(can_trace(&scene, &[textured], base));
+        let with_ao = Material {
+            ao_map: Some(Arc::new(Texture::from_linear_rgba8(1, 1, &[255; 4]).expect("ao"))),
+            ..Material::default()
+        };
+        assert_eq!(explain_unsupported(&scene, &[with_ao], base), Some(crate::gpu::PathFallbackReason::AoMap));
     }
 
     #[test]
@@ -1447,6 +2196,7 @@ mod tests {
         for (label, source, caps) in [
             ("path.wgsl", include_str!("path.wgsl").to_owned(), wgpu::naga::valid::Capabilities::empty()),
             ("resolve.wgsl", RESOLVE_WGSL.to_owned(), wgpu::naga::valid::Capabilities::empty()),
+            ("denoise.wgsl", DENOISE_WGSL.to_owned(), wgpu::naga::valid::Capabilities::empty()),
             ("path_rt.wgsl", ray_query_wgsl(), wgpu::naga::valid::Capabilities::RAY_QUERY),
         ] {
             let module = wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{label}: {e}"));

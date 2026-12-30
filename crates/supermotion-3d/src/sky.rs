@@ -5,13 +5,61 @@ use glam::Vec3;
 use crate::env_map::{EnvMap, direction};
 use crate::error::Result;
 
-const WIDTH: u32 = 512;
-const HEIGHT: u32 = 256;
+pub(crate) const WIDTH: u32 = 512;
+pub(crate) const HEIGHT: u32 = 256;
 const RADIANCE_PER_KCD: f32 = 0.05;
-const DISC_RADIANCE: f32 = 50.0;
-const DISC_INNER_DEGREES: f32 = 1.5;
-const DISC_OUTER_DEGREES: f32 = 2.5;
+pub(crate) const DISC_RADIANCE: f32 = 50.0;
+pub(crate) const DISC_INNER_DEGREES: f32 = 1.5;
+pub(crate) const DISC_OUTER_DEGREES: f32 = 2.5;
 const RGB_WAVELENGTHS_UM: Vec3 = Vec3::new(0.68, 0.55, 0.44);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SunDisc {
+    pub(crate) direction: Vec3,
+    pub(crate) radiance: Vec3,
+    pub(crate) inner_cos: f32,
+    pub(crate) outer_cos: f32,
+}
+
+impl SunDisc {
+    pub(crate) fn radiance_in(self, direction: Vec3, roughness: f32) -> Vec3 {
+        let r = roughness.clamp(0.0, 1.0);
+        let r2 = r * r;
+        if r2 <= 1e-4 {
+            return self.radiance * smoothstep(self.outer_cos, self.inner_cos, direction.dot(self.direction));
+        }
+        let outer_angle = self.outer_cos.clamp(-1.0, 1.0).acos();
+        let inner_angle = self.inner_cos.clamp(-1.0, 1.0).acos();
+        let spread = r2 * 0.65;
+        let wide_outer = (outer_angle + spread).min(PI);
+        let wide_inner = (inner_angle - spread * 0.25).max(0.0);
+        let lobe = smoothstep(wide_outer.cos(), wide_inner.cos(), direction.dot(self.direction));
+        let energy = (1.0 - self.outer_cos) / (1.0 - wide_outer.cos()).max(1e-6);
+        self.radiance * lobe * energy.min(1.0)
+    }
+}
+
+pub(crate) fn pack_rgb9e5(rgb: Vec3) -> u32 {
+    const N: i32 = 9;
+    const B: i32 = 15;
+    const MAX_VAL: f32 = ((1 << N) - 1) as f32 / (1 << N) as f32 * (1u32 << (31 - B)) as f32;
+    let r = rgb.x.clamp(0.0, MAX_VAL);
+    let g = rgb.y.clamp(0.0, MAX_VAL);
+    let b = rgb.z.clamp(0.0, MAX_VAL);
+    let max_c = r.max(g).max(b);
+    if max_c <= 0.0 {
+        return 0;
+    }
+    let exp_shared = (max_c.log2().floor() as i32 + B + 1).clamp(0, 31);
+    let denom = 2.0f32.powi(exp_shared - B - N);
+    let max_m = (max_c / denom + 0.5).floor() as i32;
+    let exp_shared = if max_m == (1 << N) { (exp_shared + 1).min(31) } else { exp_shared };
+    let denom = 2.0f32.powi(exp_shared - B - N);
+    let rm = ((r / denom + 0.5).floor() as u32).min(511);
+    let gm = ((g / denom + 0.5).floor() as u32).min(511);
+    let bm = ((b / denom + 0.5).floor() as u32).min(511);
+    rm | (gm << 9) | (bm << 18) | ((exp_shared as u32) << 27)
+}
 
 pub(crate) struct Sky {
     pub sun_elevation: f32,
@@ -29,15 +77,24 @@ impl Sky {
         )
     }
 
+    pub(crate) fn sun_disc(&self) -> SunDisc {
+        let elevation = self.sun_elevation.to_radians();
+        let azimuth = self.sun_azimuth.to_radians();
+        SunDisc {
+            direction: sun_direction(elevation, azimuth),
+            radiance: transmittance(self.turbidity, self.sun_elevation) * DISC_RADIANCE,
+            inner_cos: DISC_INNER_DEGREES.to_radians().cos(),
+            outer_cos: DISC_OUTER_DEGREES.to_radians().cos(),
+        }
+    }
+
     pub(crate) fn map(&self) -> Result<EnvMap> {
         let dome = Preetham::new(self.turbidity, FRAC_PI_2 - self.sun_elevation.max(0.0).to_radians());
         let elevation = self.sun_elevation.to_radians();
         let azimuth = self.sun_azimuth.to_radians();
-        let sun = sun_direction(elevation, azimuth);
+        let sun_disc = self.sun_disc();
         let model_sun = sun_direction(elevation.max(0.0), azimuth);
         let twilight = 0.01 + 0.99 * smoothstep(-6.0, 0.0, self.sun_elevation);
-        let disc = transmittance(self.turbidity, self.sun_elevation) * DISC_RADIANCE;
-        let (inner, outer) = (DISC_INNER_DEGREES.to_radians().cos(), DISC_OUTER_DEGREES.to_radians().cos());
         let mut texels = Vec::with_capacity((WIDTH * HEIGHT) as usize);
         let mut horizon: Option<Vec<Vec3>> = None;
         for row in 0..HEIGHT {
@@ -65,28 +122,27 @@ impl Sky {
                 for column in 0..WIDTH {
                     let view = direction((column as f32 + 0.5) / WIDTH as f32, v);
                     let above = Vec3::new(view.x, view.y, view.z).normalize_or(Vec3::X);
-                    let mut radiance = dome.radiance_with(above, model_sun, horizon_terms) * scale;
-                    radiance += disc * smoothstep(outer, inner, view.dot(sun));
+                    let radiance = dome.radiance_with(above, model_sun, horizon_terms) * scale;
                     texels.push(radiance);
                 }
             }
         }
-        EnvMap::from_texels(WIDTH, HEIGHT, texels)
+        EnvMap::from_texels_with_sun_disc(WIDTH, HEIGHT, texels, Some(sun_disc))
     }
 }
 
-fn sun_direction(elevation: f32, azimuth: f32) -> Vec3 {
+pub(crate) fn sun_direction(elevation: f32, azimuth: f32) -> Vec3 {
     let (up, level) = elevation.sin_cos();
     let (x, z) = azimuth.sin_cos();
     Vec3::new(level * x, up, level * z)
 }
 
-fn smoothstep(from: f32, to: f32, value: f32) -> f32 {
+pub(crate) fn smoothstep(from: f32, to: f32, value: f32) -> f32 {
     let t = ((value - from) / (to - from)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
-fn transmittance(turbidity: f32, sun_elevation_degrees: f32) -> Vec3 {
+pub(crate) fn transmittance(turbidity: f32, sun_elevation_degrees: f32) -> Vec3 {
     let zenith = 90.0 - sun_elevation_degrees.max(0.0);
     let air_mass = 1.0 / (zenith.to_radians().cos() + 0.50572 * (96.07995 - zenith).powf(-1.6364));
     let haze = 0.04608 * turbidity - 0.04586;
@@ -186,5 +242,34 @@ impl Preetham {
             0.0557 * big_x - 0.2040 * luminance + 1.0570 * big_z,
         )
         .max(Vec3::ZERO)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unpack_rgb9e5(packed: u32) -> Vec3 {
+        if packed == 0 {
+            return Vec3::ZERO;
+        }
+        let e = ((packed >> 27) as i32) - 24;
+        let scale = 2.0f32.powi(e);
+        Vec3::new((packed & 0x1ff) as f32, ((packed >> 9) & 0x1ff) as f32, ((packed >> 18) & 0x1ff) as f32) * scale
+    }
+
+    #[test]
+    fn analytic_sun_disc_renders_crisp_center_and_packs_rgb9e5() {
+        let sky = Sky { sun_elevation: 35.0, sun_azimuth: 45.0, turbidity: 3.0 };
+        let disc = sky.sun_disc();
+        assert!((disc.radiance_in(disc.direction, 0.0) - disc.radiance).length() < 1e-4);
+        assert_eq!(disc.radiance_in(-disc.direction, 0.0), Vec3::ZERO);
+        let packed = pack_rgb9e5(disc.radiance);
+        let unpacked = unpack_rgb9e5(packed);
+        assert!((unpacked - disc.radiance).length() / disc.radiance.length() < 0.01);
+        let map = sky.map().expect("sky map");
+        assert_eq!(map.sun_disc(), Some(disc));
+        let sampled = map.sample(disc.direction, 0.0);
+        assert!(sampled.x > disc.radiance.x);
     }
 }

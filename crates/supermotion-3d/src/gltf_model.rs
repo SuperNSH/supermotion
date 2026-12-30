@@ -10,17 +10,20 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::gltf_buffers::{self, is_fallback_buffer, list};
-use crate::gltf_material::{TextureCache, UvSets, read_material};
+use crate::gltf_material::{ReadMaterial, TextureCache, UvSets, read_material};
 use crate::json::{ModelPart, PartNames};
 use crate::model::{
     AnimationClip, AssetCamera, AssetLight, AssetNode, AssetPart, Channel, Keys, Look, ModelAsset, MorphTargets,
-    Motion, Pose, Property, Skeleton, SkinWeights, Trs, flat_shaded, hierarchy_order,
+    Motion, PointerChannel, PointerKeys, PointerTarget, Pose, Property, Skeleton, SkinWeights, TextureSlot, Trs,
+    flat_shaded, hierarchy_order,
 };
 use crate::scene::{Camera, Light, LightKind, Mesh};
 
-pub(crate) const SUPPORTED_EXTENSIONS: [&str; 21] = [
+pub(crate) const SUPPORTED_EXTENSIONS: [&str; 23] = [
+    "EXT_mesh_gpu_instancing",
     "EXT_meshopt_compression",
     "EXT_texture_webp",
+    "KHR_animation_pointer",
     "KHR_draco_mesh_compression",
     "KHR_lights_punctual",
     "KHR_materials_anisotropy",
@@ -67,6 +70,7 @@ pub fn load_asset_with(bytes: &[u8], read: &mut ReadFile<'_>) -> Result<ModelAss
     let (mut root, blob) = parse_root(bytes)?;
     let mut buffers = read_buffers(&root, blob, read)?;
     gltf_buffers::unpack(&mut root, &mut buffers)?;
+    let raw_animations = take_pointer_animations(&mut root);
     let document = typed_document(root)?;
     let mut cache = TextureCache {
         document: &document,
@@ -122,9 +126,12 @@ pub fn load_asset_with(bytes: &[u8], read: &mut ReadFile<'_>) -> Result<ModelAss
     }
     let clips = document
         .animations()
-        .map(|animation| AnimationClip {
-            name: animation.name().map(str::to_owned),
-            motion: parse_motion(animation, &buffers, &morph_targets),
+        .map(|animation| {
+            let raw = raw_animations.get(animation.index());
+            AnimationClip {
+                name: animation.name().map(str::to_owned),
+                motion: parse_motion(animation, raw, &document, &buffers, &morph_targets),
+            }
         })
         .collect();
     let warnings = cache.warnings;
@@ -140,6 +147,21 @@ pub fn external_files(bytes: &[u8]) -> Result<Vec<String>> {
     files.sort();
     files.dedup();
     Ok(files)
+}
+
+fn take_pointer_animations(root: &mut Value) -> Vec<Value> {
+    let Some(animations) = root.get_mut("animations").and_then(Value::as_array_mut) else {
+        return Vec::new();
+    };
+    let raw = animations.clone();
+    for animation in animations {
+        if let Some(channels) = animation.get_mut("channels").and_then(Value::as_array_mut) {
+            channels.retain(|channel| {
+                channel.get("target").and_then(|target| target.get("path")).and_then(Value::as_str) != Some("pointer")
+            });
+        }
+    }
+    raw
 }
 
 pub fn resolve_beside(folder: &Path, root: &Path, name: &str) -> Result<PathBuf> {
@@ -231,9 +253,36 @@ fn check_links(root: &Value) -> Result<()> {
             }
         }
     }
-    for target in list(root, "animations").iter().flat_map(|animation| list(animation, "channels")) {
-        let target = target.get("target").unwrap_or(&Value::Null);
+    for (node_index, node) in list(root, "nodes").iter().enumerate() {
+        if let Some(attrs) = node
+            .get("extensions")
+            .and_then(|ext| ext.get("EXT_mesh_gpu_instancing"))
+            .and_then(|inst| inst.get("attributes"))
+            .and_then(Value::as_object)
+        {
+            for (name, accessor) in attrs {
+                if !within(accessor, "accessors") {
+                    return Err(Error::new(format!(
+                        "a model node {node_index} EXT_mesh_gpu_instancing has {name} accessor {accessor}, which is missing"
+                    )));
+                }
+            }
+        }
+    }
+    for channel in list(root, "animations").iter().flat_map(|animation| list(animation, "channels")) {
+        let target = channel.get("target").unwrap_or(&Value::Null);
         let (node, path) = (target.get("node").unwrap_or(&Value::Null), target.get("path").and_then(Value::as_str));
+        if path == Some("pointer") {
+            let pointer = target
+                .get("extensions")
+                .and_then(|ext| ext.get("KHR_animation_pointer"))
+                .and_then(|ext| ext.get("pointer"))
+                .and_then(Value::as_str);
+            if !pointer.is_some_and(|p| p.starts_with('/')) {
+                return Err(Error::new("a model animation pointer channel is missing KHR_animation_pointer.pointer"));
+            }
+            continue;
+        }
         if !within(node, "nodes") {
             return Err(Error::new(format!("a model animation moves the node {node}, which is missing")));
         }
@@ -328,9 +377,16 @@ fn skeleton(skin: gltf::Skin, buffers: &[Cow<'_, [u8]>]) -> Result<Skeleton> {
     Ok(Skeleton { joints, inverse_bind })
 }
 
-fn parse_motion(animation: gltf::Animation, buffers: &[Cow<'_, [u8]>], morph_targets: &[usize]) -> Result<Motion> {
+fn parse_motion(
+    animation: gltf::Animation,
+    raw_animation: Option<&Value>,
+    document: &gltf::Document,
+    buffers: &[Cow<'_, [u8]>],
+    morph_targets: &[usize],
+) -> Result<Motion> {
     let label = || animation.name().map_or_else(|| format!("#{}", animation.index()), str::to_owned);
     let mut channels = Vec::new();
+    let mut pointers = Vec::new();
     let mut duration: f32 = 0.0;
     for channel in animation.channels() {
         let (node, property) = (channel.target().node().index(), channel.target().property());
@@ -357,7 +413,359 @@ fn parse_motion(animation: gltf::Animation, buffers: &[Cow<'_, [u8]>], morph_tar
         };
         channels.push(Channel { node, times, keys });
     }
-    Ok(Motion { duration, channels })
+    if let Some(raw_channels) = raw_animation.and_then(|anim| anim.get("channels")?.as_array()) {
+        let raw_samplers = raw_animation.and_then(|anim| anim.get("samplers")?.as_array());
+        for raw_channel in raw_channels {
+            let target = raw_channel.get("target").unwrap_or(&Value::Null);
+            if target.get("path").and_then(Value::as_str) != Some("pointer") {
+                continue;
+            }
+            let pointer = target
+                .get("extensions")
+                .and_then(|ext| ext.get("KHR_animation_pointer"))
+                .and_then(|ext| ext.get("pointer"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    Error::new(format!(
+                        "a model animation {} has a pointer channel without KHR_animation_pointer.pointer",
+                        label()
+                    ))
+                })?;
+            let sampler_idx =
+                raw_channel.get("sampler").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or_else(
+                    || Error::new(format!("a model animation {} pointer channel has no sampler", label())),
+                )?;
+            let raw_sampler = raw_samplers.and_then(|s| s.get(sampler_idx)).ok_or_else(|| {
+                Error::new(format!("a model animation {} names missing sampler {sampler_idx}", label()))
+            })?;
+            let input_idx = raw_sampler
+                .get("input")
+                .and_then(Value::as_u64)
+                .and_then(|i| usize::try_from(i).ok())
+                .ok_or_else(|| Error::new(format!("a model animation {} sampler has no input", label())))?;
+            let output_idx = raw_sampler
+                .get("output")
+                .and_then(Value::as_u64)
+                .and_then(|i| usize::try_from(i).ok())
+                .ok_or_else(|| Error::new(format!("a model animation {} sampler has no output", label())))?;
+            let input = document.accessors().nth(input_idx).ok_or_else(|| {
+                Error::new(format!("a model animation {} names missing input accessor {input_idx}", label()))
+            })?;
+            let output = document.accessors().nth(output_idx).ok_or_else(|| {
+                Error::new(format!("a model animation {} names missing output accessor {output_idx}", label()))
+            })?;
+            let Some(times) = vectors::<1>(&input, buffers) else {
+                continue;
+            };
+            let times: Vec<f32> = times.into_iter().map(|[time]| time).collect();
+            if times.iter().any(|t| !t.is_finite()) || times.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return Err(Error::new(format!("a model animation {} has keyframe times out of order", label())));
+            }
+            duration = duration.max(times[times.len() - 1]);
+            let interpolation = raw_sampler.get("interpolation").and_then(Value::as_str).unwrap_or("LINEAR");
+            let lights_count = document
+                .extension_value("KHR_lights_punctual")
+                .and_then(|ext| ext.get("lights")?.as_array())
+                .map_or(0, Vec::len);
+            let bounds = PointerBounds {
+                materials: document.materials().len(),
+                lights: lights_count,
+                cameras: document.cameras().len(),
+            };
+            parse_pointer_channel(
+                pointer,
+                interpolation,
+                times,
+                &output,
+                buffers,
+                morph_targets,
+                bounds,
+                &label(),
+                &mut channels,
+                &mut pointers,
+            )?;
+        }
+    }
+    Ok(Motion { duration, channels, pointers })
+}
+
+#[derive(Clone, Copy)]
+struct PointerBounds {
+    materials: usize,
+    lights: usize,
+    cameras: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_pointer_channel(
+    pointer: &str,
+    interpolation: &str,
+    times: Vec<f32>,
+    output: &gltf::Accessor,
+    buffers: &[Cow<'_, [u8]>],
+    morph_targets: &[usize],
+    bounds: PointerBounds,
+    label: &str,
+    channels: &mut Vec<Channel>,
+    pointers: &mut Vec<PointerChannel>,
+) -> Result<()> {
+    let spline = interpolation == "CUBICSPLINE";
+    let step = interpolation == "STEP";
+    let keys = times.len();
+    let expected = if spline { 3 * keys } else { keys };
+    let segments: Vec<&str> = pointer.trim_start_matches('/').split('/').collect();
+    if let ["nodes", node_str, prop] = segments.as_slice()
+        && let Ok(node) = node_str.parse::<usize>()
+    {
+        if node >= morph_targets.len() {
+            return Err(Error::new(format!(
+                "a model animation {label} has out-of-bounds KHR_animation_pointer target {pointer:?}"
+            )));
+        }
+        match *prop {
+            "translation" | "scale" => {
+                let prop = if *prop == "translation" { Property::Translation } else { Property::Scale };
+                let vec3s: Vec<Vec3> = values::<3>(output, buffers, expected, label, "values")?
+                    .into_iter()
+                    .map(Vec3::from_array)
+                    .collect();
+                let keys = if spline {
+                    Keys::Spline { property: prop, values: vec3s.into_iter().map(|v| v.extend(0.0)).collect() }
+                } else if matches!(prop, Property::Translation) {
+                    Keys::Translation { step, values: vec3s }
+                } else {
+                    Keys::Scale { step, values: vec3s }
+                };
+                channels.push(Channel { node, times, keys });
+                return Ok(());
+            }
+            "rotation" => {
+                let vec4s: Vec<Vec4> = values::<4>(output, buffers, expected, label, "values")?
+                    .into_iter()
+                    .map(Vec4::from_array)
+                    .collect();
+                let keys = if spline {
+                    Keys::Spline { property: Property::Rotation, values: vec4s }
+                } else {
+                    Keys::Rotation { step, values: vec4s.into_iter().map(|v| Quat::from_vec4(v).normalize()).collect() }
+                };
+                channels.push(Channel { node, times, keys });
+                return Ok(());
+            }
+            "weights" => {
+                let targets = morph_targets[node];
+                if targets == 0 {
+                    return Err(Error::new(format!(
+                        "a model animation {label} animates the weights of a mesh without morph targets"
+                    )));
+                }
+                let per_key = if spline { 3 * targets } else { targets };
+                let vals: Vec<f32> =
+                    values::<1>(output, buffers, per_key * keys, label, "weights")?.into_iter().map(|[w]| w).collect();
+                if vals.iter().any(|w| !w.is_finite()) {
+                    return Err(Error::new(format!("a model animation {label} has a non-finite weight")));
+                }
+                let keys = if spline {
+                    Keys::WeightSpline {
+                        values: vals
+                            .chunks_exact(per_key)
+                            .map(|key| {
+                                let (in_t, rest) = key.split_at(targets);
+                                let (w, out_t) = rest.split_at(targets);
+                                [in_t, w, out_t].map(<[f32]>::to_vec)
+                            })
+                            .collect(),
+                    }
+                } else {
+                    Keys::Weights { step, values: vals.chunks_exact(targets).map(<[f32]>::to_vec).collect() }
+                };
+                channels.push(Channel { node, times, keys });
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    let (target, components) = parse_pointer_target(&segments, bounds, label, pointer)?;
+    let pointer_keys = match components {
+        1 => {
+            let vals: Vec<f32> =
+                values::<1>(output, buffers, expected, label, "pointer values")?.into_iter().map(|[v]| v).collect();
+            if vals.iter().any(|v| !v.is_finite()) {
+                return Err(Error::new(format!("a model animation {label} has a non-finite pointer value")));
+            }
+            if spline {
+                PointerKeys::Spline { components: 1, values: vals }
+            } else {
+                PointerKeys::Scalar { step, values: vals }
+            }
+        }
+        2 => {
+            let vals: Vec<[f32; 2]> = values::<2>(output, buffers, expected, label, "pointer values")?;
+            if vals.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(Error::new(format!("a model animation {label} has a non-finite pointer value")));
+            }
+            if spline {
+                PointerKeys::Spline { components: 2, values: vals.into_iter().flatten().collect() }
+            } else {
+                PointerKeys::Vec2 { step, values: vals.into_iter().map(Vec2::from_array).collect() }
+            }
+        }
+        3 => {
+            let vals: Vec<[f32; 3]> = values::<3>(output, buffers, expected, label, "pointer values")?;
+            if vals.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(Error::new(format!("a model animation {label} has a non-finite pointer value")));
+            }
+            if spline {
+                PointerKeys::Spline { components: 3, values: vals.into_iter().flatten().collect() }
+            } else {
+                PointerKeys::Vec3 { step, values: vals.into_iter().map(Vec3::from_array).collect() }
+            }
+        }
+        4 => {
+            let vals: Vec<[f32; 4]> = values::<4>(output, buffers, expected, label, "pointer values")?;
+            if vals.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(Error::new(format!("a model animation {label} has a non-finite pointer value")));
+            }
+            if spline {
+                PointerKeys::Spline { components: 4, values: vals.into_iter().flatten().collect() }
+            } else {
+                PointerKeys::Vec4 { step, values: vals.into_iter().map(Vec4::from_array).collect() }
+            }
+        }
+        _ => unreachable!(),
+    };
+    pointers.push(PointerChannel { target, times, keys: pointer_keys });
+    Ok(())
+}
+
+fn parse_pointer_target(
+    segments: &[&str],
+    bounds: PointerBounds,
+    label: &str,
+    pointer: &str,
+) -> Result<(PointerTarget, usize)> {
+    let unsupported =
+        || Error::new(format!("a model animation {label} has unsupported KHR_animation_pointer target {pointer:?}"));
+    let out_of_bounds =
+        || Error::new(format!("a model animation {label} has out-of-bounds KHR_animation_pointer target {pointer:?}"));
+    match segments {
+        ["materials", idx, rest @ ..] => {
+            let idx = idx.parse::<usize>().map_err(|_| unsupported())?;
+            if idx >= bounds.materials {
+                return Err(out_of_bounds());
+            }
+            match rest {
+                ["pbrMetallicRoughness", "baseColorFactor"] => Ok((PointerTarget::MaterialBaseColor(idx), 4)),
+                ["pbrMetallicRoughness", "metallicFactor"] => Ok((PointerTarget::MaterialMetallic(idx), 1)),
+                ["pbrMetallicRoughness", "roughnessFactor"] => Ok((PointerTarget::MaterialRoughness(idx), 1)),
+                ["emissiveFactor"] => Ok((PointerTarget::MaterialEmissive(idx), 3)),
+                ["normalTexture", "scale"] => Ok((PointerTarget::MaterialNormalScale(idx), 1)),
+                ["occlusionTexture", "strength"] => Ok((PointerTarget::MaterialOcclusionStrength(idx), 1)),
+                ["alphaCutoff"] => Ok((PointerTarget::MaterialAlphaCutoff(idx), 1)),
+                ["extensions", "KHR_materials_emissive_strength", "emissiveStrength"] => {
+                    Ok((PointerTarget::MaterialEmissiveStrength(idx), 1))
+                }
+                ["extensions", "KHR_materials_ior", "ior"] => Ok((PointerTarget::MaterialIor(idx), 1)),
+                ["extensions", "KHR_materials_transmission", "transmissionFactor"] => {
+                    Ok((PointerTarget::MaterialTransmission(idx), 1))
+                }
+                ["extensions", "KHR_materials_clearcoat", "clearcoatFactor"] => {
+                    Ok((PointerTarget::MaterialClearcoat(idx), 1))
+                }
+                ["extensions", "KHR_materials_clearcoat", "clearcoatRoughnessFactor"] => {
+                    Ok((PointerTarget::MaterialClearcoatRoughness(idx), 1))
+                }
+                ["extensions", "KHR_materials_sheen", "sheenColorFactor"] => {
+                    Ok((PointerTarget::MaterialSheenColor(idx), 3))
+                }
+                ["extensions", "KHR_materials_sheen", "sheenRoughnessFactor"] => {
+                    Ok((PointerTarget::MaterialSheenRoughness(idx), 1))
+                }
+                ["extensions", "KHR_materials_specular", "specularFactor"] => {
+                    Ok((PointerTarget::MaterialSpecular(idx), 1))
+                }
+                ["extensions", "KHR_materials_specular", "specularColorFactor"] => {
+                    Ok((PointerTarget::MaterialSpecularColor(idx), 3))
+                }
+                ["extensions", "KHR_materials_anisotropy", "anisotropyStrength"] => {
+                    Ok((PointerTarget::MaterialAnisotropy(idx), 1))
+                }
+                ["extensions", "KHR_materials_anisotropy", "anisotropyRotation"] => {
+                    Ok((PointerTarget::MaterialAnisotropyRotation(idx), 1))
+                }
+                ["extensions", "KHR_materials_iridescence", "iridescenceFactor"] => {
+                    Ok((PointerTarget::MaterialIridescence(idx), 1))
+                }
+                ["extensions", "KHR_materials_dispersion", "dispersion"] => {
+                    Ok((PointerTarget::MaterialDispersion(idx), 1))
+                }
+                ["extensions", "KHR_materials_volume", "thicknessFactor"] => {
+                    Ok((PointerTarget::MaterialThickness(idx), 1))
+                }
+                ["extensions", "KHR_materials_volume", "attenuationColor"] => {
+                    Ok((PointerTarget::MaterialAttenuationColor(idx), 3))
+                }
+                ["extensions", "KHR_materials_volume", "attenuationDistance"] => {
+                    Ok((PointerTarget::MaterialAttenuationDistance(idx), 1))
+                }
+                ["pbrMetallicRoughness", "baseColorTexture", "extensions", "KHR_texture_transform", prop] => {
+                    tex_transform_target(idx, TextureSlot::BaseColor, prop).ok_or_else(unsupported)
+                }
+                ["pbrMetallicRoughness", "metallicRoughnessTexture", "extensions", "KHR_texture_transform", prop] => {
+                    tex_transform_target(idx, TextureSlot::MetallicRoughness, prop).ok_or_else(unsupported)
+                }
+                ["normalTexture", "extensions", "KHR_texture_transform", prop] => {
+                    tex_transform_target(idx, TextureSlot::Normal, prop).ok_or_else(unsupported)
+                }
+                ["emissiveTexture", "extensions", "KHR_texture_transform", prop] => {
+                    tex_transform_target(idx, TextureSlot::Emissive, prop).ok_or_else(unsupported)
+                }
+                ["occlusionTexture", "extensions", "KHR_texture_transform", prop] => {
+                    tex_transform_target(idx, TextureSlot::Occlusion, prop).ok_or_else(unsupported)
+                }
+                _ => Err(unsupported()),
+            }
+        }
+        ["extensions", "KHR_lights_punctual", "lights", idx, rest @ ..] => {
+            let idx = idx.parse::<usize>().map_err(|_| unsupported())?;
+            if idx >= bounds.lights {
+                return Err(out_of_bounds());
+            }
+            match rest {
+                ["color"] => Ok((PointerTarget::LightColor(idx), 3)),
+                ["intensity"] => Ok((PointerTarget::LightIntensity(idx), 1)),
+                ["range"] => Ok((PointerTarget::LightRange(idx), 1)),
+                ["spot", "innerConeAngle"] => Ok((PointerTarget::LightInnerCone(idx), 1)),
+                ["spot", "outerConeAngle"] => Ok((PointerTarget::LightOuterCone(idx), 1)),
+                _ => Err(unsupported()),
+            }
+        }
+        ["cameras", idx, rest @ ..] => {
+            let idx = idx.parse::<usize>().map_err(|_| unsupported())?;
+            if idx >= bounds.cameras {
+                return Err(out_of_bounds());
+            }
+            match rest {
+                ["perspective", "yfov"] => Ok((PointerTarget::CameraFov(idx), 1)),
+                ["perspective", "znear"] => Ok((PointerTarget::CameraNear(idx), 1)),
+                ["perspective", "zfar"] => Ok((PointerTarget::CameraFar(idx), 1)),
+                ["orthographic", "ymag"] => Ok((PointerTarget::CameraOrthoYmag(idx), 1)),
+                ["orthographic", "znear"] => Ok((PointerTarget::CameraNear(idx), 1)),
+                ["orthographic", "zfar"] => Ok((PointerTarget::CameraFar(idx), 1)),
+                _ => Err(unsupported()),
+            }
+        }
+        _ => Err(unsupported()),
+    }
+}
+
+fn tex_transform_target(idx: usize, slot: TextureSlot, prop: &str) -> Option<(PointerTarget, usize)> {
+    match prop {
+        "offset" => Some((PointerTarget::TextureOffset(idx, slot), 2)),
+        "scale" => Some((PointerTarget::TextureScale(idx, slot), 2)),
+        "rotation" => Some((PointerTarget::TextureRotation(idx, slot), 1)),
+        _ => None,
+    }
 }
 
 fn trs_keys(
@@ -680,6 +1088,7 @@ fn collect_parts(
     parts: &mut Vec<AssetPart>,
 ) -> Result<()> {
     let document = cache.document;
+    let instances = node_instances(node, document, buffers)?;
     if let Some(mesh) = node.mesh() {
         for primitive in mesh.primitives() {
             if !draws_triangles(&primitive) {
@@ -689,13 +1098,14 @@ fn collect_parts(
             let AssetNode { name, mesh: mesh_name, .. } = &nodes[node.index()];
             let mut meshes: Vec<(UvSets, Arc<Mesh>)> = Vec::new();
             let mut morph = None;
-            let mut look = |source: &gltf::Material<'_>| -> Result<Look> {
-                let (material, uv_sets) = read_material(source, cache)?;
+            let mut look = |source: &gltf::Material<'_>| -> Result<(Look, Option<usize>, (Vec3, f32))> {
+                let ReadMaterial { material, uv_sets, emissive_base } =
+                    read_material(source, cache, |set| primitive.get(&Semantic::TexCoords(set)).is_some())?;
                 let shared = meshes.iter().find(|(sets, _)| *sets == uv_sets).map(|(_, mesh)| mesh.clone());
                 let mesh = match shared {
                     Some(mesh) => mesh,
                     None => {
-                        let (mesh, targets) = primitive_mesh(&primitive, buffers, uv_sets)?;
+                        let (mesh, targets) = primitive_mesh(&primitive, buffers, &uv_sets)?;
                         let mesh = Arc::new(mesh);
                         meshes.push((uv_sets, mesh.clone()));
                         morph = targets;
@@ -704,15 +1114,20 @@ fn collect_parts(
                 };
                 let names =
                     PartNames { material: source.name().map(Arc::from), node: name.clone(), mesh: mesh_name.clone() };
-                Ok(Look { mesh, material, names })
+                Ok((Look { mesh, material, names }, source.index(), emissive_base))
             };
-            let default = look(&primitive.material())?;
+            let (default, material_index, emissive_base) = look(&primitive.material())?;
             let mut variants = Vec::new();
+            let mut variant_material_indices = Vec::new();
+            let mut variant_emissive_bases = Vec::new();
             for (names, material) in variant_mappings(&primitive)? {
                 let source = document.materials().nth(material).ok_or_else(|| {
                     Error::new(format!("a model variant names material {material}, which is missing"))
                 })?;
-                variants.push((names, look(&source)?));
+                let (varied, mat_idx, eb) = look(&source)?;
+                variants.push((names, varied));
+                variant_material_indices.push(mat_idx);
+                variant_emissive_bases.push(eb);
             }
             let skin = match node.skin() {
                 Some(skin) => skin_weights(&primitive, skin.index(), buffers, default.mesh.positions.len())?,
@@ -720,10 +1135,127 @@ fn collect_parts(
             };
             let morph = morph.map(|targets| MorphTargets { names: target_names(&mesh), ..targets });
             let (skin, morph) = (skin.map(Arc::new), morph.map(Arc::new));
-            parts.push(AssetPart { look: default, variants, node: node.index(), skin, morph, bind: OnceLock::new() });
+            parts.push(AssetPart {
+                look: default,
+                variants,
+                node: node.index(),
+                skin,
+                morph,
+                bind: OnceLock::new(),
+                instances: instances.clone(),
+                material_index,
+                variant_material_indices,
+                emissive_base,
+                variant_emissive_bases,
+            });
         }
     }
     Ok(())
+}
+
+fn node_instances(node: &gltf::Node, document: &gltf::Document, buffers: &[Cow<'_, [u8]>]) -> Result<Vec<Mat4>> {
+    let Some(ext) = node.extension_value("EXT_mesh_gpu_instancing") else {
+        return Ok(Vec::new());
+    };
+    let what = format!("a model node {:?}: EXT_mesh_gpu_instancing", node.name().unwrap_or(""));
+    let attrs = ext
+        .get("attributes")
+        .and_then(Value::as_object)
+        .ok_or_else(|| Error::new(format!("{what} must have an attributes object")))?;
+    let read_attr = |name: &str| -> Result<Option<gltf::Accessor<'_>>> {
+        let Some(val) = attrs.get(name) else {
+            return Ok(None);
+        };
+        let index = val
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .ok_or_else(|| Error::new(format!("{what} attribute {name} must be an accessor index")))?;
+        let acc = document
+            .accessors()
+            .nth(index)
+            .ok_or_else(|| Error::new(format!("{what} attribute {name} names missing accessor {index}")))?;
+        Ok(Some(acc))
+    };
+    let t_acc = read_attr("TRANSLATION")?;
+    let r_acc = read_attr("ROTATION")?;
+    let s_acc = read_attr("SCALE")?;
+    let mut count: Option<usize> = None;
+    for (name, acc) in [("TRANSLATION", &t_acc), ("ROTATION", &r_acc), ("SCALE", &s_acc)] {
+        if let Some(acc) = acc {
+            if acc.count() == 0 {
+                return Err(Error::new(format!("{what} attribute {name} is empty")));
+            }
+            if let Some(expected) = count
+                && acc.count() != expected
+            {
+                return Err(Error::new(format!(
+                    "{what} attribute {name} has {} entries where {expected} are needed",
+                    acc.count()
+                )));
+            }
+            count = Some(acc.count());
+        }
+    }
+    let Some(count) = count else {
+        return Ok(Vec::new());
+    };
+    let translations: Option<Vec<Vec3>> = match t_acc {
+        Some(acc) => {
+            if acc.dimensions() != Dimensions::Vec3 {
+                return Err(Error::new(format!("{what} TRANSLATION must be VEC3")));
+            }
+            let raw = vectors::<3>(&acc, buffers)
+                .ok_or_else(|| Error::new(format!("{what} TRANSLATION could not be read")))?;
+            let vecs: Vec<Vec3> = raw.into_iter().map(Vec3::from_array).collect();
+            if vecs.iter().any(|v| !v.is_finite()) {
+                return Err(Error::new(format!("{what} TRANSLATION has a non-finite vector")));
+            }
+            Some(vecs)
+        }
+        None => None,
+    };
+    let rotations: Option<Vec<Quat>> = match r_acc {
+        Some(acc) => {
+            if acc.dimensions() != Dimensions::Vec4 {
+                return Err(Error::new(format!("{what} ROTATION must be VEC4")));
+            }
+            let normalized = acc.data_type() != DataType::F32;
+            let raw = scaled_vectors::<4>(&acc, buffers, normalized)
+                .ok_or_else(|| Error::new(format!("{what} ROTATION could not be read")))?;
+            let quats: Vec<Quat> = raw
+                .into_iter()
+                .map(|q| Vec4::from_array(q).try_normalize().map_or(Quat::IDENTITY, Quat::from_vec4))
+                .collect();
+            if quats.iter().any(|q| !q.is_finite()) {
+                return Err(Error::new(format!("{what} ROTATION has a non-finite quaternion")));
+            }
+            Some(quats)
+        }
+        None => None,
+    };
+    let scales: Option<Vec<Vec3>> = match s_acc {
+        Some(acc) => {
+            if acc.dimensions() != Dimensions::Vec3 {
+                return Err(Error::new(format!("{what} SCALE must be VEC3")));
+            }
+            let raw =
+                vectors::<3>(&acc, buffers).ok_or_else(|| Error::new(format!("{what} SCALE could not be read")))?;
+            let vecs: Vec<Vec3> = raw.into_iter().map(Vec3::from_array).collect();
+            if vecs.iter().any(|v| !v.is_finite()) {
+                return Err(Error::new(format!("{what} SCALE has a non-finite vector")));
+            }
+            Some(vecs)
+        }
+        None => None,
+    };
+    Ok((0..count)
+        .map(|i| {
+            let t = translations.as_ref().map_or(Vec3::ZERO, |v| v[i]);
+            let r = rotations.as_ref().map_or(Quat::IDENTITY, |v| v[i]);
+            let s = scales.as_ref().map_or(Vec3::ONE, |v| v[i]);
+            Mat4::from_scale_rotation_translation(s, r, t)
+        })
+        .collect())
 }
 
 fn draws_triangles(primitive: &gltf::Primitive) -> bool {
@@ -762,11 +1294,16 @@ fn collect_views(
     if let Some(reference) = node.extension_value("KHR_lights_punctual") {
         let index = reference.get("light").and_then(Value::as_u64).unwrap_or(u64::MAX);
         let (name, light) = punctual_light(document, index)?;
-        lights.push(AssetLight { name: name.or_else(|| node.name().map(str::to_owned)), node: node.index(), light });
+        lights.push(AssetLight {
+            index: usize::try_from(index).ok(),
+            name: name.or_else(|| node.name().map(str::to_owned)),
+            node: node.index(),
+            light,
+        });
     }
     if let Some(camera) = node.camera() {
         let name = node.name().or(camera.name()).map(str::to_owned);
-        cameras.push(AssetCamera { name, node: node.index(), lens: lens(&camera)? });
+        cameras.push(AssetCamera { index: Some(camera.index()), name, node: node.index(), lens: lens(&camera)? });
     }
     Ok(())
 }
@@ -838,7 +1375,7 @@ fn lens(camera: &gltf::Camera<'_>) -> Result<Camera> {
 fn primitive_mesh(
     primitive: &gltf::Primitive,
     buffers: &[Cow<'_, [u8]>],
-    uv_sets: (u32, Option<u32>),
+    uv_sets: &[u32],
 ) -> Result<(Mesh, Option<MorphTargets>)> {
     let positions = primitive
         .get(&Semantic::Positions)
@@ -846,13 +1383,17 @@ fn primitive_mesh(
         .ok_or_else(|| Error::new("a model primitive has no positions"))?;
     let positions: Vec<Vec3> = positions.into_iter().map(Vec3::from_array).collect();
     let indices = triangle_indices(primitive, buffers, positions.len())?;
-    let uv_set = |set: u32| -> Vec<Vec2> {
+    let uv_set = |set: u32| -> Result<Vec<Vec2>> {
         let accessor = primitive.get(&Semantic::TexCoords(set)).or_else(|| primitive.get(&Semantic::TexCoords(0)));
-        let coords = accessor.and_then(|accessor| vectors(&accessor, buffers)).unwrap_or_default();
-        coords.into_iter().map(Vec2::from_array).collect()
+        let Some(accessor) = accessor else {
+            return Ok(Vec::new());
+        };
+        let coords = vectors(&accessor, buffers)
+            .ok_or_else(|| Error::new(format!("a model primitive has an unreadable TEXCOORD_{set} attribute")))?;
+        Ok(coords.into_iter().map(Vec2::from_array).collect())
     };
-    let uvs = uv_set(uv_sets.0);
-    let uvs1 = uv_sets.1.map(uv_set).unwrap_or_default();
+    let uvs = uv_set(uv_sets.first().copied().unwrap_or(0))?;
+    let uvs1 = uv_sets.get(1).copied().map(uv_set).transpose()?.unwrap_or_default();
     let colors = primitive.get(&Semantic::Colors(0)).and_then(|colors| vertex_colors(&colors, buffers));
     let colors = colors.unwrap_or_default();
     let normals: Option<Vec<[f32; 3]>> =
@@ -890,8 +1431,8 @@ fn morph_targets(
     vertices: usize,
     gather: Option<&[u32]>,
 ) -> Result<Option<MorphTargets>> {
-    let targets: Vec<(Option<gltf::Accessor>, Option<gltf::Accessor>)> =
-        primitive.morph_targets().map(|target| (target.positions(), target.normals())).collect();
+    let targets: Vec<(Option<gltf::Accessor>, Option<gltf::Accessor>, Option<gltf::Accessor>)> =
+        primitive.morph_targets().map(|target| (target.positions(), target.normals(), target.tangents())).collect();
     if targets.is_empty() {
         return Ok(None);
     }
@@ -902,8 +1443,9 @@ fn morph_targets(
         )));
     }
     let stored = gather.map_or(vertices, <[u32]>::len);
-    let normals = gather.is_none() && targets.iter().any(|(_, normals)| normals.is_some());
-    let bytes = targets.len() * stored * size_of::<Vec3>() * (1 + usize::from(normals));
+    let normals = gather.is_none() && targets.iter().any(|(_, normals, _)| normals.is_some());
+    let tangents = targets.iter().any(|(_, _, tangents)| tangents.is_some());
+    let bytes = targets.len() * stored * size_of::<Vec3>() * (1 + usize::from(normals) + usize::from(tangents));
     if bytes > MAX_MORPH_BYTES {
         return Err(Error::new(format!(
             "a model primitive's {} morph targets over {stored} vertices take {} MiB, over the {} MiB limit",
@@ -914,7 +1456,8 @@ fn morph_targets(
     }
     let mut positions = Vec::with_capacity(targets.len() * stored);
     let mut normal_deltas = Vec::new();
-    for (index, (deltas, deltas_normals)) in targets.iter().enumerate() {
+    let mut tangent_deltas = Vec::new();
+    for (index, (deltas, deltas_normals, deltas_tangents)) in targets.iter().enumerate() {
         let Some(deltas) = deltas else {
             return Err(Error::new(format!("a model primitive's morph target {index} has no position deltas")));
         };
@@ -928,8 +1471,23 @@ fn morph_targets(
                 None => normal_deltas.resize(count + stored, Vec3::ZERO),
             }
         }
+        if tangents {
+            let count = tangent_deltas.len();
+            match deltas_tangents {
+                Some(deltas) => {
+                    tangent_deltas.extend(displacements(deltas, buffers, vertices, gather, index, "tangent")?)
+                }
+                None => tangent_deltas.resize(count + stored, Vec3::ZERO),
+            }
+        }
     }
-    Ok(Some(MorphTargets { names: Vec::new(), positions, normals: normal_deltas, flat: gather.is_some() }))
+    Ok(Some(MorphTargets {
+        names: Vec::new(),
+        positions,
+        normals: normal_deltas,
+        tangents: tangent_deltas,
+        flat: gather.is_some(),
+    }))
 }
 
 fn displacements(
@@ -2936,6 +3494,23 @@ mod tests {
         assert_ne!(singles[0], singles[1], "the two skin poses differ");
         assert_ne!(singles[2], singles[3], "the two morph poses differ");
         assert_ne!(singles[1], singles[4], "the morph moves the skinned strip");
+        Ok(())
+    }
+
+    #[test]
+    fn morphed_tangents_interpolates_and_normalizes_from_glb() -> Result<()> {
+        let mut bin = Bin::new();
+        let mut primitive = morph_primitive(&mut bin);
+        let d_tan = bin.f32("VEC3", &[0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0]);
+        primitive["targets"][0]["TANGENT"] = json!(d_tan);
+        let glb = glb_of(bin, json!([{"mesh": 0, "weights": [1.0, 0.0]}]), json!({"primitives": [primitive]}), None);
+        let asset = load_asset(&glb)?;
+        let morphed = asset.morphed_tangents(0, &[Vec3::X; 4], &crate::model::Posing::default())?;
+        let expected = Vec3::new(1.0, 1.0, 0.0).normalize();
+        for tangent in morphed {
+            assert!((tangent - expected).length() < 1e-5, "{tangent:?}");
+        }
+        assert!(asset.morphed_tangents(0, &[Vec3::X; 2], &crate::model::Posing::default()).is_err());
         Ok(())
     }
 }

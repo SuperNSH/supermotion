@@ -35,6 +35,18 @@ pub(crate) fn check(scene: &Scene, settings: PathTrace) -> Result<()> {
     if scene.fog.is_some_and(|fog| fog.is_active()) {
         return refuse("fog");
     }
+    check_common(scene)?;
+    check_objects(&scene.objects, None)
+}
+
+#[cfg(feature = "gpu")]
+pub(crate) fn check_gpu(scene: &Scene, settings: PathTrace) -> Result<()> {
+    settings.check()?;
+    check_common(scene)?;
+    check_mesh_materials(&scene.objects)
+}
+
+fn check_common(scene: &Scene) -> Result<()> {
     if scene.god_rays.is_some_and(|rays| rays.intensity > 0.0) {
         return refuse("godRays");
     }
@@ -50,7 +62,51 @@ pub(crate) fn check(scene: &Scene, settings: PathTrace) -> Result<()> {
     if !scene.clip_planes.is_empty() {
         return refuse("scene clipPlanes");
     }
-    check_objects(&scene.objects, None)
+    Ok(())
+}
+
+#[cfg(feature = "gpu")]
+fn check_mesh_materials(objects: &[Object]) -> Result<()> {
+    for object in objects {
+        let material = match object {
+            Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } => material,
+            Object::Line { .. } | Object::LineSegments { .. } | Object::Sprite { .. } => continue,
+            Object::Points { .. } => return refuse("Points3D"),
+            Object::Reflector { .. } => return refuse("Reflector3D; use a metal plane"),
+            Object::ContactShadows { .. } => return refuse("ContactShadows3D"),
+            Object::Volume(_) => return refuse("Volume3D"),
+        };
+        check_material_flags(material)?;
+    }
+    Ok(())
+}
+
+fn check_material_flags(material: &Material) -> Result<()> {
+    let shader = material.shader.as_ref().map(|shader| shader.surface);
+    for (name, present) in [
+        ("surfaceMaterial", shader == Some(true)),
+        ("shaderMaterial", shader == Some(false)),
+        ("matcap", material.matcap.is_some()),
+        ("subsurface", material.subsurface > 0.0),
+        ("triplanar projection", material.triplanar.is_some()),
+        ("toonSteps", material.toon_steps >= 2),
+        ("wireframe", material.wireframe),
+        ("shadowCatcher", material.shadow_catcher.is_some()),
+        ("additive blending", material.blending == Blending::Additive),
+        ("multiply blending", material.blending == Blending::Multiply),
+        ("fur", material.fur),
+        ("stencil", material.stencil().is_some()),
+        ("colorWrite=false", !material.color_write()),
+        ("polygonOffset", material.polygon_offset()),
+        ("clipPlanes", !material.clip_planes().is_empty()),
+        ("lightMap", material.light_map().is_some()),
+        ("gradientMap", material.gradient_map().is_some()),
+    ] {
+        if present {
+            return refuse(name);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn check_objects(objects: &[Object], component: Option<&str>) -> Result<()> {
@@ -65,30 +121,7 @@ pub(crate) fn check_objects(objects: &[Object], component: Option<&str>) -> Resu
             Object::ContactShadows { .. } => return refuse("ContactShadows3D"),
             Object::Volume(_) => return refuse("Volume3D"),
         };
-        let shader = material.shader.as_ref().map(|shader| shader.surface);
-        for (name, present) in [
-            ("surfaceMaterial", shader == Some(true)),
-            ("shaderMaterial", shader == Some(false)),
-            ("matcap", material.matcap.is_some()),
-            ("subsurface", material.subsurface > 0.0),
-            ("triplanar projection", material.triplanar.is_some()),
-            ("toonSteps", material.toon_steps >= 2),
-            ("wireframe", material.wireframe),
-            ("shadowCatcher", material.shadow_catcher.is_some()),
-            ("additive blending", material.blending == Blending::Additive),
-            ("multiply blending", material.blending == Blending::Multiply),
-            ("fur", material.fur),
-            ("stencil", material.stencil().is_some()),
-            ("colorWrite=false", !material.color_write()),
-            ("polygonOffset", material.polygon_offset()),
-            ("clipPlanes", !material.clip_planes().is_empty()),
-            ("lightMap", material.light_map().is_some()),
-            ("gradientMap", material.gradient_map().is_some()),
-        ] {
-            if present {
-                return refuse(name);
-            }
-        }
+        check_material_flags(material)?;
     }
     Ok(())
 }

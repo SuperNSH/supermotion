@@ -8,6 +8,7 @@ use crate::icc::to_srgb;
 use crate::raster::wrap_linear;
 use crate::scene::{Decoded, Environment, TextureWrap, decode_encoded, srgb_u8_to_linear_lut};
 use crate::shade::{basis, sky as preset_sky};
+use crate::sky::SunDisc;
 
 pub const MAX_SIDE: u32 = 8192;
 pub const MAX_TEXELS: usize = 33_554_432;
@@ -20,6 +21,7 @@ pub struct EnvMap {
     pub texels: Vec<Vec3>,
     pub sh: [Vec3; 9],
     pub(crate) mips: Vec<Mip>,
+    pub(crate) sun_disc: Option<SunDisc>,
 }
 
 pub(crate) const MAX_PANELS: usize = 16;
@@ -133,7 +135,7 @@ impl EnvMap {
                 texels.push(radiance);
             }
         }
-        Self::from_texels(width, height, texels)
+        Self::from_texels_with_sun_disc(width, height, texels, base.and_then(|map| map.sun_disc))
     }
 
     pub fn load(bytes: &[u8]) -> Result<Self> {
@@ -145,7 +147,16 @@ impl EnvMap {
         if bytes.starts_with(b"#?") { Self::from_radiance(bytes) } else { Self::from_encoded(bytes) }
     }
 
-    pub fn from_texels(width: u32, height: u32, mut texels: Vec<Vec3>) -> Result<Self> {
+    pub fn from_texels(width: u32, height: u32, texels: Vec<Vec3>) -> Result<Self> {
+        Self::from_texels_with_sun_disc(width, height, texels, None)
+    }
+
+    pub(crate) fn from_texels_with_sun_disc(
+        width: u32,
+        height: u32,
+        mut texels: Vec<Vec3>,
+        sun_disc: Option<SunDisc>,
+    ) -> Result<Self> {
         check_size(width, height)?;
         if texels.len() != width as usize * height as usize {
             return Err(Error::new(format!(
@@ -161,9 +172,20 @@ impl EnvMap {
         if texels.iter().any(|texel| texel.max_element() > F16_MAX) {
             texels.iter_mut().for_each(|texel| *texel = texel.min(ceiling));
         }
-        let sh = project(width, height, &texels);
+        let mut sh = project(width, height, &texels);
+        if let Some(disc) = sun_disc {
+            let omega = PI * (2.0 - disc.inner_cos - disc.outer_cos).max(0.0);
+            let sun_energy = disc.radiance * omega;
+            for (coefficient, value) in sh.iter_mut().zip(basis(disc.direction)) {
+                *coefficient += sun_energy * value;
+            }
+        }
         let mips = mip_chain(width, height, &texels);
-        Ok(Self { width, height, texels, sh, mips })
+        Ok(Self { width, height, texels, sh, mips, sun_disc })
+    }
+
+    pub(crate) fn sun_disc(&self) -> Option<SunDisc> {
+        self.sun_disc
     }
 
     pub(crate) fn max_level(&self) -> f32 {
@@ -179,7 +201,14 @@ impl EnvMap {
     pub(crate) fn sample(&self, direction: Vec3, level: f32) -> Vec3 {
         let u = direction.z.atan2(direction.x) / TAU + 0.5;
         let v = direction.y.clamp(-1.0, 1.0).acos() / PI;
-        self.sample_uv(u, v, level)
+        let base = self.sample_uv(u, v, level);
+        match self.sun_disc {
+            Some(disc) => {
+                let roughness = if self.max_level() > 0.0 { (level / self.max_level()).clamp(0.0, 1.0) } else { 0.0 };
+                base + disc.radiance_in(direction, roughness)
+            }
+            None => base,
+        }
     }
 
     // why: the GPU blends mips floor(level) and floor(level) + 1 by frac(level); the CPU must do the same.

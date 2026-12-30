@@ -68,6 +68,7 @@ pub enum PathFallbackReason {
     BackgroundEnvironment,
     LightProbe,
     MaterialTextures,
+    AoMap,
     UnsupportedObject,
     FrameTooLarge { width: u32, height: u32 },
     DeviceUnsupported,
@@ -87,6 +88,7 @@ impl std::fmt::Display for PathFallbackReason {
             Self::BackgroundEnvironment => write!(f, "scene backgroundEnvironment is enabled"),
             Self::LightProbe => write!(f, "scene lightProbeSh is active"),
             Self::MaterialTextures => write!(f, "materials use textures unsupported by GPU path tracer"),
+            Self::AoMap => write!(f, "materials use aoMap unsupported by GPU path tracer"),
             Self::UnsupportedObject => write!(f, "scene contains non-mesh objects"),
             Self::FrameTooLarge { width, height } => {
                 write!(f, "frame {width}x{height} exceeds GPU path buffer limits")
@@ -109,7 +111,7 @@ const FRAME_HEAD_BYTES: usize = 64 + 16 + 16 + 16 * 9 + 16 + 16 + 16 + 16 + 16;
 const SHADOWS_OFFSET: usize = FRAME_HEAD_BYTES;
 const LIGHTS_OFFSET: usize = SHADOWS_OFFSET + 96 * MAX_LAYERS;
 const FRAME_TAIL_OFFSET: usize = LIGHTS_OFFSET + LIGHT_BYTES * MAX_LIGHTS;
-const FRAME_TAIL_BYTES: usize = 64 + 16 + 16;
+const FRAME_TAIL_BYTES: usize = 64 + 16 + 16 + 32;
 const FRAME_BYTES: usize = FRAME_TAIL_OFFSET + FRAME_TAIL_BYTES;
 const RADIANCE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const GLOW: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -2037,7 +2039,9 @@ impl GpuRenderer {
             }
             let image =
                 render_path_with(scene, (width, height), 0, &mut |world, materials, scene, lens, size, settings| {
-                    if !path::can_trace(scene, materials, settings) || !path::frame_fits(&self.device, size) {
+                    if !path::can_trace(scene, materials, settings)
+                        || !path::frame_fits_settings(&self.device, size, settings.denoise)
+                    {
                         return Ok(None);
                     }
                     let Some(tracer) = self.path_tracer() else {
@@ -2398,7 +2402,10 @@ impl GpuRenderer {
         (width, height): (u32, u32),
     ) -> Result<std::result::Result<GpuImage, PathFallbackReason>> {
         let max_dim = self.device.limits().max_texture_dimension_2d;
-        if width > max_dim || height > max_dim || !path::frame_fits(&self.device, (width, height)) {
+        if width > max_dim
+            || height > max_dim
+            || !path::frame_fits_settings(&self.device, (width, height), settings.denoise)
+        {
             return Ok(Err(PathFallbackReason::FrameTooLarge { width, height }));
         }
         if let Some(reason) = explain_scene_gpu_path(scene, settings) {
@@ -2451,7 +2458,7 @@ impl GpuRenderer {
         (width, height): (u32, u32),
     ) -> Result<std::result::Result<GpuImage, PathFallbackReason>> {
         let max_dim = self.device.limits().max_texture_dimension_2d;
-        if width > max_dim || height > max_dim || !path::frame_fits(&self.device, (width, height)) {
+        if width > max_dim || height > max_dim {
             return Ok(Err(PathFallbackReason::FrameTooLarge { width, height }));
         }
         let mut settings_list = Vec::with_capacity(scenes.len());
@@ -2459,6 +2466,9 @@ impl GpuRenderer {
             let Some(settings) = scene.traced_path() else {
                 return Ok(Err(PathFallbackReason::SceneBuildUnsupported));
             };
+            if !path::frame_fits_settings(&self.device, (width, height), settings.denoise) {
+                return Ok(Err(PathFallbackReason::FrameTooLarge { width, height }));
+            }
             if let Some(reason) = explain_scene_gpu_path(scene, settings) {
                 return Ok(Err(reason));
             }
@@ -2532,7 +2542,7 @@ impl GpuRenderer {
             scene.bloom.map(|bloom| bloom.intensity),
             (width, height),
             camera_basis(&scene.camera),
-            false,
+            true,
             0.0,
         );
         let final_post =
@@ -2577,6 +2587,10 @@ impl GpuRenderer {
                 &final_tone_bytes,
             );
         }
+        let env_group = scene.env_map.as_ref().map(|map| {
+            let cached = self.cache_read().get_env_map(map);
+            cached.unwrap_or_else(|| self.cache_write().env_map(self, map)).tone_group
+        });
         {
             let (glow_key, glow_view) = match glow_size_and_view {
                 Some((size, view)) => (Some(size), view),
@@ -2590,7 +2604,7 @@ impl GpuRenderer {
                 pass.set_immediates(0, &final_tone_bytes);
             }
             pass.set_bind_group(0, &tone_group, &[]);
-            pass.set_bind_group(1, &self.env_dummy_group, &[]);
+            pass.set_bind_group(1, env_group.as_ref().unwrap_or(&self.env_dummy_group), &[]);
             pass.draw(0..3, 0..1);
         }
         if let (Some(post_bytes), Some(post_source)) = (&final_post, post_source_view.as_ref()) {
@@ -10041,6 +10055,12 @@ fn frame_uniform_with(
         scene.post.as_ref().map_or((0.0, 0.0, false), |post| (post.ssr_strength, post.ssr_max_distance, post.gtao));
     let shadow_normal_bias = scene.lights.iter().map(|light| light.shadow_normal_bias).fold(0.0f32, f32::max);
     tail.f32s(&[shadow_normal_bias, ssr_strength, ssr_max_distance, f32::from(u8::from(gtao))]);
+    let (sun_dir, sun_disc) = match scene.env_map.as_ref().and_then(|map| map.sun_disc()) {
+        Some(disc) => (disc.direction.extend(disc.inner_cos), disc.radiance.extend(disc.outer_cos)),
+        None => (Vec4::ZERO, Vec4::ZERO),
+    };
+    tail.vec4(sun_dir);
+    tail.vec4(sun_disc);
     let write_len = FRAME_BYTES;
     Ok((out, write_len))
 }
@@ -10150,9 +10170,19 @@ fn tone_uniform_with_opts(
         Output::Matte { .. } => 11,
     };
     let sky = allow_sky && scene.background_environment && scene.env_map.is_some();
+    let sun_disc = if sky { scene.env_map.as_ref().and_then(|map| map.sun_disc()) } else { None };
+    let (sun_x, sun_y, sun_z, sun_packed) = match sun_disc {
+        Some(disc) => (
+            disc.direction.x,
+            disc.direction.y,
+            disc.direction.z,
+            f32::from_bits(crate::sky::pack_rgb9e5(disc.radiance)),
+        ),
+        None => (0.0, 0.0, 0.0, 0.0),
+    };
     let backdrop = if sky { 2 } else { u32::from(scene.background.is_some()) };
     tone.u32s(&[backdrop, factor, mode, u32::from(bloom.is_some())]);
-    tone.f32s(&[scene.exposure, bloom.unwrap_or(0.0), weight, 0.0]);
+    tone.f32s(&[scene.exposure, bloom.unwrap_or(0.0), weight, sun_x]);
     let half_tangent = (scene.camera.fov_y_degrees.to_radians() * 0.5).tan();
     tone.vec4(forward.extend(half_tangent * size.0 as f32 / size.1 as f32));
     tone.vec4(right.extend(half_tangent));
@@ -10164,7 +10194,7 @@ fn tone_uniform_with_opts(
         OutputColorSpace::DisplayP3 => 1.0,
         OutputColorSpace::Rec2020 => 2.0,
     };
-    tone.vec4(Vec4::new(space, 0.0, 0.0, 0.0));
+    tone.vec4(Vec4::new(space, sun_y, sun_z, sun_packed));
     out
 }
 
@@ -10968,6 +10998,7 @@ fn explain_scene_gpu_path(scene: &Scene, settings: PathTrace) -> Option<PathFall
                     return Some(reason);
                 }
             }
+            Object::Line { .. } | Object::LineSegments { .. } | Object::Sprite { .. } => {}
             _ => return Some(PathFallbackReason::UnsupportedObject),
         }
     }
@@ -10984,7 +11015,7 @@ fn build_path_scene(
             "Scene3D: the image is {width}x{height}: each side must be from 1 to {MAX_SIDE}"
         )));
     }
-    crate::path::check(scene, settings)?;
+    crate::path::check_gpu(scene, settings)?;
     if !matches!(scene.antialias, 1 | 2 | 4) {
         return Err(Error::new(format!("Scene3D: antialias must be 1, 2 or 4, not {}", scene.antialias)));
     }
@@ -10995,6 +11026,7 @@ fn build_path_scene(
     if !(projection * view).is_finite() {
         return Err(Error::new("Scene3D: the camera has a non-finite projection"));
     }
+    let layout_height = scene.layout_height.unwrap_or(height as f32);
     let mut materials = Vec::new();
     let mut world = World::default();
     for object in &scene.objects {
@@ -11030,6 +11062,48 @@ fn build_path_scene(
                     let casts = casts && !(auto && inst.color.w < 1.0);
                     world.add_mesh(mesh, &combined, mat_ref.flat_shading, inst.color, material_index, casts)?;
                 }
+            }
+            Object::Line { color, .. } | Object::LineSegments { color, .. } => {
+                let material_index = materials.len() as u32;
+                let mut mat = line_material(*color);
+                mat.unlit = true;
+                mat.emissive = Vec3::ZERO;
+                mat.color = *color;
+                materials.push(mat);
+                line_quads(object, camera.position, |vertices| {
+                    world.add_triangle(vertices, material_index, None, None);
+                });
+            }
+            Object::Sprite {
+                position,
+                size,
+                center,
+                rotation,
+                color,
+                size_attenuation,
+                blending,
+                depth_test,
+                axis_lock_y,
+                texture,
+                matrix,
+            } => {
+                check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix)?;
+                let material_index = materials.len() as u32;
+                materials.push(sprite_material(*color, *blending, *depth_test, texture));
+                sprite_quad(
+                    &camera,
+                    layout_height,
+                    *position,
+                    *size,
+                    *center,
+                    *rotation,
+                    *size_attenuation,
+                    *axis_lock_y,
+                    matrix,
+                    |vertices, sort_key| {
+                        world.add_triangle(vertices, material_index, Some(sort_key), None);
+                    },
+                );
             }
             _ => return Ok(None),
         }
@@ -12293,17 +12367,30 @@ mod tests {
     fn path_fallback_reason_explains_unsupported_features() {
         let mut scene = Scene::default();
         let mut settings = crate::PathTrace { samples: 4, bounces: 2, seed: 1, denoise: true, caustics: false };
-        assert_eq!(super::explain_scene_gpu_path(&scene, settings), Some(super::PathFallbackReason::Denoise));
+        assert_eq!(super::explain_scene_gpu_path(&scene, settings), None);
         settings.denoise = false;
         settings.caustics = true;
         assert_eq!(super::explain_scene_gpu_path(&scene, settings), Some(super::PathFallbackReason::Caustics));
         settings.caustics = false;
         scene.background_environment = true;
-        assert_eq!(
-            super::explain_scene_gpu_path(&scene, settings),
-            Some(super::PathFallbackReason::BackgroundEnvironment)
-        );
-        scene.background_environment = false;
         assert_eq!(super::explain_scene_gpu_path(&scene, settings), None);
+        scene.light_probe_sh = Some([Vec3::ONE; 9]);
+        scene.light_probe_intensity = 1.0;
+        assert_eq!(super::explain_scene_gpu_path(&scene, settings), Some(super::PathFallbackReason::LightProbe));
+        scene.light_probe_sh = None;
+        scene.objects.push(Object::Points {
+            positions: vec![Vec3::ZERO],
+            colors: Vec::new(),
+            sizes: Vec::new(),
+            size: 1.0,
+            color: Vec4::ONE,
+            size_attenuation: true,
+            blending: crate::Blending::Normal,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+            shader: None,
+            attributes: Vec::new(),
+        });
+        assert_eq!(super::explain_scene_gpu_path(&scene, settings), Some(super::PathFallbackReason::UnsupportedObject));
     }
 }

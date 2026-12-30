@@ -357,13 +357,13 @@ fn every_documented_extension_loads_when_a_file_requires_it_and_others_fail_by_n
     let mut glb = Glb::default();
     let quad = glb.quad(0);
     let message = error_of(load_gltf(&glb.finish(json!({
-        "extensionsUsed": ["EXT_mesh_gpu_instancing", "KHR_materials_unlit", "MSFT_lod"],
-        "extensionsRequired": ["EXT_mesh_gpu_instancing", "KHR_materials_unlit", "MSFT_lod"],
+        "extensionsUsed": ["KHR_xmp_json_ld", "KHR_materials_unlit", "MSFT_lod"],
+        "extensionsRequired": ["KHR_xmp_json_ld", "KHR_materials_unlit", "MSFT_lod"],
         "nodes": [{"mesh": 0}],
         "meshes": [{"primitives": [quad]}],
         "materials": [{}]
     }))));
-    assert!(message.ends_with("not supported: EXT_mesh_gpu_instancing, MSFT_lod"), "{message}");
+    assert!(message.ends_with("not supported: KHR_xmp_json_ld, MSFT_lod"), "{message}");
     Ok(())
 }
 
@@ -589,11 +589,7 @@ fn fields_that_are_not_drawn_are_listed_once_per_material() -> Result<()> {
         }),
         &white,
     );
-    assert_eq!(
-        load_gltf_asset(&bytes)?.warnings(),
-        ["material \"Coat\" ignores KHR_materials_diffuse_transmission, \
-          occlusionTexture (its texCoord 2 is a third UV set)"]
-    );
+    assert_eq!(load_gltf_asset(&bytes)?.warnings(), ["material \"Coat\" ignores KHR_materials_diffuse_transmission"]);
     let plain = quad_model(json!({"extensions": {"KHR_materials_clearcoat": {"clearcoatFactor": 1.0}}}), &white);
     assert!(load_gltf_asset(&plain)?.warnings().is_empty());
     Ok(())

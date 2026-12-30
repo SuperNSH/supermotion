@@ -131,7 +131,13 @@ fn read_image_bytes<'a>(
     }
 }
 
-pub(crate) type UvSets = (u32, Option<u32>);
+pub(crate) type UvSets = Vec<u32>;
+
+pub(crate) struct ReadMaterial {
+    pub(crate) material: Material,
+    pub(crate) uv_sets: UvSets,
+    pub(crate) emissive_base: (Vec3, f32),
+}
 
 struct Extensions<'a> {
     fields: Option<&'a JsonObject>,
@@ -251,7 +257,8 @@ fn surface_map_ref<'a>(
 pub(crate) fn read_material(
     source: &gltf::Material<'_>,
     cache: &mut TextureCache<'_, '_, '_>,
-) -> Result<(Material, UvSets)> {
+    has_uv: impl Fn(u32) -> bool,
+) -> Result<ReadMaterial> {
     let name = source.name().unwrap_or("");
     let pbr = source.pbr_metallic_roughness();
     let color = pbr
@@ -300,48 +307,60 @@ pub(crate) fn read_material(
             sg_map,
         ));
     }
-    let first = color.as_ref().map_or(0, |map| map.set);
-    let second = [&roughness, &normal, &emissive, &occlusion]
+    let resolve_set = |set: u32| if has_uv(set) { set } else { 0 };
+    let mut uv_sets = Vec::new();
+    for map in [&color, &roughness, &normal, &emissive, &occlusion]
         .into_iter()
         .flatten()
         .chain(surface.iter().map(|(_, map)| map))
-        .map(|map| map.set)
-        .find(|&set| set != first);
-    let mut ignored: Vec<String> = extensions
+    {
+        let set = resolve_set(map.set);
+        if !uv_sets.contains(&set) {
+            uv_sets.push(set);
+        }
+    }
+    if uv_sets.is_empty() {
+        uv_sets.push(0);
+    }
+    if uv_sets.len() > 2 {
+        return Err(Error::new(format!(
+            "a model material {name:?} uses {} distinct UV sets ({uv_sets:?}), more than the 2 supported per primitive",
+            uv_sets.len()
+        )));
+    }
+    let ignored: Vec<String> = extensions
         .fields
         .into_iter()
         .flat_map(Map::keys)
         .filter(|extension| !SUPPORTED_EXTENSIONS.contains(&extension.as_str()))
         .cloned()
         .collect();
-    let mut load = |map: Option<MapRef<'_>>, linear: bool, slot: &str| -> Result<Option<Arc<Texture>>> {
+    let mut load = |map: Option<MapRef<'_>>, linear: bool| -> Result<Option<Arc<Texture>>> {
         let Some(map) = map else {
             return Ok(None);
         };
-        if map.set != first && Some(map.set) != second {
-            ignored.push(format!("{slot} (its texCoord {} is a third UV set)", map.set));
-            return Ok(None);
-        }
-        let uv_set = u8::from(map.set != first);
+        let set = resolve_set(map.set);
+        let uv_set = uv_sets.iter().position(|&candidate| candidate == set).unwrap_or(0) as u8;
         cache.load_texture(map, linear, uv_set).map(Some)
     };
-    let texture = load(color, false, "baseColorTexture")?;
-    let roughness_map = load(roughness, true, "metallicRoughnessTexture")?;
-    let normal_map = load(normal, true, "normalTexture")?;
-    let emissive_map = load(emissive, false, "emissiveTexture")?;
-    let ao_map = load(occlusion, true, "occlusionTexture")?;
+    let texture = load(color, false)?;
+    let roughness_map = load(roughness, true)?;
+    let normal_map = load(normal, true)?;
+    let emissive_map = load(emissive, false)?;
+    let ao_map = load(occlusion, true)?;
     let mut surface_maps = Vec::with_capacity(surface.len());
-    for ((map, _, slot), found) in surface {
-        surface_maps.push((map, load(Some(found), map.is_linear(), slot)?));
+    for ((map, _, _), found) in surface {
+        surface_maps.push((map, load(Some(found), map.is_linear())?));
     }
     if !ignored.is_empty() {
         cache.warn(format!("material {name:?} ignores {}", ignored.join(", ")));
     }
+    let emissive_factor = Vec3::from_array(source.emissive_factor());
     let mut material = Material {
         color: Vec4::from_array(pbr.base_color_factor()),
         metalness: pbr.metallic_factor(),
         roughness: pbr.roughness_factor().max(0.04),
-        emissive: Vec3::from_array(source.emissive_factor()),
+        emissive: emissive_factor,
         double_sided: source.double_sided(),
         alpha_mode: match source.alpha_mode() {
             gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
@@ -358,7 +377,7 @@ pub(crate) fn read_material(
         ao_strength: source.occlusion_texture().map_or(1.0, |info| info.strength().clamp(0.0, 1.0)),
         ..Material::default()
     };
-    apply_extensions(&mut material, &extensions)?;
+    let emissive_strength = apply_extensions(&mut material, &extensions)?;
     for (map, texture) in surface_maps {
         material.set_surface_map(map, texture);
     }
@@ -367,13 +386,14 @@ pub(crate) fn read_material(
         && material.normal_map.is_some()
         && material.surface_map(SurfaceMap::ClearcoatNormal).is_none();
     material.check().map_err(|error| Error::new(format!("a model material {name:?}: {}", error.message())))?;
-    Ok((material, (first, second)))
+    Ok(ReadMaterial { material, uv_sets, emissive_base: (emissive_factor, emissive_strength) })
 }
 
-fn apply_extensions(material: &mut Material, extensions: &Extensions<'_>) -> Result<()> {
+fn apply_extensions(material: &mut Material, extensions: &Extensions<'_>) -> Result<f32> {
     material.unlit = extensions.get("KHR_materials_unlit")?.is_present();
-    material.emissive *=
+    let emissive_strength =
         extensions.get("KHR_materials_emissive_strength")?.number("emissiveStrength")?.unwrap_or(1.0).max(0.0);
+    material.emissive *= emissive_strength;
     material.ior = extensions.get("KHR_materials_ior")?.number("ior")?.unwrap_or(DEFAULT_IOR);
     material.transmission = extensions.get("KHR_materials_transmission")?.number("transmissionFactor")?.unwrap_or(0.0);
     material.dispersion = extensions.get("KHR_materials_dispersion")?.number("dispersion")?.unwrap_or(0.0);
@@ -435,5 +455,5 @@ fn apply_extensions(material: &mut Material, extensions: &Extensions<'_>) -> Res
             ((max_spec - dielectric_f0) / (max_spec + max_diff).max(1e-6)).clamp(0.0, 1.0)
         };
     }
-    Ok(())
+    Ok(emissive_strength)
 }

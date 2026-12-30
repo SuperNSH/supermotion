@@ -33,6 +33,8 @@ struct Frame {
     clip_planes: array<vec4f, 4>,
     clip_info: vec4u,
     clip_params: vec4f,
+    sun_dir: vec4f,
+    sun_disc: vec4f,
 }
 
 struct Draw {
@@ -420,12 +422,38 @@ struct SkyPair {
     coat: vec3f,
 }
 
+fn sun_disc_radiance(direction: vec3f, roughness: f32) -> vec3f {
+    let inner_cos = frame.sun_dir.w;
+    let outer_cos = frame.sun_disc.w;
+    if inner_cos <= outer_cos {
+        return vec3f(0.0);
+    }
+    let r = clamp(roughness, 0.0, 1.0);
+    let r2 = r * r;
+    if r2 <= 1.0e-4 {
+        let t = clamp((dot(direction, frame.sun_dir.xyz) - outer_cos) / max(inner_cos - outer_cos, 1.0e-6), 0.0, 1.0);
+        return frame.sun_disc.xyz * (t * t * (3.0 - 2.0 * t));
+    }
+    let outer_angle = acos(clamp(outer_cos, -1.0, 1.0));
+    let inner_angle = acos(clamp(inner_cos, -1.0, 1.0));
+    let spread = r2 * 0.65;
+    let wide_outer = min(outer_angle + spread, PI);
+    let wide_inner = max(inner_angle - spread * 0.25, 0.0);
+    let e0 = cos(wide_outer);
+    let e1 = cos(wide_inner);
+    let t = clamp((dot(direction, frame.sun_dir.xyz) - e0) / max(e1 - e0, 1.0e-6), 0.0, 1.0);
+    let lobe = t * t * (3.0 - 2.0 * t);
+    let energy = (1.0 - outer_cos) / max(1.0 - e0, 1.0e-6);
+    return frame.sun_disc.xyz * lobe * min(energy, 1.0);
+}
+
 fn env_sample(direction: vec3f, roughness: f32) -> vec3f {
     let uv = vec2f(
         atan2(direction.z, direction.x) * (1.0 / (2.0 * PI)) + 0.5,
         acos(clamp(direction.y, -1.0, 1.0)) * (1.0 / PI),
     );
-    return textureSampleLevel(env_map, env_sampler, uv, roughness * f32(frame.info.w)).xyz;
+    return textureSampleLevel(env_map, env_sampler, uv, roughness * f32(frame.info.w)).xyz
+        + sun_disc_radiance(direction, roughness);
 }
 
 fn env_radiance(direction: vec3f, roughness: f32) -> vec3f {

@@ -174,6 +174,48 @@ fn resolved_pixel(position: vec4f) -> vec4f {
     return textureSampleLevel(radiance, linear_sampler, uv, 0.0);
 }
 
+const SUN_DISC_INNER_COS: f32 = 0.99965732;
+const SUN_DISC_OUTER_COS: f32 = 0.99904822;
+
+fn unpack_rgb9e5(packed: f32) -> vec3f {
+    let u = bitcast<u32>(packed);
+    if u == 0u {
+        return vec3f(0.0);
+    }
+    let e = i32(u >> 27u) - 24;
+    let scale = ldexp(1.0, e);
+    return vec3f(f32(u & 0x1ffu), f32((u >> 9u) & 0x1ffu), f32((u >> 18u) & 0x1ffu)) * scale;
+}
+
+fn sun_disc_radiance(direction: vec3f) -> vec3f {
+    let sun_dir = vec3f(tone.grade.w, tone.space.y, tone.space.z);
+    if dot(sun_dir, sun_dir) <= 0.25 {
+        return vec3f(0.0);
+    }
+    let sun_rad = unpack_rgb9e5(tone.space.w);
+    let r = clamp(tone.env.w / 9.0, 0.0, 1.0);
+    let r2 = r * r;
+    if r2 <= 1.0e-4 {
+        let t = clamp(
+            (dot(direction, sun_dir) - SUN_DISC_OUTER_COS) / (SUN_DISC_INNER_COS - SUN_DISC_OUTER_COS),
+            0.0,
+            1.0,
+        );
+        return sun_rad * (t * t * (3.0 - 2.0 * t));
+    }
+    let outer_angle = acos(SUN_DISC_OUTER_COS);
+    let inner_angle = acos(SUN_DISC_INNER_COS);
+    let spread = r2 * 0.65;
+    let wide_outer = min(outer_angle + spread, PI);
+    let wide_inner = max(inner_angle - spread * 0.25, 0.0);
+    let e0 = cos(wide_outer);
+    let e1 = cos(wide_inner);
+    let t = clamp((dot(direction, sun_dir) - e0) / max(e1 - e0, 1.0e-6), 0.0, 1.0);
+    let lobe = t * t * (3.0 - 2.0 * t);
+    let energy = (1.0 - SUN_DISC_OUTER_COS) / max(1.0 - e0, 1.0e-6);
+    return sun_rad * lobe * min(energy, 1.0);
+}
+
 fn sky_radiance(uv: vec2f) -> vec3f {
     let ndc = vec2f(uv.x, 1.0 - uv.y) * 2.0 - 1.0;
     var direction = tone.forward.xyz;
@@ -190,7 +232,7 @@ fn sky_radiance(uv: vec2f) -> vec3f {
         atan2(rotated.z, rotated.x) * (1.0 / (2.0 * PI)) + 0.5,
         acos(clamp(rotated.y, -1.0, 1.0)) * (1.0 / PI),
     );
-    return textureSampleLevel(env_map, env_sampler, sky_uv, tone.env.w).xyz * tone.env.z;
+    return (textureSampleLevel(env_map, env_sampler, sky_uv, tone.env.w).xyz + sun_disc_radiance(rotated)) * tone.env.z;
 }
 
 fn backdrop_pixel(position: vec4f) -> vec4f {

@@ -1,13 +1,13 @@
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
-use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
+use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 
 use crate::error::{Error, Result};
 use crate::geometry::{SubdivisionPlan, Topology, topology};
 use crate::ik::{LookAt, Reach, about, bend, check_chain, check_weight, turn, two_bone};
 use crate::json::{ModelPart, PartNames};
-use crate::scene::{Camera, Light, Material, Mesh};
+use crate::scene::{AlphaMode, Camera, Light, LightKind, Material, Mesh, Texture};
 
 pub struct ModelAsset {
     pub(crate) nodes: Vec<AssetNode>,
@@ -84,12 +84,14 @@ pub struct ModelInfo {
 }
 
 pub(crate) struct AssetLight {
+    pub(crate) index: Option<usize>,
     pub(crate) name: Option<String>,
     pub(crate) node: usize,
     pub(crate) light: Light,
 }
 
 pub(crate) struct AssetCamera {
+    pub(crate) index: Option<usize>,
     pub(crate) name: Option<String>,
     pub(crate) node: usize,
     pub(crate) lens: Camera,
@@ -103,6 +105,69 @@ pub(crate) struct AnimationClip {
 pub(crate) struct Motion {
     pub(crate) duration: f32,
     pub(crate) channels: Vec<Channel>,
+    pub(crate) pointers: Vec<PointerChannel>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TextureSlot {
+    BaseColor,
+    MetallicRoughness,
+    Normal,
+    Emissive,
+    Occlusion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PointerTarget {
+    MaterialBaseColor(usize),
+    MaterialMetallic(usize),
+    MaterialRoughness(usize),
+    MaterialEmissive(usize),
+    MaterialEmissiveStrength(usize),
+    MaterialNormalScale(usize),
+    MaterialOcclusionStrength(usize),
+    MaterialAlphaCutoff(usize),
+    MaterialIor(usize),
+    MaterialTransmission(usize),
+    MaterialClearcoat(usize),
+    MaterialClearcoatRoughness(usize),
+    MaterialSheenColor(usize),
+    MaterialSheenRoughness(usize),
+    MaterialSpecular(usize),
+    MaterialSpecularColor(usize),
+    MaterialAnisotropy(usize),
+    MaterialAnisotropyRotation(usize),
+    MaterialIridescence(usize),
+    MaterialDispersion(usize),
+    MaterialThickness(usize),
+    MaterialAttenuationColor(usize),
+    MaterialAttenuationDistance(usize),
+    TextureOffset(usize, TextureSlot),
+    TextureScale(usize, TextureSlot),
+    TextureRotation(usize, TextureSlot),
+    LightColor(usize),
+    LightIntensity(usize),
+    LightRange(usize),
+    LightInnerCone(usize),
+    LightOuterCone(usize),
+    CameraFov(usize),
+    CameraNear(usize),
+    CameraFar(usize),
+    CameraOrthoYmag(usize),
+}
+
+pub(crate) struct PointerChannel {
+    pub(crate) target: PointerTarget,
+    pub(crate) times: Vec<f32>,
+    pub(crate) keys: PointerKeys,
+}
+
+pub(crate) enum PointerKeys {
+    Scalar { step: bool, values: Vec<f32> },
+    Vec2 { step: bool, values: Vec<Vec2> },
+    Vec3 { step: bool, values: Vec<Vec3> },
+    Vec4 { step: bool, values: Vec<Vec4> },
+    Spline { components: usize, values: Vec<f32> },
 }
 
 pub(crate) struct AssetNode {
@@ -150,10 +215,10 @@ impl Bind {
                     .as_ref()
                     .is_none_or(|skin| skin.joints[a] == skin.joints[b] && skin.weights[a] == skin.weights[b]);
                 skinned
-                    && self
-                        .morph
-                        .as_ref()
-                        .is_none_or(|morph| morph.positions.chunks_exact(count).all(|target| target[a] == target[b]))
+                    && self.morph.as_ref().is_none_or(|morph| {
+                        morph.positions.chunks_exact(count).all(|target| target[a] == target[b])
+                            && morph.tangents.chunks_exact(count).all(|target| target[a] == target[b])
+                    })
             })
         })
     }
@@ -171,6 +236,11 @@ pub(crate) struct AssetPart {
     pub(crate) skin: Option<Arc<SkinWeights>>,
     pub(crate) morph: Option<Arc<MorphTargets>>,
     pub(crate) bind: OnceLock<Arc<Bind>>,
+    pub(crate) instances: Vec<Mat4>,
+    pub(crate) material_index: Option<usize>,
+    pub(crate) variant_material_indices: Vec<Option<usize>>,
+    pub(crate) emissive_base: (Vec3, f32),
+    pub(crate) variant_emissive_bases: Vec<(Vec3, f32)>,
 }
 
 #[derive(Clone)]
@@ -195,6 +265,7 @@ pub(crate) struct MorphTargets {
     pub(crate) names: Vec<String>,
     pub(crate) positions: Vec<Vec3>,
     pub(crate) normals: Vec<Vec3>,
+    pub(crate) tangents: Vec<Vec3>,
     pub(crate) flat: bool,
 }
 
@@ -233,7 +304,7 @@ impl ModelAsset {
                 let values = vec![Vec3::ZERO, Vec3::X * seconds * (index + 1) as f32];
                 let keys = Keys::Translation { step: false, values };
                 let channel = Channel { node: 0, times: vec![0.0, seconds], keys };
-                let motion = Ok(Motion { duration: seconds, channels: vec![channel] });
+                let motion = Ok(Motion { duration: seconds, channels: vec![channel], pointers: Vec::new() });
                 AnimationClip { name: Some((*name).to_owned()), motion }
             })
             .collect();
@@ -368,6 +439,11 @@ impl ModelAsset {
             skin: None,
             morph: None,
             bind: OnceLock::new(),
+            instances: Vec::new(),
+            material_index: None,
+            variant_material_indices: Vec::new(),
+            emissive_base: (Vec3::ZERO, 1.0),
+            variant_emissive_bases: Vec::new(),
         };
         Self {
             order: (0..nodes.len()).collect(),
@@ -390,6 +466,7 @@ impl ModelAsset {
     pub fn pose(&self, posing: &Posing<'_>) -> Result<Vec<ModelPart>> {
         let variant = posing.variant.map(|variant| self.variant(variant)).transpose()?;
         let (world, node_weights) = self.world(posing)?;
+        let pointers = self.pointer_samples(posing.layers)?;
         let overrides = self.morph_overrides(posing.morphs)?;
         let mut parts = Vec::with_capacity(self.parts.len());
         for (index, part) in self.parts.iter().enumerate() {
@@ -404,8 +481,21 @@ impl ModelAsset {
                 }
             }
             let weights = weights.as_ref();
-            let varied = variant.and_then(|variant| part.variants.iter().find(|(names, _)| names.contains(&variant)));
-            let Look { mesh, material, names } = varied.map_or(&part.look, |(_, look)| look);
+            let varied_index =
+                variant.and_then(|variant| part.variants.iter().position(|(names, _)| names.contains(&variant)));
+            let Look { mesh, material, names } = varied_index.map_or(&part.look, |idx| &part.variants[idx].1);
+            let mut material = material.clone();
+            let material_idx = varied_index
+                .and_then(|idx| part.variant_material_indices.get(idx).copied().flatten())
+                .or(part.material_index);
+            let emissive_base = varied_index
+                .and_then(|idx| part.variant_emissive_bases.get(idx).copied())
+                .unwrap_or(part.emissive_base);
+            if let Some(mat_idx) = material_idx
+                && !pointers.is_empty()
+            {
+                apply_material_pointers(&mut material, mat_idx, emissive_base, &pointers);
+            }
             let morphed = match &part.morph {
                 Some(morph) if active(weights) => Some(morph.apply(mesh, weights)),
                 _ => None,
@@ -429,7 +519,19 @@ impl ModelAsset {
                 };
                 part.bind.get_or_init(|| Arc::new(bind())).clone()
             });
-            parts.push(ModelPart { mesh, material: material.clone(), matrix, names: names.clone(), bind });
+            if part.instances.is_empty() {
+                parts.push(ModelPart { mesh, material, matrix, names: names.clone(), bind });
+            } else {
+                for &instance_matrix in &part.instances {
+                    parts.push(ModelPart {
+                        mesh: mesh.clone(),
+                        material: material.clone(),
+                        matrix: matrix * instance_matrix,
+                        names: names.clone(),
+                        bind: bind.clone(),
+                    });
+                }
+            }
         }
         Ok(parts)
     }
@@ -484,16 +586,52 @@ impl ModelAsset {
         labels
     }
 
+    #[cfg(test)]
+    pub(crate) fn morphed_tangents(&self, part_index: usize, base: &[Vec3], posing: &Posing<'_>) -> Result<Vec<Vec3>> {
+        let part = self.parts.get(part_index).ok_or_else(|| {
+            Error::new(format!("model has {} parts, not one at index {part_index}", self.parts.len()))
+        })?;
+        let vertices = part.look.mesh.positions.len();
+        if base.len() != vertices {
+            return Err(Error::new(format!(
+                "model part {part_index} has {vertices} vertices, not {} base tangents",
+                base.len()
+            )));
+        }
+        let Some(morph) = &part.morph else {
+            return Ok(base.to_vec());
+        };
+        let (_, node_weights) = self.world(posing)?;
+        let overrides = self.morph_overrides(posing.morphs)?;
+        let weights = node_weights[part.node].as_deref().unwrap_or(&self.nodes[part.node].rest.weights);
+        let mut weights = Cow::Borrowed(weights);
+        if let Some(overrides) = overrides.get(part_index) {
+            for &(target, weight) in overrides {
+                if let Some(held) = weights.to_mut().get_mut(target) {
+                    *held = weight;
+                }
+            }
+        }
+        Ok(morph.apply_tangents(base, weights.as_ref()))
+    }
+
     pub fn posed_lights(&self, posing: &Posing<'_>, matrix: Mat4) -> Result<Vec<Light>> {
         if self.lights.is_empty() {
             return Ok(Vec::new());
         }
         let (world, _) = self.world(posing)?;
+        let pointers = self.pointer_samples(posing.layers)?;
         let placed = |held: &AssetLight| {
             let placed = matrix * world[held.node];
             let position = placed.transform_point3(Vec3::ZERO);
             let target = position + placed.transform_vector3(Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
-            Light { position, target, ..held.light }
+            let mut light = Light { position, target, ..held.light };
+            if let Some(light_idx) = held.index
+                && !pointers.is_empty()
+            {
+                apply_light_pointers(&mut light, light_idx, &pointers);
+            }
+            light
         };
         Ok(self.lights.iter().map(placed).collect())
     }
@@ -502,7 +640,38 @@ impl ModelAsset {
         let names = self.cameras.iter().map(|camera| camera.name.as_deref());
         let camera = &self.cameras[select("camera", camera, names)?];
         let (world, _) = self.world(posing)?;
-        Ok(camera.placed(matrix * world[camera.node]))
+        let mut placed = camera.placed(matrix * world[camera.node]);
+        let pointers = self.pointer_samples(posing.layers)?;
+        if let Some(cam_idx) = camera.index
+            && !pointers.is_empty()
+        {
+            apply_camera_pointers(&mut placed, cam_idx, &pointers);
+        }
+        Ok(placed)
+    }
+
+    fn pointer_samples(&self, layers: &[ClipLayer<'_>]) -> Result<Vec<(PointerTarget, Vec4)>> {
+        if layers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<(PointerTarget, Vec4, f32)> = Vec::new();
+        for layer in layers.iter().filter(|layer| !layer.additive && layer.weight > 0.0) {
+            let motion = self.motion(layer.clip)?;
+            if motion.pointers.is_empty() {
+                continue;
+            }
+            let time = motion.time(layer.seconds, layer.looping);
+            for channel in &motion.pointers {
+                let value = channel.sample(time);
+                if let Some((_, held, total)) = out.iter_mut().find(|(target, _, _)| *target == channel.target) {
+                    *total += layer.weight;
+                    *held = held.lerp(value, layer.weight / *total);
+                } else {
+                    out.push((channel.target, value, layer.weight));
+                }
+            }
+        }
+        Ok(out.into_iter().map(|(target, value, _)| (target, value)).collect())
     }
 
     pub fn info(&self) -> Result<ModelInfo> {
@@ -953,7 +1122,264 @@ fn skin_mesh(source: &Mesh, skin: &SkinWeights, skeleton: &Skeleton, world: &[Ma
     skinned
 }
 
+impl PointerChannel {
+    fn sample(&self, time: f32) -> Vec4 {
+        let next = self.times.partition_point(|&key| key <= time);
+        let (left, right, t) = match next {
+            0 => (0, 0, 0.0),
+            index if index >= self.times.len() => (self.times.len() - 1, self.times.len() - 1, 0.0),
+            index => {
+                let (left, right) = (index - 1, index);
+                (left, right, (time - self.times[left]) / (self.times[right] - self.times[left]))
+            }
+        };
+        match &self.keys {
+            PointerKeys::Scalar { step, values } => {
+                let v = if *step { values[left] } else { values[left] + (values[right] - values[left]) * t };
+                Vec4::new(v, 0.0, 0.0, 0.0)
+            }
+            PointerKeys::Vec2 { step, values } => {
+                let v = if *step { values[left] } else { values[left].lerp(values[right], t) };
+                v.extend(0.0).extend(0.0)
+            }
+            PointerKeys::Vec3 { step, values } => blend(*step, values[left], values[right], t).extend(0.0),
+            PointerKeys::Vec4 { step, values } => {
+                if *step {
+                    values[left]
+                } else {
+                    values[left].lerp(values[right], t)
+                }
+            }
+            PointerKeys::Spline { components, values } => {
+                let n = *components;
+                let stride = 3 * n;
+                let span = self.times[right] - self.times[left];
+                let [h00, h10, h01, h11] = hermite(t);
+                let mut out = [0.0f32; 4];
+                for c in 0..n {
+                    let v0 = values[left * stride + n + c];
+                    let out0 = values[left * stride + 2 * n + c];
+                    let in1 = values[right * stride + c];
+                    let v1 = values[right * stride + n + c];
+                    out[c] = h00 * v0 + h10 * (span * out0) + h01 * v1 + h11 * (span * in1);
+                }
+                Vec4::from_array(out)
+            }
+        }
+    }
+}
+
+fn texture_slot_mut(material: &mut Material, slot: TextureSlot) -> Option<&mut Texture> {
+    let field = match slot {
+        TextureSlot::BaseColor => &mut material.texture,
+        TextureSlot::MetallicRoughness => &mut material.roughness_map,
+        TextureSlot::Normal => &mut material.normal_map,
+        TextureSlot::Emissive => &mut material.emissive_map,
+        TextureSlot::Occlusion => &mut material.ao_map,
+    };
+    field.as_mut().map(Arc::make_mut)
+}
+
+fn apply_material_pointers(
+    material: &mut Material,
+    material_idx: usize,
+    (mut emissive_factor, mut emissive_strength): (Vec3, f32),
+    pointers: &[(PointerTarget, Vec4)],
+) {
+    let mut touched_emissive = false;
+    for &(target, value) in pointers {
+        match target {
+            PointerTarget::MaterialBaseColor(idx) if idx == material_idx => {
+                material.color = value;
+            }
+            PointerTarget::MaterialMetallic(idx) if idx == material_idx => {
+                material.metalness = value.x.clamp(0.0, 1.0);
+            }
+            PointerTarget::MaterialRoughness(idx) if idx == material_idx => {
+                material.roughness = value.x.max(0.04);
+            }
+            PointerTarget::MaterialEmissive(idx) if idx == material_idx => {
+                emissive_factor = value.truncate();
+                touched_emissive = true;
+            }
+            PointerTarget::MaterialEmissiveStrength(idx) if idx == material_idx => {
+                emissive_strength = value.x.max(0.0);
+                touched_emissive = true;
+            }
+            PointerTarget::MaterialNormalScale(idx) if idx == material_idx => {
+                material.normal_scale = value.x;
+            }
+            PointerTarget::MaterialOcclusionStrength(idx) if idx == material_idx => {
+                material.ao_strength = value.x.clamp(0.0, 1.0);
+            }
+            PointerTarget::MaterialAlphaCutoff(idx) if idx == material_idx => {
+                if matches!(material.alpha_mode, AlphaMode::Mask { .. }) {
+                    material.alpha_mode = AlphaMode::Mask { cutoff: value.x };
+                }
+            }
+            PointerTarget::MaterialIor(idx) if idx == material_idx => {
+                material.ior = value.x.max(1.0);
+            }
+            PointerTarget::MaterialTransmission(idx) if idx == material_idx => {
+                material.transmission = value.x.clamp(0.0, 1.0);
+            }
+            PointerTarget::MaterialClearcoat(idx) if idx == material_idx => {
+                material.clearcoat = value.x.clamp(0.0, 1.0);
+            }
+            PointerTarget::MaterialClearcoatRoughness(idx) if idx == material_idx => {
+                material.clearcoat_roughness = value.x.clamp(0.0, 1.0);
+            }
+            PointerTarget::MaterialSheenColor(idx) if idx == material_idx => {
+                material.sheen_color = value.truncate().max(Vec3::ZERO);
+                material.sheen = if material.sheen_color.max_element() > 0.0 { 1.0 } else { 0.0 };
+            }
+            PointerTarget::MaterialSheenRoughness(idx) if idx == material_idx => {
+                material.sheen_roughness = value.x.clamp(0.0, 1.0);
+            }
+            PointerTarget::MaterialSpecular(idx) if idx == material_idx => {
+                material.specular = value.x.clamp(0.0, 1.0);
+            }
+            PointerTarget::MaterialSpecularColor(idx) if idx == material_idx => {
+                material.specular_color = value.truncate().max(Vec3::ZERO);
+            }
+            PointerTarget::MaterialAnisotropy(idx) if idx == material_idx => {
+                material.anisotropy = value.x.clamp(0.0, 1.0);
+                material.uv_anisotropy = material.anisotropy > 0.0;
+            }
+            PointerTarget::MaterialAnisotropyRotation(idx) if idx == material_idx => {
+                material.anisotropy_rotation = value.x;
+            }
+            PointerTarget::MaterialIridescence(idx) if idx == material_idx => {
+                material.iridescence = value.x.clamp(0.0, 1.0);
+            }
+            PointerTarget::MaterialDispersion(idx) if idx == material_idx => {
+                material.dispersion = value.x.max(0.0);
+            }
+            PointerTarget::MaterialThickness(idx) if idx == material_idx => {
+                material.thickness = value.x.max(0.0);
+            }
+            PointerTarget::MaterialAttenuationColor(idx) if idx == material_idx => {
+                material.attenuation_color = value.truncate().max(Vec3::ZERO);
+            }
+            PointerTarget::MaterialAttenuationDistance(idx) if idx == material_idx => {
+                material.attenuation_distance = if value.x > 0.0 { value.x } else { f32::INFINITY };
+            }
+            PointerTarget::TextureOffset(idx, slot) if idx == material_idx => {
+                if let Some(tex) = texture_slot_mut(material, slot) {
+                    tex.offset = Vec2::new(value.x, value.y);
+                }
+            }
+            PointerTarget::TextureScale(idx, slot) if idx == material_idx => {
+                if let Some(tex) = texture_slot_mut(material, slot) {
+                    tex.repeat = Vec2::new(value.x, value.y);
+                }
+            }
+            PointerTarget::TextureRotation(idx, slot) if idx == material_idx => {
+                if let Some(tex) = texture_slot_mut(material, slot) {
+                    tex.rotation = value.x;
+                }
+            }
+            _ => {}
+        }
+    }
+    if touched_emissive {
+        material.emissive = emissive_factor * emissive_strength;
+    }
+}
+
+fn apply_light_pointers(light: &mut Light, light_idx: usize, pointers: &[(PointerTarget, Vec4)]) {
+    let mut inner: Option<f32> = None;
+    let mut outer: Option<f32> = match light.kind {
+        LightKind::Spot { cone_degrees } => Some(cone_degrees.to_radians()),
+        _ => None,
+    };
+    if let Some(outer_rad) = outer {
+        let penumbra = light.penumbra.unwrap_or(0.0);
+        inner = Some(outer_rad * (1.0 - penumbra));
+    }
+    let mut spot_changed = false;
+    for &(target, value) in pointers {
+        match target {
+            PointerTarget::LightColor(idx) if idx == light_idx => {
+                light.color = value.truncate().max(Vec3::ZERO);
+            }
+            PointerTarget::LightIntensity(idx) if idx == light_idx => {
+                light.intensity = value.x.max(0.0);
+            }
+            PointerTarget::LightRange(idx) if idx == light_idx => {
+                light.distance = (value.x > 0.0 && light.kind != LightKind::Directional).then_some(value.x);
+            }
+            PointerTarget::LightInnerCone(idx) if idx == light_idx => {
+                inner = Some(value.x.max(0.0));
+                spot_changed = true;
+            }
+            PointerTarget::LightOuterCone(idx) if idx == light_idx => {
+                outer = Some(value.x.max(0.0));
+                spot_changed = true;
+            }
+            _ => {}
+        }
+    }
+    if spot_changed && matches!(light.kind, LightKind::Spot { .. }) {
+        let outer_rad = outer.unwrap_or(std::f32::consts::FRAC_PI_4);
+        let inner_rad = inner.unwrap_or(0.0);
+        light.penumbra = Some(if outer_rad > 0.0 { (1.0 - inner_rad / outer_rad).clamp(0.0, 1.0) } else { 0.0 });
+        light.kind = LightKind::Spot { cone_degrees: outer_rad.to_degrees().clamp(1.0, 89.0) };
+    }
+}
+
+fn apply_camera_pointers(camera: &mut Camera, cam_idx: usize, pointers: &[(PointerTarget, Vec4)]) {
+    for &(target, value) in pointers {
+        match target {
+            PointerTarget::CameraFov(idx) if idx == cam_idx => {
+                let deg = value.x.to_degrees();
+                if deg > 0.0 && deg < 180.0 {
+                    camera.fov_y_degrees = deg;
+                }
+            }
+            PointerTarget::CameraNear(idx) if idx == cam_idx => {
+                if value.x > 0.0 {
+                    camera.near = value.x;
+                }
+            }
+            PointerTarget::CameraFar(idx) if idx == cam_idx => {
+                if value.x > camera.near {
+                    camera.far = value.x;
+                }
+            }
+            PointerTarget::CameraOrthoYmag(idx) if idx == cam_idx => {
+                let height = 2.0 * value.x.abs();
+                if height > 0.0 {
+                    camera.ortho_height = Some(height);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl MorphTargets {
+    #[cfg(test)]
+    pub(crate) fn apply_tangents(&self, base: &[Vec3], weights: &[f32]) -> Vec<Vec3> {
+        let vertices = base.len();
+        let mut out = base.to_vec();
+        if self.tangents.is_empty() || vertices == 0 {
+            return out;
+        }
+        for (target, &weight) in self.tangents.chunks_exact(vertices).zip(weights) {
+            if weight == 0.0 {
+                continue;
+            }
+            for (tangent, &delta) in out.iter_mut().zip(target) {
+                *tangent += weight * delta;
+            }
+        }
+        for tangent in &mut out {
+            *tangent = tangent.normalize_or(Vec3::X);
+        }
+        out
+    }
+
     pub(crate) fn apply(&self, base: &Mesh, weights: &[f32]) -> Mesh {
         let vertices = base.positions.len();
         let mut mesh = Mesh {
