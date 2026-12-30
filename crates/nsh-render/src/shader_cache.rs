@@ -4,10 +4,10 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 use skia_safe::{
@@ -26,6 +26,8 @@ const FORMAT_VERSION: u32 = 1;
 const HEADER_LEN: usize = 20;
 const WGPU_HEADER_LEN: usize = 16;
 const WGPU_CACHE_FILENAME: &str = "pipeline_cache.bin";
+const WGPU_SAVE_DEBOUNCE: Duration = Duration::from_millis(50);
+const WGPU_SAVE_MAX_DELAY: Duration = Duration::from_millis(250);
 const CRC32_POLY: u32 = 0xedb8_8320;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_OFFSET_ALT: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -595,11 +597,121 @@ impl WgpuCacheFile {
     }
 }
 
+struct SaveSignal {
+    pending: bool,
+    closed: bool,
+    generation: u64,
+}
+
+struct DebouncedCacheWriter {
+    signal: Arc<(Mutex<SaveSignal>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+fn flush_wgpu_cache(store: &WgpuCacheFile, saved_hash: &mut u64, fetch: &(impl Fn() -> Option<Vec<u8>> + ?Sized)) {
+    let Some(data) = fetch() else {
+        return;
+    };
+    if data.is_empty() {
+        return;
+    }
+    let hash = fnv1a_64(FNV_OFFSET, data.iter().copied());
+    if hash == *saved_hash {
+        return;
+    }
+    if store.save(&data) {
+        *saved_hash = hash;
+    }
+}
+
+impl DebouncedCacheWriter {
+    fn spawn(
+        store: WgpuCacheFile,
+        initial_hash: u64,
+        debounce: Duration,
+        max_delay: Duration,
+        fetch: impl Fn() -> Option<Vec<u8>> + Send + 'static,
+    ) -> Result<Self, WgpuCacheFile> {
+        let signal =
+            Arc::new((Mutex::new(SaveSignal { pending: false, closed: false, generation: 0 }), Condvar::new()));
+        let worker_signal = Arc::clone(&signal);
+        let fallback_store = WgpuCacheFile {
+            dir: store.dir.clone(),
+            path: store.path.clone(),
+            max_bytes: store.max_bytes,
+            seq: AtomicU64::new(store.seq.load(Ordering::Relaxed)),
+        };
+        let Ok(worker) = std::thread::Builder::new().name("nsh-wgpu-cache".to_owned()).spawn(move || {
+            let mut saved_hash = initial_hash;
+            let (lock, condvar) = &*worker_signal;
+            loop {
+                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                while !state.pending && !state.closed {
+                    state = condvar.wait(state).unwrap_or_else(PoisonError::into_inner);
+                }
+                if !state.pending && state.closed {
+                    break;
+                }
+                let deadline = Instant::now() + max_delay;
+                while !state.closed {
+                    let observed = state.generation;
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let wait_for = debounce.min(remaining);
+                    let (next, result) =
+                        condvar.wait_timeout(state, wait_for).unwrap_or_else(PoisonError::into_inner);
+                    state = next;
+                    if state.generation == observed && result.timed_out() {
+                        break;
+                    }
+                }
+                state.pending = false;
+                let closed = state.closed;
+                drop(state);
+                flush_wgpu_cache(&store, &mut saved_hash, &fetch);
+                if closed {
+                    break;
+                }
+            }
+        }) else {
+            return Err(fallback_store);
+        };
+        Ok(Self { signal, worker: Some(worker) })
+    }
+
+    fn trigger(&self) {
+        let (lock, condvar) = &*self.signal;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        state.pending = true;
+        state.generation = state.generation.wrapping_add(1);
+        condvar.notify_one();
+    }
+}
+
+impl Drop for DebouncedCacheWriter {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*self.signal;
+        {
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            state.closed = true;
+            condvar.notify_one();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+enum SaveTarget {
+    Async(DebouncedCacheWriter),
+    Sync { store: WgpuCacheFile, saved_hash: Mutex<u64> },
+}
+
 pub(crate) struct WgpuPipelineCache {
     cache: wgpu::PipelineCache,
-    store: WgpuCacheFile,
-    save_lock: Mutex<()>,
-    saved_hash: AtomicU64,
+    target: SaveTarget,
 }
 
 impl WgpuPipelineCache {
@@ -622,7 +734,18 @@ impl WgpuPipelineCache {
                 fallback: true,
             })
         };
-        Some(Self { cache, store, save_lock: Mutex::new(()), saved_hash: AtomicU64::new(initial_hash) })
+        let worker_cache = cache.clone();
+        let target = match DebouncedCacheWriter::spawn(
+            store,
+            initial_hash,
+            WGPU_SAVE_DEBOUNCE,
+            WGPU_SAVE_MAX_DELAY,
+            move || worker_cache.get_data(),
+        ) {
+            Ok(writer) => SaveTarget::Async(writer),
+            Err(store) => SaveTarget::Sync { store, saved_hash: Mutex::new(initial_hash) },
+        };
+        Some(Self { cache, target })
     }
 
     pub(crate) fn cache(&self) -> &wgpu::PipelineCache {
@@ -630,19 +753,12 @@ impl WgpuPipelineCache {
     }
 
     pub(crate) fn save(&self) {
-        let _guard = self.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(data) = self.cache.get_data() else {
-            return;
-        };
-        if data.is_empty() {
-            return;
-        }
-        let hash = fnv1a_64(FNV_OFFSET, data.iter().copied());
-        if hash == self.saved_hash.load(Ordering::Acquire) {
-            return;
-        }
-        if self.store.save(&data) {
-            self.saved_hash.store(hash, Ordering::Release);
+        match &self.target {
+            SaveTarget::Async(writer) => writer.trigger(),
+            SaveTarget::Sync { store, saved_hash } => {
+                let mut hash = saved_hash.lock().unwrap_or_else(PoisonError::into_inner);
+                flush_wgpu_cache(store, &mut hash, &|| self.cache.get_data());
+            }
         }
     }
 }
@@ -891,5 +1007,40 @@ mod tests {
         assert_eq!(cache.get(3, b"k3"), None);
         assert_eq!(cache.get(1, b"k1"), Some(&b"v1"[..]));
         assert_eq!(cache.get(4, b"k4"), Some(&b"v4"[..]));
+    }
+
+    #[test]
+    fn debounced_wgpu_cache_writer_coalesces_bursts_and_flushes_on_drop() {
+        let temp = TempDir::new("wgpu-debounce");
+        let ns = CacheNamespace::with_parts(SKIA_VERSION, "vulkan", 64, "nvidia:debounce");
+        let store = WgpuCacheFile::open(&temp.0, &ns).unwrap();
+        let fetches = Arc::new(AtomicU64::new(0));
+        let payload = Arc::new(Mutex::new(b"v1-pipeline-blob".to_vec()));
+        let worker_fetches = Arc::clone(&fetches);
+        let worker_payload = Arc::clone(&payload);
+        let Ok(writer) = DebouncedCacheWriter::spawn(
+            store,
+            0,
+            Duration::from_millis(40),
+            Duration::from_millis(200),
+            move || {
+                worker_fetches.fetch_add(1, Ordering::Relaxed);
+                Some(worker_payload.lock().unwrap_or_else(PoisonError::into_inner).clone())
+            },
+        ) else {
+            panic!("spawn debounced writer");
+        };
+
+        for _ in 0..8 {
+            writer.trigger();
+        }
+        *payload.lock().unwrap_or_else(PoisonError::into_inner) = b"v2-pipeline-blob".to_vec();
+        writer.trigger();
+        drop(writer);
+
+        let count = fetches.load(Ordering::Relaxed);
+        assert!((1..=2).contains(&count));
+        let reopened = WgpuCacheFile::open(&temp.0, &ns).unwrap();
+        assert_eq!(reopened.load().as_deref(), Some(&b"v2-pipeline-blob"[..]));
     }
 }

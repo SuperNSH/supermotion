@@ -17,7 +17,7 @@ const DEFAULT_VK_API_VERSION: &str = "1.0.0";
 #[cfg(target_os = "linux")]
 const MAX_SIBLING_PRELOADS: usize = 8;
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 const DEFAULT_NVIDIA_EGL_PATHS: &[&str] = &[
     "/usr/lib64-nvidia/libEGL_nvidia.so.0",
     "/usr/local/nvidia/lib64/libEGL_nvidia.so.0",
@@ -396,7 +396,7 @@ fn push_unique_path(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path: P
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn candidate_nvidia_egl_paths_from(ld_library_path: Option<&str>, base_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -739,6 +739,8 @@ mod tests {
         assert_eq!(format_vk_api_version(v1_4_0), "1.4.0");
     }
 
+    // why: Linux Vulkan ICD loader uses POSIX '/' paths and ':' lists, which collide with Windows drive prefixes and '\'.
+    #[cfg(unix)]
     #[test]
     fn resolve_manifest_library_path_resolves_relative_dirs_but_preserves_bare_sonames() {
         let manifest = Path::new("/opt/nvidia/icd.d/nvidia.json");
@@ -796,6 +798,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn explicit_broken_glx_override_is_replaced_while_llvmpipe_and_custom_overrides_stay() {
         let dir = TempDir::new("explicit");
@@ -892,6 +895,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn stale_non_glx_nvidia_manifest_and_vksc_manifest_are_handled_correctly() {
         let dir = TempDir::new("stale-egl");
@@ -979,6 +983,7 @@ mod tests {
         assert_eq!(parse_icd_library_path("not json"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn candidate_paths_prioritize_ld_library_path_absolutize_and_deduplicate() {
         let candidates = candidate_nvidia_egl_paths_from(
@@ -1021,6 +1026,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn colab_headless_scenario_synthesizes_egl_manifest_and_preserves_llvmpipe_and_extra_fallbacks() {
         let dir = TempDir::new("colab");

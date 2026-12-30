@@ -224,7 +224,6 @@ struct Motion {
     contacts: events::Contacts,
 }
 
-#[derive(Default)]
 struct Surface {
     before: Vec<[f32; 3]>,
     now: Vec<[f32; 3]>,
@@ -245,11 +244,17 @@ fn simulate(scene: &Scene, job: &Job) -> Result<Motion, Error> {
     let mut before = now.clone();
     let mut soft = Vec::with_capacity(scene.soft.len());
     for (index, thing) in scene.soft.iter().enumerate() {
-        let mut surface = Surface::default();
+        let mut surface = Surface {
+            now: Vec::with_capacity(thing.particles()),
+            before: Vec::with_capacity(thing.particles()),
+            frames: if thing.tears { Vec::with_capacity(job.frames as usize) } else { Vec::new() },
+            points: if thing.tears { Vec::new() } else { Vec::with_capacity(thing.particles() * job.frames as usize) },
+            faces: Vec::new(),
+        };
         sim.particles(index, &mut surface.now)?;
         surface.before.clone_from(&surface.now);
         if !thing.tears {
-            surface.faces = sim.faces(index);
+            surface.faces = sim.faces(index).to_vec();
         }
         soft.push(surface);
     }
@@ -289,27 +294,48 @@ fn simulate(scene: &Scene, job: &Job) -> Result<Motion, Error> {
         }
         (job.progress)(frame + 1);
         for (index, surface) in soft.iter_mut().enumerate() {
-            surface.frames.push(match part {
-                Some(t) => surface
-                    .before
-                    .iter()
-                    .zip(&surface.now)
-                    .map(|(a, b)| std::array::from_fn(|axis| a[axis] + (b[axis] - a[axis]) * t))
-                    .collect(),
-                None => surface.now.clone(),
-            });
             if scene.soft[index].tears {
-                surface.faces.extend(sim.faces(index));
+                surface.frames.push(match part {
+                    Some(t) => surface
+                        .before
+                        .iter()
+                        .zip(&surface.now)
+                        .map(|(a, b)| std::array::from_fn(|axis| a[axis] + (b[axis] - a[axis]) * t))
+                        .collect(),
+                    None => surface.now.clone(),
+                });
+                let faces = sim.faces(index);
+                if frame == 0 {
+                    surface.faces.reserve(faces.len() * job.frames as usize);
+                }
+                surface.faces.extend_from_slice(faces);
+            } else {
+                match part {
+                    Some(t) => surface.points.extend(
+                        surface
+                            .before
+                            .iter()
+                            .zip(&surface.now)
+                            .map(|(a, b)| std::array::from_fn(|axis| a[axis] + (b[axis] - a[axis]) * t)),
+                    ),
+                    None => surface.points.extend_from_slice(&surface.now),
+                }
             }
         }
     }
     for (index, surface) in soft.iter_mut().enumerate() {
+        if !scene.soft[index].tears {
+            continue;
+        }
         let total = surface.now.len();
-        for mut row in std::mem::take(&mut surface.frames) {
+        surface.points.reserve(total * surface.frames.len());
+        for row in std::mem::take(&mut surface.frames) {
+            let base = surface.points.len();
+            surface.points.extend_from_slice(&row);
             for particle in row.len()..total {
-                row.push(row[sim.source(index, particle)]);
+                let copy = surface.points[base + sim.source(index, particle)];
+                surface.points.push(copy);
             }
-            surface.points.append(&mut row);
         }
     }
     Ok(Motion { poses: records, soft, contacts: sim.contacts })

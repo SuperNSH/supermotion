@@ -1539,7 +1539,7 @@ impl Frames {
 
 struct Feed {
     demand: Arc<Mutex<Demand>>,
-    process: Option<FfmpegProcess>,
+    process: Arc<Mutex<Option<FfmpegProcess>>>,
     killer: DecoderKill,
     generation: u64,
     frames: Option<Receiver<Frame>>,
@@ -1552,6 +1552,7 @@ struct ReadAheadContext {
     source: VideoSource,
     start: usize,
     demand: Arc<Mutex<Demand>>,
+    process: Arc<Mutex<Option<FfmpegProcess>>>,
     sender: SyncSender<Frame>,
     killer: DecoderKill,
     generation: u64,
@@ -1572,7 +1573,7 @@ impl Feed {
         rgba_pool: BufferPool,
     ) -> Result<Self, MediaError> {
         let decoder = Frames::open(source, start, killer, generation)?;
-        let process = decoder.process();
+        let process = Arc::new(Mutex::new(decoder.process()));
         let demand = Arc::new(Mutex::new(demand));
         let hw_failed = Arc::new(AtomicBool::new(false));
         let (sender, frames) = mpsc::sync_channel(ahead);
@@ -1580,6 +1581,7 @@ impl Feed {
             source: source.clone(),
             start,
             demand: Arc::clone(&demand),
+            process: Arc::clone(&process),
             sender,
             killer: killer.clone(),
             generation,
@@ -1643,15 +1645,18 @@ impl Feed {
 
 fn read_ahead(decoder: Frames, ctx: ReadAheadContext) {
     let source = ctx.source.clone();
-    let start = ctx.start;
     let killer = ctx.killer.clone();
     let generation = ctx.generation;
-    read_ahead_with(decoder, &ctx, move || {
-        Decoder::open_with_hw(&source, start, &killer, generation, None).map(Frames::Ffmpeg)
+    read_ahead_with(decoder, &ctx, move |restart_at| {
+        Decoder::open_with_hw(&source, restart_at, &killer, generation, None).map(Frames::Ffmpeg)
     });
 }
 
-fn read_ahead_with(mut decoder: Frames, ctx: &ReadAheadContext, open_sw: impl FnOnce() -> Result<Frames, MediaError>) {
+fn read_ahead_with(
+    mut decoder: Frames,
+    ctx: &ReadAheadContext,
+    open_sw: impl FnOnce(usize) -> Result<Frames, MediaError>,
+) {
     let source = &ctx.source;
     let mut hw_packing = source.hw_decode.as_ref().map(|hw| hw.plane_format.packing());
     let frame_len = source.raw_len();
@@ -1677,29 +1682,58 @@ fn read_ahead_with(mut decoder: Frames, ctx: &ReadAheadContext, open_sw: impl Fn
                 return;
             }
             Err(error) => {
-                if index == ctx.start
-                    && source.hw_decode.is_some()
+                if source.hw_decode.is_some()
                     && source.decode_mode == DecodeMode::Auto
                     && let Some(open_sw) = open_sw.take()
                 {
                     ctx.hw_failed.store(true, Ordering::Release);
                     log::warn!(
                         target: USER_LOG_TARGET,
-                        "Hardware video decode failed ({error}); falling back to deterministic CPU decode"
+                        "Hardware video decode failed at frame {index} ({error}); falling back to deterministic CPU decode"
                     );
-                    if let Ok(mut sw_decoder) = open_sw() {
+                    let sw_start = if index == ctx.start { ctx.start } else { source.info().decode_start(index) };
+                    if let Ok(mut sw_decoder) = open_sw(sw_start) {
+                        *ctx.process.lock().unwrap_or_else(PoisonError::into_inner) = sw_decoder.process();
                         let mut sw_buf = frame_pool.take(frame_len);
-                        let retry = match sw_decoder.read_into(&mut sw_buf) {
-                            Ok(true) => {
-                                let demand = *ctx.demand.lock().unwrap_or_else(PoisonError::into_inner);
-                                hw_packing = None;
-                                decoder = sw_decoder;
+                        let mut skip_result = Ok(true);
+                        for _ in sw_start..index {
+                            if ctx.killer.generation() != ctx.generation {
                                 frame_pool.give(buffer);
-                                Ok((
-                                    index,
-                                    Decoded::new(source, sw_buf, demand, index, &ctx.raw_pool, &ctx.rgba_pool, None),
-                                ))
+                                frame_pool.give(sw_buf);
+                                let _ = ctx.sender.try_send(Err(decode_cancelled()));
+                                return;
                             }
+                            match sw_decoder.read_into(&mut sw_buf) {
+                                Ok(true) => {}
+                                other => {
+                                    skip_result = other;
+                                    break;
+                                }
+                            }
+                        }
+                        let retry = match skip_result {
+                            Ok(true) => match sw_decoder.read_into(&mut sw_buf) {
+                                Ok(true) => {
+                                    let demand = *ctx.demand.lock().unwrap_or_else(PoisonError::into_inner);
+                                    hw_packing = None;
+                                    decoder = sw_decoder;
+                                    frame_pool.give(buffer);
+                                    Ok((
+                                        index,
+                                        Decoded::new(source, sw_buf, demand, index, &ctx.raw_pool, &ctx.rgba_pool, None),
+                                    ))
+                                }
+                                Ok(false) => {
+                                    frame_pool.give(buffer);
+                                    frame_pool.give(sw_buf);
+                                    return;
+                                }
+                                Err(sw_err) => {
+                                    frame_pool.give(buffer);
+                                    frame_pool.give(sw_buf);
+                                    Err(sw_err)
+                                }
+                            },
                             Ok(false) => {
                                 frame_pool.give(buffer);
                                 frame_pool.give(sw_buf);
@@ -1741,7 +1775,7 @@ fn read_ahead_with(mut decoder: Frames, ctx: &ReadAheadContext, open_sw: impl Fn
 
 impl Drop for Feed {
     fn drop(&mut self) {
-        if let Some(process) = &self.process {
+        if let Some(process) = self.process.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
             process.kill();
         }
         self.frames = None;
@@ -2036,10 +2070,10 @@ impl Decoders {
         let reader = &mut self.readers[slot];
         reader.feed = None;
         reader.window.clear();
-        reader.source = effective.clone();
+        reader.source = effective;
         reader.window_len = (window / frame_len.max(1)).clamp(MIN_WINDOW, MAX_WINDOW);
         reader.feed = Some(Feed::open(
-            &effective,
+            &reader.source,
             start,
             demand,
             &self.killer,
@@ -2445,6 +2479,7 @@ mod tests {
                 source: source.clone(),
                 start: 0,
                 demand: Arc::clone(&demand),
+                process: Arc::new(Mutex::new(None)),
                 sender,
                 killer: killer.clone(),
                 generation,
@@ -2453,12 +2488,12 @@ mod tests {
                 hw_failed: Arc::clone(&hw_failed),
             };
             let worker = thread::spawn(move || {
-                read_ahead_with(hw_frames, &ctx, move || Ok(sw_frames));
+                read_ahead_with(hw_frames, &ctx, move |_| Ok(sw_frames));
             });
 
             let feed = Feed {
                 demand,
-                process: None,
+                process: Arc::new(Mutex::new(None)),
                 killer,
                 generation,
                 frames: Some(receiver),
@@ -2515,5 +2550,123 @@ mod tests {
         assert_eq!(decoders.resolve_cached_hw_decode(&clip).unwrap(), None);
         decoders.forget(clip.path());
         assert!(!decoders.hw_resolved.contains_key(clip.path()));
+    }
+
+    #[test]
+    fn mid_stream_hw_failure_falls_back_to_cpu_at_keyframe_and_continues() {
+        let planes = Planes {
+            format: PlaneFormat { chroma: Chroma::Yuv420, depth: 8, alpha: false },
+            colour: Colour::default(),
+            premultiplied: false,
+            width: 4,
+            height: 4,
+        };
+        let developer = Arc::new(Developer::new(planes, None));
+        let hw_selection = HwDecodeSelection {
+            backend: HwDecodeBackend::Nvdec,
+            plane_format: HwDecodePlaneFormat::Nv12,
+            use_cuvid: false,
+            codec: "h264".into(),
+        };
+        let info = Arc::new(SourceInfo {
+            codec: "h264".into(),
+            width: 4,
+            height: 4,
+            stream: 0,
+            pts: vec![0.0, 0.04, 0.08],
+            keys: vec![0],
+            last_duration: Some(0.04),
+            start_time: 0.0,
+            has_audio: false,
+            vp9_alpha: false,
+            untagged_hd: false,
+            stretched_width: None,
+            pix_fmt: "yuv420p".into(),
+            planes: Some(planes),
+            rounding: 0.0,
+            native: false,
+        });
+        let source = VideoSource {
+            path: PathBuf::from("midstream.mp4"),
+            info,
+            developer: Some(developer.clone()),
+            hw_decode: Some(hw_selection),
+            decode_mode: DecodeMode::Auto,
+        };
+        let make_nv12 = |y: u8, u: u8, v: u8| {
+            let mut out = vec![y; 16];
+            for _ in 0..4 {
+                out.push(u);
+                out.push(v);
+            }
+            out
+        };
+        let make_planar = |y: u8, u: u8, v: u8| {
+            let mut out = vec![y; 16];
+            out.extend_from_slice(&[u; 4]);
+            out.extend_from_slice(&[v; 4]);
+            out
+        };
+        let f0_nv12 = make_nv12(100, 128, 128);
+        let f0_planar = make_planar(100, 128, 128);
+        let f1_planar = make_planar(140, 80, 180);
+        let f2_planar = make_planar(180, 160, 100);
+
+        let raw_pool = BufferPool::default();
+        let rgba_pool = BufferPool::default();
+        let killer = DecoderKill::default();
+        let generation = killer.generation();
+        let demand = Arc::new(Mutex::new(Demand { from: 0, view: View::default() }));
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let hw_failed = Arc::new(AtomicBool::new(false));
+        let hw_frames = Frames::Mock(VecDeque::from([
+            Ok(f0_nv12),
+            Err(MediaError::ffmpeg_failed("mid-stream hw failure", "nvdec")),
+        ]));
+        let sw_frames = Frames::Mock(VecDeque::from([Ok(f0_planar), Ok(f1_planar.clone()), Ok(f2_planar.clone())]));
+        let ctx = ReadAheadContext {
+            source: source.clone(),
+            start: 0,
+            demand: Arc::clone(&demand),
+            process: Arc::new(Mutex::new(None)),
+            sender,
+            killer: killer.clone(),
+            generation,
+            raw_pool,
+            rgba_pool,
+            hw_failed: Arc::clone(&hw_failed),
+        };
+        let worker = thread::spawn(move || {
+            read_ahead_with(hw_frames, &ctx, move |restart_at| {
+                assert_eq!(restart_at, 0);
+                Ok(sw_frames)
+            });
+        });
+        let mut feed = Feed {
+            demand,
+            process: Arc::new(Mutex::new(None)),
+            killer,
+            generation,
+            frames: Some(receiver),
+            worker: Some(worker),
+            hw_failed: Arc::clone(&hw_failed),
+            next: 0,
+        };
+        let mut received = Vec::new();
+        while let Some((idx, mut dec)) = feed.next_frame().unwrap() {
+            received.push((idx, dec.picture(&source, View::default()).unwrap()));
+        }
+        assert!(hw_failed.load(Ordering::Acquire));
+        assert_eq!(received.len(), 3);
+        assert_eq!(received.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![0, 1, 2]);
+        let ref_pool = BufferPool::default();
+        assert_eq!(
+            received[1].1.rgba().as_slice(),
+            developer.develop_packed(&f1_planar, View::default(), PlanePacking::Planar, &ref_pool).rgba().as_slice()
+        );
+        assert_eq!(
+            received[2].1.rgba().as_slice(),
+            developer.develop_packed(&f2_planar, View::default(), PlanePacking::Planar, &ref_pool).rgba().as_slice()
+        );
     }
 }

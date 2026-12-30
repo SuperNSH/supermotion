@@ -4,7 +4,7 @@ use std::{
     ffi::OsString,
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -17,7 +17,7 @@ use std::{
         unix::process::CommandExt,
     },
     process::{ChildStdin, Command, ExitStatus, Stdio},
-    sync::{OnceLock, atomic::AtomicBool},
+    sync::OnceLock,
     thread::{self, JoinHandle},
 };
 
@@ -27,7 +27,7 @@ use crate::{
 #[cfg(target_os = "linux")]
 use crate::{
     EncodeSummary, FfmpegProcess, Frame, FrameLayout, ffmpeg::read_stderr, ffmpeg_binary, ffmpeg_installed,
-    nv12_from_straight, util::stderr_tail,
+    util::stderr_tail,
 };
 
 const NVENCAPI_VERSION: u32 = 0x0100_000c;
@@ -1320,8 +1320,9 @@ impl NvencPixelPool {
             size: self.inner.size,
             pitch: self.inner.pitch,
             owner,
+            ready: AtomicBool::new(true),
             ready_wait: Mutex::new(GpuWaitState::Ready),
-            lease: Arc::new(NvencSlotLease { slot_id, pool: self.inner.clone() }),
+            lease: NvencSlotLease { slot_id, pool: self.inner.clone() },
         }
     }
 
@@ -1343,8 +1344,9 @@ pub struct NvencPixelBuffer {
     size: FrameSize,
     pitch: u32,
     owner: Arc<dyn Any + Send + Sync>,
+    ready: AtomicBool,
     ready_wait: Mutex<GpuWaitState>,
-    lease: Arc<NvencSlotLease>,
+    lease: NvencSlotLease,
 }
 
 impl NvencPixelBuffer {
@@ -1363,18 +1365,28 @@ impl NvencPixelBuffer {
     pub fn set_gpu_wait(&self, wait: impl FnOnce() -> Result<(), String> + Send + 'static) {
         let mut state = self.ready_wait.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         *state = GpuWaitState::Pending(Box::new(wait));
+        self.ready.store(false, Ordering::Release);
     }
 
     pub(crate) fn wait_gpu(&self) -> Result<(), String> {
+        if self.ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut state = self.ready_wait.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         match std::mem::replace(&mut *state, GpuWaitState::Ready) {
-            GpuWaitState::Ready => Ok(()),
+            GpuWaitState::Ready => {
+                self.ready.store(true, Ordering::Release);
+                Ok(())
+            }
             GpuWaitState::Failed(message) => {
                 *state = GpuWaitState::Failed(message.clone());
                 Err(message)
             }
             GpuWaitState::Pending(wait) => match wait() {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    self.ready.store(true, Ordering::Release);
+                    Ok(())
+                }
                 Err(message) => {
                     *state = GpuWaitState::Failed(message.clone());
                     Err(message)
@@ -2094,6 +2106,7 @@ pub struct NvencDirectEncoder {
     ts_writer: Option<MpegTsWriter>,
     drain_tracker: SyncDrainTracker,
     upload_scratch: Vec<u8>,
+    completed_slots: Vec<EncodedSlot>,
     frames_written: u64,
     finished: bool,
 }
@@ -2348,6 +2361,7 @@ impl NvencDirectEncoder {
             ts_writer,
             drain_tracker: SyncDrainTracker::default(),
             upload_scratch: Vec::new(),
+            completed_slots: Vec::new(),
             frames_written: 0,
             finished: false,
         })
@@ -2506,9 +2520,15 @@ impl NvencDirectEncoder {
             FrameLayout::Nv12 => pack_nv12_pitched(frame.data(), size, pitch, &mut self.upload_scratch),
             FrameLayout::Yuv420p => pack_yuv420p_to_nv12_pitched(frame.data(), size, pitch, &mut self.upload_scratch),
             FrameLayout::Rgba => {
-                let mut nv12 = vec![0u8; size.pixel_count() * 3 / 2];
-                nv12_from_straight(frame.data(), size.width as usize, size.height as usize, &mut nv12)?;
-                pack_nv12_pitched(&nv12, size, pitch, &mut self.upload_scratch);
+                let bytes = nv12_pitched_bytes(pitch, size.height);
+                self.upload_scratch.resize(bytes, 0);
+                crate::yuv::nv12_from_straight_strided(
+                    frame.data(),
+                    size.width as usize,
+                    size.height as usize,
+                    pitch as usize,
+                    &mut self.upload_scratch,
+                )?;
             }
         }
         let fallback_id = self.gpu.acquire_fallback_slot(size, pitch)?;
@@ -2537,7 +2557,8 @@ impl NvencDirectEncoder {
 
     fn drain_in_flight(&mut self, count: usize) -> Result<(), MediaError> {
         let to_drain = count.min(self.gpu.in_flight.len());
-        let mut completed_slots = Vec::with_capacity(to_drain);
+        let mut completed_slots = std::mem::take(&mut self.completed_slots);
+        completed_slots.clear();
         let result = (|| -> Result<(), MediaError> {
             for _ in 0..to_drain {
                 let Some(entry) = self.gpu.in_flight.pop_front() else {
@@ -2584,9 +2605,10 @@ impl NvencDirectEncoder {
             }
             Ok(())
         })();
-        for slot in completed_slots {
+        for slot in completed_slots.drain(..) {
             self.gpu.release_encoded_slot(slot);
         }
+        self.completed_slots = completed_slots;
         result
     }
 
@@ -2599,7 +2621,7 @@ impl NvencDirectEncoder {
             stdin.write_all(packets)
         } else if self.config.codec == Codec::Av1 {
             let header = ivf_frame_header(bytes.len() as u32, output_ts);
-            stdin.write_all(&header).and_then(|()| stdin.write_all(bytes))
+            write_all_vectored(stdin, &header, bytes)
         } else {
             stdin.write_all(bytes)
         };
@@ -2646,6 +2668,27 @@ impl Drop for NvencDirectEncoder {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn write_all_vectored(writer: &mut impl std::io::Write, mut first: &[u8], mut second: &[u8]) -> std::io::Result<()> {
+    use std::io::{ErrorKind, IoSlice};
+
+    while !first.is_empty() {
+        let bufs = [IoSlice::new(first), IoSlice::new(second)];
+        match writer.write_vectored(&bufs) {
+            Ok(0) => return Err(std::io::Error::new(ErrorKind::WriteZero, "failed to write whole vectored buffer")),
+            Ok(n) if n >= first.len() => {
+                let rem = n - first.len();
+                first = &[];
+                second = &second[rem..];
+            }
+            Ok(n) => first = &first[n..],
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    writer.write_all(second)
+}
+
 #[cfg(target_os = "linux")]
 fn enlarge_muxer_pipe(pipe: &ChildStdin) {
     const PIPE_BUF_SIZES: [libc::c_int; 3] = [4 << 20, 1 << 20, 512 << 10];
@@ -2672,6 +2715,64 @@ mod tests {
 
     fn test_config(output: &str, codec: Codec, frames: u64) -> EncoderConfig {
         EncoderConfig::new(output, FrameSize::new(1920, 1080), Fps::new(30, 1), frames, codec)
+    }
+
+    #[test]
+    fn write_all_vectored_handles_partial_and_interrupted_writes() {
+        use std::io::{Error, ErrorKind, IoSlice, Write};
+
+        struct ChunkedWriter {
+            limit: usize,
+            interrupt_every: usize,
+            calls: usize,
+            out: Vec<u8>,
+        }
+
+        impl Write for ChunkedWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if self.calls.is_multiple_of(self.interrupt_every) {
+                    return Err(Error::new(ErrorKind::Interrupted, "eintr"));
+                }
+                let take = buf.len().min(self.limit);
+                self.out.extend_from_slice(&buf[..take]);
+                Ok(take)
+            }
+
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if self.calls.is_multiple_of(self.interrupt_every) {
+                    return Err(Error::new(ErrorKind::Interrupted, "eintr"));
+                }
+                let mut left = self.limit;
+                let mut written = 0;
+                for slice in bufs {
+                    if left == 0 {
+                        break;
+                    }
+                    let take = slice.len().min(left);
+                    self.out.extend_from_slice(&slice[..take]);
+                    left -= take;
+                    written += take;
+                }
+                Ok(written)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let header = ivf_frame_header(9, 42);
+        let payload = b"av1-frame";
+        for limit in [1, 5, 12, 15, 64] {
+            let mut writer = ChunkedWriter { limit, interrupt_every: 3, calls: 0, out: Vec::new() };
+            write_all_vectored(&mut writer, &header, payload).unwrap();
+            let mut expected = Vec::new();
+            expected.extend_from_slice(&header);
+            expected.extend_from_slice(payload);
+            assert_eq!(writer.out, expected, "limit={limit}");
+        }
     }
 
     #[test]

@@ -17,6 +17,8 @@ use skia_safe::{
 use crate::gpu_context::VulkanExternalBuffer;
 #[cfg(target_os = "linux")]
 use crate::gpu_yuv::ExternalYuv;
+#[cfg(target_os = "macos")]
+use crate::gpu_yuv::BiplanarYuv;
 use crate::{
     RenderError,
     gpu::{SHARED_TEXTURE_USAGES, ShaderScratch},
@@ -29,8 +31,13 @@ use crate::{
 const RESOURCE_CACHE_BYTES: usize = 512 << 20;
 const POOLED_TEXTURES: usize = 16;
 const POOLED_SHADER_TARGETS: usize = 8;
+const POOLED_EXPORT_TEXTURES: usize = 8;
 const MAX_TRACKED_LAYOUTS: usize = 256;
 const DEFERRED_DROP_FRAMES: u64 = 2;
+#[cfg(target_os = "macos")]
+const MAX_IOSURFACE_CACHE: usize = 16;
+#[cfg(target_os = "macos")]
+const IOSURFACE_CACHE_TTL_FRAMES: u64 = 64;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_ASYNC_IN_FLIGHT_FRAMES: usize = 4;
 pub(crate) const MAP_PENDING: u8 = 0;
@@ -93,11 +100,14 @@ pub(crate) struct GpuLane {
     pooled: Vec<wgpu::Texture>,
     shader_target_pool: Vec<wgpu::Texture>,
     shader_targets_used: Vec<wgpu::Texture>,
+    export_pool: Vec<wgpu::Texture>,
     shader_scratch: Option<ShaderScratch>,
-    deferred_drops: Vec<(u64, Arc<wgpu::Texture>)>,
+    deferred_drops: Vec<(u64, Arc<wgpu::Texture>, bool)>,
     yuv: Option<YuvBuffers>,
     #[cfg(target_os = "linux")]
     ext_yuv: Option<ExternalYuv>,
+    #[cfg(target_os = "macos")]
+    biplanar_yuv: BiplanarYuv,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async_in_flight: VecDeque<AsyncInFlight>,
     #[cfg(target_os = "macos")]
@@ -106,6 +116,10 @@ pub(crate) struct GpuLane {
     filter_atlas: Option<FilterAtlas>,
     #[cfg(target_os = "macos")]
     io_surface: Option<IoSurfaceCache>,
+    #[cfg(target_os = "macos")]
+    io_surface_targets: Vec<CachedIoSurfaceTarget>,
+    #[cfg(target_os = "macos")]
+    io_surface_planes: Vec<CachedIoSurfacePlane>,
     pub(crate) unflushed: usize,
     layouts: LayoutTracker,
     pending_wgpu_waits: Vec<QueueSync>,
@@ -117,6 +131,7 @@ pub(crate) struct GpuLane {
 pub(crate) enum ImageLayout {
     ColorAttachment,
     General,
+    Undefined,
     #[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
     ShaderReadOnly,
 }
@@ -209,10 +224,29 @@ struct IoSurfaceCache {
 }
 
 #[cfg(target_os = "macos")]
+struct CachedIoSurfaceTarget {
+    id: u32,
+    size: (i32, i32),
+    mtl_texture: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>,
+    fence_tex: wgpu::Texture,
+    used: u64,
+}
+
+#[cfg(target_os = "macos")]
+struct CachedIoSurfacePlane {
+    id: u32,
+    plane: usize,
+    size: (u32, u32),
+    format: wgpu::TextureFormat,
+    texture: wgpu::Texture,
+    used: u64,
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) struct IoSurfaceTarget {
     pub(crate) surface: Surface,
     pub(crate) key: IoSurfaceKey,
-    pub(crate) texture: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>,
+    pub(crate) fence_tex: wgpu::Texture,
 }
 
 // why: one BackendTexture per image keeps Skia's layout tracking in one MutableTextureState and restores it once.
@@ -249,11 +283,14 @@ impl GpuLane {
             pooled: Vec::new(),
             shader_target_pool: Vec::new(),
             shader_targets_used: Vec::new(),
+            export_pool: Vec::new(),
             shader_scratch: None,
             deferred_drops: Vec::new(),
             yuv: None,
             #[cfg(target_os = "linux")]
             ext_yuv: None,
+            #[cfg(target_os = "macos")]
+            biplanar_yuv: BiplanarYuv::default(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             async_in_flight: VecDeque::new(),
             #[cfg(target_os = "macos")]
@@ -262,6 +299,10 @@ impl GpuLane {
             filter_atlas: None,
             #[cfg(target_os = "macos")]
             io_surface: None,
+            #[cfg(target_os = "macos")]
+            io_surface_targets: Vec::new(),
+            #[cfg(target_os = "macos")]
+            io_surface_planes: Vec::new(),
             unflushed: 0,
             layouts: LayoutTracker::default(),
             pending_wgpu_waits: Vec::new(),
@@ -305,23 +346,79 @@ impl GpuLane {
         (width, height): (i32, i32),
         color_space: Option<skia_safe::ColorSpace>,
     ) -> Option<IoSurfaceTarget> {
-        use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTextureDescriptor, MTLTextureUsage};
+        use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage};
         use skia_safe::{
             gpu::{backend_textures, mtl},
             surface::ContentChangeMode,
         };
-        let device = self.shared.metal_device()?;
-        // SAFETY: a plain descriptor for a 2D BGRA texture of a positive size, without mipmaps.
-        let descriptor = unsafe {
-            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                MTLPixelFormat::BGRA8Unorm,
-                width as usize,
-                height as usize,
-                false,
-            )
+        let io_id = io_surface.id();
+        let frame = self.frame;
+        let (texture, fence_tex) = if io_id != 0
+            && let Some(entry) =
+                self.io_surface_targets.iter_mut().find(|entry| entry.id == io_id && entry.size == (width, height))
+        {
+            entry.used = frame;
+            (entry.mtl_texture.clone(), entry.fence_tex.clone())
+        } else {
+            let device = self.shared.metal_device()?;
+            // SAFETY: a plain descriptor for a 2D BGRA texture of a positive size, without mipmaps.
+            let descriptor = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    MTLPixelFormat::BGRA8Unorm,
+                    width as usize,
+                    height as usize,
+                    false,
+                )
+            };
+            descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            let texture = device.newTextureWithDescriptor_iosurface_plane(&descriptor, io_surface, 0)?;
+            // SAFETY: texture is a live 2D BGRA8Unorm IOSurface-backed MTLTexture matching (width, height).
+            let hal_texture = unsafe {
+                wgpu::hal::metal::Device::texture_from_raw(
+                    texture.clone(),
+                    wgpu::TextureFormat::Bgra8Unorm,
+                    MTLTextureType::Type2D,
+                    1,
+                    1,
+                    wgpu::hal::CopyExtent { width: width as u32, height: height as u32, depth: 1 },
+                    None,
+                )
+            };
+            let desc = wgpu::TextureDescriptor {
+                label: Some("nsh iosurface fence"),
+                size: wgpu::Extent3d { width: width as u32, height: height as u32, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            };
+            // SAFETY: hal_texture wraps the IOSurface-backed MTLTexture rendered by Skia on this same Metal device.
+            let fence_tex = unsafe {
+                self.shared.device().create_texture_from_hal::<wgpu::hal::api::Metal>(
+                    hal_texture,
+                    &desc,
+                    wgpu::TextureUses::COPY_SRC,
+                )
+            };
+            if io_id != 0 {
+                if self.io_surface_targets.len() >= MAX_IOSURFACE_CACHE
+                    && let Some(oldest) =
+                        self.io_surface_targets.iter().enumerate().min_by_key(|(_, e)| e.used).map(|(i, _)| i)
+                {
+                    self.io_surface_targets.swap_remove(oldest);
+                }
+                self.io_surface_targets.push(CachedIoSurfaceTarget {
+                    id: io_id,
+                    size: (width, height),
+                    mtl_texture: texture.clone(),
+                    fence_tex: fence_tex.clone(),
+                    used: frame,
+                });
+            }
+            (texture, fence_tex)
         };
-        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
-        let texture = device.newTextureWithDescriptor_iosurface_plane(&descriptor, io_surface, 0)?;
         // SAFETY: the texture is live for the surface's use; Skia retains its own reference.
         let info = unsafe { mtl::TextureInfo::new(objc2::rc::Retained::as_ptr(&texture).cast()) };
         // SAFETY: the info names a live 2D texture of this size without mipmaps.
@@ -339,7 +436,7 @@ impl GpuLane {
             // why: replace_backend_texture_with_mode preserves canvas state from the previous frame.
             cached.surface.canvas().restore_to_count(1);
             cached.surface.canvas().reset_matrix();
-            return Some(IoSurfaceTarget { surface: cached.surface, key, texture });
+            return Some(IoSurfaceTarget { surface: cached.surface, key, fence_tex });
         }
         let props = surface_props();
         let surface = gpu::surfaces::wrap_backend_texture(
@@ -351,7 +448,7 @@ impl GpuLane {
             color_space,
             Some(&props),
         )?;
-        Some(IoSurfaceTarget { surface, key, texture })
+        Some(IoSurfaceTarget { surface, key, fence_tex })
     }
 
     #[cfg(target_os = "macos")]
@@ -365,8 +462,13 @@ impl GpuLane {
     }
 
     #[cfg(target_os = "macos")]
+    pub(crate) fn bgra_storage_supported(&self) -> bool {
+        gpu_blend::bgra_storage_supported(self.shared.device())
+    }
+
+    #[cfg(target_os = "macos")]
     pub(crate) fn import_io_surface_plane(
-        &self,
+        &mut self,
         io_surface: &objc2_io_surface::IOSurfaceRef,
         plane: usize,
         (width, height): (u32, u32),
@@ -376,8 +478,19 @@ impl GpuLane {
         let mtl_format = match format {
             wgpu::TextureFormat::R8Unorm => MTLPixelFormat::R8Unorm,
             wgpu::TextureFormat::Rg8Unorm => MTLPixelFormat::RG8Unorm,
+            wgpu::TextureFormat::Bgra8Unorm => MTLPixelFormat::BGRA8Unorm,
             _ => return None,
         };
+        let io_id = io_surface.id();
+        let frame = self.frame;
+        if io_id != 0
+            && let Some(entry) = self.io_surface_planes.iter_mut().find(|entry| {
+                entry.id == io_id && entry.plane == plane && entry.size == (width, height) && entry.format == format
+            })
+        {
+            entry.used = frame;
+            return Some(entry.texture.clone());
+        }
         let device = self.shared.metal_device()?;
         // SAFETY: a plain descriptor for a 2D single-mip plane texture of positive size.
         let descriptor = unsafe {
@@ -403,7 +516,7 @@ impl GpuLane {
             )
         };
         let desc = wgpu::TextureDescriptor {
-            label: Some("nsh 420v plane"),
+            label: Some("nsh iosurface plane"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
@@ -412,14 +525,31 @@ impl GpuLane {
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         };
-        // SAFETY: hal_texture wraps a valid IOSurface-backed MTLTexture owned for this frame only.
-        Some(unsafe {
+        // SAFETY: hal_texture wraps a valid IOSurface-backed MTLTexture on this Metal device.
+        let texture = unsafe {
             self.shared.device().create_texture_from_hal::<wgpu::hal::api::Metal>(
                 hal_texture,
                 &desc,
                 wgpu::TextureUses::STORAGE_WRITE_ONLY,
             )
-        })
+        };
+        if io_id != 0 {
+            if self.io_surface_planes.len() >= MAX_IOSURFACE_CACHE
+                && let Some(oldest) =
+                    self.io_surface_planes.iter().enumerate().min_by_key(|(_, e)| e.used).map(|(i, _)| i)
+            {
+                self.io_surface_planes.swap_remove(oldest);
+            }
+            self.io_surface_planes.push(CachedIoSurfacePlane {
+                id: io_id,
+                plane,
+                size: (width, height),
+                format,
+                texture: texture.clone(),
+                used: frame,
+            });
+        }
+        Some(texture)
     }
 
     #[cfg(target_os = "macos")]
@@ -444,57 +574,22 @@ impl GpuLane {
             .ok_or_else(|| "failed to wrap the 420v UV IOSurface plane".to_owned())?;
         let mut encoder =
             self.shared.device().create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh 420v") });
-        gpu_yuv::encode_biplanar(self.shared, &mut encoder, src, &plane_y, &plane_uv)?;
-        let submission = self.shared.queue().submit([encoder.finish()]);
+        gpu_yuv::encode_biplanar_cached(self.shared, &mut self.biplanar_yuv, &mut encoder, src, &plane_y, &plane_uv)?;
         let done = Arc::new(AtomicBool::new(false));
-        let signal = Arc::clone(&done);
-        self.shared.queue().on_submitted_work_done(move || {
-            signal.store(true, Ordering::Release);
-        });
+        let submission = self.shared.submit_wgpu_tracked(
+            encoder.finish(),
+            &mut self.pending_wgpu_waits,
+            Arc::clone(&done),
+        );
         self.track_async_submission(submission.clone(), done, vec![src.clone(), plane_y, plane_uv]);
         Ok(submission)
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn finish_on_gpu_async(
-        &mut self,
-        target_texture: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>,
-        (width, height): (u32, u32),
-    ) -> Option<wgpu::SubmissionIndex> {
-        use objc2_metal::MTLTextureType;
+    pub(crate) fn finish_on_gpu_async(&mut self, fence_tex: wgpu::Texture) -> Option<wgpu::SubmissionIndex> {
         self.context.flush_and_submit().ok()?;
         self.unflushed = 0;
         // why: an empty Metal command buffer has no resource dependency on Skia's render pass; a 1x1 blit from the same MTLTexture establishes a Metal hazard edge before wgpu's fence completes.
-        // SAFETY: target_texture is a live 2D BGRA8Unorm IOSurface-backed MTLTexture matching (width, height).
-        let hal_texture = unsafe {
-            wgpu::hal::metal::Device::texture_from_raw(
-                target_texture,
-                wgpu::TextureFormat::Bgra8Unorm,
-                MTLTextureType::Type2D,
-                1,
-                1,
-                wgpu::hal::CopyExtent { width, height, depth: 1 },
-                None,
-            )
-        };
-        let desc = wgpu::TextureDescriptor {
-            label: Some("nsh iosurface fence"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8Unorm,
-            usage: wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        };
-        // SAFETY: hal_texture wraps the IOSurface-backed MTLTexture rendered by Skia on this same Metal device.
-        let fence_tex = unsafe {
-            self.shared.device().create_texture_from_hal::<wgpu::hal::api::Metal>(
-                hal_texture,
-                &desc,
-                wgpu::TextureUses::COPY_SRC,
-            )
-        };
         let fence_buf = self.metal_fence_buf.get_or_insert_with(|| {
             self.shared.device().create_buffer(&wgpu::BufferDescriptor {
                 label: Some("nsh iosurface fence buf"),
@@ -519,12 +614,12 @@ impl GpuLane {
             },
             wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         );
-        let submission = self.shared.queue().submit([encoder.finish()]);
         let done = Arc::new(AtomicBool::new(false));
-        let signal = Arc::clone(&done);
-        self.shared.queue().on_submitted_work_done(move || {
-            signal.store(true, Ordering::Release);
-        });
+        let submission = self.shared.submit_wgpu_tracked(
+            encoder.finish(),
+            &mut self.pending_wgpu_waits,
+            Arc::clone(&done),
+        );
         self.track_async_submission(submission.clone(), done, vec![fence_tex]);
         Some(submission)
     }
@@ -647,6 +742,28 @@ impl GpuLane {
         texture
     }
 
+    pub(crate) fn export_texture(&mut self, (width, height): (u32, u32)) -> Arc<wgpu::Texture> {
+        if let Some(index) =
+            self.export_pool.iter().position(|texture| (texture.width(), texture.height()) == (width, height))
+        {
+            let texture = self.export_pool.remove(index);
+            self.set_texture_layout(&texture, ImageLayout::ShaderReadOnly);
+            return Arc::new(texture);
+        }
+        let texture = self.shared.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("nsh shared cache"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: SHARED_TEXTURE_USAGES,
+            view_formats: &[],
+        });
+        self.set_texture_layout(&texture, ImageLayout::Undefined);
+        Arc::new(texture)
+    }
+
     fn clear(&mut self, texture: &wgpu::Texture) {
         let view = texture.create_view(&Default::default());
         let mut encoder = self.shared.device().create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -707,7 +824,6 @@ impl GpuLane {
         &mut self,
         texture: &wgpu::Texture,
         dst: &VulkanExternalBuffer,
-        from_blend: bool,
     ) -> Result<wgpu::SubmissionIndex, String> {
         let (submission, done) = gpu_yuv::encode_to_external_nv12(
             self.shared,
@@ -717,9 +833,7 @@ impl GpuLane {
             dst.pitch(),
             &mut self.pending_wgpu_waits,
         )?;
-        if !from_blend {
-            self.set_texture_layout(texture, ImageLayout::ShaderReadOnly);
-        }
+        self.set_texture_layout(texture, ImageLayout::ShaderReadOnly);
         self.track_async_submission(submission.clone(), done, vec![texture.clone()]);
         Ok(submission)
     }
@@ -842,7 +956,7 @@ impl GpuLane {
         ok && submitted
     }
 
-    pub(crate) fn hand_back_readonly(&mut self, surface: &mut Surface) -> bool {
+    pub(crate) fn hand_back_readonly(&mut self, surface: &mut Surface, texture: &wgpu::Texture) -> bool {
         let state = readonly_handed_back_state(self.shared);
         self.unflushed = self.unflushed.saturating_sub(1);
         let _queue = self.context.lock_queue();
@@ -851,6 +965,9 @@ impl GpuLane {
         let sync = if self.shared.is_multi_queue() { gpu::SyncCpu::Yes } else { gpu::SyncCpu::No };
         let ok = self.context.flush_surface_with_texture_state(surface, &FlushInfo::default(), state.as_ref()).is_ok()
             && self.context.submit(sync);
+        if ok {
+            self.set_texture_layout(texture, ImageLayout::ShaderReadOnly);
+        }
         if !self.shared.is_multi_queue() {
             self.gpu_in_flight = true;
         }
@@ -988,9 +1105,76 @@ impl GpuLane {
         Some(owned)
     }
 
+    pub(crate) fn copy_filter_output(&mut self, out_tex: &wgpu::Texture, (w, h): (u32, u32)) -> Option<Image> {
+        let mut out_surface = self.surface((w as i32, h as i32))?;
+        self.drain_skia_waits_into(&mut out_surface);
+        let borrowed = self.texture_image(out_tex, true)?;
+        let src_rect = skia_safe::Rect::from_xywh(0.0, 0.0, w as f32, h as f32);
+        let mut paint = skia_safe::Paint::default();
+        paint.set_blend_mode(skia_safe::BlendMode::Src);
+        out_surface.canvas().draw_image_rect_with_sampling_options(
+            &borrowed,
+            Some((&src_rect, skia_safe::canvas::SrcRectConstraint::Strict)),
+            src_rect,
+            skia_safe::SamplingOptions::new(skia_safe::FilterMode::Nearest, skia_safe::MipmapMode::None),
+            &paint,
+        );
+        let _queue = self.context.lock_queue();
+        let signal_sync = self.shared.acquire_skia_signal_sync();
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let signaled_by_skia = {
+            let mut backend_sems = signal_sync.map(|sync| [sync.to_skia_semaphore()]);
+            let mut info = FlushInfo::default();
+            if let Some(sems) = backend_sems.as_mut() {
+                // SAFETY: `backend_sems` lives until after `flush_surface_with_texture_state` returns.
+                unsafe { info.set_signal_semaphores(sems) };
+            }
+            match self.context.flush_surface_with_texture_state(&mut out_surface, &info, None) {
+                Ok(submitted) => submitted == gpu::SemaphoresSubmitted::Yes,
+                Err(error) => error.submitted == gpu::SemaphoresSubmitted::Yes,
+            }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let signaled_by_skia = {
+            let _ = signal_sync;
+            let _ = self.context.flush_surface(&mut out_surface);
+            false
+        };
+        if self.shared.backend() == wgpu::Backend::Vulkan
+            && let Some(idx) = self.borrowed.iter().position(|b| !b.readonly && b.texture == *out_tex)
+        {
+            let entry = self.borrowed.remove(idx);
+            if entry.layout != ImageLayout::ShaderReadOnly
+                && let Some(state) = handed_back_state(self.shared, entry.layout)
+            {
+                self.context.set_backend_texture_state(&entry.backend, &state);
+                self.restoring.push(entry);
+            }
+        }
+        let submitted = self.context.submit(None);
+        if let Some(sync) = signal_sync {
+            if signaled_by_skia && submitted {
+                self.pending_wgpu_waits.push(sync);
+            } else if signaled_by_skia {
+                let _ = self.context.submit(gpu::SyncCpu::Yes);
+                self.shared.destroy_sync(sync);
+            } else {
+                self.shared.recycle_unused_sync(sync);
+            }
+        }
+        self.gpu_in_flight = true;
+        Some(out_surface.image_snapshot())
+    }
+
+    #[cfg(test)]
     pub(crate) fn defer_drop(&mut self, textures: impl IntoIterator<Item = Arc<wgpu::Texture>>) {
         let frame = self.frame;
-        self.deferred_drops.extend(textures.into_iter().map(|texture| (frame, texture)));
+        self.deferred_drops.extend(textures.into_iter().map(|texture| (frame, texture, false)));
+    }
+
+    pub(crate) fn defer_drop_export(&mut self, textures: impl IntoIterator<Item = Arc<wgpu::Texture>>) {
+        let frame = self.frame;
+        self.deferred_drops.extend(textures.into_iter().map(|texture| (frame, texture, true)));
     }
 
     pub(crate) fn release_held(&mut self) {
@@ -1038,9 +1222,20 @@ impl GpuLane {
             let _ = self.shared.device().poll(wgpu::PollType::Poll);
             let frame = self.frame;
             let deferred = std::mem::take(&mut self.deferred_drops);
-            for (retired_at, texture) in deferred {
+            for (retired_at, texture, reusable_export) in deferred {
                 if frame.saturating_sub(retired_at) < DEFERRED_DROP_FRAMES {
-                    self.deferred_drops.push((retired_at, texture));
+                    self.deferred_drops.push((retired_at, texture, reusable_export));
+                } else if reusable_export {
+                    match Arc::try_unwrap(texture) {
+                        Ok(tex) => {
+                            if self.export_pool.len() >= POOLED_EXPORT_TEXTURES {
+                                let evicted = self.export_pool.remove(0);
+                                self.forget_texture_layout(&evicted);
+                            }
+                            self.export_pool.push(tex);
+                        }
+                        Err(arc) => self.forget_texture_layout(&arc),
+                    }
                 } else {
                     self.forget_texture_layout(&texture);
                 }
@@ -1113,18 +1308,35 @@ impl GpuLane {
     pub(crate) fn end_frame(&mut self) {
         let frame = self.frame;
         self.textures.retain(|texture| texture.used + 1 >= frame);
+        #[cfg(target_os = "macos")]
+        {
+            self.io_surface_targets.retain(|entry| frame.saturating_sub(entry.used) <= IOSURFACE_CACHE_TTL_FRAMES);
+            self.io_surface_planes.retain(|entry| frame.saturating_sub(entry.used) <= IOSURFACE_CACHE_TTL_FRAMES);
+        }
         self.frame += 1;
     }
 
     pub(crate) fn blend(&mut self, batch: &Batch<'_>) -> Result<Option<wgpu::SubmissionIndex>, String> {
-        let (submission, signal) = gpu_blend::blend(self.shared, &mut self.blend, batch, &mut self.pending_wgpu_waits)?;
+        let outcome = gpu_blend::blend(self.shared, &mut self.blend, batch, &mut self.pending_wgpu_waits)?;
         for texture in batch.frames {
             self.set_texture_layout(texture, ImageLayout::ShaderReadOnly);
         }
-        if let Some(sync) = signal {
+        if let Some(sync) = outcome.signal {
             self.pending_skia_waits.push(sync);
         }
-        Ok(submission)
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let (Some(submission), Some(done)) = (&outcome.submission, outcome.done) {
+            #[cfg(target_os = "macos")]
+            let keep_alive = match &batch.resolve {
+                Some(gpu_blend::Resolve::Biplanar { plane_y, plane_uv }) => vec![plane_y.clone(), plane_uv.clone()],
+                Some(gpu_blend::Resolve::BgraSurface(bgra)) => vec![bgra.clone()],
+                _ => Vec::new(),
+            };
+            #[cfg(target_os = "linux")]
+            let keep_alive = Vec::new();
+            self.track_async_submission(submission.clone(), done, keep_alive);
+        }
+        Ok(outcome.submission)
     }
 
     pub(crate) fn read_blend(&mut self, submission: wgpu::SubmissionIndex, out: &mut [u8]) -> Result<(), String> {
@@ -1143,7 +1355,7 @@ impl GpuLane {
         result
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     pub(crate) fn blend_target(&self) -> Option<wgpu::Texture> {
         self.blend.as_ref().map(|buffers| buffers.target.clone())
     }
@@ -1232,6 +1444,7 @@ impl ImageLayout {
         match self {
             Self::ColorAttachment => skia_safe::gpu::vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             Self::General => skia_safe::gpu::vk::ImageLayout::GENERAL,
+            Self::Undefined => skia_safe::gpu::vk::ImageLayout::UNDEFINED,
             Self::ShaderReadOnly => skia_safe::gpu::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         }
     }
@@ -1302,8 +1515,9 @@ fn backend_texture_with_layout(
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn handed_back_state(shared: &SharedGpuContext, layout: ImageLayout) -> Option<gpu::MutableTextureState> {
     // why: wgpu tracks each image in its last-used layout and transitions from that layout on the next pass.
+    let target = if layout == ImageLayout::Undefined { ImageLayout::ColorAttachment } else { layout };
     let family = shared.queue_family()?;
-    Some(gpu::vk::mutable_texture_states::new_vulkan(layout.to_vk(), family))
+    Some(gpu::vk::mutable_texture_states::new_vulkan(target.to_vk(), family))
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]

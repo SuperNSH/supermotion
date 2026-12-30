@@ -11,7 +11,7 @@ const HLG_PEAK_NITS: f32 = 1000.0;
 const HLG_GAMMA: f32 = 1.2;
 const PQ_PEAK_NITS: f64 = 10_000.0;
 
-const STEPS: usize = 4096;
+pub(crate) const STEPS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ToneMapping {
@@ -44,6 +44,16 @@ impl Table {
         let (low, high) = (self.0[index], self.0[index + 1]);
         low + (high - low) * (scaled - index as f32)
     }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) struct ToneTables<'a> {
+    pub(crate) linear: &'a [f32],
+    pub(crate) hlg_system_gain: Option<&'a [f32]>,
+    pub(crate) peak: f32,
+    pub(crate) has_operator: bool,
+    pub(crate) gain: &'a [f32],
+    pub(crate) encode: &'a [f32],
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +123,20 @@ impl ToneCurve {
     #[cfg(test)]
     pub(crate) fn shares_tables(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[inline(always)]
+    pub(crate) fn tables(&self) -> ToneTables<'_> {
+        let curves = &*self.0;
+        ToneTables {
+            linear: &curves.linear.0,
+            hlg_system_gain: curves.hlg_system_gain.as_ref().map(|table| table.0.as_slice()),
+            peak: curves.peak,
+            has_operator: curves.operator.is_some(),
+            gain: &curves.gain.0,
+            encode: &curves.encode.0,
+        }
     }
 
     #[inline(always)]

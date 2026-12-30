@@ -13,10 +13,10 @@ use crate::Duck;
 use crate::{
     AudioInput, DecoderKill, LoopCurve, Loudness, MAX_DECODE_SECONDS, MediaError, USER_LOG_TARGET,
     biquad::{Coefficients, StereoBiquad},
-    duck::{Ducker, ducker_for, voice_spans},
+    duck::{BlockDuck, Ducker, ducker_for, voice_spans},
     ffmpeg_installed,
     loudness::{LoudnessMeasure, Meter, silent_mix},
-    master::{Limiter, MASTER_RATE, declick},
+    master::{DECLICK_FRAMES, Limiter, MASTER_RATE, declick},
     read_ffmpeg,
     sound::{Packet, PacketDecoder, audio_failure},
     stretch::Stretch,
@@ -87,16 +87,19 @@ impl Mixer {
                 "audio duration must be finite and non-negative, got {duration_s}"
             )));
         }
-        let mut shapes = Vec::with_capacity(clips.len());
+        const MAX_PREOPENED_SOURCES: usize = 32;
+        let keep_open = clips.len() <= MAX_PREOPENED_SOURCES;
+        let mut opened = Vec::with_capacity(clips.len());
         for clip in clips {
             let source = Source::open(&clip.path, clip.stream_index)?;
-            shapes.push((source.is_mono(), source.seconds()));
+            let shape = (source.is_mono(), source.seconds());
+            opened.push((shape, keep_open.then_some(source)));
         }
-        let lengths: Vec<Option<f64>> = shapes.iter().map(|&(_, seconds)| seconds).collect();
+        let lengths: Vec<Option<f64>> = opened.iter().map(|&((_, seconds), _)| seconds).collect();
         let voices = voice_spans(clips, &lengths, duration_s);
         let total = frames_at(duration_s);
         let mut mixed = Vec::with_capacity(clips.len());
-        for (clip, &(mono, _)) in clips.iter().zip(&shapes) {
+        for (clip, ((mono, _), preopened)) in clips.iter().zip(opened) {
             if clip.volume == 0.0 {
                 continue;
             }
@@ -141,7 +144,7 @@ impl Mixer {
                 recording: clip.looped.then(Vec::new),
                 replay: None,
                 filters: clip_filters(clip),
-                state: State::Waiting,
+                state: State::Waiting(preopened),
             });
         }
         Ok(Self {
@@ -151,7 +154,7 @@ impl Mixer {
             emitted: 0,
             limiter: Limiter::new(),
             gain: 1.0,
-            raw: Vec::new(),
+            raw: vec![0.0; BLOCK_FRAMES * 2],
         })
     }
 
@@ -180,8 +183,7 @@ impl Mixer {
     fn mix_raw(&mut self) -> Result<(), MediaError> {
         let start = self.next_frame;
         let end = start + BLOCK_FRAMES as u64;
-        self.raw.clear();
-        self.raw.resize(BLOCK_FRAMES * 2, 0.0);
+        self.raw.fill(0.0);
         let mixed_end = end.min(self.total_frames);
         if mixed_end > start {
             for clip in &mut self.clips {
@@ -213,7 +215,7 @@ fn frames_at(seconds: f64) -> u64 {
 }
 
 enum State {
-    Waiting,
+    Waiting(Option<Source>),
     Playing(Source),
     Done,
 }
@@ -279,34 +281,88 @@ impl Clip {
             self.state = State::Done;
             return Ok(());
         }
-        if matches!(self.state, State::Waiting) {
-            self.reopen()?;
+        if matches!(self.state, State::Waiting(_)) {
+            if let State::Waiting(Some(source)) = std::mem::replace(&mut self.state, State::Done) {
+                self.state = State::Playing(source);
+                self.consumed = 0;
+                if let Some(stretch) = &mut self.stretch {
+                    stretch.reset();
+                }
+            } else {
+                self.reopen()?;
+            }
             self.skip_offset()?;
         }
         let (from, to) = (self.start.max(block_start), block_end.min(stop));
+        if from >= to {
+            if to == stop {
+                self.state = State::Done;
+            }
+            return Ok(());
+        }
+        let inv_rate = 1.0 / f64::from(MIX_RATE);
+        let duck_block = match &self.ducker {
+            Some(ducker) => ducker.block_state(from as f64 * inv_rate, (to - 1) as f64 * inv_rate),
+            None => BlockDuck::Constant(1.0),
+        };
+        let no_declick =
+            (!self.fade_in || from - self.start >= DECLICK_FRAMES) && self.fade_end.saturating_sub(to) >= DECLICK_FRAMES;
         let mut exhausted = false;
-        for timeline in from..to {
-            let Some([left, right]) = self.next_frame()? else {
-                exhausted = true;
-                break;
-            };
-            let [left, right] = if self.filters.is_empty() {
-                [left, right]
-            } else {
-                let input = [f64::from(left), f64::from(right)];
-                self.filters.iter_mut().fold(input, |frame, filter| filter.process(frame)).map(|sample| sample as f32)
-            };
-            let mut gain = self.volume * self.declick(timeline);
-            if !self.envelope.points.is_empty() {
-                let frames = if self.repeat_curve { self.pass.saturating_sub(1) } else { timeline - self.start };
-                gain *= self.envelope.gain_at(frames as f64 / f64::from(MIX_RATE)) as f32;
+        if self.filters.is_empty()
+            && no_declick
+            && self.envelope.points.is_empty()
+            && let BlockDuck::Constant(duck_gain) = duck_block
+        {
+            let gain = self.volume * duck_gain as f32;
+            let gain_l = gain * self.pan[0];
+            let gain_r = gain * self.pan[1];
+            let mut offset = (from - block_start) as usize * 2;
+            for _ in from..to {
+                let Some([left, right]) = self.next_frame()? else {
+                    exhausted = true;
+                    break;
+                };
+                out[offset] += left * gain_l;
+                out[offset + 1] += right * gain_r;
+                offset += 2;
             }
-            if let Some(ducker) = &self.ducker {
-                gain *= ducker.gain_at(timeline as f64 / f64::from(MIX_RATE)) as f32;
+        } else {
+            let mut offset = (from - block_start) as usize * 2;
+            for timeline in from..to {
+                let Some([left, right]) = self.next_frame()? else {
+                    exhausted = true;
+                    break;
+                };
+                let [left, right] = if self.filters.is_empty() {
+                    [left, right]
+                } else {
+                    let input = [f64::from(left), f64::from(right)];
+                    self.filters
+                        .iter_mut()
+                        .fold(input, |frame, filter| filter.process(frame))
+                        .map(|sample| sample as f32)
+                };
+                let mut gain = if no_declick { self.volume } else { self.volume * self.declick(timeline) };
+                if !self.envelope.points.is_empty() {
+                    let frames = if self.repeat_curve { self.pass.saturating_sub(1) } else { timeline - self.start };
+                    gain *= self.envelope.gain_at(frames as f64 / f64::from(MIX_RATE)) as f32;
+                }
+                match duck_block {
+                    BlockDuck::Constant(duck_gain) => {
+                        if duck_gain != 1.0 {
+                            gain *= duck_gain as f32;
+                        }
+                    }
+                    BlockDuck::Varying { first, last } => {
+                        if let Some(ducker) = &self.ducker {
+                            gain *= ducker.gain_in_range(first, last, timeline as f64 / f64::from(MIX_RATE)) as f32;
+                        }
+                    }
+                }
+                out[offset] += left * (gain * self.pan[0]);
+                out[offset + 1] += right * (gain * self.pan[1]);
+                offset += 2;
             }
-            let offset = (timeline - block_start) as usize * 2;
-            out[offset] += left * (gain * self.pan[0]);
-            out[offset + 1] += right * (gain * self.pan[1]);
         }
         if exhausted || to == stop {
             self.state = State::Done;
@@ -565,12 +621,24 @@ impl FileSource {
         };
         let (low, high) = (kernel.row(phase), kernel.row(phase + 1));
         let mut out = [0.0f32; 2];
-        for (tap, (&weight_low, &weight_high)) in low.iter().zip(high).enumerate() {
-            let weight = weight_low + (weight_high - weight_low) * blend;
-            let source = whole as i64 + tap as i64 - (half as i64 - 1);
-            let [left, right] = self.frame_at(source);
-            out[0] += weight * left;
-            out[1] += weight * right;
+        let first_source = whole as i64 - (half as i64 - 1);
+        let last_source = first_source + low.len() as i64;
+        if first_source >= self.window_start as i64 && last_source <= self.decoded as i64 {
+            let base = self.head + (first_source as u64 - self.window_start) as usize;
+            let frames = &self.window[base..base + low.len()];
+            for ((&weight_low, &weight_high), &[left, right]) in low.iter().zip(high).zip(frames) {
+                let weight = weight_low + (weight_high - weight_low) * blend;
+                out[0] += weight * left;
+                out[1] += weight * right;
+            }
+        } else {
+            for (tap, (&weight_low, &weight_high)) in low.iter().zip(high).enumerate() {
+                let weight = weight_low + (weight_high - weight_low) * blend;
+                let source = first_source + tap as i64;
+                let [left, right] = self.frame_at(source);
+                out[0] += weight * left;
+                out[1] += weight * right;
+            }
         }
         self.forget_before((whole + 1).saturating_sub(half));
         Ok(Some(out))

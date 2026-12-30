@@ -185,8 +185,7 @@ impl Tempo {
         let nominal = (self.frame as f64 * HOP as f64 * self.ratio).round() as i64;
         self.fill(nominal + FRAME as i64 + SEEK, pull)?;
         if self.ended && nominal >= self.available {
-            let tail: Vec<[f32; 2]> = self.sum[..HOP].to_vec();
-            self.emit(&tail);
+            emit_hop(&mut self.ready, &mut self.dropped, &self.sum[..HOP]);
             self.finished = true;
             return Ok(());
         }
@@ -200,8 +199,7 @@ impl Tempo {
             self.sum[index][0] += weight * left;
             self.sum[index][1] += weight * right;
         }
-        let done: Vec<[f32; 2]> = self.sum[..HOP].to_vec();
-        self.emit(&done);
+        emit_hop(&mut self.ready, &mut self.dropped, &self.sum[..HOP]);
         self.sum.copy_within(HOP.., 0);
         self.sum[FRAME - HOP..].fill([0.0; 2]);
         self.previous = Some(position);
@@ -216,32 +214,52 @@ impl Tempo {
     }
 
     fn best_offset(&self, nominal: i64, natural: i64) -> i64 {
+        const HALF_HOP: usize = HOP / 2;
+        const CAND_LEN: usize = SEEK as usize + HALF_HOP;
         let mono = |index: i64| {
             let [left, right] = self.sample(index);
             left + right
         };
+        let mut nat = [0.0f32; HALF_HOP];
+        for (k, slot) in nat.iter_mut().enumerate() {
+            *slot = mono(natural + (k as i64) * 2);
+        }
+        let base = nominal - SEEK;
+        let mut cand_even = [0.0f32; CAND_LEN];
+        let mut cand_odd = [0.0f32; CAND_LEN];
+        for k in 0..CAND_LEN {
+            let at = base + (k as i64) * 2;
+            cand_even[k] = mono(at);
+            cand_odd[k] = mono(at + 1);
+        }
         let mut best = (f32::NEG_INFINITY, nominal);
         for shift in -SEEK..=SEEK {
             let candidate = nominal + shift;
             if candidate < 0 {
                 continue;
             }
-            let score: f32 =
-                (0..HOP as i64).step_by(2).map(|index| mono(candidate + index) * mono(natural + index)).sum();
+            let offset = (shift + SEEK) as usize;
+            let start = offset >> 1;
+            let slice = if offset & 1 == 0 {
+                &cand_even[start..start + HALF_HOP]
+            } else {
+                &cand_odd[start..start + HALF_HOP]
+            };
+            let score: f32 = slice.iter().zip(&nat).map(|(&a, &b)| a * b).sum();
             if score > best.0 {
                 best = (score, candidate);
             }
         }
         best.1
     }
+}
 
-    fn emit(&mut self, frames: &[[f32; 2]]) {
-        for &frame in frames {
-            if self.dropped < HOP {
-                self.dropped += 1;
-            } else {
-                self.ready.push_back(frame);
-            }
+fn emit_hop(ready: &mut VecDeque<[f32; 2]>, dropped: &mut usize, frames: &[[f32; 2]]) {
+    for &frame in frames {
+        if *dropped < HOP {
+            *dropped += 1;
+        } else {
+            ready.push_back(frame);
         }
     }
 }

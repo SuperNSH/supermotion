@@ -29,13 +29,13 @@ impl Limiter {
             ceiling: 10f64.powf(LIMIT_CEILING_DB / 20.0),
             release: (-1.0 / (LIMIT_RELEASE_S * f64::from(MASTER_RATE))).exp(),
             delay: VecDeque::with_capacity(LIMIT_LOOKAHEAD_FRAMES + 1),
-            window: VecDeque::new(),
+            window: VecDeque::with_capacity(LIMIT_LOOKAHEAD_FRAMES + 1),
             minima: VecDeque::with_capacity(LIMIT_LOOKAHEAD_FRAMES + 1),
             minima_sum: 0.0,
             reduced: 0,
             envelope: 1.0,
             pushed: 0,
-            out: VecDeque::new(),
+            out: VecDeque::with_capacity(1024),
         }
     }
 
@@ -44,6 +44,7 @@ impl Limiter {
     }
 
     pub(crate) fn pop(&mut self, frames: usize, out: &mut Vec<f32>) {
+        out.reserve(frames * 2);
         for frame in self.out.drain(..frames) {
             out.extend_from_slice(&frame);
         }

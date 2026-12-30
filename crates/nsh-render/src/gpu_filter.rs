@@ -7,6 +7,7 @@ use nsh_scene::display::LayerFilter;
 use crate::{
     gpu::SHARED_TEXTURE_USAGES,
     gpu_context::{QueueSync, SharedGpuContext},
+    hash::Fnv,
 };
 
 const WG_X: u32 = 16;
@@ -17,6 +18,8 @@ const BLUR_V_WG_Y: u32 = 32;
 const MAX_ATLAS_WIDTH: u32 = 4096;
 const MAX_ATLAS_HEIGHT: u32 = 4096;
 const MAX_COMPUTE_SIGMA: f32 = 100.0;
+const MIN_SINGLE_FRAME_SIGMA: f32 = 4.0;
+const MAX_TAP_MEMO: usize = 256;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -77,6 +80,39 @@ struct Pipelines {
     copy_tiles: wgpu::ComputePipeline,
 }
 
+#[derive(PartialEq, Eq)]
+enum FilterKey {
+    Blur(u32),
+    DropShadow { ox: u32, oy: u32, sigma: u32, color: [u8; 4] },
+    ColorMatrix([u32; 20]),
+}
+
+#[derive(PartialEq, Eq)]
+struct PlanTileKey {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    scale_x: u32,
+    scale_y: u32,
+    filters: Vec<FilterKey>,
+}
+
+struct CachedTap {
+    center: f32,
+    max_delta: f32,
+    packed: Vec<[f32; 4]>,
+    count: u32,
+}
+
+struct CachedPlan {
+    hash: u64,
+    tiles: Vec<PlanTileKey>,
+    dispatches: Vec<PlannedDispatch>,
+    final_slot: usize,
+    touched: [Option<crate::gpu_lane::ImageLayout>; 3],
+}
+
 pub(crate) struct FilterAtlas {
     size: (u32, u32),
     small_size: (u32, u32),
@@ -94,6 +130,11 @@ pub(crate) struct FilterAtlas {
     mats_buf: wgpu::Buffer,
     mats_cap: u64,
     groups: FxHashMap<(u8, u8, u8, bool), wgpu::BindGroup>,
+    cached_plan: Option<CachedPlan>,
+    tap_memo: FxHashMap<u32, CachedTap>,
+    jobs_scratch: Vec<TileJob>,
+    taps_scratch: Vec<[f32; 4]>,
+    mats_scratch: Vec<[f32; 4]>,
 }
 
 impl FilterAtlas {
@@ -380,6 +421,11 @@ pub(crate) fn prepare_atlas<'a>(
             mats_buf: make_storage(device, "nsh filter mats", 4096),
             mats_cap: 4096,
             groups: FxHashMap::default(),
+            cached_plan: None,
+            tap_memo: FxHashMap::default(),
+            jobs_scratch: Vec::new(),
+            taps_scratch: Vec::new(),
+            mats_scratch: Vec::new(),
         });
     }
     (held.as_mut().expect("atlas allocated"), clear_sync)
@@ -474,6 +520,134 @@ pub(crate) fn supported_filters(filters: &[LayerFilter], scale: (f32, f32)) -> b
         }
     }
     has_spatial
+}
+
+pub(crate) fn is_heavy_single_frame(filters: &[LayerFilter], scale: (f32, f32)) -> bool {
+    if !supported_filters(filters, scale) {
+        return false;
+    }
+    let s = scale.0.max(scale.1);
+    filters.iter().any(|filter| match *filter {
+        LayerFilter::Blur { sigma } | LayerFilter::DropShadow { sigma, .. } => sigma * s >= MIN_SINGLE_FRAME_SIGMA,
+        LayerFilter::ColorMatrix(_) => false,
+    })
+}
+
+fn filter_key(filter: &LayerFilter) -> FilterKey {
+    match *filter {
+        LayerFilter::Blur { sigma } => FilterKey::Blur(sigma.to_bits()),
+        LayerFilter::DropShadow { offset_x, offset_y, sigma, color } => FilterKey::DropShadow {
+            ox: offset_x.to_bits(),
+            oy: offset_y.to_bits(),
+            sigma: sigma.to_bits(),
+            color: [color.r, color.g, color.b, color.a],
+        },
+        LayerFilter::ColorMatrix(m) => FilterKey::ColorMatrix(m.map(f32::to_bits)),
+    }
+}
+
+fn hash_tiles(tiles: &[FilterTile]) -> u64 {
+    let mut hash = Fnv::new();
+    hash.u64(tiles.len() as u64);
+    for t in tiles {
+        hash.u32(t.x);
+        hash.u32(t.y);
+        hash.u32(t.w);
+        hash.u32(t.h);
+        hash.f32(t.scale.0);
+        hash.f32(t.scale.1);
+        hash.u32(t.filters.len() as u32);
+        for f in &t.filters {
+            match *f {
+                LayerFilter::Blur { sigma } => {
+                    hash.u8(1);
+                    hash.f32(sigma);
+                }
+                LayerFilter::DropShadow { offset_x, offset_y, sigma, color } => {
+                    hash.u8(2);
+                    hash.f32(offset_x);
+                    hash.f32(offset_y);
+                    hash.f32(sigma);
+                    hash.u8(color.r);
+                    hash.u8(color.g);
+                    hash.u8(color.b);
+                    hash.u8(color.a);
+                }
+                LayerFilter::ColorMatrix(m) => {
+                    hash.u8(3);
+                    for v in m {
+                        hash.f32(v);
+                    }
+                }
+            }
+        }
+    }
+    hash.finish()
+}
+
+fn tile_matches_key(tile: &FilterTile, key: &PlanTileKey) -> bool {
+    tile.x == key.x
+        && tile.y == key.y
+        && tile.w == key.w
+        && tile.h == key.h
+        && tile.scale.0.to_bits() == key.scale_x
+        && tile.scale.1.to_bits() == key.scale_y
+        && tile.filters.len() == key.filters.len()
+        && tile.filters.iter().zip(&key.filters).all(|(f, k)| filter_key(f) == *k)
+}
+
+fn plan_matches(plan: &CachedPlan, hash: u64, tiles: &[FilterTile]) -> bool {
+    plan.hash == hash
+        && plan.tiles.len() == tiles.len()
+        && tiles.iter().zip(&plan.tiles).all(|(tile, key)| tile_matches_key(tile, key))
+}
+
+fn build_tile_keys(tiles: &[FilterTile]) -> Vec<PlanTileKey> {
+    tiles
+        .iter()
+        .map(|t| PlanTileKey {
+            x: t.x,
+            y: t.y,
+            w: t.w,
+            h: t.h,
+            scale_x: t.scale.0.to_bits(),
+            scale_y: t.scale.1.to_bits(),
+            filters: t.filters.iter().map(filter_key).collect(),
+        })
+        .collect()
+}
+
+fn bucket_dim(side: u32) -> u32 {
+    side.max(64).next_power_of_two()
+}
+
+fn bucket_indices(indices: &[usize], size_of: impl Fn(usize) -> (u32, u32)) -> Vec<Vec<usize>> {
+    if indices.len() <= 1 {
+        return if indices.is_empty() { Vec::new() } else { vec![indices.to_vec()] };
+    }
+    let mut sum_area = 0u64;
+    let (mut max_w, mut max_h) = (0u32, 0u32);
+    for &idx in indices {
+        let (w, h) = size_of(idx);
+        max_w = max_w.max(w);
+        max_h = max_h.max(h);
+        sum_area = sum_area.saturating_add(u64::from(w) * u64::from(h));
+    }
+    let launch_area = u64::from(max_w) * u64::from(max_h) * indices.len() as u64;
+    if launch_area <= sum_area.saturating_mul(3) / 2 {
+        return vec![indices.to_vec()];
+    }
+    let mut buckets: Vec<((u32, u32), Vec<usize>)> = Vec::new();
+    for &idx in indices {
+        let (w, h) = size_of(idx);
+        let key = (bucket_dim(w), bucket_dim(h));
+        if let Some((_, list)) = buckets.iter_mut().find(|(k, _)| *k == key) {
+            list.push(idx);
+        } else {
+            buckets.push((key, vec![idx]));
+        }
+    }
+    buckets.into_iter().map(|(_, list)| list).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -628,17 +802,25 @@ fn tex_key(r: TexRef) -> u8 {
 fn push_cached_taps(
     sigma: f32,
     taps: &mut Vec<[f32; 4]>,
-    cache: &mut FxHashMap<u32, (f32, f32, u32, u32)>,
+    frame_cache: &mut FxHashMap<u32, (f32, f32, u32, u32)>,
+    memo: &mut FxHashMap<u32, CachedTap>,
 ) -> (f32, f32, u32, u32) {
     let key = sigma.to_bits();
-    if let Some(&entry) = cache.get(&key) {
+    if let Some(&entry) = frame_cache.get(&key) {
         return entry;
     }
-    let (center, max_delta, packed, count) = gaussian_taps(sigma);
+    if !memo.contains_key(&key) {
+        if memo.len() >= MAX_TAP_MEMO {
+            memo.clear();
+        }
+        let (center, max_delta, packed, count) = gaussian_taps(sigma);
+        memo.insert(key, CachedTap { center, max_delta, packed, count });
+    }
+    let cached = memo.get(&key).expect("tap memo populated");
     let tap_offset = taps.len() as u32;
-    taps.extend_from_slice(&packed);
-    let entry = (center, max_delta, tap_offset, count);
-    cache.insert(key, entry);
+    taps.extend_from_slice(&cached.packed);
+    let entry = (cached.center, cached.max_delta, tap_offset, cached.count);
+    frame_cache.insert(key, entry);
     entry
 }
 
@@ -663,50 +845,690 @@ pub(crate) fn run_with_layout(
     waits: &mut Vec<QueueSync>,
     signal_for_skia: bool,
 ) -> (wgpu::Texture, [Option<crate::gpu_lane::ImageLayout>; 3], Option<QueueSync>) {
+    if tiles.is_empty() {
+        return (atlas.textures[0].clone(), [None; 3], None);
+    }
     let device = shared.device();
     let queue = shared.queue();
     let pipes = pipelines(shared);
+    let job_stride = std::mem::size_of::<TileJob>() as u32;
+    let plan_hash = hash_tiles(tiles);
+    let cache_hit = atlas.cached_plan.as_ref().is_some_and(|plan| plan_matches(plan, plan_hash, tiles));
 
-    let mut mats: Vec<[f32; 4]> = Vec::new();
-    let tile_ops: Vec<Vec<Op>> = tiles.iter().map(|tile| compile_ops(&tile.filters, tile.scale, &mut mats)).collect();
-    let max_steps = tile_ops.iter().map(Vec::len).max().unwrap_or(0);
-    if max_steps == 0 {
-        return (atlas.textures[0].clone(), [None; 3], None);
-    }
+    if !cache_hit {
+        let mut mats = std::mem::take(&mut atlas.mats_scratch);
+        mats.clear();
+        let tile_ops: Vec<Vec<Op>> =
+            tiles.iter().map(|tile| compile_ops(&tile.filters, tile.scale, &mut mats)).collect();
+        let max_steps = tile_ops.iter().map(Vec::len).max().unwrap_or(0);
+        if max_steps == 0 {
+            atlas.mats_scratch = mats;
+            return (atlas.textures[0].clone(), [None; 3], None);
+        }
 
-    let mut slot = vec![0usize; tiles.len()];
-    let mut jobs: Vec<TileJob> = Vec::new();
-    let job_align = job_alignment(device.limits().min_storage_buffer_offset_alignment);
-    let mut taps: Vec<[f32; 4]> = Vec::new();
-    let mut tap_cache: FxHashMap<u32, (f32, f32, u32, u32)> = FxHashMap::default();
-    let mut dispatches: Vec<PlannedDispatch> = Vec::new();
+        let mut slot = vec![0usize; tiles.len()];
+        let mut jobs = std::mem::take(&mut atlas.jobs_scratch);
+        jobs.clear();
+        let job_align = job_alignment(device.limits().min_storage_buffer_offset_alignment);
+        let mut taps = std::mem::take(&mut atlas.taps_scratch);
+        taps.clear();
+        let mut tap_cache: FxHashMap<u32, (f32, f32, u32, u32)> = FxHashMap::default();
+        let mut dispatches: Vec<PlannedDispatch> = Vec::new();
 
-    for step in 0..max_steps {
-        let mut by_kind_src: Vec<(u8, usize, usize)> = Vec::new();
-        for (i, ops) in tile_ops.iter().enumerate() {
-            if let Some(op) = ops.get(step) {
-                let kind_id = match op {
-                    Op::ColorMatrix { .. } => 0,
-                    Op::Blur { .. } => 1,
-                    Op::DropShadow { .. } => 2,
-                };
-                by_kind_src.push((kind_id, slot[i], i));
+        for step in 0..max_steps {
+            let mut by_kind_src: Vec<(u8, usize, usize)> = Vec::new();
+            for (i, ops) in tile_ops.iter().enumerate() {
+                if let Some(op) = ops.get(step) {
+                    let kind_id = match op {
+                        Op::ColorMatrix { .. } => 0,
+                        Op::Blur { .. } => 1,
+                        Op::DropShadow { .. } => 2,
+                    };
+                    by_kind_src.push((kind_id, slot[i], i));
+                }
+            }
+            for src in 0..3usize {
+                let tmp = (src + 1) % 3;
+                let dst = (src + 2) % 3;
+
+                let cm_indices: Vec<usize> =
+                    by_kind_src.iter().filter_map(|&(k, s, i)| (k == 0 && s == src).then_some(i)).collect();
+                for bucket in bucket_indices(&cm_indices, |i| (tiles[i].w, tiles[i].h)) {
+                    align_jobs(&mut jobs, job_align);
+                    let job_start = jobs.len() as u32;
+                    let (mut max_w, mut max_h) = (0u32, 0u32);
+                    for &i in &bucket {
+                        let Op::ColorMatrix { cm_offset, cm_count } = tile_ops[i][step] else {
+                            unreachable!();
+                        };
+                        let t = &tiles[i];
+                        max_w = max_w.max(t.w);
+                        max_h = max_h.max(t.h);
+                        jobs.push(TileJob {
+                            src_x: t.x,
+                            src_y: t.y,
+                            src_w: t.w,
+                            src_h: t.h,
+                            dst_x: t.x,
+                            dst_y: t.y,
+                            dst_w: t.w,
+                            dst_h: t.h,
+                            cm_offset,
+                            cm_count,
+                            ..zero_job()
+                        });
+                        slot[i] = dst;
+                    }
+                    dispatches.push(PlannedDispatch {
+                        kind: PassKind::ColorMatrix,
+                        src: TexRef::Full(src),
+                        aux: TexRef::Full(src),
+                        dst: TexRef::Full(dst),
+                        use_small_info: false,
+                        job_start,
+                        job_count: bucket.len() as u32,
+                        max_w,
+                        max_h,
+                    });
+                }
+
+                let blur_indices: Vec<usize> =
+                    by_kind_src.iter().filter_map(|&(k, s, i)| (k == 1 && s == src).then_some(i)).collect();
+                if !blur_indices.is_empty() {
+                    let mut small_list: Vec<(usize, u32, u32, u32)> = Vec::new();
+                    let mut full_list: Vec<usize> = Vec::new();
+                    for &i in &blur_indices {
+                        let Op::Blur { sigma_x, sigma_y } = tile_ops[i][step] else {
+                            unreachable!();
+                        };
+                        let ds = downscale_factor(sigma_x, sigma_y);
+                        let t = &tiles[i];
+                        if ds > 1 && t.w >= ds * 2 && t.h >= ds * 2 {
+                            small_list.push((i, ds, t.w.div_ceil(ds), t.h.div_ceil(ds)));
+                        } else {
+                            full_list.push(i);
+                        }
+                    }
+                    let small_sizes: Vec<(u32, u32)> = small_list.iter().map(|&(_, _, sw, sh)| (sw, sh)).collect();
+                    let small_packed =
+                        if !small_list.is_empty() { pack_small(&small_sizes, atlas.small_size) } else { None };
+                    if small_packed.is_none() {
+                        for (i, _, _, _) in small_list.drain(..) {
+                            full_list.push(i);
+                        }
+                    }
+
+                    if let Some(coords) = small_packed {
+                        let small_positions: Vec<usize> = (0..small_list.len()).collect();
+                        let small_buckets =
+                            bucket_indices(&small_positions, |pos| (small_list[pos].2, small_list[pos].3));
+                        for bucket in &small_buckets {
+                            align_jobs(&mut jobs, job_align);
+                            let job_start_d = jobs.len() as u32;
+                            let (mut max_sw, mut max_sh) = (0u32, 0u32);
+                            for &pos in bucket {
+                                let (i, ds, sw, sh) = small_list[pos];
+                                let (sx, sy) = coords[pos];
+                                let t = &tiles[i];
+                                max_sw = max_sw.max(sw);
+                                max_sh = max_sh.max(sh);
+                                jobs.push(TileJob {
+                                    src_x: t.x,
+                                    src_y: t.y,
+                                    src_w: t.w,
+                                    src_h: t.h,
+                                    dst_x: sx,
+                                    dst_y: sy,
+                                    dst_w: sw,
+                                    dst_h: sh,
+                                    scale_factor: ds,
+                                    ..zero_job()
+                                });
+                            }
+                            dispatches.push(PlannedDispatch {
+                                kind: PassKind::DownBox,
+                                src: TexRef::Full(src),
+                                aux: TexRef::Full(src),
+                                dst: TexRef::Small(0),
+                                use_small_info: false,
+                                job_start: job_start_d,
+                                job_count: bucket.len() as u32,
+                                max_w: max_sw,
+                                max_h: max_sh,
+                            });
+                        }
+
+                        for bucket in &small_buckets {
+                            align_jobs(&mut jobs, job_align);
+                            let job_start_h = jobs.len() as u32;
+                            let (mut max_sw, mut max_sh) = (0u32, 0u32);
+                            for &pos in bucket {
+                                let (i, ds, sw, sh) = small_list[pos];
+                                let (sx, sy) = coords[pos];
+                                let Op::Blur { sigma_x, .. } = tile_ops[i][step] else {
+                                    unreachable!();
+                                };
+                                max_sw = max_sw.max(sw);
+                                max_sh = max_sh.max(sh);
+                                let (center, max_delta, tap_offset, count) = push_cached_taps(
+                                    effective_sigma(sigma_x, ds),
+                                    &mut taps,
+                                    &mut tap_cache,
+                                    &mut atlas.tap_memo,
+                                );
+                                jobs.push(TileJob {
+                                    src_x: sx,
+                                    src_y: sy,
+                                    src_w: sw,
+                                    src_h: sh,
+                                    dst_x: sx,
+                                    dst_y: sy,
+                                    dst_w: sw,
+                                    dst_h: sh,
+                                    tap_offset,
+                                    tap_count: count,
+                                    center_weight: center,
+                                    max_delta,
+                                    ..zero_job()
+                                });
+                            }
+                            dispatches.push(PlannedDispatch {
+                                kind: PassKind::BlurH,
+                                src: TexRef::Small(0),
+                                aux: TexRef::Small(0),
+                                dst: TexRef::Small(1),
+                                use_small_info: true,
+                                job_start: job_start_h,
+                                job_count: bucket.len() as u32,
+                                max_w: max_sw,
+                                max_h: max_sh,
+                            });
+                        }
+
+                        for bucket in &small_buckets {
+                            align_jobs(&mut jobs, job_align);
+                            let job_start_v = jobs.len() as u32;
+                            let (mut max_sw, mut max_sh) = (0u32, 0u32);
+                            for &pos in bucket {
+                                let (i, ds, sw, sh) = small_list[pos];
+                                let (sx, sy) = coords[pos];
+                                let Op::Blur { sigma_y, .. } = tile_ops[i][step] else {
+                                    unreachable!();
+                                };
+                                max_sw = max_sw.max(sw);
+                                max_sh = max_sh.max(sh);
+                                let (center, max_delta, tap_offset, count) = push_cached_taps(
+                                    effective_sigma(sigma_y, ds),
+                                    &mut taps,
+                                    &mut tap_cache,
+                                    &mut atlas.tap_memo,
+                                );
+                                jobs.push(TileJob {
+                                    src_x: sx,
+                                    src_y: sy,
+                                    src_w: sw,
+                                    src_h: sh,
+                                    dst_x: sx,
+                                    dst_y: sy,
+                                    dst_w: sw,
+                                    dst_h: sh,
+                                    tap_offset,
+                                    tap_count: count,
+                                    center_weight: center,
+                                    max_delta,
+                                    ..zero_job()
+                                });
+                            }
+                            dispatches.push(PlannedDispatch {
+                                kind: PassKind::BlurV,
+                                src: TexRef::Small(1),
+                                aux: TexRef::Small(1),
+                                dst: TexRef::Small(0),
+                                use_small_info: true,
+                                job_start: job_start_v,
+                                job_count: bucket.len() as u32,
+                                max_w: max_sw,
+                                max_h: max_sh,
+                            });
+                        }
+
+                        for bucket in bucket_indices(&small_positions, |pos| {
+                            let t = &tiles[small_list[pos].0];
+                            (t.w, t.h)
+                        }) {
+                            align_jobs(&mut jobs, job_align);
+                            let job_start_u = jobs.len() as u32;
+                            let (mut max_w, mut max_h) = (0u32, 0u32);
+                            for &pos in &bucket {
+                                let (i, ds, sw, sh) = small_list[pos];
+                                let (sx, sy) = coords[pos];
+                                let t = &tiles[i];
+                                max_w = max_w.max(t.w);
+                                max_h = max_h.max(t.h);
+                                jobs.push(TileJob {
+                                    src_x: sx,
+                                    src_y: sy,
+                                    src_w: sw,
+                                    src_h: sh,
+                                    dst_x: t.x,
+                                    dst_y: t.y,
+                                    dst_w: t.w,
+                                    dst_h: t.h,
+                                    scale_factor: ds,
+                                    ..zero_job()
+                                });
+                                slot[i] = dst;
+                            }
+                            dispatches.push(PlannedDispatch {
+                                kind: PassKind::UpRgba,
+                                src: TexRef::Small(0),
+                                aux: TexRef::Small(0),
+                                dst: TexRef::Full(dst),
+                                use_small_info: true,
+                                job_start: job_start_u,
+                                job_count: bucket.len() as u32,
+                                max_w,
+                                max_h,
+                            });
+                        }
+                    }
+
+                    for bucket in bucket_indices(&full_list, |i| (tiles[i].w, tiles[i].h)) {
+                        align_jobs(&mut jobs, job_align);
+                        let job_start_h = jobs.len() as u32;
+                        let (mut max_w, mut max_h) = (0u32, 0u32);
+                        for &i in &bucket {
+                            let Op::Blur { sigma_x, .. } = tile_ops[i][step] else {
+                                unreachable!();
+                            };
+                            let (center, max_delta, tap_offset, count) =
+                                push_cached_taps(sigma_x, &mut taps, &mut tap_cache, &mut atlas.tap_memo);
+                            let t = &tiles[i];
+                            max_w = max_w.max(t.w);
+                            max_h = max_h.max(t.h);
+                            jobs.push(TileJob {
+                                src_x: t.x,
+                                src_y: t.y,
+                                src_w: t.w,
+                                src_h: t.h,
+                                dst_x: t.x,
+                                dst_y: t.y,
+                                dst_w: t.w,
+                                dst_h: t.h,
+                                tap_offset,
+                                tap_count: count,
+                                center_weight: center,
+                                max_delta,
+                                ..zero_job()
+                            });
+                        }
+                        dispatches.push(PlannedDispatch {
+                            kind: PassKind::BlurH,
+                            src: TexRef::Full(src),
+                            aux: TexRef::Full(src),
+                            dst: TexRef::Full(tmp),
+                            use_small_info: false,
+                            job_start: job_start_h,
+                            job_count: bucket.len() as u32,
+                            max_w,
+                            max_h,
+                        });
+
+                        align_jobs(&mut jobs, job_align);
+                        let job_start_v = jobs.len() as u32;
+                        for &i in &bucket {
+                            let Op::Blur { sigma_y, .. } = tile_ops[i][step] else {
+                                unreachable!();
+                            };
+                            let (center, max_delta, tap_offset, count) =
+                                push_cached_taps(sigma_y, &mut taps, &mut tap_cache, &mut atlas.tap_memo);
+                            let t = &tiles[i];
+                            jobs.push(TileJob {
+                                src_x: t.x,
+                                src_y: t.y,
+                                src_w: t.w,
+                                src_h: t.h,
+                                dst_x: t.x,
+                                dst_y: t.y,
+                                dst_w: t.w,
+                                dst_h: t.h,
+                                tap_offset,
+                                tap_count: count,
+                                center_weight: center,
+                                max_delta,
+                                ..zero_job()
+                            });
+                            slot[i] = dst;
+                        }
+                        dispatches.push(PlannedDispatch {
+                            kind: PassKind::BlurV,
+                            src: TexRef::Full(tmp),
+                            aux: TexRef::Full(tmp),
+                            dst: TexRef::Full(dst),
+                            use_small_info: false,
+                            job_start: job_start_v,
+                            job_count: bucket.len() as u32,
+                            max_w,
+                            max_h,
+                        });
+                    }
+                }
+
+                let ds_indices: Vec<usize> =
+                    by_kind_src.iter().filter_map(|&(k, s, i)| (k == 2 && s == src).then_some(i)).collect();
+                if !ds_indices.is_empty() {
+                    let mut small_list: Vec<(usize, u32, u32, u32)> = Vec::new();
+                    let mut full_list: Vec<usize> = Vec::new();
+                    for &i in &ds_indices {
+                        let Op::DropShadow { sigma_x, sigma_y, .. } = tile_ops[i][step] else {
+                            unreachable!();
+                        };
+                        let ds = downscale_factor(sigma_x, sigma_y);
+                        let t = &tiles[i];
+                        if ds > 1 && t.w >= ds * 2 && t.h >= ds * 2 {
+                            small_list.push((i, ds, t.w.div_ceil(ds), t.h.div_ceil(ds)));
+                        } else {
+                            full_list.push(i);
+                        }
+                    }
+                    let small_sizes: Vec<(u32, u32)> = small_list.iter().map(|&(_, _, sw, sh)| (sw, sh)).collect();
+                    let small_packed =
+                        if !small_list.is_empty() { pack_small(&small_sizes, atlas.small_size) } else { None };
+                    if small_packed.is_none() {
+                        for (i, _, _, _) in small_list.drain(..) {
+                            full_list.push(i);
+                        }
+                    }
+
+                    if let Some(coords) = small_packed {
+                        let small_positions: Vec<usize> = (0..small_list.len()).collect();
+                        let small_buckets =
+                            bucket_indices(&small_positions, |pos| (small_list[pos].2, small_list[pos].3));
+                        for bucket in &small_buckets {
+                            align_jobs(&mut jobs, job_align);
+                            let job_start_d = jobs.len() as u32;
+                            let (mut max_sw, mut max_sh) = (0u32, 0u32);
+                            for &pos in bucket {
+                                let (i, ds, sw, sh) = small_list[pos];
+                                let (sx, sy) = coords[pos];
+                                let t = &tiles[i];
+                                max_sw = max_sw.max(sw);
+                                max_sh = max_sh.max(sh);
+                                jobs.push(TileJob {
+                                    src_x: t.x,
+                                    src_y: t.y,
+                                    src_w: t.w,
+                                    src_h: t.h,
+                                    dst_x: sx,
+                                    dst_y: sy,
+                                    dst_w: sw,
+                                    dst_h: sh,
+                                    scale_factor: ds,
+                                    ..zero_job()
+                                });
+                            }
+                            dispatches.push(PlannedDispatch {
+                                kind: PassKind::DownBox,
+                                src: TexRef::Full(src),
+                                aux: TexRef::Full(src),
+                                dst: TexRef::Small(0),
+                                use_small_info: false,
+                                job_start: job_start_d,
+                                job_count: bucket.len() as u32,
+                                max_w: max_sw,
+                                max_h: max_sh,
+                            });
+                        }
+
+                        for bucket in &small_buckets {
+                            align_jobs(&mut jobs, job_align);
+                            let job_start_h = jobs.len() as u32;
+                            let (mut max_sw, mut max_sh) = (0u32, 0u32);
+                            for &pos in bucket {
+                                let (i, ds, sw, sh) = small_list[pos];
+                                let (sx, sy) = coords[pos];
+                                let Op::DropShadow { sigma_x, .. } = tile_ops[i][step] else {
+                                    unreachable!();
+                                };
+                                max_sw = max_sw.max(sw);
+                                max_sh = max_sh.max(sh);
+                                let (center, max_delta, tap_offset, count) = push_cached_taps(
+                                    effective_sigma(sigma_x, ds),
+                                    &mut taps,
+                                    &mut tap_cache,
+                                    &mut atlas.tap_memo,
+                                );
+                                jobs.push(TileJob {
+                                    src_x: sx,
+                                    src_y: sy,
+                                    src_w: sw,
+                                    src_h: sh,
+                                    dst_x: sx,
+                                    dst_y: sy,
+                                    dst_w: sw,
+                                    dst_h: sh,
+                                    tap_offset,
+                                    tap_count: count,
+                                    center_weight: center,
+                                    max_delta,
+                                    ..zero_job()
+                                });
+                            }
+                            dispatches.push(PlannedDispatch {
+                                kind: PassKind::DsH,
+                                src: TexRef::Small(0),
+                                aux: TexRef::Small(0),
+                                dst: TexRef::Small(1),
+                                use_small_info: true,
+                                job_start: job_start_h,
+                                job_count: bucket.len() as u32,
+                                max_w: max_sw,
+                                max_h: max_sh,
+                            });
+                        }
+
+                        for bucket in &small_buckets {
+                            align_jobs(&mut jobs, job_align);
+                            let job_start_v = jobs.len() as u32;
+                            let (mut max_sw, mut max_sh) = (0u32, 0u32);
+                            for &pos in bucket {
+                                let (i, ds, sw, sh) = small_list[pos];
+                                let (sx, sy) = coords[pos];
+                                let Op::DropShadow { sigma_y, .. } = tile_ops[i][step] else {
+                                    unreachable!();
+                                };
+                                max_sw = max_sw.max(sw);
+                                max_sh = max_sh.max(sh);
+                                let (center, max_delta, tap_offset, count) = push_cached_taps(
+                                    effective_sigma(sigma_y, ds),
+                                    &mut taps,
+                                    &mut tap_cache,
+                                    &mut atlas.tap_memo,
+                                );
+                                jobs.push(TileJob {
+                                    src_x: sx,
+                                    src_y: sy,
+                                    src_w: sw,
+                                    src_h: sh,
+                                    dst_x: sx,
+                                    dst_y: sy,
+                                    dst_w: sw,
+                                    dst_h: sh,
+                                    tap_offset,
+                                    tap_count: count,
+                                    center_weight: center,
+                                    max_delta,
+                                    ..zero_job()
+                                });
+                            }
+                            dispatches.push(PlannedDispatch {
+                                kind: PassKind::DsVAlpha,
+                                src: TexRef::Small(1),
+                                aux: TexRef::Small(1),
+                                dst: TexRef::Small(0),
+                                use_small_info: true,
+                                job_start: job_start_v,
+                                job_count: bucket.len() as u32,
+                                max_w: max_sw,
+                                max_h: max_sh,
+                            });
+                        }
+
+                        for bucket in bucket_indices(&small_positions, |pos| {
+                            let t = &tiles[small_list[pos].0];
+                            (t.w, t.h)
+                        }) {
+                            align_jobs(&mut jobs, job_align);
+                            let job_start_u = jobs.len() as u32;
+                            let (mut max_w, mut max_h) = (0u32, 0u32);
+                            for &pos in &bucket {
+                                let (i, ds, sw, sh) = small_list[pos];
+                                let (sx, sy) = coords[pos];
+                                let Op::DropShadow { dx, dy, color, .. } = tile_ops[i][step] else {
+                                    unreachable!();
+                                };
+                                let t = &tiles[i];
+                                max_w = max_w.max(t.w);
+                                max_h = max_h.max(t.h);
+                                jobs.push(TileJob {
+                                    src_x: sx,
+                                    src_y: sy,
+                                    src_w: sw,
+                                    src_h: sh,
+                                    dst_x: t.x,
+                                    dst_y: t.y,
+                                    dst_w: t.w,
+                                    dst_h: t.h,
+                                    offset_x: dx,
+                                    offset_y: dy,
+                                    color_r: color[0],
+                                    color_g: color[1],
+                                    color_b: color[2],
+                                    color_a: color[3],
+                                    scale_factor: ds,
+                                    ..zero_job()
+                                });
+                                slot[i] = dst;
+                            }
+                            dispatches.push(PlannedDispatch {
+                                kind: PassKind::UpDsComposite,
+                                src: TexRef::Small(0),
+                                aux: TexRef::Full(src),
+                                dst: TexRef::Full(dst),
+                                use_small_info: true,
+                                job_start: job_start_u,
+                                job_count: bucket.len() as u32,
+                                max_w,
+                                max_h,
+                            });
+                        }
+                    }
+
+                    for bucket in bucket_indices(&full_list, |i| (tiles[i].w, tiles[i].h)) {
+                        align_jobs(&mut jobs, job_align);
+                        let job_start_h = jobs.len() as u32;
+                        let (mut max_w, mut max_h) = (0u32, 0u32);
+                        for &i in &bucket {
+                            let Op::DropShadow { dx, sigma_x, .. } = tile_ops[i][step] else {
+                                unreachable!();
+                            };
+                            let (center, max_delta, tap_offset, count) =
+                                push_cached_taps(sigma_x, &mut taps, &mut tap_cache, &mut atlas.tap_memo);
+                            let t = &tiles[i];
+                            max_w = max_w.max(t.w);
+                            max_h = max_h.max(t.h);
+                            jobs.push(TileJob {
+                                src_x: t.x,
+                                src_y: t.y,
+                                src_w: t.w,
+                                src_h: t.h,
+                                dst_x: t.x,
+                                dst_y: t.y,
+                                dst_w: t.w,
+                                dst_h: t.h,
+                                tap_offset,
+                                tap_count: count,
+                                center_weight: center,
+                                max_delta,
+                                offset_x: dx,
+                                ..zero_job()
+                            });
+                        }
+                        dispatches.push(PlannedDispatch {
+                            kind: PassKind::DsH,
+                            src: TexRef::Full(src),
+                            aux: TexRef::Full(src),
+                            dst: TexRef::Full(tmp),
+                            use_small_info: false,
+                            job_start: job_start_h,
+                            job_count: bucket.len() as u32,
+                            max_w,
+                            max_h,
+                        });
+
+                        align_jobs(&mut jobs, job_align);
+                        let job_start_v = jobs.len() as u32;
+                        for &i in &bucket {
+                            let Op::DropShadow { dy, sigma_y, color, .. } = tile_ops[i][step] else {
+                                unreachable!();
+                            };
+                            let (center, max_delta, tap_offset, count) =
+                                push_cached_taps(sigma_y, &mut taps, &mut tap_cache, &mut atlas.tap_memo);
+                            let t = &tiles[i];
+                            jobs.push(TileJob {
+                                src_x: t.x,
+                                src_y: t.y,
+                                src_w: t.w,
+                                src_h: t.h,
+                                dst_x: t.x,
+                                dst_y: t.y,
+                                dst_w: t.w,
+                                dst_h: t.h,
+                                tap_offset,
+                                tap_count: count,
+                                center_weight: center,
+                                max_delta,
+                                offset_y: dy,
+                                color_r: color[0],
+                                color_g: color[1],
+                                color_b: color[2],
+                                color_a: color[3],
+                                ..zero_job()
+                            });
+                            slot[i] = dst;
+                        }
+                        dispatches.push(PlannedDispatch {
+                            kind: PassKind::DsVComposite,
+                            src: TexRef::Full(tmp),
+                            aux: TexRef::Full(src),
+                            dst: TexRef::Full(dst),
+                            use_small_info: false,
+                            job_start: job_start_v,
+                            job_count: bucket.len() as u32,
+                            max_w,
+                            max_h,
+                        });
+                    }
+                }
             }
         }
-        for src in 0..3usize {
-            let tmp = (src + 1) % 3;
-            let dst = (src + 2) % 3;
 
-            let cm_indices: Vec<usize> =
-                by_kind_src.iter().filter_map(|&(k, s, i)| (k == 0 && s == src).then_some(i)).collect();
-            if !cm_indices.is_empty() {
+        let mut counts = [0usize; 3];
+        for &s in &slot {
+            counts[s] += 1;
+        }
+        let final_slot = (0..3).max_by_key(|&s| counts[s]).unwrap_or(0);
+        for src in 0..3usize {
+            if src == final_slot {
+                continue;
+            }
+            let copy_indices: Vec<usize> =
+                slot.iter().enumerate().filter_map(|(i, &s)| (s == src).then_some(i)).collect();
+            for bucket in bucket_indices(&copy_indices, |i| (tiles[i].w, tiles[i].h)) {
                 align_jobs(&mut jobs, job_align);
                 let job_start = jobs.len() as u32;
                 let (mut max_w, mut max_h) = (0u32, 0u32);
-                for &i in &cm_indices {
-                    let Op::ColorMatrix { cm_offset, cm_count } = tile_ops[i][step] else {
-                        unreachable!();
-                    };
+                for &i in &bucket {
                     let t = &tiles[i];
                     max_w = max_w.max(t.w);
                     max_h = max_h.max(t.h);
@@ -719,628 +1541,108 @@ pub(crate) fn run_with_layout(
                         dst_y: t.y,
                         dst_w: t.w,
                         dst_h: t.h,
-                        cm_offset,
-                        cm_count,
                         ..zero_job()
                     });
-                    slot[i] = dst;
                 }
                 dispatches.push(PlannedDispatch {
-                    kind: PassKind::ColorMatrix,
+                    kind: PassKind::Copy,
                     src: TexRef::Full(src),
                     aux: TexRef::Full(src),
-                    dst: TexRef::Full(dst),
+                    dst: TexRef::Full(final_slot),
                     use_small_info: false,
                     job_start,
-                    job_count: cm_indices.len() as u32,
+                    job_count: bucket.len() as u32,
                     max_w,
                     max_h,
                 });
             }
+        }
 
-            let blur_indices: Vec<usize> =
-                by_kind_src.iter().filter_map(|&(k, s, i)| (k == 1 && s == src).then_some(i)).collect();
-            if !blur_indices.is_empty() {
-                let mut small_list: Vec<(usize, u32, u32, u32)> = Vec::new();
-                let mut full_list: Vec<usize> = Vec::new();
-                for &i in &blur_indices {
-                    let Op::Blur { sigma_x, sigma_y } = tile_ops[i][step] else {
-                        unreachable!();
-                    };
-                    let ds = downscale_factor(sigma_x, sigma_y);
-                    let t = &tiles[i];
-                    if ds > 1 && t.w >= ds * 2 && t.h >= ds * 2 {
-                        small_list.push((i, ds, t.w.div_ceil(ds), t.h.div_ceil(ds)));
-                    } else {
-                        full_list.push(i);
-                    }
-                }
-                let small_sizes: Vec<(u32, u32)> = small_list.iter().map(|&(_, _, sw, sh)| (sw, sh)).collect();
-                let small_packed =
-                    if !small_list.is_empty() { pack_small(&small_sizes, atlas.small_size) } else { None };
-                if small_packed.is_none() {
-                    for (i, _, _, _) in small_list.drain(..) {
-                        full_list.push(i);
-                    }
-                }
+        if taps.is_empty() {
+            taps.push([0.0; 4]);
+        }
+        if mats.is_empty() {
+            mats.push([0.0; 4]);
+        }
+        let jobs_bytes = bytemuck::cast_slice(&jobs);
+        let taps_bytes = bytemuck::cast_slice(&taps);
+        let mats_bytes = bytemuck::cast_slice(&mats);
+        let max_job_bytes = dispatches
+            .iter()
+            .map(|d| u64::from(d.job_count) * u64::from(job_stride))
+            .max()
+            .unwrap_or(u64::from(job_stride))
+            .max(u64::from(job_stride));
+        let mut grew = false;
+        if atlas.jobs_window < max_job_bytes {
+            atlas.jobs_window = max_job_bytes.next_power_of_two().max(u64::from(job_stride) * job_align as u64);
+            grew = true;
+        }
+        let last_end = dispatches
+            .iter()
+            .map(|d| u64::from(d.job_start) * u64::from(job_stride) + atlas.jobs_window)
+            .max()
+            .unwrap_or(atlas.jobs_window);
+        grew |= ensure_storage(
+            device,
+            &mut atlas.jobs_buf,
+            &mut atlas.jobs_cap,
+            "nsh filter jobs",
+            (jobs_bytes.len() as u64).max(last_end),
+        );
+        grew |= ensure_storage(
+            device,
+            &mut atlas.taps_buf,
+            &mut atlas.taps_cap,
+            "nsh filter taps",
+            taps_bytes.len() as u64,
+        );
+        grew |= ensure_storage(
+            device,
+            &mut atlas.mats_buf,
+            &mut atlas.mats_cap,
+            "nsh filter mats",
+            mats_bytes.len() as u64,
+        );
+        if grew {
+            atlas.groups.clear();
+        }
+        queue.write_buffer(&atlas.jobs_buf, 0, jobs_bytes);
+        queue.write_buffer(&atlas.taps_buf, 0, taps_bytes);
+        queue.write_buffer(&atlas.mats_buf, 0, mats_bytes);
 
-                if let Some(coords) = small_packed {
-                    align_jobs(&mut jobs, job_align);
-                    let job_start_d = jobs.len() as u32;
-                    let (mut max_sw, mut max_sh) = (0u32, 0u32);
-                    for (&(i, ds, sw, sh), &(sx, sy)) in small_list.iter().zip(&coords) {
-                        let t = &tiles[i];
-                        max_sw = max_sw.max(sw);
-                        max_sh = max_sh.max(sh);
-                        jobs.push(TileJob {
-                            src_x: t.x,
-                            src_y: t.y,
-                            src_w: t.w,
-                            src_h: t.h,
-                            dst_x: sx,
-                            dst_y: sy,
-                            dst_w: sw,
-                            dst_h: sh,
-                            scale_factor: ds,
-                            ..zero_job()
-                        });
-                    }
-                    dispatches.push(PlannedDispatch {
-                        kind: PassKind::DownBox,
-                        src: TexRef::Full(src),
-                        aux: TexRef::Full(src),
-                        dst: TexRef::Small(0),
-                        use_small_info: false,
-                        job_start: job_start_d,
-                        job_count: small_list.len() as u32,
-                        max_w: max_sw,
-                        max_h: max_sh,
-                    });
-
-                    align_jobs(&mut jobs, job_align);
-                    let job_start_h = jobs.len() as u32;
-                    for (&(i, ds, sw, sh), &(sx, sy)) in small_list.iter().zip(&coords) {
-                        let Op::Blur { sigma_x, .. } = tile_ops[i][step] else {
-                            unreachable!();
-                        };
-                        let (center, max_delta, tap_offset, count) =
-                            push_cached_taps(effective_sigma(sigma_x, ds), &mut taps, &mut tap_cache);
-                        jobs.push(TileJob {
-                            src_x: sx,
-                            src_y: sy,
-                            src_w: sw,
-                            src_h: sh,
-                            dst_x: sx,
-                            dst_y: sy,
-                            dst_w: sw,
-                            dst_h: sh,
-                            tap_offset,
-                            tap_count: count,
-                            center_weight: center,
-                            max_delta,
-                            ..zero_job()
-                        });
-                    }
-                    dispatches.push(PlannedDispatch {
-                        kind: PassKind::BlurH,
-                        src: TexRef::Small(0),
-                        aux: TexRef::Small(0),
-                        dst: TexRef::Small(1),
-                        use_small_info: true,
-                        job_start: job_start_h,
-                        job_count: small_list.len() as u32,
-                        max_w: max_sw,
-                        max_h: max_sh,
-                    });
-
-                    align_jobs(&mut jobs, job_align);
-                    let job_start_v = jobs.len() as u32;
-                    for (&(i, ds, sw, sh), &(sx, sy)) in small_list.iter().zip(&coords) {
-                        let Op::Blur { sigma_y, .. } = tile_ops[i][step] else {
-                            unreachable!();
-                        };
-                        let (center, max_delta, tap_offset, count) =
-                            push_cached_taps(effective_sigma(sigma_y, ds), &mut taps, &mut tap_cache);
-                        jobs.push(TileJob {
-                            src_x: sx,
-                            src_y: sy,
-                            src_w: sw,
-                            src_h: sh,
-                            dst_x: sx,
-                            dst_y: sy,
-                            dst_w: sw,
-                            dst_h: sh,
-                            tap_offset,
-                            tap_count: count,
-                            center_weight: center,
-                            max_delta,
-                            ..zero_job()
-                        });
-                    }
-                    dispatches.push(PlannedDispatch {
-                        kind: PassKind::BlurV,
-                        src: TexRef::Small(1),
-                        aux: TexRef::Small(1),
-                        dst: TexRef::Small(0),
-                        use_small_info: true,
-                        job_start: job_start_v,
-                        job_count: small_list.len() as u32,
-                        max_w: max_sw,
-                        max_h: max_sh,
-                    });
-
-                    align_jobs(&mut jobs, job_align);
-                    let job_start_u = jobs.len() as u32;
-                    let (mut max_w, mut max_h) = (0u32, 0u32);
-                    for (&(i, ds, sw, sh), &(sx, sy)) in small_list.iter().zip(&coords) {
-                        let t = &tiles[i];
-                        max_w = max_w.max(t.w);
-                        max_h = max_h.max(t.h);
-                        jobs.push(TileJob {
-                            src_x: sx,
-                            src_y: sy,
-                            src_w: sw,
-                            src_h: sh,
-                            dst_x: t.x,
-                            dst_y: t.y,
-                            dst_w: t.w,
-                            dst_h: t.h,
-                            scale_factor: ds,
-                            ..zero_job()
-                        });
-                        slot[i] = dst;
-                    }
-                    dispatches.push(PlannedDispatch {
-                        kind: PassKind::UpRgba,
-                        src: TexRef::Small(0),
-                        aux: TexRef::Small(0),
-                        dst: TexRef::Full(dst),
-                        use_small_info: true,
-                        job_start: job_start_u,
-                        job_count: small_list.len() as u32,
-                        max_w,
-                        max_h,
-                    });
-                }
-
-                if !full_list.is_empty() {
-                    align_jobs(&mut jobs, job_align);
-                    let job_start_h = jobs.len() as u32;
-                    let (mut max_w, mut max_h) = (0u32, 0u32);
-                    for &i in &full_list {
-                        let Op::Blur { sigma_x, .. } = tile_ops[i][step] else {
-                            unreachable!();
-                        };
-                        let (center, max_delta, tap_offset, count) =
-                            push_cached_taps(sigma_x, &mut taps, &mut tap_cache);
-                        let t = &tiles[i];
-                        max_w = max_w.max(t.w);
-                        max_h = max_h.max(t.h);
-                        jobs.push(TileJob {
-                            src_x: t.x,
-                            src_y: t.y,
-                            src_w: t.w,
-                            src_h: t.h,
-                            dst_x: t.x,
-                            dst_y: t.y,
-                            dst_w: t.w,
-                            dst_h: t.h,
-                            tap_offset,
-                            tap_count: count,
-                            center_weight: center,
-                            max_delta,
-                            ..zero_job()
-                        });
-                    }
-                    dispatches.push(PlannedDispatch {
-                        kind: PassKind::BlurH,
-                        src: TexRef::Full(src),
-                        aux: TexRef::Full(src),
-                        dst: TexRef::Full(tmp),
-                        use_small_info: false,
-                        job_start: job_start_h,
-                        job_count: full_list.len() as u32,
-                        max_w,
-                        max_h,
-                    });
-
-                    align_jobs(&mut jobs, job_align);
-                    let job_start_v = jobs.len() as u32;
-                    for &i in &full_list {
-                        let Op::Blur { sigma_y, .. } = tile_ops[i][step] else {
-                            unreachable!();
-                        };
-                        let (center, max_delta, tap_offset, count) =
-                            push_cached_taps(sigma_y, &mut taps, &mut tap_cache);
-                        let t = &tiles[i];
-                        jobs.push(TileJob {
-                            src_x: t.x,
-                            src_y: t.y,
-                            src_w: t.w,
-                            src_h: t.h,
-                            dst_x: t.x,
-                            dst_y: t.y,
-                            dst_w: t.w,
-                            dst_h: t.h,
-                            tap_offset,
-                            tap_count: count,
-                            center_weight: center,
-                            max_delta,
-                            ..zero_job()
-                        });
-                        slot[i] = dst;
-                    }
-                    dispatches.push(PlannedDispatch {
-                        kind: PassKind::BlurV,
-                        src: TexRef::Full(tmp),
-                        aux: TexRef::Full(tmp),
-                        dst: TexRef::Full(dst),
-                        use_small_info: false,
-                        job_start: job_start_v,
-                        job_count: full_list.len() as u32,
-                        max_w,
-                        max_h,
-                    });
-                }
+        let mut touched: [Option<crate::gpu_lane::ImageLayout>; 3] = [None; 3];
+        for d in &dispatches {
+            if let TexRef::Full(i) = d.src {
+                touched[i] = Some(crate::gpu_lane::ImageLayout::ShaderReadOnly);
             }
-
-            let ds_indices: Vec<usize> =
-                by_kind_src.iter().filter_map(|&(k, s, i)| (k == 2 && s == src).then_some(i)).collect();
-            if !ds_indices.is_empty() {
-                let mut small_list: Vec<(usize, u32, u32, u32)> = Vec::new();
-                let mut full_list: Vec<usize> = Vec::new();
-                for &i in &ds_indices {
-                    let Op::DropShadow { sigma_x, sigma_y, .. } = tile_ops[i][step] else {
-                        unreachable!();
-                    };
-                    let ds = downscale_factor(sigma_x, sigma_y);
-                    let t = &tiles[i];
-                    if ds > 1 && t.w >= ds * 2 && t.h >= ds * 2 {
-                        small_list.push((i, ds, t.w.div_ceil(ds), t.h.div_ceil(ds)));
-                    } else {
-                        full_list.push(i);
-                    }
-                }
-                let small_sizes: Vec<(u32, u32)> = small_list.iter().map(|&(_, _, sw, sh)| (sw, sh)).collect();
-                let small_packed =
-                    if !small_list.is_empty() { pack_small(&small_sizes, atlas.small_size) } else { None };
-                if small_packed.is_none() {
-                    for (i, _, _, _) in small_list.drain(..) {
-                        full_list.push(i);
-                    }
-                }
-
-                if let Some(coords) = small_packed {
-                    align_jobs(&mut jobs, job_align);
-                    let job_start_d = jobs.len() as u32;
-                    let (mut max_sw, mut max_sh) = (0u32, 0u32);
-                    for (&(i, ds, sw, sh), &(sx, sy)) in small_list.iter().zip(&coords) {
-                        let t = &tiles[i];
-                        max_sw = max_sw.max(sw);
-                        max_sh = max_sh.max(sh);
-                        jobs.push(TileJob {
-                            src_x: t.x,
-                            src_y: t.y,
-                            src_w: t.w,
-                            src_h: t.h,
-                            dst_x: sx,
-                            dst_y: sy,
-                            dst_w: sw,
-                            dst_h: sh,
-                            scale_factor: ds,
-                            ..zero_job()
-                        });
-                    }
-                    dispatches.push(PlannedDispatch {
-                        kind: PassKind::DownBox,
-                        src: TexRef::Full(src),
-                        aux: TexRef::Full(src),
-                        dst: TexRef::Small(0),
-                        use_small_info: false,
-                        job_start: job_start_d,
-                        job_count: small_list.len() as u32,
-                        max_w: max_sw,
-                        max_h: max_sh,
-                    });
-
-                    align_jobs(&mut jobs, job_align);
-                    let job_start_h = jobs.len() as u32;
-                    for (&(i, ds, sw, sh), &(sx, sy)) in small_list.iter().zip(&coords) {
-                        let Op::DropShadow { sigma_x, .. } = tile_ops[i][step] else {
-                            unreachable!();
-                        };
-                        let (center, max_delta, tap_offset, count) =
-                            push_cached_taps(effective_sigma(sigma_x, ds), &mut taps, &mut tap_cache);
-                        jobs.push(TileJob {
-                            src_x: sx,
-                            src_y: sy,
-                            src_w: sw,
-                            src_h: sh,
-                            dst_x: sx,
-                            dst_y: sy,
-                            dst_w: sw,
-                            dst_h: sh,
-                            tap_offset,
-                            tap_count: count,
-                            center_weight: center,
-                            max_delta,
-                            ..zero_job()
-                        });
-                    }
-                    dispatches.push(PlannedDispatch {
-                        kind: PassKind::DsH,
-                        src: TexRef::Small(0),
-                        aux: TexRef::Small(0),
-                        dst: TexRef::Small(1),
-                        use_small_info: true,
-                        job_start: job_start_h,
-                        job_count: small_list.len() as u32,
-                        max_w: max_sw,
-                        max_h: max_sh,
-                    });
-
-                    align_jobs(&mut jobs, job_align);
-                    let job_start_v = jobs.len() as u32;
-                    for (&(i, ds, sw, sh), &(sx, sy)) in small_list.iter().zip(&coords) {
-                        let Op::DropShadow { sigma_y, .. } = tile_ops[i][step] else {
-                            unreachable!();
-                        };
-                        let (center, max_delta, tap_offset, count) =
-                            push_cached_taps(effective_sigma(sigma_y, ds), &mut taps, &mut tap_cache);
-                        jobs.push(TileJob {
-                            src_x: sx,
-                            src_y: sy,
-                            src_w: sw,
-                            src_h: sh,
-                            dst_x: sx,
-                            dst_y: sy,
-                            dst_w: sw,
-                            dst_h: sh,
-                            tap_offset,
-                            tap_count: count,
-                            center_weight: center,
-                            max_delta,
-                            ..zero_job()
-                        });
-                    }
-                    dispatches.push(PlannedDispatch {
-                        kind: PassKind::DsVAlpha,
-                        src: TexRef::Small(1),
-                        aux: TexRef::Small(1),
-                        dst: TexRef::Small(0),
-                        use_small_info: true,
-                        job_start: job_start_v,
-                        job_count: small_list.len() as u32,
-                        max_w: max_sw,
-                        max_h: max_sh,
-                    });
-
-                    align_jobs(&mut jobs, job_align);
-                    let job_start_u = jobs.len() as u32;
-                    let (mut max_w, mut max_h) = (0u32, 0u32);
-                    for (&(i, ds, sw, sh), &(sx, sy)) in small_list.iter().zip(&coords) {
-                        let Op::DropShadow { dx, dy, color, .. } = tile_ops[i][step] else {
-                            unreachable!();
-                        };
-                        let t = &tiles[i];
-                        max_w = max_w.max(t.w);
-                        max_h = max_h.max(t.h);
-                        jobs.push(TileJob {
-                            src_x: sx,
-                            src_y: sy,
-                            src_w: sw,
-                            src_h: sh,
-                            dst_x: t.x,
-                            dst_y: t.y,
-                            dst_w: t.w,
-                            dst_h: t.h,
-                            offset_x: dx,
-                            offset_y: dy,
-                            color_r: color[0],
-                            color_g: color[1],
-                            color_b: color[2],
-                            color_a: color[3],
-                            scale_factor: ds,
-                            ..zero_job()
-                        });
-                        slot[i] = dst;
-                    }
-                    dispatches.push(PlannedDispatch {
-                        kind: PassKind::UpDsComposite,
-                        src: TexRef::Small(0),
-                        aux: TexRef::Full(src),
-                        dst: TexRef::Full(dst),
-                        use_small_info: true,
-                        job_start: job_start_u,
-                        job_count: small_list.len() as u32,
-                        max_w,
-                        max_h,
-                    });
-                }
-
-                if !full_list.is_empty() {
-                    align_jobs(&mut jobs, job_align);
-                    let job_start_h = jobs.len() as u32;
-                    let (mut max_w, mut max_h) = (0u32, 0u32);
-                    for &i in &full_list {
-                        let Op::DropShadow { dx, sigma_x, .. } = tile_ops[i][step] else {
-                            unreachable!();
-                        };
-                        let (center, max_delta, tap_offset, count) =
-                            push_cached_taps(sigma_x, &mut taps, &mut tap_cache);
-                        let t = &tiles[i];
-                        max_w = max_w.max(t.w);
-                        max_h = max_h.max(t.h);
-                        jobs.push(TileJob {
-                            src_x: t.x,
-                            src_y: t.y,
-                            src_w: t.w,
-                            src_h: t.h,
-                            dst_x: t.x,
-                            dst_y: t.y,
-                            dst_w: t.w,
-                            dst_h: t.h,
-                            tap_offset,
-                            tap_count: count,
-                            center_weight: center,
-                            max_delta,
-                            offset_x: dx,
-                            ..zero_job()
-                        });
-                    }
-                    dispatches.push(PlannedDispatch {
-                        kind: PassKind::DsH,
-                        src: TexRef::Full(src),
-                        aux: TexRef::Full(src),
-                        dst: TexRef::Full(tmp),
-                        use_small_info: false,
-                        job_start: job_start_h,
-                        job_count: full_list.len() as u32,
-                        max_w,
-                        max_h,
-                    });
-
-                    align_jobs(&mut jobs, job_align);
-                    let job_start_v = jobs.len() as u32;
-                    for &i in &full_list {
-                        let Op::DropShadow { dy, sigma_y, color, .. } = tile_ops[i][step] else {
-                            unreachable!();
-                        };
-                        let (center, max_delta, tap_offset, count) =
-                            push_cached_taps(sigma_y, &mut taps, &mut tap_cache);
-                        let t = &tiles[i];
-                        jobs.push(TileJob {
-                            src_x: t.x,
-                            src_y: t.y,
-                            src_w: t.w,
-                            src_h: t.h,
-                            dst_x: t.x,
-                            dst_y: t.y,
-                            dst_w: t.w,
-                            dst_h: t.h,
-                            tap_offset,
-                            tap_count: count,
-                            center_weight: center,
-                            max_delta,
-                            offset_y: dy,
-                            color_r: color[0],
-                            color_g: color[1],
-                            color_b: color[2],
-                            color_a: color[3],
-                            ..zero_job()
-                        });
-                        slot[i] = dst;
-                    }
-                    dispatches.push(PlannedDispatch {
-                        kind: PassKind::DsVComposite,
-                        src: TexRef::Full(tmp),
-                        aux: TexRef::Full(src),
-                        dst: TexRef::Full(dst),
-                        use_small_info: false,
-                        job_start: job_start_v,
-                        job_count: full_list.len() as u32,
-                        max_w,
-                        max_h,
-                    });
-                }
+            if let TexRef::Full(i) = d.aux {
+                touched[i] = Some(crate::gpu_lane::ImageLayout::ShaderReadOnly);
+            }
+            if let TexRef::Full(i) = d.dst {
+                touched[i] = Some(crate::gpu_lane::ImageLayout::General);
             }
         }
+        // why: wgpu leaves storage-written compute outputs in VK_IMAGE_LAYOUT_GENERAL; Skia must borrow and restore that layout.
+        touched[final_slot] = Some(crate::gpu_lane::ImageLayout::General);
+
+        atlas.jobs_scratch = jobs;
+        atlas.taps_scratch = taps;
+        atlas.mats_scratch = mats;
+        atlas.cached_plan =
+            Some(CachedPlan { hash: plan_hash, tiles: build_tile_keys(tiles), dispatches, final_slot, touched });
     }
 
-    let mut counts = [0usize; 3];
-    for &s in &slot {
-        counts[s] += 1;
-    }
-    let final_slot = (0..3).max_by_key(|&s| counts[s]).unwrap_or(0);
-    for src in 0..3usize {
-        if src == final_slot {
-            continue;
-        }
-        let copy_indices: Vec<usize> = slot.iter().enumerate().filter_map(|(i, &s)| (s == src).then_some(i)).collect();
-        if !copy_indices.is_empty() {
-            align_jobs(&mut jobs, job_align);
-            let job_start = jobs.len() as u32;
-            let (mut max_w, mut max_h) = (0u32, 0u32);
-            for &i in &copy_indices {
-                let t = &tiles[i];
-                max_w = max_w.max(t.w);
-                max_h = max_h.max(t.h);
-                jobs.push(TileJob {
-                    src_x: t.x,
-                    src_y: t.y,
-                    src_w: t.w,
-                    src_h: t.h,
-                    dst_x: t.x,
-                    dst_y: t.y,
-                    dst_w: t.w,
-                    dst_h: t.h,
-                    ..zero_job()
-                });
-            }
-            dispatches.push(PlannedDispatch {
-                kind: PassKind::Copy,
-                src: TexRef::Full(src),
-                aux: TexRef::Full(src),
-                dst: TexRef::Full(final_slot),
-                use_small_info: false,
-                job_start,
-                job_count: copy_indices.len() as u32,
-                max_w,
-                max_h,
-            });
-        }
-    }
-
-    if taps.is_empty() {
-        taps.push([0.0; 4]);
-    }
-    if mats.is_empty() {
-        mats.push([0.0; 4]);
-    }
-    let jobs_bytes = bytemuck::cast_slice(&jobs);
-    let taps_bytes = bytemuck::cast_slice(&taps);
-    let mats_bytes = bytemuck::cast_slice(&mats);
-    let job_stride = std::mem::size_of::<TileJob>() as u32;
-    let max_job_bytes = dispatches
-        .iter()
-        .map(|d| u64::from(d.job_count) * u64::from(job_stride))
-        .max()
-        .unwrap_or(u64::from(job_stride))
-        .max(u64::from(job_stride));
-    let mut grew = false;
-    if atlas.jobs_window < max_job_bytes {
-        atlas.jobs_window = max_job_bytes.next_power_of_two().max(u64::from(job_stride) * job_align as u64);
-        grew = true;
-    }
-    let last_end = dispatches
-        .iter()
-        .map(|d| u64::from(d.job_start) * u64::from(job_stride) + atlas.jobs_window)
-        .max()
-        .unwrap_or(atlas.jobs_window);
-    grew |= ensure_storage(
-        device,
-        &mut atlas.jobs_buf,
-        &mut atlas.jobs_cap,
-        "nsh filter jobs",
-        (jobs_bytes.len() as u64).max(last_end),
-    );
-    grew |=
-        ensure_storage(device, &mut atlas.taps_buf, &mut atlas.taps_cap, "nsh filter taps", taps_bytes.len() as u64);
-    grew |=
-        ensure_storage(device, &mut atlas.mats_buf, &mut atlas.mats_cap, "nsh filter mats", mats_bytes.len() as u64);
-    if grew {
-        atlas.groups.clear();
-    }
-    queue.write_buffer(&atlas.jobs_buf, 0, jobs_bytes);
-    queue.write_buffer(&atlas.taps_buf, 0, taps_bytes);
-    queue.write_buffer(&atlas.mats_buf, 0, mats_bytes);
+    let plan = atlas.cached_plan.as_ref().expect("filter plan cached");
+    let final_slot = plan.final_slot;
+    let touched = plan.touched;
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh filter") });
     {
         let mut pass = encoder
             .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("nsh filter"), timestamp_writes: None });
         let mut last_small_info: Option<bool> = None;
-        for d in &dispatches {
+        for d in &plan.dispatches {
             let group_small = !pipes.use_immediates && d.use_small_info;
             let key = (tex_key(d.src), tex_key(d.aux), tex_key(d.dst), group_small);
             let group = atlas.groups.entry(key).or_insert_with(|| {
@@ -1411,21 +1713,7 @@ pub(crate) fn run_with_layout(
             pass.dispatch_workgroups(wg_x, wg_y, d.job_count);
         }
     }
-    let mut touched: [Option<crate::gpu_lane::ImageLayout>; 3] = [None; 3];
-    for d in &dispatches {
-        if let TexRef::Full(i) = d.src {
-            touched[i] = Some(crate::gpu_lane::ImageLayout::ShaderReadOnly);
-        }
-        if let TexRef::Full(i) = d.aux {
-            touched[i] = Some(crate::gpu_lane::ImageLayout::ShaderReadOnly);
-        }
-        if let TexRef::Full(i) = d.dst {
-            touched[i] = Some(crate::gpu_lane::ImageLayout::General);
-        }
-    }
     let (_, signal) = shared.submit_wgpu(encoder.finish(), waits, signal_for_skia);
-    // why: wgpu leaves storage-written compute outputs in VK_IMAGE_LAYOUT_GENERAL; Skia must borrow and restore that layout.
-    touched[final_slot] = Some(crate::gpu_lane::ImageLayout::General);
     (atlas.textures[final_slot].clone(), touched, signal)
 }
 
@@ -1737,5 +2025,56 @@ mod tests {
         with_rgb_offset[4] = 0.1;
         let filters_rgb = [LayerFilter::ColorMatrix(with_rgb_offset), LayerFilter::Blur { sigma: 6.0 }];
         assert!(!supported_filters(&filters_rgb, (1.0, 1.0)));
+    }
+
+    #[test]
+    fn bucket_indices_preserves_single_dispatch_for_uniform_tiles_and_splits_skewed_sizes() {
+        let uniform = [(200u32, 160u32), (210, 150), (190, 170)];
+        let uniform_buckets = bucket_indices(&[0, 1, 2], |i| uniform[i]);
+        assert_eq!(uniform_buckets, vec![vec![0, 1, 2]]);
+
+        let skewed = [(1024u32, 768u32), (64, 64), (48, 56), (900, 700)];
+        let skewed_buckets = bucket_indices(&[0, 1, 2, 3], |i| skewed[i]);
+        assert_eq!(skewed_buckets, vec![vec![0, 3], vec![1, 2]]);
+    }
+
+    #[test]
+    fn cached_filter_plan_reuses_dispatches_and_invalidates_on_change() {
+        let Ok(mut lane) = GpuLane::open() else {
+            return;
+        };
+        let shared = lane.shared();
+        let mut held = None;
+        let (atlas, clear_sync) = prepare_atlas(shared, &mut held, (128, 128));
+        if let Some(sync) = clear_sync {
+            lane.push_skia_wait(sync);
+        }
+        let tiles_a = [FilterTile {
+            x: 0,
+            y: 0,
+            w: 128,
+            h: 128,
+            scale: (1.0, 1.0),
+            filters: vec![LayerFilter::Blur { sigma: 8.0 }],
+        }];
+        let mut waits = lane.take_wgpu_waits();
+        let _ = run(shared, atlas, &tiles_a, &mut waits);
+        let first_hash = atlas.cached_plan.as_ref().expect("plan cached").hash;
+        assert!(plan_matches(atlas.cached_plan.as_ref().unwrap(), hash_tiles(&tiles_a), &tiles_a));
+
+        let _ = run(shared, atlas, &tiles_a, &mut waits);
+        assert_eq!(atlas.cached_plan.as_ref().expect("plan reused").hash, first_hash);
+
+        let tiles_b = [FilterTile {
+            x: 0,
+            y: 0,
+            w: 128,
+            h: 128,
+            scale: (1.0, 1.0),
+            filters: vec![LayerFilter::Blur { sigma: 16.0 }],
+        }];
+        let _ = run(shared, atlas, &tiles_b, &mut waits);
+        assert_ne!(atlas.cached_plan.as_ref().expect("plan updated").hash, first_hash);
+        lane.release_held();
     }
 }

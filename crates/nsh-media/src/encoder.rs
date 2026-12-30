@@ -8,6 +8,8 @@ use crate::gstreamer::GStreamerEncoder;
 use crate::nvenc_direct::{NvencCancel, NvencDirectEncoder};
 #[cfg(target_os = "windows")]
 use crate::windows::WindowsEncoder;
+#[cfg(any(target_os = "macos", test))]
+use crate::Container;
 use crate::{
     Codec, EncodeSummary, EncoderConfig, FfmpegEncoder, FfmpegProcess, Frame, FrameLayout, Hardware, MediaError,
 };
@@ -95,6 +97,15 @@ impl Encoder {
                 native(config)
             }
             Backend::Auto => {
+                #[cfg(target_os = "macos")]
+                if should_prefer_apple_zero_copy(&config) {
+                    match VtPassthroughEncoder::new(config.clone()) {
+                        Ok(encoder) => return Ok(Self::ApplePassthrough(Box::new(encoder))),
+                        Err(error) => {
+                            log::debug!("apple zero-copy auto-selection fell back to ffmpeg: {error}");
+                        }
+                    }
+                }
                 let native_supported = native_codec_supported(config.codec);
                 let mut fallback = config.clone();
                 fallback.input = FrameLayout::Rgba;
@@ -172,9 +183,7 @@ impl Encoder {
             }
             #[cfg(target_os = "macos")]
             Self::ApplePassthrough(encoder) => {
-                let is_420v = frame.layout() == FrameLayout::Nv12
-                    && frame.apple_pixel_buffer().is_some_and(crate::apple::ApplePixelBuffer::is_420v);
-                if frame.layout() != FrameLayout::Rgba && !is_420v {
+                if !matches!(frame.layout(), FrameLayout::Rgba | FrameLayout::Nv12) {
                     return Err(MediaError::invalid_frame("the native encoders take straight RGBA frames"));
                 }
                 encoder.write_frame(frame)
@@ -312,6 +321,27 @@ fn reject_ffmpeg_only(config: &EncoderConfig) -> Result<(), MediaError> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn prefers_apple_zero_copy_with(config: &EncoderConfig, ffmpeg_unset: bool, vt_selected: bool) -> bool {
+    ffmpeg_unset
+        && vt_selected
+        && config.backend == Backend::Auto
+        && config.ffmpeg_only_option().is_none()
+        && matches!(config.hardware, Hardware::Auto | Hardware::VideoToolbox)
+        && matches!(config.input, FrameLayout::Rgba | FrameLayout::Nv12)
+        && matches!(config.codec, Codec::H264 | Codec::Hevc)
+        && matches!(config.container(), Ok(Container::Mp4 | Container::Mov))
+        && config.pix_fmt.is_none_or(|format| format == config.codec.default_pix_fmt())
+        && !(config.bitrate.is_none() && config.crf == Some(0))
+}
+
+#[cfg(target_os = "macos")]
+fn should_prefer_apple_zero_copy(config: &EncoderConfig) -> bool {
+    let vt_selected = config.hardware == Hardware::VideoToolbox
+        || matches!(crate::resolve_hardware(config.codec, config.hardware), Ok(Hardware::VideoToolbox));
+    prefers_apple_zero_copy_with(config, ffmpeg_path_unset(), vt_selected)
+}
+
 fn ffmpeg_path_unset() -> bool {
     std::env::var_os("FFMPEG").is_none_or(|value| value.is_empty())
 }
@@ -384,9 +414,27 @@ fn native(_config: EncoderConfig) -> Result<Encoder, MediaError> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Codec, EncoderConfig, Fps, FrameSize};
+    use crate::{Codec, EncoderConfig, Fps, FrameLayout, FrameSize, Hardware};
 
-    use super::reject_ffmpeg_only;
+    use super::{prefers_apple_zero_copy_with, reject_ffmpeg_only};
+
+    #[test]
+    fn apple_zero_copy_auto_selection_gates_on_codec_layout_hardware_and_ffmpeg_override() {
+        let mut config = EncoderConfig::new("out.mp4", FrameSize::new(1920, 1080), Fps::new(30, 1), 30, Codec::Hevc);
+        assert!(prefers_apple_zero_copy_with(&config, true, true));
+        assert!(!prefers_apple_zero_copy_with(&config, false, true));
+        assert!(!prefers_apple_zero_copy_with(&config, true, false));
+        config.input = FrameLayout::Nv12;
+        assert!(prefers_apple_zero_copy_with(&config, true, true));
+        config.input = FrameLayout::Yuv420p;
+        assert!(!prefers_apple_zero_copy_with(&config, true, true));
+        config.input = FrameLayout::Rgba;
+        config.hardware = Hardware::Software;
+        assert!(!prefers_apple_zero_copy_with(&config, true, true));
+        config.hardware = Hardware::Auto;
+        config.crf = Some(0);
+        assert!(!prefers_apple_zero_copy_with(&config, true, true));
+    }
 
     #[test]
     fn a_native_encoder_names_the_yuv_layout_it_cannot_take() {

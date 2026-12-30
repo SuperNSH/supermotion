@@ -824,16 +824,399 @@ impl Converter {
     fn tone_mapped_row(&self, curve: &ToneCurve, luma: &[i32], cb: &[i32], cr: &[i32], y: usize, out: &mut [[u8; 4]]) {
         let (m, zero) = (self.real, self.integer);
         let steps = &BAYER[y % 8];
-        for (x, (((pixel, luma), cb), cr)) in out.iter_mut().zip(luma).zip(cb).zip(cr).enumerate() {
-            let light = (luma - zero.luma_zero) as f32 * m.luma;
-            let (cb, cr) = ((cb - zero.chroma_zero) as f32, (cr - zero.chroma_zero) as f32);
-            let mapped =
-                curve.map([light + cr * m.red_cr, light + cb * m.green_cb + cr * m.green_cr, light + cb * m.blue_cb]);
-            let dither = (2.0 * f32::from(steps[x % 8]) + 1.0) / 128.0;
-            let [r, g, b] = mapped.map(|value| (value + dither) as u8);
-            *pixel = [r, g, b, 255];
+        let dithers: [f32; 8] = std::array::from_fn(|x| (2.0 * f32::from(steps[x]) + 1.0) / 128.0);
+        #[cfg(target_arch = "aarch64")]
+        let done = {
+            let tables = curve.tables();
+            if tables.has_operator {
+                0
+            } else {
+                // SAFETY: NEON is baseline on all aarch64 targets.
+                unsafe { tone_mapped_row_neon(m, zero, &tables, &dithers, luma, cb, cr, out) }
+            }
+        };
+        #[cfg(target_arch = "x86_64")]
+        let done = {
+            let tables = curve.tables();
+            if !tables.has_operator && is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 support was verified immediately above.
+                unsafe { tone_mapped_row_avx2(m, zero, &tables, &dithers, luma, cb, cr, out) }
+            } else {
+                0
+            }
+        };
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let done = 0;
+        tone_mapped_row_scalar(m, zero, curve, &dithers, &luma[done..], &cb[done..], &cr[done..], &mut out[done..]);
+    }
+}
+
+fn tone_mapped_row_scalar(
+    m: RealMatrix,
+    zero: IntegerMatrix,
+    curve: &ToneCurve,
+    dithers: &[f32; 8],
+    luma: &[i32],
+    cb: &[i32],
+    cr: &[i32],
+    out: &mut [[u8; 4]],
+) {
+    for (x, (((pixel, luma), cb), cr)) in out.iter_mut().zip(luma).zip(cb).zip(cr).enumerate() {
+        let light = (luma - zero.luma_zero) as f32 * m.luma;
+        let (cb, cr) = ((cb - zero.chroma_zero) as f32, (cr - zero.chroma_zero) as f32);
+        let mapped =
+            curve.map([light + cr * m.red_cr, light + cb * m.green_cb + cr * m.green_cr, light + cb * m.blue_cb]);
+        let dither = dithers[x % 8];
+        let [r, g, b] = mapped.map(|value| (value + dither) as u8);
+        *pixel = [r, g, b, 255];
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn table_at_neon(table: &[f32], pos: core::arch::aarch64::float32x4_t) -> core::arch::aarch64::float32x4_t {
+    use core::arch::aarch64::*;
+
+    let zero = vdupq_n_f32(0.0);
+    let one = vdupq_n_f32(1.0);
+    let steps = vdupq_n_f32(crate::tone::STEPS as f32);
+    let max_idx = vdupq_n_u32(crate::tone::STEPS as u32);
+    let clamped = vminnmq_f32(vmaxnmq_f32(pos, zero), one);
+    let scaled = vmulq_f32(clamped, steps);
+    let idx = vminq_u32(vcvtq_u32_f32(scaled), max_idx);
+    let frac = vsubq_f32(scaled, vcvtq_f32_u32(idx));
+    let i0 = vgetq_lane_u32::<0>(idx) as usize;
+    let i1 = vgetq_lane_u32::<1>(idx) as usize;
+    let i2 = vgetq_lane_u32::<2>(idx) as usize;
+    let i3 = vgetq_lane_u32::<3>(idx) as usize;
+    let ptr = table.as_ptr();
+    // SAFETY: caller verified `table.len() >= STEPS + 2` and every index is clamped to `<= STEPS`.
+    let (p0, p1, p2, p3) =
+        unsafe { (vld1_f32(ptr.add(i0)), vld1_f32(ptr.add(i1)), vld1_f32(ptr.add(i2)), vld1_f32(ptr.add(i3))) };
+    let ab = vcombine_f32(p0, p1);
+    let cd = vcombine_f32(p2, p3);
+    let low = vuzp1q_f32(ab, cd);
+    let high = vuzp2q_f32(ab, cd);
+    vaddq_f32(low, vmulq_f32(vsubq_f32(high, low), frac))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn map_quad_neon(
+    tables: &crate::tone::ToneTables<'_>,
+    r_code: core::arch::aarch64::float32x4_t,
+    g_code: core::arch::aarch64::float32x4_t,
+    b_code: core::arch::aarch64::float32x4_t,
+) -> (
+    core::arch::aarch64::float32x4_t,
+    core::arch::aarch64::float32x4_t,
+    core::arch::aarch64::float32x4_t,
+) {
+    use core::arch::aarch64::*;
+
+    let zero = vdupq_n_f32(0.0);
+    let one = vdupq_n_f32(1.0);
+    // SAFETY: caller verified all lookup tables have length `>= STEPS + 2`.
+    let (mut lr, mut lg, mut lb) = unsafe {
+        (
+            table_at_neon(tables.linear, r_code),
+            table_at_neon(tables.linear, g_code),
+            table_at_neon(tables.linear, b_code),
+        )
+    };
+    if let Some(sys) = tables.hlg_system_gain {
+        let scene = vaddq_f32(
+            vaddq_f32(vmulq_f32(vdupq_n_f32(0.2627), lr), vmulq_f32(vdupq_n_f32(0.678), lg)),
+            vmulq_f32(vdupq_n_f32(0.0593), lb),
+        );
+        // SAFETY: caller verified `sys.len() >= STEPS + 2`.
+        let gain = unsafe { table_at_neon(sys, vsqrtq_f32(vmaxnmq_f32(scene, zero))) };
+        lr = vmulq_f32(lr, gain);
+        lg = vmulq_f32(lg, gain);
+        lb = vmulq_f32(lb, gain);
+    }
+    let mut r = vsubq_f32(
+        vsubq_f32(vmulq_f32(vdupq_n_f32(1.660_491), lr), vmulq_f32(vdupq_n_f32(0.587_641_1), lg)),
+        vmulq_f32(vdupq_n_f32(0.072_849_9), lb),
+    );
+    let mut g = vsubq_f32(
+        vaddq_f32(vmulq_f32(vdupq_n_f32(-0.124_550_5), lr), vmulq_f32(vdupq_n_f32(1.132_899_9), lg)),
+        vmulq_f32(vdupq_n_f32(0.008_349_4), lb),
+    );
+    let mut b = vaddq_f32(
+        vsubq_f32(vmulq_f32(vdupq_n_f32(-0.018_150_8), lr), vmulq_f32(vdupq_n_f32(0.100_578_9), lg)),
+        vmulq_f32(vdupq_n_f32(1.118_729_7), lb),
+    );
+    let lowest = vminnmq_f32(vminnmq_f32(r, g), b);
+    if vminvq_f32(lowest) < 0.0 {
+        let lum = vaddq_f32(
+            vaddq_f32(vmulq_f32(vdupq_n_f32(0.2126), r), vmulq_f32(vdupq_n_f32(0.7152), g)),
+            vmulq_f32(vdupq_n_f32(0.0722), b),
+        );
+        let in_gamut = vcgeq_f32(lowest, zero);
+        let pos_lum = vcgtq_f32(lum, zero);
+        let denom = vmaxnmq_f32(vsubq_f32(lum, lowest), vdupq_n_f32(1e-30));
+        let keep = vdivq_f32(lum, denom);
+        let cr = vbslq_f32(pos_lum, vaddq_f32(lum, vmulq_f32(vsubq_f32(r, lum), keep)), zero);
+        let cg = vbslq_f32(pos_lum, vaddq_f32(lum, vmulq_f32(vsubq_f32(g, lum), keep)), zero);
+        let cb = vbslq_f32(pos_lum, vaddq_f32(lum, vmulq_f32(vsubq_f32(b, lum), keep)), zero);
+        r = vbslq_f32(in_gamut, r, cr);
+        g = vbslq_f32(in_gamut, g, cg);
+        b = vbslq_f32(in_gamut, b, cb);
+    }
+    let peak = vdupq_n_f32(tables.peak);
+    let brightest = vmaxnmq_f32(vmaxnmq_f32(r, g), b);
+    let over_peak = vcgeq_f32(brightest, peak);
+    let ratio = vmaxnmq_f32(vdivq_f32(brightest, peak), zero);
+    // SAFETY: caller verified `tables.gain.len() >= STEPS + 2`.
+    let gain_lo = unsafe { table_at_neon(tables.gain, vsqrtq_f32(vsqrtq_f32(ratio))) };
+    let gain_hi = vdivq_f32(one, vmaxnmq_f32(brightest, peak));
+    let gain = vbslq_f32(over_peak, gain_hi, gain_lo);
+    r = vmulq_f32(r, gain);
+    g = vmulq_f32(g, gain);
+    b = vmulq_f32(b, gain);
+    // SAFETY: caller verified `tables.encode.len() >= STEPS + 2`.
+    unsafe {
+        (
+            table_at_neon(tables.encode, vsqrtq_f32(vmaxnmq_f32(r, zero))),
+            table_at_neon(tables.encode, vsqrtq_f32(vmaxnmq_f32(g, zero))),
+            table_at_neon(tables.encode, vsqrtq_f32(vmaxnmq_f32(b, zero))),
+        )
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn tone_mapped_row_neon(
+    m: RealMatrix,
+    zero_m: IntegerMatrix,
+    tables: &crate::tone::ToneTables<'_>,
+    dithers: &[f32; 8],
+    luma: &[i32],
+    cb: &[i32],
+    cr: &[i32],
+    out: &mut [[u8; 4]],
+) -> usize {
+    use core::arch::aarch64::*;
+
+    let min_len = crate::tone::STEPS + 2;
+    if tables.linear.len() < min_len
+        || tables.gain.len() < min_len
+        || tables.encode.len() < min_len
+        || tables.hlg_system_gain.is_some_and(|t| t.len() < min_len)
+    {
+        return 0;
+    }
+    let len = out.len().min(luma.len()).min(cb.len()).min(cr.len());
+    let chunks = len / 8;
+    let luma_zero = vdupq_n_s32(zero_m.luma_zero);
+    let chroma_zero = vdupq_n_s32(zero_m.chroma_zero);
+    let k_luma = vdupq_n_f32(m.luma);
+    let k_red_cr = vdupq_n_f32(m.red_cr);
+    let k_green_cb = vdupq_n_f32(m.green_cb);
+    let k_green_cr = vdupq_n_f32(m.green_cr);
+    let k_blue_cb = vdupq_n_f32(m.blue_cb);
+    let fzero = vdupq_n_f32(0.0);
+    let fmax = vdupq_n_f32(255.0);
+    let alpha = vdup_n_u8(255);
+    // SAFETY: `dithers` has length 8, so offsets 0..4 and 4..8 are in bounds.
+    let (dither_lo, dither_hi) = unsafe { (vld1q_f32(dithers.as_ptr()), vld1q_f32(dithers.as_ptr().add(4))) };
+
+    for index in 0..chunks {
+        let offset = index * 8;
+        // SAFETY: `index < chunks` guarantees `offset + 8 <= len` for `luma`, `cb`, `cr`, and `out`.
+        unsafe {
+            let y0 = vcvtq_f32_s32(vsubq_s32(vld1q_s32(luma.as_ptr().add(offset)), luma_zero));
+            let y1 = vcvtq_f32_s32(vsubq_s32(vld1q_s32(luma.as_ptr().add(offset + 4)), luma_zero));
+            let u0 = vcvtq_f32_s32(vsubq_s32(vld1q_s32(cb.as_ptr().add(offset)), chroma_zero));
+            let u1 = vcvtq_f32_s32(vsubq_s32(vld1q_s32(cb.as_ptr().add(offset + 4)), chroma_zero));
+            let v0 = vcvtq_f32_s32(vsubq_s32(vld1q_s32(cr.as_ptr().add(offset)), chroma_zero));
+            let v1 = vcvtq_f32_s32(vsubq_s32(vld1q_s32(cr.as_ptr().add(offset + 4)), chroma_zero));
+
+            let light0 = vmulq_f32(y0, k_luma);
+            let light1 = vmulq_f32(y1, k_luma);
+
+            let (r0, g0, b0) = map_quad_neon(
+                tables,
+                vaddq_f32(light0, vmulq_f32(v0, k_red_cr)),
+                vaddq_f32(vaddq_f32(light0, vmulq_f32(u0, k_green_cb)), vmulq_f32(v0, k_green_cr)),
+                vaddq_f32(light0, vmulq_f32(u0, k_blue_cb)),
+            );
+            let (r1, g1, b1) = map_quad_neon(
+                tables,
+                vaddq_f32(light1, vmulq_f32(v1, k_red_cr)),
+                vaddq_f32(vaddq_f32(light1, vmulq_f32(u1, k_green_cb)), vmulq_f32(v1, k_green_cr)),
+                vaddq_f32(light1, vmulq_f32(u1, k_blue_cb)),
+            );
+
+            let quant = |lo, hi| {
+                let q0 = vcvtq_u32_f32(vminnmq_f32(vmaxnmq_f32(vaddq_f32(lo, dither_lo), fzero), fmax));
+                let q1 = vcvtq_u32_f32(vminnmq_f32(vmaxnmq_f32(vaddq_f32(hi, dither_hi), fzero), fmax));
+                vqmovn_u16(vcombine_u16(vqmovn_u32(q0), vqmovn_u32(q1)))
+            };
+            let rgba = uint8x8x4_t(quant(r0, r1), quant(g0, g1), quant(b0, b1), alpha);
+            vst4_u8(out.as_mut_ptr().add(offset).cast(), rgba);
         }
     }
+    chunks * 8
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn table_at_avx2(table: &[f32], pos: core::arch::x86_64::__m256) -> core::arch::x86_64::__m256 {
+    use core::arch::x86_64::*;
+
+    let zero = _mm256_setzero_ps();
+    let one = _mm256_set1_ps(1.0);
+    let steps = _mm256_set1_ps(crate::tone::STEPS as f32);
+    let max_idx = _mm256_set1_epi32(crate::tone::STEPS as i32);
+    let clamped = _mm256_min_ps(_mm256_max_ps(pos, zero), one);
+    let scaled = _mm256_mul_ps(clamped, steps);
+    let idx = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvttps_epi32(scaled), _mm256_setzero_si256()), max_idx);
+    let frac = _mm256_sub_ps(scaled, _mm256_cvtepi32_ps(idx));
+    let ptr = table.as_ptr();
+    // SAFETY: caller verified `table.len() >= STEPS + 2` and `idx` is clamped to `0..=STEPS`.
+    let (low, high) = unsafe { (_mm256_i32gather_ps::<4>(ptr, idx), _mm256_i32gather_ps::<4>(ptr.add(1), idx)) };
+    _mm256_add_ps(low, _mm256_mul_ps(_mm256_sub_ps(high, low), frac))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn tone_mapped_row_avx2(
+    m: RealMatrix,
+    zero_m: IntegerMatrix,
+    tables: &crate::tone::ToneTables<'_>,
+    dithers: &[f32; 8],
+    luma: &[i32],
+    cb: &[i32],
+    cr: &[i32],
+    out: &mut [[u8; 4]],
+) -> usize {
+    use core::arch::x86_64::*;
+
+    let min_len = crate::tone::STEPS + 2;
+    if tables.linear.len() < min_len
+        || tables.gain.len() < min_len
+        || tables.encode.len() < min_len
+        || tables.hlg_system_gain.is_some_and(|t| t.len() < min_len)
+    {
+        return 0;
+    }
+    let len = out.len().min(luma.len()).min(cb.len()).min(cr.len());
+    let chunks = len / 8;
+    let luma_zero = _mm256_set1_epi32(zero_m.luma_zero);
+    let chroma_zero = _mm256_set1_epi32(zero_m.chroma_zero);
+    let k_luma = _mm256_set1_ps(m.luma);
+    let k_red_cr = _mm256_set1_ps(m.red_cr);
+    let k_green_cb = _mm256_set1_ps(m.green_cb);
+    let k_green_cr = _mm256_set1_ps(m.green_cr);
+    let k_blue_cb = _mm256_set1_ps(m.blue_cb);
+    let fzero = _mm256_setzero_ps();
+    let fone = _mm256_set1_ps(1.0);
+    let fmax = _mm256_set1_ps(255.0);
+    let peak = _mm256_set1_ps(tables.peak);
+    let alpha = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+    // SAFETY: `dithers` has length 8, so 32 bytes are readable.
+    let dither = unsafe { _mm256_loadu_ps(dithers.as_ptr()) };
+
+    for index in 0..chunks {
+        let offset = index * 8;
+        // SAFETY: `index < chunks` guarantees `offset + 8 <= len` for `luma`, `cb`, `cr`, and `out`, and tables are `>= STEPS + 2`.
+        unsafe {
+            let y = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_loadu_si256(luma.as_ptr().add(offset).cast()), luma_zero));
+            let u =
+                _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_loadu_si256(cb.as_ptr().add(offset).cast()), chroma_zero));
+            let v =
+                _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_loadu_si256(cr.as_ptr().add(offset).cast()), chroma_zero));
+
+            let light = _mm256_mul_ps(y, k_luma);
+            let r_code = _mm256_add_ps(light, _mm256_mul_ps(v, k_red_cr));
+            let g_code = _mm256_add_ps(_mm256_add_ps(light, _mm256_mul_ps(u, k_green_cb)), _mm256_mul_ps(v, k_green_cr));
+            let b_code = _mm256_add_ps(light, _mm256_mul_ps(u, k_blue_cb));
+
+            let mut lr = table_at_avx2(tables.linear, r_code);
+            let mut lg = table_at_avx2(tables.linear, g_code);
+            let mut lb = table_at_avx2(tables.linear, b_code);
+
+            if let Some(sys) = tables.hlg_system_gain {
+                let scene = _mm256_add_ps(
+                    _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(0.2627), lr), _mm256_mul_ps(_mm256_set1_ps(0.678), lg)),
+                    _mm256_mul_ps(_mm256_set1_ps(0.0593), lb),
+                );
+                let gain = table_at_avx2(sys, _mm256_sqrt_ps(_mm256_max_ps(scene, fzero)));
+                lr = _mm256_mul_ps(lr, gain);
+                lg = _mm256_mul_ps(lg, gain);
+                lb = _mm256_mul_ps(lb, gain);
+            }
+
+            let mut r = _mm256_sub_ps(
+                _mm256_sub_ps(
+                    _mm256_mul_ps(_mm256_set1_ps(1.660_491), lr),
+                    _mm256_mul_ps(_mm256_set1_ps(0.587_641_1), lg),
+                ),
+                _mm256_mul_ps(_mm256_set1_ps(0.072_849_9), lb),
+            );
+            let mut g = _mm256_sub_ps(
+                _mm256_add_ps(
+                    _mm256_mul_ps(_mm256_set1_ps(-0.124_550_5), lr),
+                    _mm256_mul_ps(_mm256_set1_ps(1.132_899_9), lg),
+                ),
+                _mm256_mul_ps(_mm256_set1_ps(0.008_349_4), lb),
+            );
+            let mut b = _mm256_add_ps(
+                _mm256_sub_ps(
+                    _mm256_mul_ps(_mm256_set1_ps(-0.018_150_8), lr),
+                    _mm256_mul_ps(_mm256_set1_ps(0.100_578_9), lg),
+                ),
+                _mm256_mul_ps(_mm256_set1_ps(1.118_729_7), lb),
+            );
+
+            let lowest = _mm256_min_ps(_mm256_min_ps(r, g), b);
+            if _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(lowest, fzero)) != 0 {
+                let lum = _mm256_add_ps(
+                    _mm256_add_ps(
+                        _mm256_mul_ps(_mm256_set1_ps(0.2126), r),
+                        _mm256_mul_ps(_mm256_set1_ps(0.7152), g),
+                    ),
+                    _mm256_mul_ps(_mm256_set1_ps(0.0722), b),
+                );
+                let in_gamut = _mm256_cmp_ps::<_CMP_GE_OQ>(lowest, fzero);
+                let pos_lum = _mm256_cmp_ps::<_CMP_GT_OQ>(lum, fzero);
+                let denom = _mm256_max_ps(_mm256_sub_ps(lum, lowest), _mm256_set1_ps(1e-30));
+                let keep = _mm256_div_ps(lum, denom);
+                let cr_g = _mm256_blendv_ps(fzero, _mm256_add_ps(lum, _mm256_mul_ps(_mm256_sub_ps(r, lum), keep)), pos_lum);
+                let cg_g = _mm256_blendv_ps(fzero, _mm256_add_ps(lum, _mm256_mul_ps(_mm256_sub_ps(g, lum), keep)), pos_lum);
+                let cb_g = _mm256_blendv_ps(fzero, _mm256_add_ps(lum, _mm256_mul_ps(_mm256_sub_ps(b, lum), keep)), pos_lum);
+                r = _mm256_blendv_ps(cr_g, r, in_gamut);
+                g = _mm256_blendv_ps(cg_g, g, in_gamut);
+                b = _mm256_blendv_ps(cb_g, b, in_gamut);
+            }
+
+            let brightest = _mm256_max_ps(_mm256_max_ps(r, g), b);
+            let over_peak = _mm256_cmp_ps::<_CMP_GE_OQ>(brightest, peak);
+            let ratio = _mm256_max_ps(_mm256_div_ps(brightest, peak), fzero);
+            let gain_lo = table_at_avx2(tables.gain, _mm256_sqrt_ps(_mm256_sqrt_ps(ratio)));
+            let gain_hi = _mm256_div_ps(fone, _mm256_max_ps(brightest, peak));
+            let gain = _mm256_blendv_ps(gain_lo, gain_hi, over_peak);
+
+            let er = table_at_avx2(tables.encode, _mm256_sqrt_ps(_mm256_max_ps(_mm256_mul_ps(r, gain), fzero)));
+            let eg = table_at_avx2(tables.encode, _mm256_sqrt_ps(_mm256_max_ps(_mm256_mul_ps(g, gain), fzero)));
+            let eb = table_at_avx2(tables.encode, _mm256_sqrt_ps(_mm256_max_ps(_mm256_mul_ps(b, gain), fzero)));
+
+            let ir = _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_add_ps(er, dither), fzero), fmax));
+            let ig = _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_add_ps(eg, dither), fzero), fmax));
+            let ib = _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_add_ps(eb, dither), fzero), fmax));
+
+            let rgba = _mm256_or_si256(
+                _mm256_or_si256(ir, _mm256_slli_epi32(ig, 8)),
+                _mm256_or_si256(_mm256_slli_epi32(ib, 16), alpha),
+            );
+            _mm256_storeu_si256(out.as_mut_ptr().add(offset).cast(), rgba);
+        }
+    }
+    chunks * 8
 }
 
 fn plain_row_scalar(m: IntegerMatrix, biases: &[i32; 8], luma: &[i32], cb: &[i32], cr: &[i32], out: &mut [[u8; 4]]) {
@@ -1397,5 +1780,38 @@ mod tests {
         let c = Converter::new_packed(planes(Chroma::Yuv420, 10, 64, 32, hdr), ToneMapping::Auto, PlanePacking::P010);
         assert!(a.curve.as_ref().unwrap().shares_tables(b.curve.as_ref().unwrap()));
         assert!(a.curve.as_ref().unwrap().shares_tables(c.curve.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn tone_mapped_row_simd_matches_scalar_on_pq_and_hlg() {
+        let luma: Vec<i32> = (0..41).map(|index| ((index * 173 + 17) % 1024) << FRACTION_BITS).collect();
+        let cb: Vec<i32> = (0..41).map(|index| ((index * 269 + 83) % 1024) << FRACTION_BITS).collect();
+        let cr: Vec<i32> = (0..41).map(|index| ((index * 311 + 19) % 1024) << FRACTION_BITS).collect();
+        for transfer in [Transfer::Pq, Transfer::Hlg] {
+            let colour = Colour { matrix: YuvMatrix::Bt2020, transfer, wide_gamut: true, ..Colour::default() };
+            let shape = planes(Chroma::Yuv420, 10, 48, 16, colour);
+            let converter = Converter::new(shape, ToneMapping::Auto);
+            let curve = converter.curve.as_ref().unwrap();
+            for width in [0usize, 1, 7, 8, 9, 15, 16, 17, 41] {
+                for y in [0usize, 3, 7] {
+                    let steps = &BAYER[y % 8];
+                    let dithers: [f32; 8] = std::array::from_fn(|x| (2.0 * f32::from(steps[x]) + 1.0) / 128.0);
+                    let mut got = vec![[0u8; 4]; width];
+                    let mut want = vec![[0u8; 4]; width];
+                    converter.tone_mapped_row(curve, &luma[..width], &cb[..width], &cr[..width], y, &mut got);
+                    tone_mapped_row_scalar(
+                        converter.real,
+                        converter.integer,
+                        curve,
+                        &dithers,
+                        &luma[..width],
+                        &cb[..width],
+                        &cr[..width],
+                        &mut want,
+                    );
+                    assert_eq!(got, want, "{transfer:?} width={width} y={y}");
+                }
+            }
+        }
     }
 }

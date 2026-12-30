@@ -1169,7 +1169,7 @@ impl EncoderConfig {
                     ffmpeg_encoders(),
                     |candidate, encoder, pix_fmt| {
                         if candidate == Hardware::Nvenc {
-                            nvenc_usable(encoder, pix_fmt)
+                            linux_auto_nvenc_candidate_available() && nvenc_usable(encoder, pix_fmt)
                         } else if !linux_auto_dri_candidate_available(candidate) {
                             false
                         } else {
@@ -1787,7 +1787,7 @@ pub fn resolve_hardware(codec: Codec, requested: Hardware) -> Result<Hardware, M
         }
         Hardware::Nvenc => {
             Ok(choose_auto_hardware_with(nvenc_encoder(codec), ffmpeg_encoders(), Hardware::Nvenc, |encoder| {
-                nvenc_usable(encoder, "nv12")
+                linux_auto_nvenc_candidate_available() && nvenc_usable(encoder, "nv12")
             }))
         }
         Hardware::Auto => {
@@ -1803,7 +1803,7 @@ pub fn resolve_hardware(codec: Codec, requested: Hardware) -> Result<Hardware, M
                 let selected = match candidate {
                     Hardware::Nvenc => {
                         choose_auto_hardware_with(nvenc_encoder(codec), listed, Hardware::Nvenc, |encoder| {
-                            nvenc_usable(encoder, "nv12")
+                            linux_auto_nvenc_candidate_available() && nvenc_usable(encoder, "nv12")
                         })
                     }
                     other => choose_auto_hardware_with(hw_encoder_for(codec, other), listed, other, |encoder| {
@@ -1938,6 +1938,25 @@ fn linux_auto_dri_candidate_available(hardware: Hardware) -> bool {
     } else {
         true
     }
+}
+
+fn has_nvidia_device_in(dev_dir: &Path) -> bool {
+    if dev_dir.join("nvidiactl").exists() || dev_dir.join("dxg").exists() {
+        return true;
+    }
+    std::fs::read_dir(dev_dir).ok().is_some_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                name.strip_prefix("nvidia")
+                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+            })
+        })
+    })
+}
+
+// why: probing NVENC on Linux hosts without an NVIDIA driver emits spurious libcuda warnings under Hardware::Auto.
+fn linux_auto_nvenc_candidate_available() -> bool {
+    if cfg!(target_os = "linux") { has_nvidia_device_in(Path::new("/dev")) } else { true }
 }
 
 fn nvenc_supports_pix_fmt(codec: Codec, pix_fmt: PixelFormat) -> bool {
@@ -2386,7 +2405,7 @@ fn open_socket_stdin() -> Option<(FfmpegStdin, Stdio)> {
 #[cfg(target_os = "linux")]
 fn enlarge_linux_pipe(pipe: &ChildStdin) {
     const F_SETPIPE_SZ: i32 = 1031;
-    const PIPE_BUF_SIZES: [i32; 3] = [4 << 20, 2 << 20, 1 << 20];
+    const PIPE_BUF_SIZES: [i32; 5] = [4 << 20, 2 << 20, 1 << 20, 512 << 10, 256 << 10];
 
     unsafe extern "C" {
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
@@ -5376,6 +5395,27 @@ mod tests {
         let missing = dir.path().join("nonexistent");
         assert!(!has_dri_render_device_in(None, &missing));
         assert!(has_dri_render_device_in(Some("/custom/renderD128"), &missing));
+    }
+
+    #[test]
+    fn nvidia_device_gate_checks_control_numbered_and_wsl_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_nvidia_device_in(dir.path()));
+        std::fs::write(dir.path().join("nvidia-uvm"), b"").unwrap();
+        assert!(!has_nvidia_device_in(dir.path()));
+        std::fs::write(dir.path().join("nvidia0"), b"").unwrap();
+        assert!(has_nvidia_device_in(dir.path()));
+
+        let ctl = tempfile::tempdir().unwrap();
+        std::fs::write(ctl.path().join("nvidiactl"), b"").unwrap();
+        assert!(has_nvidia_device_in(ctl.path()));
+
+        let wsl = tempfile::tempdir().unwrap();
+        std::fs::write(wsl.path().join("dxg"), b"").unwrap();
+        assert!(has_nvidia_device_in(wsl.path()));
+
+        let missing = dir.path().join("nonexistent");
+        assert!(!has_nvidia_device_in(&missing));
     }
 }
 

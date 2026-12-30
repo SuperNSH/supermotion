@@ -32,6 +32,11 @@ pub(crate) struct Ducker {
     duck: Duck,
 }
 
+pub(crate) enum BlockDuck {
+    Constant(f64),
+    Varying { first: usize, last: usize },
+}
+
 impl Ducker {
     pub(crate) fn new(spans: &[(f64, f64)], duck: Duck) -> Self {
         let mut sorted = spans.to_vec();
@@ -50,11 +55,29 @@ impl Ducker {
         self.spans.is_empty()
     }
 
+    pub(crate) fn block_state(&self, start_s: f64, end_s: f64) -> BlockDuck {
+        let Duck { attack_s, hold_s, release_s, .. } = self.duck;
+        let first = self.spans.partition_point(|&(_, end)| end + hold_s + release_s <= start_s);
+        let last = self.spans.partition_point(|&(start, _)| start - attack_s <= end_s);
+        if first >= last {
+            return BlockDuck::Constant(1.0);
+        }
+        if self.spans[first..last].iter().any(|&(start, end)| start <= start_s && end_s <= end + hold_s) {
+            return BlockDuck::Constant(self.depth);
+        }
+        BlockDuck::Varying { first, last }
+    }
+
+    #[inline]
+    pub(crate) fn gain_in_range(&self, first: usize, last: usize, seconds: f64) -> f64 {
+        self.spans[first..last].iter().map(|&span| self.span_gain(span, seconds)).fold(1.0, f64::min)
+    }
+
     pub(crate) fn gain_at(&self, seconds: f64) -> f64 {
         let Duck { attack_s, hold_s, release_s, .. } = self.duck;
         let first = self.spans.partition_point(|&(_, end)| end + hold_s + release_s <= seconds);
         let last = self.spans.partition_point(|&(start, _)| start - attack_s <= seconds);
-        self.spans[first..last.max(first)].iter().map(|&span| self.span_gain(span, seconds)).fold(1.0, f64::min)
+        self.gain_in_range(first, last.max(first), seconds)
     }
 
     fn span_gain(&self, (start, end): (f64, f64), seconds: f64) -> f64 {

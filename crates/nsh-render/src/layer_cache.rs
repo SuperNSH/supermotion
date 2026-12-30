@@ -23,6 +23,7 @@ pub(crate) struct Cached {
 }
 
 struct Entry {
+    hash: u64,
     placement: Placement,
     filters: Vec<LayerFilter>,
     items: Vec<DisplayItem>,
@@ -36,19 +37,24 @@ impl Entry {
     }
 }
 
-fn matches_layer(
-    entry_placement: Placement,
-    entry_filters: &[LayerFilter],
-    entry_items: &[DisplayItem],
+#[derive(Clone, Copy)]
+struct LayerKey<'a> {
+    hash: u64,
     placement: Placement,
-    filters: &[LayerFilter],
-    items: &[DisplayItem],
+    filters: &'a [LayerFilter],
+    items: &'a [DisplayItem],
+}
+
+fn matches_layer(
+    entry: LayerKey<'_>,
+    query: LayerKey<'_>,
     same: &impl Fn(&DisplayItem, &DisplayItem) -> bool,
 ) -> bool {
-    entry_placement == placement
-        && entry_filters == filters
-        && entry_items.len() == items.len()
-        && entry_items.iter().zip(items).all(|(a, b)| same(a, b))
+    entry.hash == query.hash
+        && entry.placement == query.placement
+        && entry.filters == query.filters
+        && entry.items.len() == query.items.len()
+        && entry.items.iter().zip(query.items).all(|(a, b)| same(a, b))
 }
 
 #[derive(Default)]
@@ -63,6 +69,7 @@ pub(crate) struct LayerCache {
 impl LayerCache {
     pub(crate) fn get(
         &mut self,
+        hash: u64,
         placement: Placement,
         filters: &[LayerFilter],
         items: &[DisplayItem],
@@ -70,8 +77,11 @@ impl LayerCache {
     ) -> Option<&Cached> {
         self.tick += 1;
         let tick = self.tick;
+        let query = LayerKey { hash, placement, filters, items };
         let index = self.entries.iter().position(|entry| {
-            matches_layer(entry.placement, &entry.filters, &entry.items, placement, filters, items, &same)
+            let candidate =
+                LayerKey { hash: entry.hash, placement: entry.placement, filters: &entry.filters, items: &entry.items };
+            matches_layer(candidate, query, &same)
         })?;
         self.entries[index].used = tick;
         if index != 0 {
@@ -83,6 +93,7 @@ impl LayerCache {
 
     pub(crate) fn insert(
         &mut self,
+        hash: u64,
         placement: Placement,
         filters: &[LayerFilter],
         items: &[DisplayItem],
@@ -90,7 +101,8 @@ impl LayerCache {
     ) -> &Cached {
         self.misses += 1;
         self.tick += 1;
-        let entry = Entry { placement, filters: filters.to_vec(), items: items.to_vec(), cached, used: self.tick };
+        let entry =
+            Entry { hash, placement, filters: filters.to_vec(), items: items.to_vec(), cached, used: self.tick };
         let bytes = entry.bytes();
         while self.entries.len() >= MAX_ENTRIES || self.bytes + bytes > MAX_BYTES {
             let Some(oldest) =
@@ -147,6 +159,7 @@ pub(crate) struct SharedCached {
 }
 
 struct SharedEntry {
+    hash: u64,
     placement: Placement,
     filters: Vec<LayerFilter>,
     items: Vec<DisplayItem>,
@@ -172,6 +185,7 @@ pub(crate) struct SharedLayerCache {
 impl SharedLayerCache {
     pub(crate) fn get(
         &self,
+        hash: u64,
         placement: Placement,
         filters: &[LayerFilter],
         items: &[DisplayItem],
@@ -180,8 +194,11 @@ impl SharedLayerCache {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.tick += 1;
         let tick = inner.tick;
+        let query = LayerKey { hash, placement, filters, items };
         let index = inner.entries.iter().position(|entry| {
-            matches_layer(entry.placement, &entry.filters, &entry.items, placement, filters, items, &same)
+            let candidate =
+                LayerKey { hash: entry.hash, placement: entry.placement, filters: &entry.filters, items: &entry.items };
+            matches_layer(candidate, query, &same)
         });
         let found = index.map(|index| {
             inner.entries[index].used = tick;
@@ -200,6 +217,7 @@ impl SharedLayerCache {
 
     pub(crate) fn insert(
         &self,
+        hash: u64,
         placement: Placement,
         filters: &[LayerFilter],
         items: &[DisplayItem],
@@ -209,8 +227,11 @@ impl SharedLayerCache {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.tick += 1;
         let tick = inner.tick;
+        let query = LayerKey { hash, placement, filters, items };
         if let Some(index) = inner.entries.iter().position(|entry| {
-            matches_layer(entry.placement, &entry.filters, &entry.items, placement, filters, items, &same)
+            let candidate =
+                LayerKey { hash: entry.hash, placement: entry.placement, filters: &entry.filters, items: &entry.items };
+            matches_layer(candidate, query, &same)
         }) {
             inner.entries[index].used = tick;
             if index != 0 {
@@ -236,6 +257,7 @@ impl SharedLayerCache {
         }
         inner.bytes += bytes;
         inner.entries.push(SharedEntry {
+            hash,
             placement,
             filters: filters.to_vec(),
             items: items.to_vec(),
@@ -299,13 +321,13 @@ mod tests {
         let items = [DisplayItem::Save];
         let mut cache = LayerCache::default();
         for index in 0..(MAX_ENTRIES as u32 + 8) {
-            cache.insert(placement(index), &filters, &items, cached(4));
-            assert!(cache.get(placement(0), &filters, &items, |_, _| true).is_some(), "a hit keeps entry 0");
+            cache.insert(1, placement(index), &filters, &items, cached(4));
+            assert!(cache.get(1, placement(0), &filters, &items, |_, _| true).is_some(), "a hit keeps entry 0");
         }
         assert_eq!(cache.len(), MAX_ENTRIES);
-        assert!(cache.get(placement(1), &filters, &items, |_, _| true).is_none(), "entry 1 went first");
+        assert!(cache.get(1, placement(1), &filters, &items, |_, _| true).is_none(), "entry 1 went first");
         for index in 100..108 {
-            cache.insert(placement(index), &filters, &items, cached(MAX_SIDE));
+            cache.insert(1, placement(index), &filters, &items, cached(MAX_SIDE));
         }
         assert!(cache.bytes <= MAX_BYTES, "{} bytes held", cache.bytes);
     }
@@ -326,22 +348,22 @@ mod tests {
         let items = [DisplayItem::Save];
         let cache = SharedLayerCache::default();
         for index in 0..(MAX_ENTRIES as u32 + 6) {
-            cache.insert(placement(index), &filters, &items, shared_cpu_cached(4, (index % 250) as u8), |_, _| true);
-            assert!(cache.get(placement(0), &filters, &items, |_, _| true).is_some());
+            cache.insert(1, placement(index), &filters, &items, shared_cpu_cached(4, (index % 250) as u8), |_, _| true);
+            assert!(cache.get(1, placement(0), &filters, &items, |_, _| true).is_some());
         }
         let (len, _, _, _) = cache.stats();
         assert_eq!(len, MAX_ENTRIES);
-        assert!(cache.get(placement(1), &filters, &items, |_, _| true).is_none());
+        assert!(cache.get(1, placement(1), &filters, &items, |_, _| true).is_none());
 
         for index in 100..108 {
-            cache.insert(placement(index), &filters, &items, shared_cpu_cached(MAX_SIDE, 7), |_, _| true);
+            cache.insert(1, placement(index), &filters, &items, shared_cpu_cached(MAX_SIDE, 7), |_, _| true);
         }
         let (_, bytes, _, _) = cache.stats();
         assert!(bytes <= MAX_BYTES, "{bytes} bytes held");
 
         let seed = shared_cpu_cached(4, 137);
         let target = placement(999);
-        cache.insert(target, &filters, &items, seed, |_, _| true);
+        cache.insert(42, target, &filters, &items, seed, |_, _| true);
 
         let handles: Vec<_> = (0..4)
             .map(|_| {
@@ -349,7 +371,7 @@ mod tests {
                 let filters = filters.to_vec();
                 let items = items.to_vec();
                 std::thread::spawn(move || {
-                    let hit = cache.get(target, &filters, &items, |_, _| true).expect("shared hit");
+                    let hit = cache.get(42, target, &filters, &items, |_, _| true).expect("shared hit");
                     let image = hit.pixels.cpu_image().expect("cpu image");
                     let info = ImageInfo::new_n32_premul((4, 4), None);
                     let mut out = vec![0u8; 4 * 4 * 4];
@@ -390,6 +412,7 @@ mod tests {
         for index in 0..(MAX_ENTRIES as u32 + 2) {
             let texture = make_tex();
             cache.insert(
+                1,
                 placement(index),
                 &filters,
                 &items,
@@ -419,26 +442,38 @@ mod tests {
 
         let mut local = LayerCache::default();
         for index in 0..4u32 {
-            local.insert(placement(index), &filters, &items, cached(4));
+            local.insert(1, placement(index), &filters, &items, cached(4));
         }
         assert_eq!(local.entries[0].placement, placement(0));
-        assert!(local.get(placement(3), &filters, &items, |_, _| true).is_some());
+        assert!(local.get(1, placement(3), &filters, &items, |_, _| true).is_some());
         assert_eq!(local.entries[0].placement, placement(3));
-        assert!(local.get(placement(1), &filters, &items, |_, _| true).is_some());
+        assert!(local.get(1, placement(1), &filters, &items, |_, _| true).is_some());
         assert_eq!(local.entries[0].placement, placement(1));
         for index in 4..MAX_ENTRIES as u32 {
-            local.insert(placement(index), &filters, &items, cached(4));
+            local.insert(1, placement(index), &filters, &items, cached(4));
         }
-        local.insert(placement(99), &filters, &items, cached(4));
-        assert!(local.get(placement(0), &filters, &items, |_, _| true).is_none());
-        assert!(local.get(placement(3), &filters, &items, |_, _| true).is_some());
-        assert!(local.get(placement(1), &filters, &items, |_, _| true).is_some());
+        local.insert(1, placement(99), &filters, &items, cached(4));
+        assert!(local.get(1, placement(0), &filters, &items, |_, _| true).is_none());
+        assert!(local.get(1, placement(3), &filters, &items, |_, _| true).is_some());
+        assert!(local.get(1, placement(1), &filters, &items, |_, _| true).is_some());
 
         let shared = SharedLayerCache::default();
         for index in 0..4u32 {
-            shared.insert(placement(index), &filters, &items, shared_cpu_cached(4, index as u8), |_, _| true);
+            shared.insert(1, placement(index), &filters, &items, shared_cpu_cached(4, index as u8), |_, _| true);
         }
-        assert!(shared.get(placement(3), &filters, &items, |_, _| true).is_some());
+        assert!(shared.get(1, placement(3), &filters, &items, |_, _| true).is_some());
         assert_eq!(shared.inner.lock().unwrap_or_else(PoisonError::into_inner).entries[0].placement, placement(3));
+    }
+
+    #[test]
+    fn layer_cache_hash_prefix_skips_item_comparison_on_mismatch() {
+        let filters = [LayerFilter::Blur { sigma: 4.0 }];
+        let items = [DisplayItem::Save];
+        let shared = SharedLayerCache::default();
+        shared.insert(111, placement(0), &filters, &items, shared_cpu_cached(4, 1), |_, _| true);
+        let hit = shared.get(222, placement(0), &filters, &items, |_, _| {
+            panic!("mismatched hash should skip deep DisplayItem comparison");
+        });
+        assert!(hit.is_none());
     }
 }

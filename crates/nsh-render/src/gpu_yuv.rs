@@ -10,6 +10,8 @@ pub(crate) const BLOCK_WIDTH: u32 = 8;
 const MAX_CACHED_GROUPS: usize = 16;
 #[cfg(any(target_os = "linux", test))]
 const MAX_EXT_CACHED_GROUPS: usize = 16;
+#[cfg(any(target_os = "macos", test))]
+const MAX_BIPLANAR_CACHED_GROUPS: usize = 16;
 const MAX_DECODE_READBACK_SLOTS: usize = 4;
 
 #[repr(u32)]
@@ -110,6 +112,64 @@ struct Converter {
 struct BiplanarConverter {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
+}
+
+#[cfg(any(target_os = "macos", test))]
+struct BiplanarGroup {
+    src: wgpu::Texture,
+    plane_y: wgpu::Texture,
+    plane_uv: wgpu::Texture,
+    group: wgpu::BindGroup,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub(crate) struct BiplanarYuv {
+    groups: Vec<BiplanarGroup>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl BiplanarYuv {
+    fn group(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        src: &wgpu::Texture,
+        plane_y: &wgpu::Texture,
+        plane_uv: &wgpu::Texture,
+    ) -> &wgpu::BindGroup {
+        if let Some(index) =
+            self.groups.iter().position(|e| e.src == *src && e.plane_y == *plane_y && e.plane_uv == *plane_uv)
+        {
+            if index + 1 != self.groups.len() {
+                let entry = self.groups.remove(index);
+                self.groups.push(entry);
+            }
+            return &self.groups.last().expect("group present").group;
+        }
+        let src_view = src.create_view(&Default::default());
+        let y_view = plane_y.create_view(&Default::default());
+        let uv_view = plane_uv.create_view(&Default::default());
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nsh yuv biplanar"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&y_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&uv_view) },
+            ],
+        });
+        if self.groups.len() >= MAX_BIPLANAR_CACHED_GROUPS {
+            self.groups.remove(0);
+        }
+        self.groups.push(BiplanarGroup {
+            src: src.clone(),
+            plane_y: plane_y.clone(),
+            plane_uv: plane_uv.clone(),
+            group,
+        });
+        &self.groups.last().expect("group inserted").group
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -332,8 +392,9 @@ fn biplanar_converter(shared: &SharedGpuContext) -> &'static BiplanarConverter {
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn encode_biplanar(
+pub(crate) fn encode_biplanar_cached(
     shared: &SharedGpuContext,
+    held: &mut BiplanarYuv,
     encoder: &mut wgpu::CommandEncoder,
     src: &wgpu::Texture,
     plane_y: &wgpu::Texture,
@@ -353,26 +414,26 @@ pub(crate) fn encode_biplanar(
     if plane_uv.format() != wgpu::TextureFormat::Rg8Unorm || (plane_uv.width(), plane_uv.height()) != (uv_w, uv_h) {
         return Err(format!("plane_uv must be rg8unorm {uv_w}x{uv_h}"));
     }
-    let device = shared.device();
     let converter = biplanar_converter(shared);
-    let src_view = src.create_view(&Default::default());
-    let y_view = plane_y.create_view(&Default::default());
-    let uv_view = plane_uv.create_view(&Default::default());
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("nsh yuv biplanar"),
-        layout: &converter.layout,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src_view) },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&y_view) },
-            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&uv_view) },
-        ],
-    });
+    let group = held.group(shared.device(), &converter.layout, src, plane_y, plane_uv);
     let mut pass = encoder
         .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("nsh yuv biplanar"), timestamp_writes: None });
     pass.set_pipeline(&converter.pipeline);
-    pass.set_bind_group(0, &group, &[]);
+    pass.set_bind_group(0, group, &[]);
     pass.dispatch_workgroups(uv_w.div_ceil(WORKGROUP_X), uv_h.div_ceil(WORKGROUP_Y), 1);
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn encode_biplanar(
+    shared: &SharedGpuContext,
+    encoder: &mut wgpu::CommandEncoder,
+    src: &wgpu::Texture,
+    plane_y: &wgpu::Texture,
+    plane_uv: &wgpu::Texture,
+) -> Result<(), String> {
+    let mut held = BiplanarYuv::default();
+    encode_biplanar_cached(shared, &mut held, encoder, src, plane_y, plane_uv)
 }
 
 fn buffers<'a>(shared: &SharedGpuContext, held: &'a mut Option<YuvBuffers>, size: (u32, u32)) -> &'a mut YuvBuffers {

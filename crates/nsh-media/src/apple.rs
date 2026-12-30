@@ -63,7 +63,7 @@ use objc2_video_toolbox::{
     kVTPropertyNotSupportedErr,
 };
 
-use crate::{Codec, Container, EncodeSummary, EncoderConfig, Fps, Frame, FrameSize, MediaError};
+use crate::{Codec, Container, EncodeSummary, EncoderConfig, Fps, Frame, FrameLayout, FrameSize, MediaError};
 
 // why: these constants are weakly linked, so an older macOS can lack one.
 macro_rules! constant {
@@ -841,17 +841,45 @@ fn parse_avcc_slice_header(avcc_bytes: &[u8], params: &H264SliceParams) -> Optio
     None
 }
 
-fn read_sample_buffer_bytes(sample: &CMSampleBuffer) -> Option<Vec<u8>> {
+fn parse_sample_buffer_slice_header(sample: &CMSampleBuffer, params: &H264SliceParams) -> Option<H264PskipState> {
     // SAFETY: reads block buffer metadata from a live CMSampleBuffer.
     let block = unsafe { sample.data_buffer()? };
     let len = unsafe { block.data_length() };
-    if len == 0 {
-        return None;
+    let mut offset = 0usize;
+    let mut len_buf = [0u8; 4];
+    let mut header_buf = [0u8; 68];
+    while offset + 4 <= len {
+        // SAFETY: `offset + 4 <= len` and `len_buf` has 4 writable bytes.
+        let status =
+            unsafe { block.copy_data_bytes(offset, 4, NonNull::new_unchecked(len_buf.as_mut_ptr().cast::<c_void>())) };
+        if status != kCMBlockBufferNoErr {
+            return None;
+        }
+        let nalu_len = u32::from_be_bytes(len_buf) as usize;
+        offset += 4;
+        if offset + nalu_len > len || nalu_len == 0 {
+            return None;
+        }
+        let take = nalu_len.min(64);
+        header_buf[..4].copy_from_slice(&(take as u32).to_be_bytes());
+        // SAFETY: `offset + take <= len` and `header_buf[4..4 + take]` is writable.
+        let status = unsafe {
+            block.copy_data_bytes(
+                offset,
+                take,
+                NonNull::new_unchecked(header_buf[4..].as_mut_ptr().cast::<c_void>()),
+            )
+        };
+        if status != kCMBlockBufferNoErr {
+            return None;
+        }
+        let nal_unit_type = header_buf[4] & 0x1F;
+        if nal_unit_type == 1 || nal_unit_type == 5 {
+            return parse_avcc_slice_header(&header_buf[..4 + take], params);
+        }
+        offset += nalu_len;
     }
-    let mut bytes = vec![0u8; len];
-    // SAFETY: `bytes` is writable for `len` bytes and matches `block.data_length()`.
-    let status = unsafe { block.copy_data_bytes(0, len, NonNull::new_unchecked(bytes.as_mut_ptr().cast::<c_void>())) };
-    (status == kCMBlockBufferNoErr).then_some(bytes)
+    None
 }
 
 pub fn synthesize_avc_pskip_nalu(params: &H264SliceParams, frame_num: u32, pic_order_cnt_lsb: u32) -> Vec<u8> {
@@ -1272,7 +1300,7 @@ impl VtSession {
         Ok(())
     }
 
-    fn drain_ready(&self) -> Result<Vec<VtSample>, MediaError> {
+    fn drain_ready_into(&self, out: &mut Vec<VtSample>) -> Result<(), MediaError> {
         let mut state = lock(&self.sink.queue);
         if let Some(error) = state.error.take() {
             return Err(error);
@@ -1282,16 +1310,18 @@ impl VtSession {
             state.dropped = 0;
             return Err(MediaError::native(format!("VTCompressionSession dropped {dropped} frame(s)")));
         }
-        Ok(state.samples.drain(..).collect())
+        out.clear();
+        out.extend(state.samples.drain(..));
+        Ok(())
     }
 
-    fn complete_all(&self) -> Result<Vec<VtSample>, MediaError> {
+    fn complete_all_into(&self, out: &mut Vec<VtSample>) -> Result<(), MediaError> {
         // SAFETY: kCMTimeInvalid tells VideoToolbox to flush every pending frame before returning.
         let status = unsafe { self.session.complete_frames(kCMTimeInvalid) };
         if status != 0 {
             return Err(MediaError::native(format!("VTCompressionSessionCompleteFrames returned OSStatus {status}")));
         }
-        self.drain_ready()
+        self.drain_ready_into(out)
     }
 
     fn invalidate(&mut self) {
@@ -1360,7 +1390,9 @@ pub struct VtPassthroughEncoder {
     next_chunk_to_open: u64,
     last_params: Option<VtEncodedParams>,
     last_sample: Option<CFRetained<CMSampleBuffer>>,
+    cached_slice_params: Option<Option<H264SliceParams>>,
     pskip_state: Option<H264PskipState>,
+    ready_scratch: Vec<VtSample>,
     finished: bool,
     video_finished: bool,
 }
@@ -1503,7 +1535,9 @@ impl VtPassthroughEncoder {
             next_chunk_to_open: 0,
             last_params: None,
             last_sample: None,
+            cached_slice_params: None,
             pskip_state: None,
+            ready_scratch: Vec::new(),
             finished: false,
             video_finished: false,
         })
@@ -1571,7 +1605,15 @@ impl VtPassthroughEncoder {
             Some(params) => (params.format_description.clone(), params.last_dts),
             None => return Ok(false),
         };
-        let Some(slice_params) = extract_h264_slice_params(&format_desc) else {
+        let slice_params = match self.cached_slice_params.as_ref() {
+            Some(cached) => cached.clone(),
+            None => {
+                let parsed = extract_h264_slice_params(&format_desc);
+                self.cached_slice_params = Some(parsed.clone());
+                parsed
+            }
+        };
+        let Some(slice_params) = slice_params else {
             return Ok(false);
         };
         let pts = frame_time(self.config.fps, self.timescale, frame_index)?;
@@ -1585,8 +1627,7 @@ impl VtPassthroughEncoder {
             self.pskip_state = self
                 .last_sample
                 .as_deref()
-                .and_then(read_sample_buffer_bytes)
-                .and_then(|bytes| parse_avcc_slice_header(&bytes, &slice_params));
+                .and_then(|sample| parse_sample_buffer_slice_header(sample, &slice_params));
         }
         let Some(state) = self.pskip_state else {
             return Ok(false);
@@ -1633,6 +1674,12 @@ impl VtPassthroughEncoder {
                     return Err(writer_failure(&self.writer, "appending a compressed video sample"));
                 }
                 if let Some(desc) = unsafe { sample.format_description() } {
+                    let same_desc = self.last_params.as_ref().is_some_and(|params| {
+                        core::ptr::eq(&*params.format_description, &*desc)
+                    });
+                    if !same_desc {
+                        self.cached_slice_params = None;
+                    }
                     self.last_params = Some(VtEncodedParams {
                         codec_type: self.codec_type,
                         format_description: desc,
@@ -1703,6 +1750,17 @@ impl VtPassthroughEncoder {
                 painted.wait_gpu().map_err(MediaError::native)?;
                 painted.buffer.clone()
             }
+            None if frame.layout() == FrameLayout::Nv12 => {
+                let pool = self
+                    .zero_copy_420v_pool()
+                    .ok_or_else(|| MediaError::native("420v pixel buffer pool is unavailable"))?;
+                let buffer = pool.checkout()?.buffer;
+                {
+                    let lock = PixelLock::new(&buffer, CVPixelBufferLockFlags(0))?;
+                    fill_nv12(&lock, frame)?;
+                }
+                buffer
+            }
             None => {
                 let buffer = self.pool.checkout()?.buffer;
                 {
@@ -1720,19 +1778,32 @@ impl VtPassthroughEncoder {
 
     fn drain_active_ready(&mut self) -> Result<(), MediaError> {
         let worker = (self.active_chunk as usize) % self.sessions.len();
-        let ready = self.sessions[worker].drain_ready()?;
-        for sample in ready {
-            self.append_sample_body(&sample.0)?;
-        }
-        Ok(())
+        let mut ready = std::mem::take(&mut self.ready_scratch);
+        let result = (|| -> Result<(), MediaError> {
+            self.sessions[worker].drain_ready_into(&mut ready)?;
+            for sample in ready.drain(..) {
+                self.append_sample_body(&sample.0)?;
+            }
+            Ok(())
+        })();
+        ready.clear();
+        self.ready_scratch = ready;
+        result
     }
 
     fn flush_active_chunk(&mut self) -> Result<(), MediaError> {
         let worker = (self.active_chunk as usize) % self.sessions.len();
-        let samples = self.sessions[worker].complete_all()?;
-        for sample in samples {
-            self.append_sample_body(&sample.0)?;
-        }
+        let mut ready = std::mem::take(&mut self.ready_scratch);
+        let result = (|| -> Result<(), MediaError> {
+            self.sessions[worker].complete_all_into(&mut ready)?;
+            for sample in ready.drain(..) {
+                self.append_sample_body(&sample.0)?;
+            }
+            Ok(())
+        })();
+        ready.clear();
+        self.ready_scratch = ready;
+        result?;
         self.active_chunk += 1;
         Ok(())
     }
@@ -2173,8 +2244,11 @@ impl ApplePixelPool {
     }
 
     pub fn checkout(&self) -> Result<ApplePixelBuffer, MediaError> {
-        new_pixel_buffer(&self.pool)
-            .map(|buffer| ApplePixelBuffer { buffer, gpu_wait: Mutex::new(GpuWaitState::Ready) })
+        new_pixel_buffer(&self.pool).map(|buffer| ApplePixelBuffer {
+            buffer,
+            ready: AtomicBool::new(true),
+            gpu_wait: Mutex::new(GpuWaitState::Ready),
+        })
     }
 }
 
@@ -2188,6 +2262,7 @@ enum GpuWaitState {
 
 pub struct ApplePixelBuffer {
     buffer: CFRetained<CVPixelBuffer>,
+    ready: AtomicBool,
     gpu_wait: Mutex<GpuWaitState>,
 }
 
@@ -2198,19 +2273,30 @@ unsafe impl Sync for ApplePixelBuffer {}
 
 impl ApplePixelBuffer {
     pub fn set_gpu_wait(&self, wait: impl FnOnce() -> Result<(), String> + Send + 'static) {
-        *lock(&self.gpu_wait) = GpuWaitState::Pending(Box::new(wait));
+        let mut state = lock(&self.gpu_wait);
+        *state = GpuWaitState::Pending(Box::new(wait));
+        self.ready.store(false, Ordering::Release);
     }
 
     pub fn wait_gpu(&self) -> Result<(), String> {
+        if self.ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut state = lock(&self.gpu_wait);
         match std::mem::replace(&mut *state, GpuWaitState::Ready) {
-            GpuWaitState::Ready => Ok(()),
+            GpuWaitState::Ready => {
+                self.ready.store(true, Ordering::Release);
+                Ok(())
+            }
             GpuWaitState::Failed(message) => {
                 *state = GpuWaitState::Failed(message.clone());
                 Err(message)
             }
             GpuWaitState::Pending(wait) => match wait() {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    self.ready.store(true, Ordering::Release);
+                    Ok(())
+                }
                 Err(message) => {
                     *state = GpuWaitState::Failed(message.clone());
                     Err(message)
@@ -2511,25 +2597,101 @@ fn premultiply(channel: u8, alpha: u8) -> u8 {
     ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8
 }
 
-fn attach_tags(buffer: &CVPixelBuffer, alpha: Alpha) {
-    // SAFETY: the keys and values are CoreVideo's constant strings; ShouldPropagate keeps the tags with the buffer.
-    unsafe {
-        let primaries: &CFType = kCVImageBufferColorPrimaries_ITU_R_709_2.as_ref();
-        buffer.set_attachment(kCVImageBufferColorPrimariesKey, primaries, CVAttachmentMode::ShouldPropagate);
-        let transfer: &CFType = kCVImageBufferTransferFunction_ITU_R_709_2.as_ref();
-        buffer.set_attachment(kCVImageBufferTransferFunctionKey, transfer, CVAttachmentMode::ShouldPropagate);
-        let matrix: &CFType = kCVImageBufferYCbCrMatrix_ITU_R_709_2.as_ref();
-        buffer.set_attachment(kCVImageBufferYCbCrMatrixKey, matrix, CVAttachmentMode::ShouldPropagate);
-        let mode = match alpha {
-            Alpha::Opaque => None,
-            Alpha::Straight => Some(kCVImageBufferAlphaChannelMode_StraightAlpha),
-            Alpha::Premultiplied => Some(kCVImageBufferAlphaChannelMode_PremultipliedAlpha),
-        };
-        if let Some(mode) = mode {
-            let mode: &CFType = mode.as_ref();
-            buffer.set_attachment(kCVImageBufferAlphaChannelModeKey, mode, CVAttachmentMode::ShouldPropagate);
-        }
+fn fill_nv12(lock: &PixelLock<'_>, frame: &Frame) -> Result<(), MediaError> {
+    let buffer = lock.buffer;
+    let size = frame.size();
+    let width = size.width as usize;
+    let height = size.height as usize;
+    if CVPixelBufferGetPlaneCount(buffer) < 2
+        || CVPixelBufferGetWidth(buffer) != width
+        || CVPixelBufferGetHeight(buffer) != height
+    {
+        return Err(MediaError::native("the 420v pixel buffer does not match the frame size"));
     }
+    let y_stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0);
+    let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1);
+    let y_base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0);
+    let uv_base = CVPixelBufferGetBaseAddressOfPlane(buffer, 1);
+    let uv_height = height / 2;
+    let y_len = width * height;
+    let expected = y_len + width * uv_height;
+    if y_base.is_null()
+        || uv_base.is_null()
+        || y_stride < width
+        || uv_stride < width
+        || frame.data().len() != expected
+    {
+        return Err(MediaError::native("the 420v pixel buffer has invalid plane layout"));
+    }
+    let data = frame.data();
+    for (row, src) in data[..y_len].chunks_exact(width).enumerate() {
+        // SAFETY: buffer is locked across `height` rows of `y_stride >= width` bytes.
+        let dst = unsafe { std::slice::from_raw_parts_mut(y_base.cast::<u8>().add(row * y_stride), width) };
+        dst.copy_from_slice(src);
+    }
+    for (row, src) in data[y_len..].chunks_exact(width).enumerate() {
+        // SAFETY: buffer is locked across `uv_height` rows of `uv_stride >= width` bytes.
+        let dst = unsafe { std::slice::from_raw_parts_mut(uv_base.cast::<u8>().add(row * uv_stride), width) };
+        dst.copy_from_slice(src);
+    }
+    Ok(())
+}
+
+struct SyncTags(CFRetained<CFDictionary>);
+
+// SAFETY: `SyncTags` holds an immutable CFDictionary of static CoreVideo CFString constants.
+unsafe impl Send for SyncTags {}
+// SAFETY: immutable CFDictionary lookups are thread-safe.
+unsafe impl Sync for SyncTags {}
+
+fn cached_tags(alpha: Alpha) -> &'static CFDictionary {
+    static OPAQUE: OnceLock<SyncTags> = OnceLock::new();
+    static STRAIGHT: OnceLock<SyncTags> = OnceLock::new();
+    static PREMUL: OnceLock<SyncTags> = OnceLock::new();
+    let slot = match alpha {
+        Alpha::Opaque => &OPAQUE,
+        Alpha::Straight => &STRAIGHT,
+        Alpha::Premultiplied => &PREMUL,
+    };
+    &slot
+        .get_or_init(|| {
+            // SAFETY: CoreVideo attachment keys and values are immutable static CFStrings.
+            let dict = unsafe {
+                let k0 = kCVImageBufferColorPrimariesKey;
+                let v0 = kCVImageBufferColorPrimaries_ITU_R_709_2;
+                let k1 = kCVImageBufferTransferFunctionKey;
+                let v1 = kCVImageBufferTransferFunction_ITU_R_709_2;
+                let k2 = kCVImageBufferYCbCrMatrixKey;
+                let v2 = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+                match alpha {
+                    Alpha::Opaque => CFDictionary::<CFString, CFString>::from_slices(&[k0, k1, k2], &[v0, v1, v2]),
+                    Alpha::Straight => CFDictionary::<CFString, CFString>::from_slices(
+                        &[k0, k1, k2, kCVImageBufferAlphaChannelModeKey],
+                        &[v0, v1, v2, kCVImageBufferAlphaChannelMode_StraightAlpha],
+                    ),
+                    Alpha::Premultiplied => CFDictionary::<CFString, CFString>::from_slices(
+                        &[k0, k1, k2, kCVImageBufferAlphaChannelModeKey],
+                        &[v0, v1, v2, kCVImageBufferAlphaChannelMode_PremultipliedAlpha],
+                    ),
+                }
+            };
+            // SAFETY: widening typed CFDictionary<CFString, CFString> to opaque CFDictionary preserves representation.
+            SyncTags(unsafe { CFRetained::cast_unchecked::<CFDictionary>(dict) })
+        })
+        .0
+}
+
+fn attach_tags(buffer: &CVPixelBuffer, alpha: Alpha) {
+    // SAFETY: CoreVideo attachment keys are immutable static CFStrings.
+    let already_tagged = unsafe {
+        buffer.has_attachment(kCVImageBufferColorPrimariesKey)
+            && (alpha == Alpha::Opaque || buffer.has_attachment(kCVImageBufferAlphaChannelModeKey))
+    };
+    if already_tagged {
+        return;
+    }
+    // SAFETY: cached_tags holds immutable static CoreVideo color/alpha tags; ShouldPropagate keeps them on the buffer.
+    unsafe { buffer.set_attachments(cached_tags(alpha), CVAttachmentMode::ShouldPropagate) };
 }
 
 #[cfg(test)]
