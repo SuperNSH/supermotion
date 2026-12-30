@@ -80,7 +80,15 @@ impl SurfaceMap {
 pub(crate) fn texture_digest(texture: &Texture, purpose: &str, amount: f32) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(purpose.as_bytes());
-    for value in [texture.width, texture.height, texture.wrap_u as u32, texture.wrap_v as u32, texture.filter as u32] {
+    for value in [
+        texture.width,
+        texture.height,
+        texture.wrap_u as u32,
+        texture.wrap_v as u32,
+        texture.filter as u32,
+        u32::from(texture.use_mipmaps()),
+        u32::from(texture.effective_anisotropy()),
+    ] {
         hasher.update(&value.to_le_bytes());
     }
     let [repeat_u, repeat_v] = texture.repeat.to_array();
@@ -122,6 +130,8 @@ pub(crate) fn normal_from_height(heights: &Texture, scale: f32) -> Result<Textur
         .with_offset(heights.offset)
         .with_rotation(heights.rotation);
     map.uv_set = heights.uv_set;
+    map.mipmaps = heights.mipmaps;
+    map.anisotropy = heights.anisotropy;
     Ok(map)
 }
 

@@ -105,6 +105,12 @@ fn tap_weight_pre(center_z: f32, center_coc: f32, depth_edge: f32, r: f32, sampl
     return mix(1.0, fg_w, depth_blend);
 }
 
+fn dof_needs_full(a: vec4f, b: vec4f, c: vec4f, d: vec4f) -> bool {
+    let low = min(min(a, b), min(c, d));
+    let high = max(max(a, b), max(c, d));
+    return any(high - low > low * 0.05 + vec4f(0.01));
+}
+
 fn bilateral_dof_weight(center_z: f32, center_coc: f32, cz: f32, ccoc: f32, wb: f32) -> f32 {
     let z_rel = abs(center_z - cz) / max(max(center_z, cz), 1e-4);
     let coc_rel = abs(center_coc - ccoc) / max(max(center_coc, ccoc), 1.0);
@@ -296,13 +302,14 @@ fn fs_upsample_single(@builtin(position) position: vec4f) -> @location(0) vec4f 
     let w01 = bilateral_dof_weight(center_z, center_coc, z01, compute_coc_pre(z01, focus_distance, aperture, max_blur_px), (1.0 - tx) * ty);
     let w11 = bilateral_dof_weight(center_z, center_coc, z11, compute_coc_pre(z11, focus_distance, aperture, max_blur_px), tx * ty);
     let wsum = w00 + w10 + w01 + w11;
-    if wsum < 0.05 {
+    let c00 = textureLoad(coarse_radiance, vec2i(g0x, g0y), 0);
+    let c10 = textureLoad(coarse_radiance, vec2i(g1x, g0y), 0);
+    let c01 = textureLoad(coarse_radiance, vec2i(g0x, g1y), 0);
+    let c11 = textureLoad(coarse_radiance, vec2i(g1x, g1y), 0);
+    if wsum < 0.05 || dof_needs_full(c00, c10, c01, c11) {
         return gather_single(center_coord);
     }
-    let acc = textureLoad(coarse_radiance, vec2i(g0x, g0y), 0) * w00
-        + textureLoad(coarse_radiance, vec2i(g1x, g0y), 0) * w10
-        + textureLoad(coarse_radiance, vec2i(g0x, g1y), 0) * w01
-        + textureLoad(coarse_radiance, vec2i(g1x, g1y), 0) * w11;
+    let acc = c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11;
     return min(acc / wsum, vec4f(65504.0));
 }
 
@@ -346,12 +353,13 @@ fn fs_upsample_layered(@builtin(position) position: vec4f) -> @location(0) vec4f
     let w01 = bilateral_dof_weight(center_z, center_coc, f01.x, f01.y, (1.0 - tx) * ty);
     let w11 = bilateral_dof_weight(center_z, center_coc, f11.x, f11.y, tx * ty);
     let wsum = w00 + w10 + w01 + w11;
-    if wsum < 0.05 {
+    let c00 = textureLoad(coarse_radiance, vec2i(g0x, g0y), 0);
+    let c10 = textureLoad(coarse_radiance, vec2i(g1x, g0y), 0);
+    let c01 = textureLoad(coarse_radiance, vec2i(g0x, g1y), 0);
+    let c11 = textureLoad(coarse_radiance, vec2i(g1x, g1y), 0);
+    if wsum < 0.05 || dof_needs_full(c00, c10, c01, c11) {
         return gather_layered(center_coord);
     }
-    let acc = textureLoad(coarse_radiance, vec2i(g0x, g0y), 0) * w00
-        + textureLoad(coarse_radiance, vec2i(g1x, g0y), 0) * w10
-        + textureLoad(coarse_radiance, vec2i(g0x, g1y), 0) * w01
-        + textureLoad(coarse_radiance, vec2i(g1x, g1y), 0) * w11;
+    let acc = c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11;
     return min(acc / wsum, vec4f(65504.0));
 }

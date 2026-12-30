@@ -465,22 +465,38 @@ fn position_at(cum: &[f32], distance: f32) -> (usize, f32) {
     }
 }
 
-pub fn cut_polyline(points: &[Vec3], draw: [f32; 2]) -> Result<Vec<Vec3>> {
+pub fn cut_polyline_with_colors(points: &[Vec3], colors: &[Vec4], draw: [f32; 2]) -> Result<(Vec<Vec3>, Vec<Vec4>)> {
     check_draw(draw)?;
+    if !colors.is_empty() && colors.len() != points.len() {
+        return Err(Error::new(format!(
+            "colors length ({}) must match points length ({})",
+            colors.len(),
+            points.len()
+        )));
+    }
     if draw == [0.0, 1.0] || points.len() < 2 {
-        return Ok(points.to_vec());
+        return Ok((points.to_vec(), colors.to_vec()));
     }
     let cum = lengths(points);
     let total = cum[cum.len() - 1];
     if (draw[1] - draw[0]) * total <= total * 1e-6 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let point = |(i, f): (usize, f32)| if f == 0.0 { points[i] } else { points[i].lerp(points[i + 1], f) };
     let (from, to) = (position_at(&cum, draw[0] * total), position_at(&cum, draw[1] * total));
-    let mut out = vec![point(from)];
-    out.extend((from.0 + 1..points.len()).take_while(|&i| (i, 0.0) < to).map(|i| points[i]));
-    out.push(point(to));
-    Ok(out)
+    let mut out_points = vec![point(from)];
+    out_points.extend((from.0 + 1..points.len()).take_while(|&i| (i, 0.0) < to).map(|i| points[i]));
+    out_points.push(point(to));
+    let out_colors = if colors.is_empty() {
+        Vec::new()
+    } else {
+        let color = |(i, f): (usize, f32)| if f == 0.0 { colors[i] } else { colors[i].lerp(colors[i + 1], f) };
+        let mut out = vec![color(from)];
+        out.extend((from.0 + 1..colors.len()).take_while(|&i| (i, 0.0) < to).map(|i| colors[i]));
+        out.push(color(to));
+        out
+    };
+    Ok((out_points, out_colors))
 }
 
 fn cut_rings(rings: Vec<Ring>, cum: &[f32], draw: [f32; 2]) -> Vec<Ring> {
@@ -2044,7 +2060,8 @@ mod tests {
     use glam::{Vec2, Vec3, Vec3Swizzles, Vec4};
 
     use super::{
-        Mesh, RING, SubdivisionPlan, TUBE_RINGS, TUBE_SIDES, chamfer_box, edges, primitive, subdivide, topology,
+        Mesh, RING, SubdivisionPlan, TUBE_RINGS, TUBE_SIDES, chamfer_box, cut_polyline_with_colors, edges, primitive,
+        subdivide, topology,
     };
 
     #[test]
@@ -2443,5 +2460,32 @@ mod tests {
         ] {
             assert!(primitive("chamferBox", bad).is_err(), "chamferBox rejects {bad:?}");
         }
+    }
+
+    #[test]
+    fn cut_polyline_with_colors_interpolates_and_validates() {
+        let red = Vec4::new(1.0, 0.0, 0.0, 1.0);
+        let green = Vec4::new(0.0, 1.0, 0.0, 0.5);
+        let blue = Vec4::new(0.0, 0.0, 1.0, 1.0);
+        let (pts, cols) =
+            cut_polyline_with_colors(&[Vec3::ZERO, Vec3::X * 2.0], &[red, blue], [0.0, 0.5]).expect("half cut");
+        assert_eq!(pts, vec![Vec3::ZERO, Vec3::X]);
+        assert_eq!(cols, vec![red, Vec4::new(0.5, 0.0, 0.5, 1.0)]);
+
+        let (pts, cols) =
+            cut_polyline_with_colors(&[Vec3::ZERO, Vec3::X, Vec3::X * 2.0], &[red, green, blue], [0.25, 0.75])
+                .expect("middle cut");
+        assert_eq!(pts, vec![Vec3::X * 0.5, Vec3::X, Vec3::X * 1.5]);
+        assert_eq!(cols, vec![red.lerp(green, 0.5), green, green.lerp(blue, 0.5)]);
+
+        let (pts, cols) = cut_polyline_with_colors(&[Vec3::ZERO, Vec3::X], &[red, blue], [0.0, 0.0]).expect("empty");
+        assert!(pts.is_empty() && cols.is_empty());
+
+        let (pts, cols) = cut_polyline_with_colors(&[Vec3::ZERO, Vec3::X * 2.0], &[], [0.0, 0.5]).expect("no colors");
+        assert_eq!(pts, vec![Vec3::ZERO, Vec3::X]);
+        assert!(cols.is_empty());
+
+        let err = cut_polyline_with_colors(&[Vec3::ZERO, Vec3::X], &[red], [0.0, 0.5]).expect_err("mismatch");
+        assert!(err.message().contains("colors length (1) must match points length (2)"), "{}", err.message());
     }
 }

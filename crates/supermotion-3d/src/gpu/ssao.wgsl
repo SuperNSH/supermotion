@@ -262,6 +262,7 @@ fn fs_ssao_blur(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let inv_scale = 1.0 / max(params.settings.x * 0.5, 1e-4);
     var sum = 0.0;
     var wsum = 0.0;
+    var nearest = vec2f(1e30, 0.0);
     if params.size.w == 0u {
         for (var dy = -1; dy <= 1; dy++) {
             let ny = clamp(py + dy, 0, h - 1);
@@ -304,13 +305,17 @@ fn fs_ssao_blur(@builtin(position) position: vec4f) -> @location(0) vec4f {
                     let diff = abs(vzc - vzn) * inv_scale;
                     let spatial = exp(-0.25 * (dpx * dpx + dpy * dpy));
                     let weight = exp(-2.0 * diff * diff) * spatial;
-                    sum += textureLoad(occ_tex, vec2i(gx, gy), 0).x * weight;
+                    let occ_val = textureLoad(occ_tex, vec2i(gx, gy), 0).x;
+                    sum += occ_val * weight;
                     wsum += weight;
+                    if diff < nearest.x {
+                        nearest = vec2f(diff, occ_val);
+                    }
                 }
             }
         }
     }
-    let occ = sum / max(wsum, 1e-4);
+    let occ = select(sum / max(wsum, 1e-4), nearest.y, wsum < 1e-4);
     let ao = clamp(1.0 - occ * params.settings.y, 0.0, 1.0);
     return vec4f(ao, ao, ao, 1.0);
 }
