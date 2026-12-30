@@ -1,11 +1,16 @@
+use std::cmp::Ordering;
 use std::f32::consts::FRAC_PI_2;
 
 use glam::{Vec2, Vec3};
+use i_triangle::float::triangulator::Triangulator;
+use i_triangle::i_overlay::core::{fill_rule::FillRule, solver::Solver};
+use i_triangle::int::validation::Validation;
 
 use crate::error::{Error, Result};
 use crate::scene::Mesh;
 
 const SMOOTH_COS: f32 = 0.82;
+const SNAP: f32 = 1e-5;
 
 pub fn extrusion(contours: &[Vec<Vec2>], depth: f32) -> Result<Mesh> {
     extrusion_beveled(contours, depth, 0.0, 0)
@@ -109,12 +114,12 @@ pub fn extrusion_beveled(contours: &[Vec<Vec2>], depth: f32, bevel_size: f32, be
         let mut rings: Vec<(f32, f32, f32, f32)> = Vec::with_capacity((bevel_segments as usize + 1) * 2);
         for s in 0..=bevel_segments {
             let angle = s as f32 / bevel_segments as f32 * FRAC_PI_2;
-            let (sin, cos) = angle.sin_cos();
+            let (sin, cos) = if s == bevel_segments { (1.0, 0.0) } else { angle.sin_cos() };
             rings.push((bevel_size * sin, depth + bevel_size * cos, sin, cos));
         }
         for s in 0..=bevel_segments {
             let angle = s as f32 / bevel_segments as f32 * FRAC_PI_2;
-            let (sin, cos) = angle.sin_cos();
+            let (sin, cos) = if s == bevel_segments { (1.0, 0.0) } else { angle.sin_cos() };
             rings.push((bevel_size * cos, -bevel_size * sin, cos, -sin));
         }
         for polygon in &loops {
@@ -243,59 +248,57 @@ fn cover_components(loops: &[Vec<Vec2>], bounds: &[(Vec2, Vec2)], depths: &[usiz
             }
         }
     }
+    let mut triangulator =
+        Triangulator::<u32>::new(256, Validation::with_fill_rule(FillRule::EvenOdd), Solver::default());
     let mut triangles = Vec::new();
     let mut group: Vec<&[Vec2]> = Vec::new();
     for indices in components {
         group.clear();
         group.extend(indices.into_iter().map(|i| loops[i].as_slice()));
-        cover_group(&group, &mut triangles);
+        cover_group(&mut triangulator, &group, &mut triangles);
     }
     triangles
 }
 
-fn cover_group(loops: &[&[Vec2]], triangles: &mut Vec<[Vec2; 3]>) {
-    let total_verts: usize = loops.iter().map(|polygon| polygon.len()).sum();
-    let mut heights: Vec<f32> = Vec::with_capacity(total_verts);
-    let mut edges: Vec<(Vec2, Vec2)> = Vec::with_capacity(total_verts);
-    for &polygon in loops {
-        let count = polygon.len();
-        for i in 0..count {
-            let a = polygon[i];
-            let b = polygon[(i + 1) % count];
-            heights.push(a.y);
-            if a.y != b.y {
-                edges.push((a, b));
-            }
-        }
-    }
-    heights.sort_by(f32::total_cmp);
-    heights.dedup();
-    triangles.reserve(heights.len().saturating_sub(1) * 2);
-    let mut crossings: Vec<(f32, Vec2, Vec2)> = Vec::new();
-    for band in heights.windows(2) {
-        let (low, high) = (band[0], band[1]);
-        let middle = (low + high) / 2.0;
-        crossings.clear();
-        for &(a, b) in &edges {
-            if a.y.min(b.y) <= low && a.y.max(b.y) >= high {
-                crossings.push((
-                    x_at(a, b, middle),
-                    Vec2::new(x_at(a, b, low), low),
-                    Vec2::new(x_at(a, b, high), high),
-                ));
-            }
-        }
-        crossings.sort_by(|left, right| left.0.total_cmp(&right.0));
-        for pair in crossings.as_chunks::<2>().0 {
-            let (left, right) = (pair[0], pair[1]);
-            triangles.push([left.1, right.1, right.2]);
-            triangles.push([left.1, right.2, left.2]);
-        }
-    }
+fn cover_group(triangulator: &mut Triangulator<u32>, loops: &[&[Vec2]], triangles: &mut Vec<[Vec2; 3]>) {
+    let contours: Vec<Vec<[f32; 2]>> =
+        loops.iter().map(|polygon| polygon.iter().map(Vec2::to_array).collect()).collect();
+    let flat = triangulator.triangulate(&contours);
+    let mut originals: Vec<Vec2> = loops.iter().flat_map(|polygon| polygon.iter().copied()).collect();
+    originals.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+    originals.dedup();
+    // why: i_triangle works on an integer grid, so its output points drift slightly off the input vertices.
+    let points: Vec<Vec2> =
+        flat.points.iter().map(|&point| snap_to_originals(Vec2::from_array(point), &originals)).collect();
+    triangles.extend(
+        flat.indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|ids| ids.map(|id| points[id as usize]))
+            .filter(|&[a, b, c]| a != b && b != c && c != a),
+    );
 }
 
-fn x_at(a: Vec2, b: Vec2, y: f32) -> f32 {
-    a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y)
+fn snap_order(&(da, a): &(f32, Vec2), &(db, b): &(f32, Vec2)) -> Ordering {
+    da.total_cmp(&db).then_with(|| a.x.total_cmp(&b.x)).then_with(|| a.y.total_cmp(&b.y))
+}
+
+fn snap_to_originals(at: Vec2, originals: &[Vec2]) -> Vec2 {
+    let reach = 2.0 * SNAP * at.length().max(1.0);
+    let lo = at.x - reach;
+    let hi = at.x + reach;
+    let first = originals.partition_point(|p| p.x < lo);
+    originals[first..]
+        .iter()
+        .take_while(|p| p.x <= hi)
+        .copied()
+        .filter_map(|near| {
+            let distance = near.distance(at);
+            (distance <= SNAP * near.length().max(1.0)).then_some((distance, near))
+        })
+        .min_by(snap_order)
+        .map_or(at, |(_, near)| near)
 }
 
 fn signed_area(polygon: &[Vec2]) -> f32 {
@@ -318,10 +321,11 @@ fn contains(polygon: &[Vec2], point: Vec2) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use glam::Vec2;
+    use glam::{Vec2, Vec3};
 
-    use super::extrusion;
+    use super::{SNAP, extrusion, extrusion_beveled, snap_order, snap_to_originals};
     use crate::scene::Mesh;
+    use crate::slice::{Fill, Tool, cut};
 
     fn square(low: f32, high: f32) -> Vec<Vec2> {
         vec![Vec2::new(low, low), Vec2::new(high, low), Vec2::new(high, high), Vec2::new(low, high)]
@@ -346,6 +350,33 @@ mod tests {
         assert_eq!(mesh.triangle_count(), 12);
         assert!((cap_area(&mesh, 0.5) - 1.0).abs() < 1e-5);
         assert!((cap_area(&mesh, 0.0) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn every_edge_of_a_solid_is_shared_by_two_faces() {
+        let ell = [[0.0, 0.0], [2.0, 0.0], [2.0, 1.6], [1.0, 1.6], [1.0, 2.0], [0.0, 2.0]].map(Vec2::from).to_vec();
+        let round = |radius: f32, turns: usize| -> Vec<Vec2> {
+            (0..turns)
+                .map(|at| Vec2::from_angle(at as f32 * std::f32::consts::TAU / turns as f32 + 0.1) * radius)
+                .collect()
+        };
+        for contours in [vec![ell], vec![round(1.0, 24)], vec![round(2.0, 31), round(1.0, 17)]] {
+            for bevel in [0.0, 0.1] {
+                let mesh = extrusion_beveled(&contours, 0.5, bevel, 2).expect("extrudes");
+                let key = |index: u32| mesh.positions[index as usize].to_array().map(|v| (v * 1e4).round() as i64);
+                let mut open = std::collections::BTreeMap::new();
+                for [a, b, c] in mesh.indices.as_chunks::<3>().0 {
+                    for (from, to) in [(a, b), (b, c), (c, a)].map(|(from, to)| (key(*from), key(*to))) {
+                        *open.entry((from.min(to), from.max(to))).or_insert(0) += if from < to { 1 } else { -1 };
+                    }
+                }
+                assert!(
+                    open.values().all(|&faces| faces == 0),
+                    "bevel {bevel}: {} open edges",
+                    open.values().filter(|n| **n != 0).count()
+                );
+            }
+        }
     }
 
     #[test]
@@ -411,5 +442,78 @@ mod tests {
         assert!(beveled.triangle_count() > plain.triangle_count());
         assert!((cap_area(&beveled, 0.6) - 1.0).abs() < 1e-4);
         assert!((cap_area(&beveled, -0.1) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cutting_an_extruded_l_fills_the_section_without_close() {
+        let l_shape = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(2.0, 0.0),
+            Vec2::new(2.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(1.0, 2.0),
+            Vec2::new(0.0, 2.0),
+        ];
+        let tool = Tool { planes: vec![Vec3::Z.extend(-0.25)], keep: true };
+        let fill = Fill { thickness: 0.0, close: false, repeats: Vec3::ONE };
+        for bevel in [0.0, 0.1] {
+            let mesh = extrusion_beveled(std::slice::from_ref(&l_shape), 0.5, bevel, 2).expect("an L extrudes");
+            let result = cut(&[&mesh], std::slice::from_ref(&tool), Some(&fill));
+            let caps = &result.caps;
+            assert!(caps.triangle_count() > 0, "bevel {bevel}: cut should produce filled caps");
+            let faces = caps.indices.as_chunks::<3>().0;
+            let area: f32 = faces
+                .iter()
+                .map(|tri| {
+                    let [a, b, c] = tri.map(|index| caps.positions[index as usize]);
+                    (b - a).cross(c - a).length() / 2.0
+                })
+                .sum();
+            if bevel == 0.0 {
+                assert!((area - 3.0).abs() < 1e-4, "expected cap area 3.0, got {area}");
+            } else {
+                assert!(area > 3.0, "bevel {bevel}: expected expanded cap area > 3.0, got {area}");
+            }
+        }
+    }
+
+    #[test]
+    fn snap_to_originals_matches_brute_force_and_breaks_ties_deterministically() {
+        let step = 2.0_f32.powi(-18);
+        let mut originals = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0 + 2.0 * step, 0.0),
+            Vec2::new(1_000_000.0, 0.0),
+            Vec2::new(1_000_000.0 + 9.5, 0.0),
+            Vec2::new(-5.0, 3.0),
+            Vec2::new(5.0, 3.0),
+        ];
+        originals.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+        originals.dedup();
+        let brute = |at: Vec2| -> Vec2 {
+            originals
+                .iter()
+                .copied()
+                .filter_map(|near| {
+                    let distance = near.distance(at);
+                    (distance <= SNAP * near.length().max(1.0)).then_some((distance, near))
+                })
+                .min_by(snap_order)
+                .map_or(at, |(_, near)| near)
+        };
+        let probes = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0 + step, 0.0),
+            Vec2::new(1_000_000.0 - 9.5, 0.0),
+            Vec2::new(1_000_000.0 + 9.5 + 9.5, 0.0),
+            Vec2::new(0.5, 0.5),
+        ];
+        for probe in probes {
+            assert_eq!(snap_to_originals(probe, &originals), brute(probe));
+        }
+        assert_eq!(snap_to_originals(Vec2::new(1.0 + step, 0.0), &originals), Vec2::new(1.0, 0.0));
+        assert_eq!(snap_to_originals(Vec2::new(1_000_000.0 - 9.5, 0.0), &originals), Vec2::new(1_000_000.0, 0.0));
+        assert_eq!(snap_to_originals(Vec2::new(0.5, 0.5), &originals), Vec2::new(0.5, 0.5));
     }
 }
