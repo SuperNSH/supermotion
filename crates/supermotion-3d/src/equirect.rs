@@ -83,55 +83,88 @@ pub(crate) fn render(
 }
 
 fn join(faces: &[Image], (width, height): (u32, u32), reach: f32, nearest: bool) -> Image {
-    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    let mut rgba = vec![0u8; width as usize * height as usize * 4];
     let lons: Vec<(f32, f32)> = (0..width).map(|x| (TAU * ((x as f32 + 0.5) / width as f32 - 0.5)).sin_cos()).collect();
-    for y in 0..height {
+    let row_stride = width as usize * 4;
+    for (y, row) in rgba.chunks_exact_mut(row_stride).enumerate() {
         let (lat_sin, lat_cos) = (PI * (0.5 - (y as f32 + 0.5) / height as f32)).sin_cos();
-        for &(lon_sin, lon_cos) in &lons {
-            let direction = Vec3::new(lat_cos * lon_sin, lat_sin, lat_cos * lon_cos);
-            let mut index = 0;
-            let mut best = direction.dot(FACES[0][2]);
-            for (candidate, [_, _, forward]) in FACES.iter().enumerate().skip(1) {
-                let d = direction.dot(*forward);
-                if d > best {
-                    best = d;
-                    index = candidate;
+        for (dst, &(lon_sin, lon_cos)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&lons) {
+            let (dx, dy, dz) = (lat_cos * lon_sin, lat_sin, lat_cos * lon_cos);
+            let (ax, ay, az) = (dx.abs(), dy.abs(), dz.abs());
+            let (index, depth, pu, pv) = if az >= ax && az >= ay {
+                if dz >= 0.0 {
+                    (0usize, dz, dx, -dy)
+                } else {
+                    (1usize, -dz, -dx, -dy)
                 }
-            }
-            let [right, up, forward] = FACES[index];
-            let depth = direction.dot(forward);
-            let plane = Vec2::new(direction.dot(right), -direction.dot(up)) / (depth * reach);
-            let at = (plane * 0.5 + 0.5) * faces[index].width as f32 - 0.5;
-            rgba.extend(if nearest { texel(&faces[index], at.round()) } else { bilinear(&faces[index], at) });
+            } else if ax >= ay {
+                if dx >= 0.0 {
+                    (2usize, dx, -dz, -dy)
+                } else {
+                    (3usize, -dx, dz, -dy)
+                }
+            } else if dy >= 0.0 {
+                (4usize, dy, dx, dz)
+            } else {
+                (5usize, -dy, dx, -dz)
+            };
+            let inv_scale = 1.0 / (depth * reach);
+            let face = &faces[index];
+            let face_side = face.width as f32;
+            let at = Vec2::new((pu * inv_scale * 0.5 + 0.5) * face_side - 0.5, (pv * inv_scale * 0.5 + 0.5) * face_side - 0.5);
+            *dst = if nearest { texel(face, at.round()) } else { bilinear(face, at) };
         }
     }
     Image { width, height, rgba }
 }
 
+#[inline(always)]
 fn texel(image: &Image, at: Vec2) -> [u8; 4] {
-    let x = (at.x.max(0.0) as u32).min(image.width - 1);
-    let y = (at.y.max(0.0) as u32).min(image.height - 1);
-    let start = (y * image.width + x) as usize * 4;
-    std::array::from_fn(|channel| image.rgba[start + channel])
+    let x = (at.x.max(0.0) as u32).min(image.width - 1) as usize;
+    let y = (at.y.max(0.0) as u32).min(image.height - 1) as usize;
+    let start = (y * image.width as usize + x) * 4;
+    [image.rgba[start], image.rgba[start + 1], image.rgba[start + 2], image.rgba[start + 3]]
 }
 
+#[inline(always)]
 fn bilinear(image: &Image, at: Vec2) -> [u8; 4] {
-    let low = at.floor();
-    let part = at - low;
-    let (mut color, mut alpha) = (Vec3::ZERO, 0.0f32);
-    for (step, weight) in [
-        (Vec2::ZERO, (1.0 - part.x) * (1.0 - part.y)),
-        (Vec2::X, part.x * (1.0 - part.y)),
-        (Vec2::Y, (1.0 - part.x) * part.y),
-        (Vec2::ONE, part.x * part.y),
-    ] {
-        let [r, g, b, a] = texel(image, low + step).map(f32::from);
-        color += Vec3::new(r, g, b) * (a * weight);
-        alpha += a * weight;
-    }
+    let low_x = at.x.floor();
+    let low_y = at.y.floor();
+    let fx = at.x - low_x;
+    let fy = at.y - low_y;
+    let max_x = image.width as i32 - 1;
+    let max_y = image.height as i32 - 1;
+    let x0 = (low_x as i32).clamp(0, max_x) as usize;
+    let x1 = (low_x as i32 + 1).clamp(0, max_x) as usize;
+    let y0 = (low_y as i32).clamp(0, max_y) as usize;
+    let y1 = (low_y as i32 + 1).clamp(0, max_y) as usize;
+    let w = image.width as usize;
+    let row0 = y0 * w;
+    let row1 = y1 * w;
+    let rgba = &image.rgba;
+    let load = |idx: usize| {
+        let base = idx * 4;
+        (f32::from(rgba[base]), f32::from(rgba[base + 1]), f32::from(rgba[base + 2]), f32::from(rgba[base + 3]))
+    };
+    let (r00, g00, b00, a00) = load(row0 + x0);
+    let (r10, g10, b10, a10) = load(row0 + x1);
+    let (r01, g01, b01, a01) = load(row1 + x0);
+    let (r11, g11, b11, a11) = load(row1 + x1);
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+    let wa00 = a00 * w00;
+    let wa10 = a10 * w10;
+    let wa01 = a01 * w01;
+    let wa11 = a11 * w11;
+    let alpha = wa00 + wa10 + wa01 + wa11;
     if alpha <= 0.0 {
         return [0; 4];
     }
-    let color = color / alpha;
-    [color.x, color.y, color.z, alpha].map(|channel| channel.round() as u8)
+    let inv_alpha = 1.0 / alpha;
+    let r = (r00 * wa00 + r10 * wa10 + r01 * wa01 + r11 * wa11) * inv_alpha;
+    let g = (g00 * wa00 + g10 * wa10 + g01 * wa01 + g11 * wa11) * inv_alpha;
+    let b = (b00 * wa00 + b10 * wa10 + b01 * wa01 + b11 * wa11) * inv_alpha;
+    [r.round() as u8, g.round() as u8, b.round() as u8, alpha.round() as u8]
 }

@@ -9,6 +9,25 @@ use crate::raster::sample_texture;
 use crate::scene::{Environment, Light, LightKind, Texture, rect_area_basis};
 use crate::shadow::{self, LightShadow};
 
+const INV_PI: f32 = 1.0 / PI;
+const EXP2_NEG_9_28: f32 = 0.001_608_5;
+
+#[inline(always)]
+fn sq(x: f32) -> f32 {
+    x * x
+}
+
+#[inline(always)]
+fn pow3(x: f32) -> f32 {
+    x * x * x
+}
+
+#[inline(always)]
+fn pow5(x: f32) -> f32 {
+    let x2 = x * x;
+    x2 * x2 * x
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RectArea {
     pub(crate) position: Vec3,
@@ -18,13 +37,28 @@ pub(crate) struct RectArea {
     pub(crate) forward: Vec3,
     pub(crate) half_width: f32,
     pub(crate) half_height: f32,
+    area: f32,
+    eu: Vec3,
+    ev: Vec3,
     shadow: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Direct {
-    Sun { to_light: Vec3, radiance: Vec3, shadow: Option<usize> },
-    Local { position: Vec3, radiance: Vec3, spot: Option<Spot>, distance: Option<f32>, shadow: Option<usize> },
+    Sun {
+        to_light: Vec3,
+        radiance: Vec3,
+        shadow: Option<usize>,
+    },
+    Local {
+        position: Vec3,
+        radiance: Vec3,
+        spot: Option<Spot>,
+        range_sq: f32,
+        inv_range_sq: f32,
+        has_range: bool,
+        shadow: Option<usize>,
+    },
     RectArea(RectArea),
 }
 
@@ -35,6 +69,13 @@ impl Direct {
             Self::RectArea(rect) => rect.shadow,
         }
     }
+
+    fn is_active(&self) -> bool {
+        match *self {
+            Self::Sun { radiance, .. } | Self::Local { radiance, .. } => radiance != Vec3::ZERO,
+            Self::RectArea(rect) => rect.radiance != Vec3::ZERO,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -42,20 +83,42 @@ struct Spot {
     axis: Vec3,
     cos_outer: f32,
     cos_inner: f32,
+    cos_outer_sq: f32,
+    inv_cone_span: f32,
+    right: Vec3,
+    up: Vec3,
+    inv_two_tan_outer: f32,
     gobo: Option<u32>,
 }
 
 impl Spot {
+    fn new(axis: Vec3, cos_outer: f32, cos_inner: f32, gobo: Option<u32>) -> Self {
+        let span = cos_inner - cos_outer;
+        let inv_cone_span = if span > 0.0 { 1.0 / span } else { 0.0 };
+        let right = axis.cross(shadow::stable_up(axis)).normalize_or(Vec3::X);
+        let up = right.cross(axis);
+        let tan_outer = (1.0 - cos_outer * cos_outer).max(0.0).sqrt() / cos_outer;
+        Self {
+            axis,
+            cos_outer,
+            cos_inner,
+            cos_outer_sq: cos_outer * cos_outer,
+            inv_cone_span,
+            right,
+            up,
+            inv_two_tan_outer: 0.5 / tan_outer,
+            gobo,
+        }
+    }
+
     fn image_uv(self, from_light: Vec3) -> Option<Vec2> {
         let along = from_light.dot(self.axis);
         if along <= 0.0 {
             return None;
         }
-        let right = self.axis.cross(shadow::stable_up(self.axis)).normalize_or(Vec3::X);
-        let up = right.cross(self.axis);
-        let half_width = along * (1.0 - self.cos_outer * self.cos_outer).max(0.0).sqrt() / self.cos_outer;
-        let across = Vec2::new(from_light.dot(right), -from_light.dot(up));
-        Some(across / (2.0 * half_width) + 0.5)
+        let inv_width = self.inv_two_tan_outer / along;
+        let across = Vec2::new(from_light.dot(self.right), -from_light.dot(self.up));
+        Some(across * inv_width + 0.5)
     }
 }
 
@@ -100,6 +163,7 @@ pub(crate) struct Surface<'a> {
     pub light_mask: u128,
 }
 
+#[inline(always)]
 fn reaches(light_mask: u128, slot: u32) -> bool {
     (light_mask >> slot) & 1 == 1
 }
@@ -127,6 +191,8 @@ impl<'a> Surface<'a> {
 pub(crate) struct Lighting {
     direct: Vec<Direct>,
     slots: Vec<u32>,
+    direct_mask: u128,
+    hemi_mask: u128,
     hemispheres: Vec<Hemisphere>,
     ambient: Vec3,
     environment: Environment,
@@ -153,9 +219,11 @@ impl Lighting {
         let mut direct = Vec::new();
         let mut slots = Vec::new();
         let mut hemispheres = Vec::new();
+        let mut direct_mask = 0u128;
+        let mut hemi_mask = 0u128;
         let mut ambient = Vec3::ZERO;
-        let mut next_slot = 0;
-        let mut next_shadow = 0;
+        let mut next_slot = 0u32;
+        let mut next_shadow = 0usize;
         for light in lights {
             let radiance = light.color * light.intensity;
             let shadow = (shadow::casts(light) && next_shadow < shadows.len()).then(|| {
@@ -164,6 +232,7 @@ impl Lighting {
             });
             let slot = next_slot;
             next_slot += u32::from(light.kind != LightKind::Ambient);
+            let slot_bit = 1u128.checked_shl(slot).unwrap_or(0);
             if !matches!(light.kind, LightKind::Ambient | LightKind::Hemisphere { .. }) {
                 slots.push(slot);
             }
@@ -171,34 +240,58 @@ impl Lighting {
                 LightKind::Ambient => ambient += radiance,
                 LightKind::Hemisphere { ground_color } => {
                     let up = (light.position - light.target).normalize_or(Vec3::Y);
-                    hemispheres.push(Hemisphere { slot, up, sky: radiance, ground: ground_color * light.intensity });
+                    let ground = ground_color * light.intensity;
+                    if radiance != Vec3::ZERO || ground != Vec3::ZERO {
+                        hemi_mask |= slot_bit;
+                    }
+                    hemispheres.push(Hemisphere { slot, up, sky: radiance, ground });
                 }
                 LightKind::Directional => {
                     let to_light = (light.position - light.target).normalize_or(Vec3::Y);
-                    direct.push(Direct::Sun { to_light, radiance, shadow });
+                    let entry = Direct::Sun { to_light, radiance, shadow };
+                    if entry.is_active() {
+                        direct_mask |= slot_bit;
+                    }
+                    direct.push(entry);
                 }
-                LightKind::Point => direct.push(Direct::Local {
-                    position: light.position,
-                    radiance,
-                    spot: None,
-                    distance: light.distance,
-                    shadow,
-                }),
+                LightKind::Point => {
+                    let (has_range, range_sq, inv_range_sq) = range_constants(light.distance);
+                    let entry = Direct::Local {
+                        position: light.position,
+                        radiance,
+                        spot: None,
+                        range_sq,
+                        inv_range_sq,
+                        has_range,
+                        shadow,
+                    };
+                    if entry.is_active() {
+                        direct_mask |= slot_bit;
+                    }
+                    direct.push(entry);
+                }
                 LightKind::Spot { cone_degrees } => {
                     let (cos_outer, cos_inner) = light.cone_cosines(cone_degrees);
                     let axis = (light.target - light.position).normalize_or(Vec3::NEG_Y);
-                    let spot = Spot { axis, cos_outer, cos_inner, gobo: light.gobo };
-                    direct.push(Direct::Local {
+                    let spot = Spot::new(axis, cos_outer, cos_inner, light.gobo);
+                    let (has_range, range_sq, inv_range_sq) = range_constants(light.distance);
+                    let entry = Direct::Local {
                         position: light.position,
                         radiance,
                         spot: Some(spot),
-                        distance: light.distance,
+                        range_sq,
+                        inv_range_sq,
+                        has_range,
                         shadow,
-                    });
+                    };
+                    if entry.is_active() {
+                        direct_mask |= slot_bit;
+                    }
+                    direct.push(entry);
                 }
                 LightKind::RectArea { .. } => {
                     let (right, up, forward, half_width, half_height) = rect_area_basis(light)?;
-                    direct.push(Direct::RectArea(RectArea {
+                    let rect = RectArea {
                         position: light.position,
                         radiance,
                         right,
@@ -206,14 +299,24 @@ impl Lighting {
                         forward,
                         half_width,
                         half_height,
+                        area: 4.0 * half_width * half_height,
+                        eu: right * half_width,
+                        ev: up * half_height,
                         shadow,
-                    }));
+                    };
+                    let entry = Direct::RectArea(rect);
+                    if entry.is_active() {
+                        direct_mask |= slot_bit;
+                    }
+                    direct.push(entry);
                 }
             }
         }
         Ok(Self {
             direct,
             slots,
+            direct_mask,
+            hemi_mask,
             hemispheres,
             ambient,
             environment,
@@ -232,18 +335,19 @@ impl Lighting {
         self.light_probe_sh = sh.filter(|_| intensity != 0.0).map(|coeffs| coeffs.map(|c| c * intensity));
     }
 
+    #[inline(always)]
     fn rotate_env(&self, d: Vec3) -> Vec3 {
         Vec3::new(d.x * self.env_cos - d.z * self.env_sin, d.y, d.x * self.env_sin + d.z * self.env_cos)
     }
 
     pub(crate) fn delta_light(&self, index: usize, position: Vec3) -> Option<(Vec3, f32, Vec3)> {
         let light = &self.direct[index];
-        let reach = match *light {
-            Direct::Local { position: source, .. } => source.distance(position),
-            _ => f32::INFINITY,
-        };
-        direct_terms(light, position)
-            .map(|(to_light, radiance)| (to_light, reach, radiance * self.pattern(light, position)))
+        let (to_light, reach, radiance) = direct_terms_full(light, position, None)?;
+        let pattern = self.pattern(light, position);
+        if pattern == Vec3::ZERO {
+            return None;
+        }
+        Some((to_light, reach, radiance * pattern))
     }
 
     pub(crate) fn lamp_position(&self, index: usize) -> Option<Vec3> {
@@ -273,6 +377,9 @@ impl Lighting {
     }
 
     pub(crate) fn matte_fill(&self, direction: Vec3, light_mask: u128) -> Vec3 {
+        if light_mask & self.hemi_mask == 0 {
+            return self.ambient;
+        }
         self.skies_on(light_mask).fold(self.ambient, |fill, hemisphere| {
             fill + hemisphere.ground.lerp(hemisphere.sky, 0.5 * direction.dot(hemisphere.up) + 0.5)
         })
@@ -288,12 +395,12 @@ impl Lighting {
     pub(crate) fn fill(&self) -> Vec3 {
         let mut matte = self.matte_fill(Vec3::Y, u128::MAX);
         if let Some(probe) = &self.light_probe_sh {
-            matte += irradiance(probe, Vec3::Y).max(Vec3::ZERO) / PI;
+            matte += irradiance(probe, Vec3::Y).max(Vec3::ZERO) * INV_PI;
         }
         if self.environment == Environment::None || self.env_intensity <= 0.0 {
             return matte;
         }
-        matte + irradiance(&self.sh, self.rotate_env(Vec3::Y)).max(Vec3::ZERO) / PI * self.env_intensity
+        matte + irradiance(&self.sh, self.rotate_env(Vec3::Y)).max(Vec3::ZERO) * (INV_PI * self.env_intensity)
     }
 
     pub(crate) fn sky_is_dark(&self) -> bool {
@@ -323,9 +430,12 @@ impl Lighting {
         mask
     }
 
+    #[inline(always)]
     fn pattern(&self, light: &Direct, position: Vec3) -> Vec3 {
         match *light {
-            Direct::Local { position: source, spot: Some(spot), .. } => self.thrown(spot, position - source),
+            Direct::Local { position: source, spot: Some(spot), .. } if spot.gobo.is_some() => {
+                self.thrown(spot, position - source)
+            }
             _ => Vec3::ONE,
         }
     }
@@ -338,7 +448,7 @@ impl Lighting {
     }
 
     fn subsurface(&self, surface: &Surface, eye: Vec3) -> Vec3 {
-        if surface.subsurface <= 0.0 {
+        if surface.subsurface <= 0.0 || surface.light_mask & self.direct_mask == 0 {
             return Vec3::ZERO;
         }
         let view = (eye - surface.position).normalize_or(Vec3::Z);
@@ -347,25 +457,28 @@ impl Lighting {
         for light in self.lights_on(surface.light_mask) {
             let (to_light, radiance) = match *light {
                 Direct::RectArea(rect) => {
+                    if rect.radiance == Vec3::ZERO {
+                        continue;
+                    }
                     let offset = rect.position - surface.position;
                     let distance2 = offset.length_squared().max(1e-4);
-                    let to_light = offset / distance2.sqrt();
-                    let area = 4.0 * rect.half_width * rect.half_height;
-                    let solid_angle = (area * to_light.dot(-rect.forward).max(0.0) / distance2).min(2.0 * PI);
+                    let to_light = offset * distance2.sqrt().recip();
+                    let solid_angle = (rect.area * to_light.dot(-rect.forward).max(0.0) / distance2).min(2.0 * PI);
                     (to_light, rect.radiance * solid_angle)
                 }
-                _ => match direct_terms(light, surface.position) {
-                    Some((to_light, radiance)) => (to_light, radiance * self.pattern(light, surface.position)),
+                _ => match direct_terms_full(light, surface.position, None) {
+                    Some((to_light, _, radiance)) => (to_light, radiance * self.pattern(light, surface.position)),
                     None => continue,
                 },
             };
             let nl = surface.normal.dot(to_light);
             let wrapped = ((nl + 0.5) / 1.5).max(0.0) - nl.max(0.0);
             let facing = view.dot(-to_light).max(0.0);
-            let behind = 0.5 * (-nl).max(0.0) + 0.5 * (facing * facing) * (facing * facing);
+            let f2 = facing * facing;
+            let behind = 0.5 * (-nl).max(0.0) + 0.5 * f2 * f2;
             light_in += radiance * (wrapped + through * behind);
         }
-        let scale = surface.subsurface * (1.0 - surface.metalness) * (1.0 - surface.transmission) / PI;
+        let scale = surface.subsurface * (1.0 - surface.metalness) * (1.0 - surface.transmission) * INV_PI;
         light_in * surface.albedo * surface.subsurface_color * scale
     }
 
@@ -389,15 +502,19 @@ impl Lighting {
         let alpha2 = alpha * alpha;
         let f0 = surface.f0.lerp(surface.albedo, surface.metalness);
         let f90 = 1.0 - (1.0 - surface.specular) * (1.0 - surface.metalness);
+        let f90_minus_f0 = Vec3::splat(f90) - f0;
         let diffuse_albedo = surface.albedo * (1.0 - surface.metalness);
         let diffuse_scale = 1.0 - surface.transmission;
+        let diffuse_factor = diffuse_albedo * (diffuse_scale * INV_PI);
         let brdf = env_brdf(roughness, nv);
         let ess = (brdf.x + brdf.y).clamp(1e-4, 1.0);
         let energy_comp = Vec3::ONE + f0 * (1.0 / ess - 1.0);
+        let nv_smith_root = (nv * nv * (1.0 - alpha2) + alpha2).sqrt();
         let coat = surface.clearcoat.clamp(0.0, 1.0);
         let coat_roughness = surface.clearcoat_roughness.clamp(0.04, 1.0);
         let coat_alpha = (coat_roughness * coat_roughness).max(1e-3);
         let coat_alpha2 = coat_alpha * coat_alpha;
+        let coat_nv_smith_root = if coat > 0.0 { (nv * nv * (1.0 - coat_alpha2) + coat_alpha2).sqrt() } else { 0.0 };
         let sheen = surface.sheen.clamp(0.0, 1.0);
         let has_sheen = sheen > 0.0;
         let sheen_color = if has_sheen { surface.sheen_color.max(Vec3::ZERO) } else { Vec3::ZERO };
@@ -412,173 +529,209 @@ impl Lighting {
         let toon_f = surface.toon_steps as f32;
         let anisotropy = surface.anisotropy.clamp(0.0, 1.0);
         let has_aniso = anisotropy > 0.0;
-        let (at, ab, tangent, bitangent, tv, bv) = if has_aniso {
+        let (at, ab, tangent, bitangent, aniso_v_len) = if has_aniso {
             let Vec2 { x: cos_r, y: sin_r } = surface.anisotropy_direction;
             let (t0, b0) = surface.tangents.unwrap_or_else(|| aniso_basis(normal));
             let (tangent, bitangent) = (t0 * cos_r + b0 * sin_r, -t0 * sin_r + b0 * cos_r);
             let k = anisotropy * anisotropy;
             let at = (alpha * (1.0 - k) + k).max(0.001);
             let ab = alpha.max(0.001);
-            (at, ab, tangent, bitangent, tangent.dot(view), bitangent.dot(view))
+            let tv = tangent.dot(view);
+            let bv = bitangent.dot(view);
+            let v_len = Vec3::new(at * tv, ab * bv, nv).length();
+            (at, ab, tangent, bitangent, v_len)
         } else {
-            (alpha, alpha, Vec3::X, Vec3::Y, 0.0, 0.0)
+            (alpha, alpha, Vec3::X, Vec3::Y, 0.0)
         };
         let iridescence = surface.iridescence.clamp(0.0, 1.0);
         let has_iridescence = iridescence > 0.0;
         let irid_ior = surface.iridescence_ior.clamp(1.0, 2.5);
         let irid_thickness = surface.iridescence_thickness.clamp(0.0, 1200.0);
-        let rim_factor = if has_sheen { (1.0 - nv).powi(3) } else { 0.0 };
+        let rim_factor = if has_sheen { pow3(1.0 - nv) } else { 0.0 };
         let sheen_atten =
             if has_sheen { 1.0 - 0.15 * sheen * sheen_color.max_element().min(1.0) * rim_factor } else { 1.0 };
+        let rim_over_4pi = 0.25 * rim_factor * INV_PI;
         let mut color = Vec3::ZERO;
-        for light in self.lights_on(surface.light_mask) {
-            if let Direct::RectArea(rect) = *light {
-                let params = ShadePoint {
-                    position: surface.position,
-                    normal,
-                    view,
-                    nv,
-                    albedo: surface.albedo,
-                    metalness: surface.metalness,
-                    roughness,
-                    alpha,
-                    alpha2,
-                    f0,
-                    f90,
-                    coat_specular,
-                    diffuse_albedo,
-                    energy_comp,
-                    coat,
-                    coat_alpha,
-                    coat_alpha2,
-                    sheen,
-                    sheen_tint,
-                    sheen_inv_alpha,
-                    rim_factor,
-                    sheen_atten,
-                    toon_steps: surface.toon_steps,
-                    gradient_map: surface.gradient_map,
-                    has_aniso,
-                    at,
-                    ab,
-                    tangent,
-                    bitangent,
-                    tv,
-                    bv,
-                    iridescence,
-                    irid_ior,
-                    irid_thickness,
-                };
-                let lit = shade_rect_area(rect, &params);
-                let visibility = match rect.shadow {
-                    Some(slot) if surface.receive_shadow && lit != Vec3::ZERO => {
-                        self.shadows[slot].factor(surface.position, normal)
+        if surface.light_mask & self.direct_mask != 0 {
+            for light in self.lights_on(surface.light_mask) {
+                if let Direct::RectArea(rect) = *light {
+                    if rect.radiance == Vec3::ZERO {
+                        continue;
                     }
+                    let params = ShadePoint {
+                        position: surface.position,
+                        normal,
+                        view,
+                        nv,
+                        albedo: surface.albedo,
+                        metalness: surface.metalness,
+                        roughness,
+                        alpha,
+                        alpha2,
+                        nv_smith_root,
+                        f0,
+                        f90_minus_f0,
+                        coat_specular,
+                        diffuse_albedo,
+                        energy_comp,
+                        coat,
+                        coat_alpha,
+                        coat_alpha2,
+                        coat_nv_smith_root,
+                        sheen,
+                        sheen_tint,
+                        sheen_inv_alpha,
+                        rim_factor,
+                        sheen_atten,
+                        toon_steps: surface.toon_steps,
+                        gradient_map: surface.gradient_map,
+                        has_aniso,
+                        at,
+                        ab,
+                        tangent,
+                        bitangent,
+                        aniso_v_len,
+                        iridescence,
+                        irid_ior,
+                        irid_thickness,
+                    };
+                    let lit = shade_rect_area(rect, &params);
+                    if lit == Vec3::ZERO {
+                        continue;
+                    }
+                    let visibility = match rect.shadow {
+                        Some(slot) if surface.receive_shadow => self.shadows[slot].factor(surface.position, normal),
+                        _ => 1.0,
+                    };
+                    color += lit * visibility;
+                    continue;
+                }
+                let Some((to_light, _, radiance)) = direct_terms_full(light, surface.position, Some(normal)) else {
+                    continue;
+                };
+                let nl = normal.dot(to_light);
+                if nl <= 0.0 {
+                    continue;
+                }
+                let radiance = radiance * self.pattern(light, surface.position);
+                if radiance == Vec3::ZERO {
+                    continue;
+                }
+                let visibility = match light.shadow() {
+                    Some(slot) if surface.receive_shadow => self.shadows[slot].factor(surface.position, normal),
                     _ => 1.0,
                 };
-                color += lit * visibility;
-                continue;
-            }
-            let Some((to_light, radiance)) = direct_terms(light, surface.position) else {
-                continue;
-            };
-            let nl = normal.dot(to_light);
-            if nl <= 0.0 {
-                continue;
-            }
-            let radiance = radiance * self.pattern(light, surface.position);
-            let visibility = match light.shadow() {
-                Some(slot) if surface.receive_shadow => self.shadows[slot].factor(surface.position, normal),
-                _ => 1.0,
-            };
-            if visibility <= 0.0 {
-                continue;
-            }
-            let half = (to_light + view).normalize_or_zero();
-            let nh = normal.dot(half).max(0.0);
-            let vh = view.dot(half).max(0.0);
-            let f_pow5 = (1.0 - vh).powi(5);
-            if !is_toon && !has_sheen {
-                let base_fresnel = f0 + (Vec3::splat(f90) - f0) * f_pow5;
-                let fresnel = if has_iridescence {
-                    base_fresnel.lerp(eval_iridescence(1.0, irid_ior, vh, irid_thickness, f0), iridescence)
+                if visibility <= 0.0 {
+                    continue;
+                }
+                let half = (to_light + view).normalize_or_zero();
+                let nh = normal.dot(half).max(0.0);
+                let vh = view.dot(half).max(0.0);
+                let f_pow5 = pow5(1.0 - vh);
+                if !is_toon && !has_sheen {
+                    let base_fresnel = f0 + f90_minus_f0 * f_pow5;
+                    let fresnel = if has_iridescence {
+                        base_fresnel.lerp(eval_iridescence(1.0, irid_ior, vh, irid_thickness, f0), iridescence)
+                    } else {
+                        base_fresnel
+                    };
+                    let ndf_vis = if has_aniso {
+                        ggx_aniso(at, ab, tangent.dot(half), bitangent.dot(half), nh)
+                            * smith_aniso_with_v_len(
+                                at,
+                                ab,
+                                aniso_v_len,
+                                tangent.dot(to_light),
+                                bitangent.dot(to_light),
+                                nv,
+                                nl,
+                            )
+                    } else {
+                        ggx(nh, alpha2) * smith_with_nv_root(nl, nv, alpha2, nv_smith_root)
+                    };
+                    let specular = fresnel * energy_comp * ndf_vis;
+                    let diffuse = (Vec3::ONE - fresnel) * diffuse_factor;
+                    let mut contrib = diffuse + specular;
+                    if coat > 0.0 {
+                        let f_coat = (0.04 + 0.96 * f_pow5) * coat;
+                        let coat_spec =
+                            f_coat * ggx(nh, coat_alpha2) * smith_with_nv_root(nl, nv, coat_alpha2, coat_nv_smith_root);
+                        contrib = contrib * (1.0 - f_coat) + Vec3::splat(coat_spec * coat_specular);
+                    }
+                    color += contrib * radiance * (nl * visibility);
+                } else if is_toon {
+                    let toon_nl = match surface.gradient_map {
+                        Some(gradient) => sample_texture(gradient, Vec2::new(nl.clamp(0.0, 1.0), 0.5)).x,
+                        None => quantize_toon(nl, toon_f),
+                    };
+                    let diffuse = (Vec3::ONE - f0) * diffuse_factor * toon_nl;
+                    let gloss = ((0.8 - roughness) * 1.25).clamp(0.0, 1.0);
+                    let spec_edge = 0.96 - roughness * 0.08;
+                    let cel_spec = smoothstep(spec_edge - 0.008, spec_edge + 0.008, nh) * smoothstep(0.0, 0.05, nl);
+                    let mut spec_base = Vec3::splat(0.4).lerp(surface.albedo, surface.metalness);
+                    if has_iridescence {
+                        spec_base =
+                            spec_base.lerp(eval_iridescence(1.0, irid_ior, vh, irid_thickness, f0), iridescence);
+                    }
+                    let specular = spec_base * (cel_spec * gloss);
+                    let mut contrib = diffuse + specular;
+                    if has_sheen {
+                        let sheen_direct = sheen_tint * (charlie_d(nh, sheen_inv_alpha) * sheen_vis(nl, nv) + rim_over_4pi);
+                        contrib = contrib * sheen_atten + sheen_direct * nl;
+                    }
+                    if coat > 0.0 {
+                        let f_coat = (0.04 + 0.96 * f_pow5) * coat;
+                        let coat_spec = f_coat
+                            * ggx(nh, coat_alpha2)
+                            * smith_with_nv_root(nl, nv, coat_alpha2, coat_nv_smith_root)
+                            * nl;
+                        contrib = contrib * (1.0 - f_coat) + Vec3::splat(coat_spec * coat_specular);
+                    }
+                    color += contrib * radiance * visibility;
                 } else {
-                    base_fresnel
-                };
-                let ndf_vis = if has_aniso {
-                    ggx_aniso(at, ab, tangent.dot(half), bitangent.dot(half), nh)
-                        * smith_aniso(at, ab, tv, bv, tangent.dot(to_light), bitangent.dot(to_light), nv, nl)
-                } else {
-                    ggx(nh, alpha2) * smith(nl, nv, alpha2)
-                };
-                let specular = fresnel * energy_comp * ndf_vis;
-                let diffuse = (Vec3::ONE - fresnel) * (diffuse_albedo / PI) * diffuse_scale;
-                let mut contrib = diffuse + specular;
-                if coat > 0.0 {
-                    let f_coat = (0.04 + 0.96 * f_pow5) * coat;
-                    let coat_spec = f_coat * ggx(nh, coat_alpha2) * smith(nl, nv, coat_alpha2);
-                    contrib = contrib * (1.0 - f_coat) + Vec3::splat(coat_spec * coat_specular);
+                    let base_fresnel = f0 + f90_minus_f0 * f_pow5;
+                    let fresnel = if has_iridescence {
+                        base_fresnel.lerp(eval_iridescence(1.0, irid_ior, vh, irid_thickness, f0), iridescence)
+                    } else {
+                        base_fresnel
+                    };
+                    let ndf_vis = if has_aniso {
+                        ggx_aniso(at, ab, tangent.dot(half), bitangent.dot(half), nh)
+                            * smith_aniso_with_v_len(
+                                at,
+                                ab,
+                                aniso_v_len,
+                                tangent.dot(to_light),
+                                bitangent.dot(to_light),
+                                nv,
+                                nl,
+                            )
+                    } else {
+                        ggx(nh, alpha2) * smith_with_nv_root(nl, nv, alpha2, nv_smith_root)
+                    };
+                    let specular = fresnel * energy_comp * ndf_vis;
+                    let diffuse = (Vec3::ONE - fresnel) * diffuse_factor;
+                    let sheen_direct = sheen_tint * (charlie_d(nh, sheen_inv_alpha) * sheen_vis(nl, nv) + rim_over_4pi);
+                    let mut contrib = (diffuse + specular) * sheen_atten + sheen_direct;
+                    if coat > 0.0 {
+                        let f_coat = (0.04 + 0.96 * f_pow5) * coat;
+                        let coat_spec =
+                            f_coat * ggx(nh, coat_alpha2) * smith_with_nv_root(nl, nv, coat_alpha2, coat_nv_smith_root);
+                        contrib = contrib * (1.0 - f_coat) + Vec3::splat(coat_spec * coat_specular);
+                    }
+                    color += contrib * radiance * (nl * visibility);
                 }
-                color += contrib * radiance * (nl * visibility);
-            } else if is_toon {
-                let toon_nl = match surface.gradient_map {
-                    Some(gradient) => sample_texture(gradient, Vec2::new(nl.clamp(0.0, 1.0), 0.5)).x,
-                    None => quantize_toon(nl, toon_f),
-                };
-                let diffuse = (Vec3::ONE - f0) * (diffuse_albedo / PI) * diffuse_scale * toon_nl;
-                let gloss = ((0.8 - roughness) / 0.8).clamp(0.0, 1.0);
-                let spec_edge = 1.0 - 0.04 - roughness * 0.08;
-                let cel_spec = smoothstep(spec_edge - 0.008, spec_edge + 0.008, nh) * smoothstep(0.0, 0.05, nl);
-                let mut spec_base = Vec3::splat(0.4).lerp(surface.albedo, surface.metalness);
-                if has_iridescence {
-                    spec_base = spec_base.lerp(eval_iridescence(1.0, irid_ior, vh, irid_thickness, f0), iridescence);
-                }
-                let specular = spec_base * (cel_spec * gloss);
-                let mut contrib = diffuse + specular;
-                if has_sheen {
-                    let sheen_direct =
-                        sheen_tint * (charlie_d(nh, sheen_inv_alpha) * sheen_vis(nl, nv) + 0.25 * rim_factor / PI);
-                    contrib = contrib * sheen_atten + sheen_direct * nl;
-                }
-                if coat > 0.0 {
-                    let f_coat = (0.04 + 0.96 * f_pow5) * coat;
-                    let coat_spec = f_coat * ggx(nh, coat_alpha2) * smith(nl, nv, coat_alpha2) * nl;
-                    contrib = contrib * (1.0 - f_coat) + Vec3::splat(coat_spec * coat_specular);
-                }
-                color += contrib * radiance * visibility;
-            } else {
-                let base_fresnel = f0 + (Vec3::splat(f90) - f0) * f_pow5;
-                let fresnel = if has_iridescence {
-                    base_fresnel.lerp(eval_iridescence(1.0, irid_ior, vh, irid_thickness, f0), iridescence)
-                } else {
-                    base_fresnel
-                };
-                let ndf_vis = if has_aniso {
-                    ggx_aniso(at, ab, tangent.dot(half), bitangent.dot(half), nh)
-                        * smith_aniso(at, ab, tv, bv, tangent.dot(to_light), bitangent.dot(to_light), nv, nl)
-                } else {
-                    ggx(nh, alpha2) * smith(nl, nv, alpha2)
-                };
-                let specular = fresnel * energy_comp * ndf_vis;
-                let diffuse = (Vec3::ONE - fresnel) * (diffuse_albedo / PI) * diffuse_scale;
-                let sheen_direct =
-                    sheen_tint * (charlie_d(nh, sheen_inv_alpha) * sheen_vis(nl, nv) + 0.25 * rim_factor / PI);
-                let mut contrib = (diffuse + specular) * sheen_atten + sheen_direct;
-                if coat > 0.0 {
-                    let f_coat = (0.04 + 0.96 * f_pow5) * coat;
-                    let coat_spec = f_coat * ggx(nh, coat_alpha2) * smith(nl, nv, coat_alpha2);
-                    contrib = contrib * (1.0 - f_coat) + Vec3::splat(coat_spec * coat_specular);
-                }
-                color += contrib * radiance * (nl * visibility);
             }
         }
         let mut indirect_diffuse = self.ambient + surface.light_map;
         if let Some(probe) = &self.light_probe_sh {
-            indirect_diffuse += irradiance(probe, normal).max(Vec3::ZERO) / PI;
+            indirect_diffuse += irradiance(probe, normal).max(Vec3::ZERO) * INV_PI;
         }
-        for hemi in self.skies_on(surface.light_mask) {
-            let weight = 0.5 * normal.dot(hemi.up) + 0.5;
-            indirect_diffuse += hemi.ground.lerp(hemi.sky, weight);
+        if surface.light_mask & self.hemi_mask != 0 {
+            for hemi in self.skies_on(surface.light_mask) {
+                let weight = 0.5 * normal.dot(hemi.up) + 0.5;
+                indirect_diffuse += hemi.ground.lerp(hemi.sky, weight);
+            }
         }
         let mut ibl = diffuse_albedo * indirect_diffuse * diffuse_scale;
         let mut sheen_env = indirect_diffuse;
@@ -586,14 +739,14 @@ impl Lighting {
         if self.environment != Environment::None && self.env_intensity > 0.0 {
             let env_scale = self.env_intensity;
             let env_normal = self.rotate_env(normal);
-            let diffuse_light = irradiance(&self.sh, env_normal).max(Vec3::ZERO) / PI * env_scale;
+            let diffuse_light = irradiance(&self.sh, env_normal).max(Vec3::ZERO) * (INV_PI * env_scale);
             let mut fss_ess = f0 * brdf.x + Vec3::splat(brdf.y * f90);
             if has_iridescence {
                 let irid_f = eval_iridescence(1.0, irid_ior, nv, irid_thickness, f0);
                 fss_ess = fss_ess.lerp(irid_f * ess, iridescence);
             }
             let ems = 1.0 - ess;
-            let favg = f0 + (Vec3::ONE - f0) / 21.0;
+            let favg = f0 + (Vec3::ONE - f0) * (1.0 / 21.0);
             let fms = fss_ess * favg / (Vec3::ONE - ems * favg).max(Vec3::splat(1e-4));
             let reflected = (2.0 * nv * normal - view).normalize_or(normal);
             let env_reflected = self.rotate_env(reflected);
@@ -602,8 +755,8 @@ impl Lighting {
                 None => sky(self.environment, env_reflected, blur),
             };
             let env_spec = radiance(roughness) * env_scale;
-            let env_blur = irradiance(&self.sh, env_reflected).max(Vec3::ZERO) / PI * env_scale;
-            let prefiltered = env_spec.lerp(env_blur, roughness * roughness * roughness);
+            let env_blur = irradiance(&self.sh, env_reflected).max(Vec3::ZERO) * (INV_PI * env_scale);
+            let prefiltered = env_spec.lerp(env_blur, pow3(roughness));
             let specular_ibl = fss_ess * prefiltered + fms * ems * diffuse_light;
             let diffuse_ibl =
                 (Vec3::ONE - fss_ess - fms * ems).max(Vec3::ZERO) * diffuse_albedo * diffuse_light * diffuse_scale;
@@ -615,7 +768,7 @@ impl Lighting {
                 let coat_brdf = env_brdf(coat_roughness, surface.coat_normal.dot(view).max(1e-4));
                 let coat_f = (0.04 * coat_brdf.x + coat_brdf.y) * coat;
                 let coat_env = radiance(coat_roughness) * env_scale;
-                let coat_prefiltered = coat_env.lerp(env_blur, coat_roughness * coat_roughness * coat_roughness);
+                let coat_prefiltered = coat_env.lerp(env_blur, pow3(coat_roughness));
                 coat_ibl = Some((coat_f, coat_prefiltered));
             }
         }
@@ -630,27 +783,80 @@ impl Lighting {
     }
 }
 
-fn direct_terms(light: &Direct, position: Vec3) -> Option<(Vec3, Vec3)> {
+fn range_constants(distance: Option<f32>) -> (bool, f32, f32) {
+    match distance {
+        None => (false, f32::INFINITY, 0.0),
+        Some(range) if range > 0.0 => {
+            let range_sq = range * range;
+            (true, range_sq, 1.0 / range_sq)
+        }
+        Some(_) => (true, 0.0, 0.0),
+    }
+}
+
+#[inline(always)]
+fn direct_terms_full(light: &Direct, position: Vec3, normal: Option<Vec3>) -> Option<(Vec3, f32, Vec3)> {
     match *light {
-        Direct::Sun { to_light, radiance, .. } => Some((to_light, radiance)),
-        Direct::Local { position: source, radiance, spot, distance, .. } => {
+        Direct::Sun { to_light, radiance, .. } => {
+            if radiance == Vec3::ZERO {
+                return None;
+            }
+            if let Some(n) = normal
+                && n.dot(to_light) <= 0.0
+            {
+                return None;
+            }
+            Some((to_light, f32::INFINITY, radiance))
+        }
+        Direct::Local { position: source, radiance, spot, range_sq, inv_range_sq, has_range, .. } => {
+            if radiance == Vec3::ZERO {
+                return None;
+            }
             let offset = source - position;
-            let distance2 = offset.length_squared().max(1e-4);
+            if let Some(n) = normal
+                && n.dot(offset) <= 0.0
+            {
+                return None;
+            }
+            let raw_dist2 = offset.length_squared();
+            let distance2 = raw_dist2.max(1e-4);
+            if has_range && distance2 >= range_sq {
+                return None;
+            }
+            let mut falloff = 1.0;
+            if let Some(spot) = spot {
+                let neg_dot = -offset.dot(spot.axis);
+                if spot.cos_outer >= 0.0 && (neg_dot <= 0.0 || neg_dot * neg_dot <= spot.cos_outer_sq * distance2) {
+                    return None;
+                }
+                let d = distance2.sqrt();
+                let inv_d = d.recip();
+                let to_light = offset * inv_d;
+                let cos_angle = neg_dot * inv_d;
+                if cos_angle <= spot.cos_outer {
+                    return None;
+                }
+                if cos_angle < spot.cos_inner {
+                    let t = ((cos_angle - spot.cos_outer) * spot.inv_cone_span).clamp(0.0, 1.0);
+                    falloff = t * t * (3.0 - 2.0 * t);
+                }
+                if has_range {
+                    let r2 = (distance2 * inv_range_sq).min(1.0);
+                    let w = 1.0 - r2 * r2;
+                    falloff *= w * w;
+                }
+                let reach = if raw_dist2 >= 1e-4 { d } else { raw_dist2.sqrt() };
+                return (falloff > 0.0).then(|| (to_light, reach, radiance * (falloff / distance2)));
+            }
             let d = distance2.sqrt();
             let to_light = offset / d;
-            let mut falloff = match spot {
-                None => 1.0,
-                Some(spot) => {
-                    let cos_angle = (-to_light).dot(spot.axis);
-                    smoothstep(spot.cos_outer, spot.cos_inner, cos_angle)
-                }
-            };
-            if let Some(range) = distance {
-                let r = (d / range).clamp(0.0, 1.0);
-                let w = (1.0 - r * r * r * r).clamp(0.0, 1.0);
-                falloff *= w * w;
+            if has_range {
+                let r2 = (distance2 * inv_range_sq).min(1.0);
+                let w = 1.0 - r2 * r2;
+                falloff = w * w;
             }
-            (falloff > 0.0).then(|| (to_light, radiance * (falloff / distance2)))
+            let reach = if raw_dist2 >= 1e-4 { d } else { raw_dist2.sqrt() };
+            (falloff > 0.0).then(|| (to_light, reach, radiance * (falloff / distance2)))
         }
         Direct::RectArea(_) => None,
     }
@@ -666,14 +872,16 @@ struct ShadePoint<'a> {
     roughness: f32,
     alpha: f32,
     alpha2: f32,
+    nv_smith_root: f32,
     f0: Vec3,
-    f90: f32,
+    f90_minus_f0: Vec3,
     coat_specular: f32,
     diffuse_albedo: Vec3,
     energy_comp: Vec3,
     coat: f32,
     coat_alpha: f32,
     coat_alpha2: f32,
+    coat_nv_smith_root: f32,
     sheen: f32,
     sheen_tint: Vec3,
     sheen_inv_alpha: f32,
@@ -686,8 +894,7 @@ struct ShadePoint<'a> {
     ab: f32,
     tangent: Vec3,
     bitangent: Vec3,
-    tv: f32,
-    bv: f32,
+    aniso_v_len: f32,
     iridescence: f32,
     irid_ior: f32,
     irid_thickness: f32,
@@ -699,10 +906,8 @@ fn shade_rect_area(rect: RectArea, s: &ShadePoint) -> Vec3 {
     if d_plane <= 1e-5 {
         return Vec3::ZERO;
     }
-    let eu = rect.right * rect.half_width;
-    let ev = rect.up * rect.half_height;
     let c_rel = -from_light;
-    let corners = [c_rel - eu - ev, c_rel + eu - ev, c_rel + eu + ev, c_rel - eu + ev];
+    let corners = [c_rel - rect.eu - rect.ev, c_rel + rect.eu - rect.ev, c_rel + rect.eu + rect.ev, c_rel - rect.eu + rect.ev];
     let heights =
         [corners[0].dot(s.normal), corners[1].dot(s.normal), corners[2].dot(s.normal), corners[3].dot(s.normal)];
     let max_h = heights[0].max(heights[1]).max(heights[2]).max(heights[3]);
@@ -750,27 +955,28 @@ fn shade_rect_area(rect: RectArea, s: &ShadePoint) -> Vec3 {
     let to_diff = vec_irrad.normalize_or(s.normal);
     let half_diff = (to_diff + s.view).normalize_or_zero();
     let vh_diff = s.view.dot(half_diff).max(0.0);
-    let f_diff_pow5 = (1.0 - vh_diff).powi(5);
+    let f_diff_pow5 = pow5(1.0 - vh_diff);
     let is_toon = s.toon_steps >= 2 || s.gradient_map.is_some();
     let has_sheen = s.sheen > 0.0;
     let has_iridescence = s.iridescence > 0.0;
+    let diffuse_over_pi = s.diffuse_albedo * INV_PI;
     let mut diffuse = if is_toon {
         let q_ff = match s.gradient_map {
             Some(gradient) => sample_texture(gradient, Vec2::new(form_factor.clamp(0.0, 1.0), 0.5)).x,
             None => quantize_toon(form_factor, s.toon_steps as f32),
         };
-        (Vec3::ONE - s.f0) * (s.diffuse_albedo / PI) * q_ff
+        (Vec3::ONE - s.f0) * diffuse_over_pi * q_ff
     } else {
-        let base_fresnel_diff = s.f0 + (Vec3::splat(s.f90) - s.f0) * f_diff_pow5;
+        let base_fresnel_diff = s.f0 + s.f90_minus_f0 * f_diff_pow5;
         let fresnel_diff = if has_iridescence {
             base_fresnel_diff.lerp(eval_iridescence(1.0, s.irid_ior, vh_diff, s.irid_thickness, s.f0), s.iridescence)
         } else {
             base_fresnel_diff
         };
-        (Vec3::ONE - fresnel_diff) * (s.diffuse_albedo / PI) * form_factor
+        (Vec3::ONE - fresnel_diff) * diffuse_over_pi * form_factor
     };
     if has_sheen {
-        diffuse = diffuse * s.sheen_atten + s.sheen_tint * (0.25 * s.rim_factor / PI * form_factor);
+        diffuse = diffuse * s.sheen_atten + s.sheen_tint * (0.25 * s.rim_factor * INV_PI * form_factor);
     }
     if s.coat > 0.0 {
         let f_coat_diff = (0.04 + 0.96 * f_diff_pow5) * s.coat;
@@ -782,7 +988,7 @@ fn shade_rect_area(rect: RectArea, s: &ShadePoint) -> Vec3 {
     let r_z = reflected.dot(rect.forward);
     let u0 = from_light.dot(rect.right);
     let v0 = from_light.dot(rect.up);
-    let t_plane = if r_z < -1e-4 { d_plane / (-r_z) } else { (d_plane / 1e-4) * (1.0 - r_z.max(0.0)) };
+    let t_plane = if r_z < -1e-4 { d_plane / (-r_z) } else { (d_plane * 1e4) * (1.0 - r_z.max(0.0)) };
     let u = (u0 + t_plane * r_u).clamp(-rect.half_width, rect.half_width);
     let v = (v0 + t_plane * r_v).clamp(-rect.half_height, rect.half_height);
     let rep_offset = (rect.right * u + rect.up * v) - from_light;
@@ -793,39 +999,50 @@ fn shade_rect_area(rect: RectArea, s: &ShadePoint) -> Vec3 {
     let mut specular_total = Vec3::ZERO;
     if nl > 0.0 {
         let cos_l = (-to_light).dot(rect.forward).max(0.0);
-        let area = 4.0 * rect.half_width * rect.half_height;
+        let area = rect.area;
         let solid_angle = area * cos_l / dist2;
         let half = (to_light + s.view).normalize_or_zero();
         let nh = s.normal.dot(half).max(0.0);
         let vh = s.view.dot(half).max(0.0);
-        let f_pow5 = (1.0 - vh).powi(5);
+        let f_pow5 = pow5(1.0 - vh);
         if !is_toon && !has_sheen {
-            let base_fresnel = s.f0 + (Vec3::splat(s.f90) - s.f0) * f_pow5;
+            let base_fresnel = s.f0 + s.f90_minus_f0 * f_pow5;
             let fresnel = if has_iridescence {
                 base_fresnel.lerp(eval_iridescence(1.0, s.irid_ior, vh, s.irid_thickness, s.f0), s.iridescence)
             } else {
                 base_fresnel
             };
-            let radius = (area * cos_l / PI).sqrt();
+            let radius = (area * cos_l * INV_PI).sqrt();
             let alpha_area = radius / (2.0 * dist * vh.max(0.1).sqrt());
-            let spec_norm = (s.alpha / (s.alpha + alpha_area)).powi(2);
+            let spec_norm = sq(s.alpha / (s.alpha + alpha_area));
             let ndf_vis = if s.has_aniso {
                 ggx_aniso(s.at, s.ab, s.tangent.dot(half), s.bitangent.dot(half), nh)
-                    * smith_aniso(s.at, s.ab, s.tv, s.bv, s.tangent.dot(to_light), s.bitangent.dot(to_light), s.nv, nl)
+                    * smith_aniso_with_v_len(
+                        s.at,
+                        s.ab,
+                        s.aniso_v_len,
+                        s.tangent.dot(to_light),
+                        s.bitangent.dot(to_light),
+                        s.nv,
+                        nl,
+                    )
             } else {
-                ggx(nh, s.alpha2) * smith(nl, s.nv, s.alpha2)
+                ggx(nh, s.alpha2) * smith_with_nv_root(nl, s.nv, s.alpha2, s.nv_smith_root)
             };
             let mut base_spec = fresnel * s.energy_comp * (ndf_vis * spec_norm);
             if s.coat > 0.0 {
                 let f_coat = (0.04 + 0.96 * f_pow5) * s.coat;
-                let coat_norm = (s.coat_alpha / (s.coat_alpha + alpha_area)).powi(2);
-                let coat_spec = f_coat * ggx(nh, s.coat_alpha2) * smith(nl, s.nv, s.coat_alpha2) * coat_norm;
+                let coat_norm = sq(s.coat_alpha / (s.coat_alpha + alpha_area));
+                let coat_spec = f_coat
+                    * ggx(nh, s.coat_alpha2)
+                    * smith_with_nv_root(nl, s.nv, s.coat_alpha2, s.coat_nv_smith_root)
+                    * coat_norm;
                 base_spec = base_spec * (1.0 - f_coat) + Vec3::splat(coat_spec * s.coat_specular);
             }
             specular_total = base_spec * (solid_angle * nl);
         } else if is_toon {
-            let gloss = ((0.8 - s.roughness) / 0.8).clamp(0.0, 1.0);
-            let spec_edge = 1.0 - 0.04 - s.roughness * 0.08;
+            let gloss = ((0.8 - s.roughness) * 1.25).clamp(0.0, 1.0);
+            let spec_edge = 0.96 - s.roughness * 0.08;
             let cel_spec = smoothstep(spec_edge - 0.008, spec_edge + 0.008, nh) * smoothstep(0.0, 0.05, nl);
             let mut spec_base = Vec3::splat(0.4).lerp(s.albedo, s.metalness);
             if has_iridescence {
@@ -838,38 +1055,52 @@ fn shade_rect_area(rect: RectArea, s: &ShadePoint) -> Vec3 {
                     + s.sheen_tint * (charlie_d(nh, s.sheen_inv_alpha) * sheen_vis(nl, s.nv) * solid_angle * nl);
             }
             if s.coat > 0.0 {
-                let radius = (area * cos_l / PI).sqrt();
+                let radius = (area * cos_l * INV_PI).sqrt();
                 let alpha_area = radius / (2.0 * dist * vh.max(0.1).sqrt());
                 let f_coat = (0.04 + 0.96 * f_pow5) * s.coat;
-                let coat_norm = (s.coat_alpha / (s.coat_alpha + alpha_area)).powi(2);
-                let coat_spec =
-                    f_coat * ggx(nh, s.coat_alpha2) * smith(nl, s.nv, s.coat_alpha2) * coat_norm * (solid_angle * nl);
+                let coat_norm = sq(s.coat_alpha / (s.coat_alpha + alpha_area));
+                let coat_spec = f_coat
+                    * ggx(nh, s.coat_alpha2)
+                    * smith_with_nv_root(nl, s.nv, s.coat_alpha2, s.coat_nv_smith_root)
+                    * coat_norm
+                    * (solid_angle * nl);
                 base_spec = base_spec * (1.0 - f_coat) + Vec3::splat(coat_spec * s.coat_specular);
             }
             specular_total = base_spec;
         } else {
-            let base_fresnel = s.f0 + (Vec3::splat(s.f90) - s.f0) * f_pow5;
+            let base_fresnel = s.f0 + s.f90_minus_f0 * f_pow5;
             let fresnel = if has_iridescence {
                 base_fresnel.lerp(eval_iridescence(1.0, s.irid_ior, vh, s.irid_thickness, s.f0), s.iridescence)
             } else {
                 base_fresnel
             };
-            let radius = (area * cos_l / PI).sqrt();
+            let radius = (area * cos_l * INV_PI).sqrt();
             let alpha_area = radius / (2.0 * dist * vh.max(0.1).sqrt());
-            let spec_norm = (s.alpha / (s.alpha + alpha_area)).powi(2);
+            let spec_norm = sq(s.alpha / (s.alpha + alpha_area));
             let ndf_vis = if s.has_aniso {
                 ggx_aniso(s.at, s.ab, s.tangent.dot(half), s.bitangent.dot(half), nh)
-                    * smith_aniso(s.at, s.ab, s.tv, s.bv, s.tangent.dot(to_light), s.bitangent.dot(to_light), s.nv, nl)
+                    * smith_aniso_with_v_len(
+                        s.at,
+                        s.ab,
+                        s.aniso_v_len,
+                        s.tangent.dot(to_light),
+                        s.bitangent.dot(to_light),
+                        s.nv,
+                        nl,
+                    )
             } else {
-                ggx(nh, s.alpha2) * smith(nl, s.nv, s.alpha2)
+                ggx(nh, s.alpha2) * smith_with_nv_root(nl, s.nv, s.alpha2, s.nv_smith_root)
             };
             let mut base_spec = fresnel * s.energy_comp * (ndf_vis * spec_norm);
             base_spec =
                 base_spec * s.sheen_atten + s.sheen_tint * (charlie_d(nh, s.sheen_inv_alpha) * sheen_vis(nl, s.nv));
             if s.coat > 0.0 {
                 let f_coat = (0.04 + 0.96 * f_pow5) * s.coat;
-                let coat_norm = (s.coat_alpha / (s.coat_alpha + alpha_area)).powi(2);
-                let coat_spec = f_coat * ggx(nh, s.coat_alpha2) * smith(nl, s.nv, s.coat_alpha2) * coat_norm;
+                let coat_norm = sq(s.coat_alpha / (s.coat_alpha + alpha_area));
+                let coat_spec = f_coat
+                    * ggx(nh, s.coat_alpha2)
+                    * smith_with_nv_root(nl, s.nv, s.coat_alpha2, s.coat_nv_smith_root)
+                    * coat_norm;
                 base_spec = base_spec * (1.0 - f_coat) + Vec3::splat(coat_spec * s.coat_specular);
             }
             specular_total = base_spec * (solid_angle * nl);
@@ -881,7 +1112,7 @@ fn shade_rect_area(rect: RectArea, s: &ShadePoint) -> Vec3 {
 pub(crate) fn charlie_d(nh: f32, inv_alpha: f32) -> f32 {
     let cos2h = nh * nh;
     let sin2h = (1.0 - cos2h).max(0.0078125);
-    let d = (2.0 + inv_alpha) * sin2h.powf(inv_alpha * 0.5) / (2.0 * PI);
+    let d = (2.0 + inv_alpha) * sin2h.powf(inv_alpha * 0.5) * (0.5 * INV_PI);
     if d.is_finite() { d } else { 0.0 }
 }
 
@@ -909,16 +1140,19 @@ fn fresnel0_to_ior(fresnel0: Vec3) -> Vec3 {
 }
 
 fn eval_sensitivity(opd: f32, shift: Vec3) -> Vec3 {
-    let phase = 2.0 * PI * opd * 1.0e-9;
-    let val = Vec3::new(5.4856e-13, 4.4201e-13, 5.2481e-13);
+    let phase = (2.0 * PI * 1.0e-9) * opd;
+    let phase2 = phase * phase;
     let pos = Vec3::new(1.6810e+06, 1.7953e+06, 2.2084e+06);
     let var = Vec3::new(4.3278e+09, 9.3046e+09, 6.6121e+09);
-    static SQRT_TERMS: OnceLock<(Vec3, f32)> = OnceLock::new();
-    let &(sqrt_var, sqrt_x) =
-        SQRT_TERMS.get_or_init(|| ((2.0 * PI * var).map(f32::sqrt), (2.0 * PI * 4.5282e+09_f32).sqrt()));
-    let mut xyz = val * sqrt_var * (pos * phase + shift).map(f32::cos) * (-phase * phase * var).map(f32::exp);
-    xyz.x += 9.7470e-14 * sqrt_x * (2.2399e+06 * phase + shift.x).cos() * (-4.5282e+09 * phase * phase).exp();
-    xyz /= 1.0685e-7;
+    static SCALE_TERMS: OnceLock<(Vec3, f32)> = OnceLock::new();
+    let &(scale_xyz, scale_x2) = SCALE_TERMS.get_or_init(|| {
+        let val = Vec3::new(5.4856e-13, 4.4201e-13, 5.2481e-13);
+        let sqrt_var = (2.0 * PI * var).map(f32::sqrt);
+        let sqrt_x = (2.0 * PI * 4.5282e+09_f32).sqrt();
+        (val * sqrt_var / 1.0685e-7, 9.7470e-14 * sqrt_x / 1.0685e-7)
+    });
+    let mut xyz = scale_xyz * (pos * phase + shift).map(f32::cos) * (-phase2 * var).map(f32::exp);
+    xyz.x += scale_x2 * (2.2399e+06 * phase + shift.x).cos() * (-4.5282e+09 * phase2).exp();
     Vec3::new(
         Vec3::new(3.240_454_2, -1.537_138_5, -0.498_531_4).dot(xyz),
         Vec3::new(-0.969_266, 1.876_010_8, 0.041_556_0).dot(xyz),
@@ -930,20 +1164,21 @@ fn eval_iridescence(outside_ior: f32, eta2: f32, cos_theta1: f32, thickness_nm: 
     let cos_t1 = cos_theta1.clamp(0.0, 1.0);
     let thickness = thickness_nm.clamp(0.0, 1200.0);
     let irid_ior = outside_ior + (eta2.max(1.0) - outside_ior) * smoothstep(0.0, 0.03, thickness);
-    let sin_t2_sq = (outside_ior / irid_ior) * (outside_ior / irid_ior) * (1.0 - cos_t1 * cos_t1);
+    let ratio = outside_ior / irid_ior;
+    let sin_t2_sq = ratio * ratio * (1.0 - cos_t1 * cos_t1);
     let cos_t2_sq = 1.0 - sin_t2_sq;
     if cos_t2_sq < 0.0 {
         return Vec3::ONE;
     }
     let cos_t2 = cos_t2_sq.sqrt();
     let r0 = ior_to_fresnel0(irid_ior, outside_ior);
-    let r12 = r0 + (1.0 - r0) * (1.0 - cos_t1).powi(5);
+    let r12 = r0 + (1.0 - r0) * pow5(1.0 - cos_t1);
     let t121 = 1.0 - r12;
     let phi12 = if irid_ior < outside_ior { PI } else { 0.0 };
     let phi21 = PI - phi12;
     let base_ior = fresnel0_to_ior(base_f0);
     let r1 = ior_to_fresnel0_vec(base_ior, irid_ior);
-    let r23 = r1 + (Vec3::ONE - r1) * (1.0 - cos_t2).powi(5);
+    let r23 = r1 + (Vec3::ONE - r1) * pow5(1.0 - cos_t2);
     let phi23 = Vec3::new(
         if base_ior.x < irid_ior { PI } else { 0.0 },
         if base_ior.y < irid_ior { PI } else { 0.0 },
@@ -956,27 +1191,29 @@ fn eval_iridescence(outside_ior: f32, eta2: f32, cos_theta1: f32, thickness_nm: 
     let rs = (t121 * t121) * r23 / (Vec3::ONE - r123);
     let mut out = Vec3::splat(r12) + rs;
     let mut cm = rs - Vec3::splat(t121);
-    for m in [1.0_f32, 2.0_f32] {
-        cm *= sqrt_r123;
-        let sm = 2.0 * eval_sensitivity(m * opd, m * phi);
-        out += cm * sm;
-    }
+    cm *= sqrt_r123;
+    out += cm * (2.0 * eval_sensitivity(opd, phi));
+    cm *= sqrt_r123;
+    out += cm * (2.0 * eval_sensitivity(2.0 * opd, 2.0 * phi));
     let clamped = out.clamp(Vec3::ZERO, Vec3::ONE);
     if clamped.is_finite() { clamped } else { Vec3::ZERO }
 }
 
+#[inline(always)]
 fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
     let t = ((value - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
+#[inline(always)]
 pub(crate) fn ggx(nh: f32, alpha2: f32) -> f32 {
     let denominator = nh * nh * (alpha2 - 1.0) + 1.0;
     alpha2 / (PI * denominator * denominator).max(1e-7)
 }
 
-pub(crate) fn smith(nl: f32, nv: f32, alpha2: f32) -> f32 {
-    let lambda_v = nl * (nv * nv * (1.0 - alpha2) + alpha2).sqrt();
+#[inline(always)]
+pub(crate) fn smith_with_nv_root(nl: f32, nv: f32, alpha2: f32, nv_root: f32) -> f32 {
+    let lambda_v = nl * nv_root;
     let lambda_l = nv * (nl * nl * (1.0 - alpha2) + alpha2).sqrt();
     0.5 / (lambda_v + lambda_l).max(1e-7)
 }
@@ -1001,16 +1238,20 @@ fn ggx_aniso(at: f32, ab: f32, th: f32, bh: f32, nh: f32) -> f32 {
     if d.is_finite() { d } else { 0.0 }
 }
 
-fn smith_aniso(at: f32, ab: f32, tv: f32, bv: f32, tl: f32, bl: f32, nv: f32, nl: f32) -> f32 {
-    let lambda_v = nl * Vec3::new(at * tv, ab * bv, nv).length();
+#[inline(always)]
+fn smith_aniso_with_v_len(at: f32, ab: f32, v_len: f32, tl: f32, bl: f32, nv: f32, nl: f32) -> f32 {
+    let lambda_v = nl * v_len;
     let lambda_l = nv * Vec3::new(at * tl, ab * bl, nl).length();
     let vis = 0.5 / (lambda_v + lambda_l).max(1e-7);
     if vis.is_finite() { vis } else { 0.0 }
 }
 
+#[inline(always)]
 pub(crate) fn env_brdf(roughness: f32, nv: f32) -> glam::Vec2 {
     let r = glam::Vec4::new(-1.0, -0.0275, -0.572, 0.022) * roughness + glam::Vec4::new(1.0, 0.0425, 1.04, -0.04);
-    let a004 = (r.x * r.x).min((-9.28 * nv).exp2()) * r.x + r.y;
+    let rx2 = r.x * r.x;
+    let clamped = if rx2 <= EXP2_NEG_9_28 && nv <= 1.0 { rx2 } else { rx2.min((-9.28 * nv).exp2()) };
+    let a004 = clamped * r.x + r.y;
     glam::Vec2::new(-1.04 * a004 + r.z, 1.04 * a004 + r.w)
 }
 
@@ -1020,6 +1261,7 @@ struct SoftboxBasis {
     up_axis: Vec3,
     hu: f32,
     hv: f32,
+    hu_hv: f32,
 }
 
 impl SoftboxBasis {
@@ -1027,7 +1269,7 @@ impl SoftboxBasis {
         let axis = center.normalize();
         let right = axis.cross(ref_up).normalize();
         let up_axis = right.cross(axis);
-        Self { axis, right, up_axis, hu, hv }
+        Self { axis, right, up_axis, hu, hv, hu_hv: hu * hv }
     }
 }
 
@@ -1044,30 +1286,48 @@ fn studio_softboxes() -> &'static [SoftboxBasis; 5] {
     })
 }
 
-fn softbox(direction: Vec3, basis: &SoftboxBasis, blur: f32) -> f32 {
+#[inline(always)]
+fn softbox(direction: Vec3, basis: &SoftboxBasis, blur: f32, energy_blur: f32) -> f32 {
     let facing = direction.dot(basis.axis);
     if facing <= 0.0 {
         return 0.0;
     }
     let inv_f = 1.0 / facing.max(0.18);
     let u = direction.dot(basis.right).abs() * inv_f;
-    let v = direction.dot(basis.up_axis).abs() * inv_f;
-    let su = 1.0 - smoothstep((basis.hu - blur).max(0.0), basis.hu + blur, u);
-    if su <= 0.0 {
+    let u_hi = basis.hu + blur;
+    if u >= u_hi {
         return 0.0;
     }
-    let sv = 1.0 - smoothstep((basis.hv - blur).max(0.0), basis.hv + blur, v);
-    let hemi = smoothstep(0.0, 0.28, facing);
-    let energy = (basis.hu * basis.hv) / ((basis.hu + blur * 0.72) * (basis.hv + blur * 0.72));
+    let v = direction.dot(basis.up_axis).abs() * inv_f;
+    let v_hi = basis.hv + blur;
+    if v >= v_hi {
+        return 0.0;
+    }
+    let u_lo = (basis.hu - blur).max(0.0);
+    let su = if u <= u_lo { 1.0 } else { 1.0 - smoothstep(u_lo, u_hi, u) };
+    let v_lo = (basis.hv - blur).max(0.0);
+    let sv = if v <= v_lo { 1.0 } else { 1.0 - smoothstep(v_lo, v_hi, v) };
+    let hemi = if facing >= 0.28 { 1.0 } else { smoothstep(0.0, 0.28, facing) };
+    let energy = basis.hu_hv / ((basis.hu + energy_blur) * (basis.hv + energy_blur));
     su * sv * hemi * energy
+}
+
+fn preset_lobe_axes() -> &'static (Vec3, Vec3) {
+    static AXES: OnceLock<(Vec3, Vec3)> = OnceLock::new();
+    AXES.get_or_init(|| (Vec3::new(-0.5, 0.22, -0.8).normalize(), Vec3::new(0.6, 0.7, -0.35).normalize()))
 }
 
 pub(crate) fn sky(environment: Environment, direction: Vec3, roughness: f32) -> Vec3 {
     let up = direction.y.clamp(-1.0, 1.0);
-    let blur_exp = 1.0 / (1.0 + roughness * roughness * 14.0);
+    let r2 = roughness * roughness;
+    let blur_exp = 1.0 / (1.0 + r2 * 14.0);
     let lobe = |axis: Vec3, power: f32| {
+        let dot = direction.dot(axis);
+        if dot <= 0.0 {
+            return 0.0;
+        }
         let p = (power * blur_exp).max(1.0);
-        direction.dot(axis.normalize()).max(0.0).powf(p) * (p / power).sqrt()
+        dot.powf(p) * (p / power).sqrt()
     };
     match environment {
         Environment::None => Vec3::ZERO,
@@ -1076,13 +1336,14 @@ pub(crate) fn sky(environment: Environment, direction: Vec3, roughness: f32) -> 
             let horizon = Vec3::new(0.095, 0.10, 0.115);
             let ceiling = Vec3::new(0.042, 0.046, 0.058);
             let base = if up >= 0.0 { horizon.lerp(ceiling, up.sqrt()) } else { horizon.lerp(floor, (-up).sqrt()) };
-            let blur = 0.045 + roughness * roughness * 1.45;
+            let blur = 0.045 + r2 * 1.45;
+            let energy_blur = blur * 0.72;
             let boxes = studio_softboxes();
-            let key = softbox(direction, &boxes[0], blur);
-            let strip = softbox(direction, &boxes[1], blur);
-            let rim = softbox(direction, &boxes[2], blur);
-            let warm_accent = softbox(direction, &boxes[3], blur);
-            let overhead = softbox(direction, &boxes[4], blur);
+            let key = softbox(direction, &boxes[0], blur, energy_blur);
+            let strip = softbox(direction, &boxes[1], blur, energy_blur);
+            let rim = softbox(direction, &boxes[2], blur, energy_blur);
+            let warm_accent = softbox(direction, &boxes[3], blur, energy_blur);
+            let overhead = softbox(direction, &boxes[4], blur, energy_blur);
             base + Vec3::new(3.15, 3.12, 3.22) * key
                 + Vec3::new(2.45, 2.50, 2.65) * strip
                 + Vec3::new(1.85, 1.95, 2.15) * rim
@@ -1094,13 +1355,13 @@ pub(crate) fn sky(environment: Environment, direction: Vec3, roughness: f32) -> 
             let zenith = Vec3::new(0.10, 0.14, 0.32) * 0.5;
             let ground = Vec3::new(0.10, 0.06, 0.05) * 0.4;
             let sky = if up >= 0.0 { horizon.lerp(zenith, up.powf(0.6)) } else { horizon.lerp(ground, (-up).min(1.0)) };
-            sky + Vec3::new(1.0, 0.78, 0.5) * lobe(Vec3::new(-0.5, 0.22, -0.8), 40.0) * 7.0
+            sky + Vec3::new(1.0, 0.78, 0.5) * (lobe(preset_lobe_axes().0, 40.0) * 7.0)
         }
         Environment::Night => {
             let zenith = Vec3::new(0.008, 0.012, 0.03);
             let horizon = Vec3::new(0.03, 0.04, 0.08);
             let sky = horizon.lerp(zenith, up.max(0.0).sqrt());
-            sky + Vec3::new(0.7, 0.8, 1.0) * lobe(Vec3::new(0.6, 0.7, -0.35), 60.0) * 3.0
+            sky + Vec3::new(0.7, 0.8, 1.0) * (lobe(preset_lobe_axes().1, 60.0) * 3.0)
         }
     }
 }
@@ -1130,10 +1391,12 @@ fn compute_project(environment: Environment) -> [Vec3; 9] {
     let delta = (PI / ROWS as f32) * (2.0 * PI / COLUMNS as f32);
     for row in 0..ROWS {
         let theta = (row as f32 + 0.5) / ROWS as f32 * PI;
+        let (sin_theta, cos_theta) = theta.sin_cos();
+        let weight = sin_theta * delta;
         for column in 0..COLUMNS {
             let phi = (column as f32 + 0.5) / COLUMNS as f32 * 2.0 * PI;
-            let direction = Vec3::new(theta.sin() * phi.cos(), theta.cos(), theta.sin() * phi.sin());
-            let weight = theta.sin() * delta;
+            let (sin_phi, cos_phi) = phi.sin_cos();
+            let direction = Vec3::new(sin_theta * cos_phi, cos_theta, sin_theta * sin_phi);
             let radiance = sky(environment, direction, 0.0) * weight;
             for (coefficient, basis) in coefficients.iter_mut().zip(basis(direction)) {
                 *coefficient += radiance * basis;
@@ -1157,14 +1420,129 @@ pub(crate) fn basis(d: Vec3) -> [f32; 9] {
     ]
 }
 
+#[inline(always)]
 pub(crate) fn irradiance(sh: &[Vec3; 9], n: Vec3) -> Vec3 {
     const C1: f32 = 0.429_043;
-    const C2: f32 = 0.511_664;
+    const TWO_C1: f32 = 2.0 * C1;
+    const TWO_C2: f32 = 2.0 * 0.511_664;
     const C3: f32 = 0.743_125;
     const C4: f32 = 0.886_227;
     const C5: f32 = 0.247_708;
     let (x, y, z) = (n.x, n.y, n.z);
-    C4 * sh[0] + 2.0 * C2 * (sh[3] * x + sh[1] * y + sh[2] * z) + C1 * sh[8] * (x * x - y * y) + C3 * sh[6] * z * z
-        - C5 * sh[6]
-        + 2.0 * C1 * (sh[4] * x * y + sh[7] * x * z + sh[5] * y * z)
+    C4 * sh[0]
+        + TWO_C2 * (sh[3] * x + sh[1] * y + sh[2] * z)
+        + C1 * sh[8] * (x * x - y * y)
+        + sh[6] * (C3 * z * z - C5)
+        + TWO_C1 * (sh[4] * (x * y) + sh[7] * (x * z) + sh[5] * (y * z))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_smith(nl: f32, nv: f32, alpha2: f32) -> f32 {
+        let lambda_v = nl * (nv * nv * (1.0 - alpha2) + alpha2).sqrt();
+        let lambda_l = nv * (nl * nl * (1.0 - alpha2) + alpha2).sqrt();
+        0.5 / (lambda_v + lambda_l).max(1e-7)
+    }
+
+    fn reference_env_brdf(roughness: f32, nv: f32) -> Vec2 {
+        let r = glam::Vec4::new(-1.0, -0.0275, -0.572, 0.022) * roughness + glam::Vec4::new(1.0, 0.0425, 1.04, -0.04);
+        let a004 = (r.x * r.x).min((-9.28 * nv).exp2()) * r.x + r.y;
+        Vec2::new(-1.04 * a004 + r.z, 1.04 * a004 + r.w)
+    }
+
+    #[test]
+    fn precomputed_smith_and_env_brdf_match_reference() {
+        for r_step in 1..=25 {
+            let roughness = (r_step as f32 * 0.04).clamp(0.04, 1.0);
+            let alpha = (roughness * roughness).max(1e-3);
+            let alpha2 = alpha * alpha;
+            for nv_step in 1..=20 {
+                let nv = (nv_step as f32 * 0.05).min(1.0);
+                let nv_root = (nv * nv * (1.0 - alpha2) + alpha2).sqrt();
+                let fast_brdf = env_brdf(roughness, nv);
+                let ref_brdf = reference_env_brdf(roughness, nv);
+                assert_eq!(fast_brdf.x.to_bits(), ref_brdf.x.to_bits(), "env_brdf x r={roughness} nv={nv}");
+                assert_eq!(fast_brdf.y.to_bits(), ref_brdf.y.to_bits(), "env_brdf y r={roughness} nv={nv}");
+                for nl_step in 1..=10 {
+                    let nl = nl_step as f32 * 0.1;
+                    assert_eq!(
+                        smith_with_nv_root(nl, nv, alpha2, nv_root).to_bits(),
+                        reference_smith(nl, nv, alpha2).to_bits(),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn light_mask_and_range_and_spot_culling_match_expected_visibility() {
+        let lights = vec![
+            Light {
+                kind: LightKind::Point,
+                color: Vec3::new(1.0, 0.2, 0.1),
+                intensity: 4.0,
+                position: Vec3::new(0.0, 2.0, 0.0),
+                distance: Some(3.0),
+                ..Light::default()
+            },
+            Light {
+                kind: LightKind::Spot { cone_degrees: 30.0 },
+                color: Vec3::new(0.1, 1.0, 0.2),
+                intensity: 5.0,
+                position: Vec3::new(0.0, 3.0, 0.0),
+                target: Vec3::ZERO,
+                distance: Some(6.0),
+                ..Light::default()
+            },
+        ];
+        let lighting = Lighting::new(&lights, Environment::None, None, 0.0, 0.0, Vec::new(), Vec::new()).unwrap();
+        assert!(lighting.delta_light(0, Vec3::new(0.0, 0.0, 0.0)).is_some());
+        assert!(lighting.delta_light(0, Vec3::new(4.0, 2.0, 0.0)).is_none());
+        assert!(lighting.delta_light(1, Vec3::new(0.0, 0.0, 0.0)).is_some());
+        assert!(lighting.delta_light(1, Vec3::new(5.0, 2.5, 0.0)).is_none());
+
+        let base_surface = |light_mask: u128| Surface {
+            position: Vec3::ZERO,
+            normal: Vec3::Y,
+            albedo: Vec3::ONE,
+            f0: Vec3::splat(0.04),
+            specular: 1.0,
+            metalness: 0.0,
+            roughness: 0.5,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.1,
+            coat_normal: Vec3::Y,
+            sheen: 0.0,
+            sheen_color: Vec3::ZERO,
+            sheen_roughness: 0.5,
+            toon_steps: 0,
+            gradient_map: None,
+            light_map: Vec3::ZERO,
+            anisotropy: 0.0,
+            anisotropy_direction: Vec2::X,
+            tangents: None,
+            iridescence: 0.0,
+            iridescence_ior: 1.3,
+            iridescence_thickness: 0.0,
+            emissive: Vec3::ZERO,
+            ao: 1.0,
+            receive_shadow: false,
+            transmission: 0.0,
+            subsurface: 0.0,
+            subsurface_color: Vec3::ONE,
+            thickness: 0.0,
+            light_mask,
+        };
+        let eye = Vec3::new(0.0, 1.0, 3.0);
+        let only_point = lighting.shade(&base_surface(0b01), eye);
+        let only_spot = lighting.shade(&base_surface(0b10), eye);
+        let both = lighting.shade(&base_surface(0b11), eye);
+        let none = lighting.shade(&base_surface(0), eye);
+        assert_eq!(none, Vec3::ZERO);
+        assert!(only_point.x > only_point.y);
+        assert!(only_spot.y > only_spot.x);
+        assert!((both - (only_point + only_spot)).length() < 1e-5);
+    }
 }

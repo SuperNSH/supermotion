@@ -5,7 +5,7 @@ use glam::Vec3;
 use rustc_hash::FxHashMap;
 
 use super::bvh::Ray;
-use super::{Pass, Point, Random, Tracer, around};
+use super::{BrdfCache, Pass, Point, Random, Tracer, around};
 use crate::parallel;
 use crate::refraction::attenuation;
 use crate::scene::MAX_PATH_BOUNCES;
@@ -29,7 +29,11 @@ struct Photon {
 }
 
 pub(super) struct Photons {
-    radius: f32,
+    inv_radius: f32,
+    reach: f32,
+    inv_reach: f32,
+    max_plane: f32,
+    scale: f32,
     bounds: [Vec3; 2],
     cells: FxHashMap<[i32; 3], (u32, u32)>,
     photons: Vec<Photon>,
@@ -51,8 +55,9 @@ fn casters(tracer: &Tracer) -> Vec<Caster> {
     casters
 }
 
-fn cell(position: Vec3, size: f32) -> [i32; 3] {
-    (position / size).floor().to_array().map(|axis| axis as i32)
+#[inline(always)]
+fn cell(position: Vec3, inv_size: f32) -> [i32; 3] {
+    (position * inv_size).floor().to_array().map(|axis| axis as i32)
 }
 
 impl Photons {
@@ -85,6 +90,7 @@ impl Photons {
                 stream += 1;
             }
         }
+        let inv_radius = 1.0 / radius;
         let mut low = Vec3::INFINITY;
         let mut high = Vec3::NEG_INFINITY;
         let mut keyed: Vec<([i32; 3], Photon)> = photons
@@ -92,7 +98,7 @@ impl Photons {
             .map(|photon| {
                 low = low.min(photon.position);
                 high = high.max(photon.position);
-                (cell(photon.position, radius), photon)
+                (cell(photon.position, inv_radius), photon)
             })
             .collect();
         keyed.sort_by_key(|(key, _)| *key);
@@ -108,16 +114,27 @@ impl Photons {
         } else {
             [low - Vec3::splat(radius), high + Vec3::splat(radius)]
         };
-        Some(Self { radius, bounds, cells, photons })
+        let reach = radius * radius;
+        Some(Self {
+            inv_radius,
+            reach,
+            inv_reach: 1.0 / reach,
+            max_plane: radius * 0.25,
+            scale: 2.0 / (PI * reach),
+            bounds,
+            cells,
+            photons,
+        })
     }
 
-    pub(super) fn gather(&self, point: &Point) -> Vec3 {
+    pub(super) fn gather(&self, point: &Point, brdf: &BrdfCache) -> Vec3 {
         if point.position.cmplt(self.bounds[0]).any() || point.position.cmpgt(self.bounds[1]).any() {
             return Vec3::ZERO;
         }
-        let [x, y, z] = cell(point.position, self.radius);
-        let reach = self.radius * self.radius;
-        let max_plane = self.radius * 0.25;
+        let [x, y, z] = cell(point.position, self.inv_radius);
+        let reach = self.reach;
+        let inv_reach = self.inv_reach;
+        let max_plane = self.max_plane;
         let mut sum = Vec3::ZERO;
         for i in -1..=1 {
             for j in -1..=1 {
@@ -133,13 +150,13 @@ impl Photons {
                         {
                             continue;
                         }
-                        let reflected = point.reflected(photon.from);
-                        sum += (reflected.specular + reflected.diffuse) * photon.power * (1.0 - distance / reach);
+                        let reflected = point.reflected_cached(brdf, photon.from);
+                        sum += (reflected.specular + reflected.diffuse) * photon.power * (1.0 - distance * inv_reach);
                     }
                 }
             }
         }
-        sum * (2.0 / (PI * reach))
+        sum * self.scale
     }
 }
 
@@ -152,8 +169,12 @@ enum Emission {
 fn toward_sphere(from: Vec3, caster: &Caster, random: &mut Random) -> (Vec3, f32) {
     let offset = caster.center - from;
     let distance = offset.length();
-    let widest =
-        if distance > caster.radius { (1.0 - (caster.radius / distance).powi(2)).max(0.0).sqrt() } else { -1.0 };
+    let widest = if distance > caster.radius {
+        let ratio = caster.radius / distance;
+        (1.0 - ratio * ratio).max(0.0).sqrt()
+    } else {
+        -1.0
+    };
     let cosine = 1.0 - random.next() * (1.0 - widest);
     let direction = around(offset.normalize_or(Vec3::Y), cosine, random.next() * TAU);
     (direction, TAU * (1.0 - widest))

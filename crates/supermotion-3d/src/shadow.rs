@@ -24,6 +24,7 @@ const CUBE_FACES: [Vec3; 6] = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3:
 const PCSS_MAX_RADIUS: f32 = 24.0;
 const PCSS_MIN_RADIUS: f32 = 2.0;
 const PCSS_RADIUS_FRACTION: f32 = 0.03125;
+const MIN_DEPTH_MARGIN: f32 = 1e-5;
 const PCSS_BLOCKER_TAPS: [(f32, f32); 16] = [
     (0.176_776_7, 0.0),
     (-0.225_772_2, 0.206_825_8),
@@ -84,10 +85,11 @@ impl DepthBias {
         Self::Perspective { offset: far / (far - near), scale: BIAS * 4.0 * radius * (far - near) / (far * near) }
     }
 
+    #[inline(always)]
     fn value(self, z: f32) -> f32 {
         match self {
             Self::Orthographic => BIAS,
-            Self::Perspective { offset, scale, .. } => scale * (offset - z) * (offset - z),
+            Self::Perspective { offset, scale } => scale * (offset - z) * (offset - z),
         }
     }
 }
@@ -283,6 +285,7 @@ pub(crate) struct ShadowLayer {
     depth: Vec<f32>,
     size: usize,
     bias_override: Option<f32>,
+    min_depth: f32,
 }
 
 pub(crate) struct Casters<'a> {
@@ -306,29 +309,46 @@ const BAND_ROWS: usize = 32;
 struct Batch {
     triangles: Vec<([Vec3; 3], [usize; 4])>,
     bands: Vec<Vec<u32>>,
+    min_z: f32,
 }
 
 impl Batch {
     fn project(casters: &Casters, clips: &[Vec4], unit: &Unit, size: usize) -> Self {
         let mut raw = Vec::with_capacity(unit.iter().map(|(_, corners)| corners.len()).sum());
+        let size_f = size as f32;
         for (part, corners) in unit {
             let clip_planes = &casters.parts[*part].clip_planes;
-            for face in &casters.corners[corners.clone()] {
-                let clip = face.map(|index| clips[index as usize]);
-                let cuts = face.map(|index| {
-                    let mut cuts = [0.0; CUTS];
-                    for (cut, plane) in cuts.iter_mut().zip(clip_planes) {
-                        *cut = plane.truncate().dot(casters.positions[index as usize]) + plane.w;
+            if clip_planes.is_empty() {
+                for face in &casters.corners[corners.clone()] {
+                    let clip = face.map(|index| clips[index as usize]);
+                    project_unclipped(clip, size_f, &mut raw);
+                }
+            } else {
+                let active_cuts = clip_planes.len().min(CUTS);
+                for face in &casters.corners[corners.clone()] {
+                    let clip = face.map(|index| clips[index as usize]);
+                    let codes = clip.map(clip_code);
+                    if (codes[0] & codes[1] & codes[2]) != 0 {
+                        continue;
                     }
-                    cuts
-                });
-                project_clipped(clip, cuts, size as f32, &mut raw);
+                    let cuts = face.map(|index| {
+                        let pos = casters.positions[index as usize];
+                        let mut cuts = [0.0; CUTS];
+                        for (cut, plane) in cuts[..active_cuts].iter_mut().zip(clip_planes) {
+                            *cut = plane.truncate().dot(pos) + plane.w;
+                        }
+                        cuts
+                    });
+                    project_clipped(clip, cuts, active_cuts, codes, size_f, &mut raw);
+                }
             }
         }
         let mut bands: Vec<Vec<u32>> = vec![Vec::new(); size.div_ceil(BAND_ROWS)];
         let mut triangles = Vec::with_capacity(raw.len());
+        let mut min_z = f32::INFINITY;
         for triangle in raw {
             if let Some(bounds) = pixel_bounds(&triangle, size) {
+                min_z = min_z.min(triangle[0].z.min(triangle[1].z).min(triangle[2].z));
                 let index = triangles.len() as u32;
                 let [_, min_y, _, max_y] = bounds;
                 for band in &mut bands[min_y / BAND_ROWS..=(max_y - 1) / BAND_ROWS] {
@@ -337,7 +357,7 @@ impl Batch {
                 triangles.push((triangle, bounds));
             }
         }
-        Self { triangles, bands }
+        Self { triangles, bands, min_z }
     }
 }
 
@@ -357,10 +377,15 @@ impl ShadowLayer {
             .filter(|(_, part)| !outside(part.bounds, &view_projection))
             .map(|(index, part)| (index, part.corners.clone()));
         let units = units(visible);
+        let mut min_depth = f32::INFINITY;
         if !units.is_empty() {
             let clips = clip_positions(casters.positions, view_projection, threads);
             let batches =
                 parallel::map(units.len(), threads, |index| Batch::project(casters, &clips, &units[index], size));
+            let raw_min = batches.iter().fold(f32::INFINITY, |m, batch| m.min(batch.min_z));
+            if raw_min.is_finite() {
+                min_depth = raw_min - MIN_DEPTH_MARGIN;
+            }
             let bands = depth.chunks_mut(BAND_ROWS * size).enumerate().collect();
             parallel::for_each(bands, threads, |(band, rows): (usize, &mut [f32])| {
                 for batch in &batches {
@@ -371,7 +396,7 @@ impl ShadowLayer {
                 }
             });
         }
-        Self { view_projection, depth, size, bias_override }
+        Self { view_projection, depth, size, bias_override, min_depth }
     }
 }
 
@@ -379,10 +404,73 @@ pub(crate) fn depth_map(casters: &Casters, view_projection: Mat4, size: usize, t
     ShadowLayer::build(casters, view_projection, size, None, threads).depth
 }
 
-fn project_clipped(corners: [Vec4; 3], cuts: [Cuts; 3], size: f32, out: &mut Vec<[Vec3; 3]>) {
+#[inline(always)]
+fn to_screen(corner: Vec4, size: f32) -> Vec3 {
+    let inv_w = corner.w.recip();
+    let x = corner.x * inv_w;
+    let y = corner.y * inv_w;
+    let z = corner.z * inv_w;
+    Vec3::new((x * 0.5 + 0.5) * size, (0.5 - y * 0.5) * size, z)
+}
+
+fn clip_vec4(polygon: &[Vec4], out: &mut [Vec4; 6], inside: impl Fn(Vec4) -> f32) -> usize {
+    let len = polygon.len();
+    let mut count = 0;
+    for index in 0..len {
+        let a = polygon[index];
+        let b = polygon[(index + 1) % len];
+        let (da, db) = (inside(a), inside(b));
+        if da >= 0.0 {
+            out[count] = a;
+            count += 1;
+        }
+        if (da >= 0.0) != (db >= 0.0) {
+            let t = da / (da - db);
+            out[count] = a.lerp(b, t);
+            count += 1;
+        }
+    }
+    count
+}
+
+fn project_unclipped(corners: [Vec4; 3], size: f32, out: &mut Vec<[Vec3; 3]>) {
     let [code_a, code_b, code_c] = corners.map(clip_code);
+    if (code_a & code_b & code_c) != 0 {
+        return;
+    }
+    if ((code_a | code_b | code_c) & 0b11_0000) == 0 {
+        out.push([to_screen(corners[0], size), to_screen(corners[1], size), to_screen(corners[2], size)]);
+        return;
+    }
+    let mut polygon = [Vec4::ZERO; 6];
+    let mut spare = [Vec4::ZERO; 6];
+    polygon[0] = corners[0];
+    polygon[1] = corners[1];
+    polygon[2] = corners[2];
+    let len = clip_vec4(&polygon[..3], &mut spare, |corner| corner.z);
+    if len < 3 {
+        return;
+    }
+    let len = clip_vec4(&spare[..len], &mut polygon, |corner| corner.w - corner.z);
+    if len < 3 {
+        return;
+    }
+    let first = to_screen(polygon[0], size);
+    for index in 1..len - 1 {
+        out.push([first, to_screen(polygon[index], size), to_screen(polygon[index + 1], size)]);
+    }
+}
+
+fn project_clipped(
+    corners: [Vec4; 3],
+    cuts: [Cuts; 3],
+    active_cuts: usize,
+    [code_a, code_b, code_c]: [u8; 3],
+    size: f32,
+    out: &mut Vec<[Vec3; 3]>,
+) {
     let hidden = |plane: usize| cuts.iter().all(|at| at[plane] < 0.0);
-    if (code_a & code_b & code_c) != 0 || (0..CUTS).any(hidden) {
+    if (0..active_cuts).any(hidden) {
         return;
     }
     let mut polygon = [(Vec4::ZERO, [0.0; CUTS]); CUTS + 5];
@@ -392,7 +480,7 @@ fn project_clipped(corners: [Vec4; 3], cuts: [Cuts; 3], size: f32, out: &mut Vec
     }
     let mut len = 3;
     let mut needs_depth_clip = ((code_a | code_b | code_c) & 0b11_0000) != 0;
-    for plane in 0..CUTS {
+    for plane in 0..active_cuts {
         if polygon[..len].iter().any(|(_, at)| at[plane] < 0.0) {
             len = clip(&polygon[..len], &mut spare, |(_, at)| at[plane]);
             std::mem::swap(&mut polygon, &mut spare);
@@ -412,12 +500,9 @@ fn project_clipped(corners: [Vec4; 3], cuts: [Cuts; 3], size: f32, out: &mut Vec
             return;
         }
     }
-    let screen = |(corner, _): (Vec4, Cuts)| {
-        let ndc = corner.truncate() / corner.w;
-        Vec3::new((ndc.x * 0.5 + 0.5) * size, (0.5 - ndc.y * 0.5) * size, ndc.z)
-    };
+    let first = to_screen(polygon[0].0, size);
     for index in 1..len - 1 {
-        out.push([screen(polygon[0]), screen(polygon[index]), screen(polygon[index + 1])]);
+        out.push([first, to_screen(polygon[index].0, size), to_screen(polygon[index + 1].0, size)]);
     }
 }
 
@@ -440,46 +525,118 @@ fn clip(polygon: &[(Vec4, Cuts)], out: &mut [(Vec4, Cuts)], inside: impl Fn((Vec
     count
 }
 
+#[derive(Clone, Copy)]
+struct FilterParams {
+    size_f: f32,
+    hi: f32,
+    interior_hi: f32,
+    max_texel: i32,
+    normal_offset_scale: f32,
+    effective_pcss: f32,
+    pcss_max_radius: f32,
+    pcss_min_radius: f32,
+    pcss_min_search: f32,
+    tap_count: usize,
+    inv_tap_count: f32,
+    blur_filter_radius: f32,
+    effective_softness: f32,
+    unit_softness: bool,
+    inv_layers: f32,
+}
+
+impl FilterParams {
+    fn from_plan(plan: &Plan, layer_count: usize) -> Self {
+        let size_f = plan.size as f32;
+        let softness_min1 = plan.softness.max(1.0);
+        let effective_pcss = if plan.shadow_radius > 0.0 {
+            plan.shadow_radius
+        } else if matches!(plan.map_type, ShadowMapType::Vsm | ShadowMapType::Pcss) {
+            0.04
+        } else {
+            0.0
+        };
+        let pcss_max_radius = pcss_max_radius(size_f);
+        let pcss_min_radius = (0.5 * softness_min1).min(pcss_max_radius);
+        let pcss_min_search = pcss_min_radius.max(1.5).min(pcss_max_radius);
+        let tap_count = if plan.blur_samples > 0 {
+            (plan.blur_samples as usize).clamp(1, PCSS_PCF_TAPS.len())
+        } else {
+            PCSS_PCF_TAPS.len()
+        };
+        let base_radius = if plan.map_type == ShadowMapType::PcfSoft { 2.0 } else { 1.25 };
+        let effective_softness =
+            if plan.map_type == ShadowMapType::PcfSoft { softness_min1 * 1.5 } else { plan.softness };
+        Self {
+            size_f,
+            hi: size_f - 0.5,
+            interior_hi: size_f - 1.5,
+            max_texel: plan.size as i32 - 1,
+            normal_offset_scale: 1.5 * softness_min1,
+            effective_pcss,
+            pcss_max_radius,
+            pcss_min_radius,
+            pcss_min_search,
+            tap_count,
+            inv_tap_count: 1.0 / tap_count as f32,
+            blur_filter_radius: softness_min1 * base_radius,
+            effective_softness,
+            unit_softness: (effective_softness - 1.0).abs() < 1e-6,
+            inv_layers: if layer_count > 0 { 1.0 / layer_count as f32 } else { 0.0 },
+        }
+    }
+}
+
 pub(crate) struct LightShadow {
     plan: Plan,
+    params: FilterParams,
     layers: Vec<ShadowLayer>,
 }
 
 impl LightShadow {
     pub(crate) fn rasterize(plan: Plan, casters: &Casters, threads: usize) -> Self {
-        let layers = plan
+        let layers: Vec<ShadowLayer> = plan
             .view_projections
             .iter()
             .map(|vp| ShadowLayer::build(casters, *vp, plan.size, plan.bias_override, threads))
             .collect();
-        Self { plan, layers }
+        let params = FilterParams::from_plan(&plan, layers.len());
+        Self { plan, params, layers }
     }
 
     pub(crate) fn factor(&self, position: Vec3, normal: Vec3) -> f32 {
+        if self.plan.strength <= 0.0 {
+            return 1.0;
+        }
         let origin = if self.plan.shadow_radius > 0.0 || self.plan.averaged {
             self.plan.light_position
         } else {
             self.plan.cube_center
         };
         let texel = origin.map_or(self.plan.texel, |origin| self.plan.texel * position.distance(origin));
-        let offset = position + normal * (texel * 1.5 * self.plan.softness.max(1.0) + self.plan.normal_bias);
+        let offset = position + normal * (texel * self.params.normal_offset_scale + self.plan.normal_bias);
         if self.plan.averaged {
-            let lit: f32 = self.layers.iter().map(|layer| self.layer_factor(layer, offset, texel)).sum();
-            return lit / self.layers.len() as f32;
+            let mut lit = 0.0;
+            for layer in &self.layers {
+                lit += self.layer_factor(layer, offset, texel);
+            }
+            return lit * self.params.inv_layers;
         }
         let face = self.plan.cube_center.map_or(0, |center| cube_face(offset - center));
         self.layer_factor(&self.layers[face], offset, texel)
     }
 
     fn layer_factor(&self, layer: &ShadowLayer, offset: Vec3, texel: f32) -> f32 {
-        let pcss_radius = self.plan.shadow_radius;
+        if layer.min_depth == f32::INFINITY {
+            return 1.0;
+        }
+        let p = &self.params;
         let clip: Vec4 = layer.view_projection * offset.extend(1.0);
-        let size = layer.size as f32;
+        let size = p.size_f;
         let (mut u, mut v, z) = match self.plan.depth_bias {
             DepthBias::Orthographic => ((clip.x * 0.5 + 0.5) * size, (0.5 - clip.y * 0.5) * size, clip.z),
             DepthBias::Perspective { .. } => {
-                let ndc = clip.truncate() / clip.w;
-                ((ndc.x * 0.5 + 0.5) * size, (0.5 - ndc.y * 0.5) * size, ndc.z)
+                let inv_w = clip.w.recip();
+                ((clip.x * inv_w * 0.5 + 0.5) * size, (0.5 - clip.y * inv_w * 0.5) * size, clip.z * inv_w)
             }
         };
         if self.plan.cube_center.is_some() {
@@ -489,32 +646,41 @@ impl LightShadow {
             return 1.0;
         }
         let bias = layer.bias_override.unwrap_or_else(|| self.plan.depth_bias.value(z));
-        let effective_pcss = if pcss_radius > 0.0 {
-            pcss_radius
-        } else if matches!(self.plan.map_type, ShadowMapType::Vsm | ShadowMapType::Pcss) {
-            0.04
-        } else {
-            0.0
-        };
-        if effective_pcss > 0.0 {
+        if layer.min_depth + bias >= z && layer.min_depth >= z - bias {
+            return 1.0;
+        }
+        if p.effective_pcss > 0.0 {
             let z_compare = z - bias;
-            let max_radius = pcss_max_radius(size);
-            let min_radius = (0.5 * self.plan.softness.max(1.0)).min(max_radius);
-            let min_search = min_radius.max(1.5).min(max_radius);
             let search_radius = match self.plan.depth_bias {
-                DepthBias::Orthographic => (effective_pcss * 2.0 / texel).clamp(min_search, max_radius),
-                DepthBias::Perspective { .. } => (effective_pcss / texel).clamp(min_search, max_radius),
+                DepthBias::Orthographic => (p.effective_pcss * 2.0 / texel).clamp(p.pcss_min_search, p.pcss_max_radius),
+                DepthBias::Perspective { .. } => (p.effective_pcss / texel).clamp(p.pcss_min_search, p.pcss_max_radius),
             };
-            let max_texel = layer.size as i32 - 1;
             let mut blocker_sum = 0.0;
             let mut blocker_count = 0u32;
-            for &(ox, oy) in &PCSS_BLOCKER_TAPS {
-                let sx = ((u + ox * search_radius).floor() as i32).clamp(0, max_texel) as usize;
-                let sy = ((v + oy * search_radius).floor() as i32).clamp(0, max_texel) as usize;
-                let sample_z = layer.depth[sy * layer.size + sx];
-                if sample_z < z_compare {
-                    blocker_sum += sample_z;
-                    blocker_count += 1;
+            let search_interior = u >= search_radius
+                && u + search_radius <= size - 1.0
+                && v >= search_radius
+                && v + search_radius <= size - 1.0;
+            if search_interior {
+                for &(ox, oy) in &PCSS_BLOCKER_TAPS {
+                    let sx = (u + ox * search_radius) as usize;
+                    let sy = (v + oy * search_radius) as usize;
+                    let sample_z = layer.depth[sy * layer.size + sx];
+                    if sample_z < z_compare {
+                        blocker_sum += sample_z;
+                        blocker_count += 1;
+                    }
+                }
+            } else {
+                let max_texel = p.max_texel;
+                for &(ox, oy) in &PCSS_BLOCKER_TAPS {
+                    let sx = ((u + ox * search_radius).floor() as i32).clamp(0, max_texel) as usize;
+                    let sy = ((v + oy * search_radius).floor() as i32).clamp(0, max_texel) as usize;
+                    let sample_z = layer.depth[sy * layer.size + sx];
+                    if sample_z < z_compare {
+                        blocker_sum += sample_z;
+                        blocker_count += 1;
+                    }
                 }
             }
             let raw = if blocker_count == 0 {
@@ -522,48 +688,25 @@ impl LightShadow {
             } else {
                 let avg_blocker = blocker_sum / blocker_count as f32;
                 let penumbra_texels = match self.plan.depth_bias {
-                    DepthBias::Orthographic => effective_pcss * (z_compare - avg_blocker).max(0.0) * 2.0 * size,
+                    DepthBias::Orthographic => p.effective_pcss * (z_compare - avg_blocker).max(0.0) * 2.0 * size,
                     DepthBias::Perspective { offset: bias_offset, .. } => {
                         let gap_ratio = ((z_compare - avg_blocker) / (bias_offset - z_compare)).max(0.0);
-                        (effective_pcss * gap_ratio) / texel
+                        (p.effective_pcss * gap_ratio) / texel
                     }
                 };
-                let filter_radius = penumbra_texels.clamp(min_radius, max_radius);
-                let hi = size - 0.5;
-                let tap_count = if self.plan.blur_samples > 0 {
-                    (self.plan.blur_samples as usize).clamp(1, PCSS_PCF_TAPS.len())
-                } else {
-                    PCSS_PCF_TAPS.len()
-                };
-                let mut lit = 0.0;
-                for &(ox, oy) in &PCSS_PCF_TAPS[..tap_count] {
-                    let su = (u + ox * filter_radius).clamp(0.5, hi);
-                    let sv = (v + oy * filter_radius).clamp(0.5, hi);
-                    lit += compare_bilinear(layer, su, sv, z, bias);
-                }
-                lit / tap_count as f32
+                let filter_radius = penumbra_texels.clamp(p.pcss_min_radius, p.pcss_max_radius);
+                sample_pcf_taps(layer, u, v, z, bias, filter_radius, p)
             };
             return 1.0 - self.plan.strength * (1.0 - raw);
         }
         if self.plan.map_type == ShadowMapType::Basic {
-            let max_texel = layer.size as i32 - 1;
-            let sx = (u.floor() as i32).clamp(0, max_texel) as usize;
-            let sy = (v.floor() as i32).clamp(0, max_texel) as usize;
+            let sx = (u.floor() as i32).clamp(0, p.max_texel) as usize;
+            let sy = (v.floor() as i32).clamp(0, p.max_texel) as usize;
             let raw = if layer.depth[sy * layer.size + sx] + bias >= z { 1.0 } else { 0.0 };
             return 1.0 - self.plan.strength * (1.0 - raw);
         }
         if self.plan.blur_samples > 0 {
-            let tap_count = (self.plan.blur_samples as usize).clamp(1, PCSS_PCF_TAPS.len());
-            let base_radius = if self.plan.map_type == ShadowMapType::PcfSoft { 2.0 } else { 1.25 };
-            let filter_radius = self.plan.softness.max(1.0) * base_radius;
-            let hi = size - 0.5;
-            let mut lit = 0.0;
-            for &(ox, oy) in &PCSS_PCF_TAPS[..tap_count] {
-                let su = (u + ox * filter_radius).clamp(0.5, hi);
-                let sv = (v + oy * filter_radius).clamp(0.5, hi);
-                lit += compare_bilinear(layer, su, sv, z, bias);
-            }
-            let raw = lit / tap_count as f32;
+            let raw = sample_pcf_taps(layer, u, v, z, bias, p.blur_filter_radius, p);
             return 1.0 - self.plan.strength * (1.0 - raw);
         }
         let px = u - 0.5;
@@ -572,42 +715,41 @@ impl LightShadow {
         let y0 = py.floor();
         let fx = px - x0;
         let fy = py - y0;
-        let effective_softness = if self.plan.map_type == ShadowMapType::PcfSoft {
-            self.plan.softness.max(1.0) * 1.5
-        } else {
-            self.plan.softness
-        };
-        let raw = if (effective_softness - 1.0).abs() < 1e-6 {
+        let raw = if p.unit_softness {
             let x0 = x0 as i32;
             let y0 = y0 as i32;
             let wx = [1.0 - fx, 1.0, 1.0, fx];
             let wy = [1.0 - fy, 1.0, 1.0, fy];
-            let max = layer.size as i32 - 1;
-            let mut lit = 0.0;
-            let inside = x0 >= 1 && x0 + 2 <= max;
-            for (iy, &wy) in wy.iter().enumerate() {
-                let sy = (y0 + iy as i32 - 1).clamp(0, max) as usize;
-                let row = &layer.depth[sy * layer.size..(sy + 1) * layer.size];
-                let taps = if inside {
-                    Vec4::from_slice(&row[x0 as usize - 1..])
-                } else {
-                    Vec4::from_array([-1, 0, 1, 2].map(|step| row[(x0 + step).clamp(0, max) as usize]))
-                };
-                let open = (taps + bias).cmpge(Vec4::splat(z));
-                let shares = Vec4::select(open, Vec4::from_array(wx) * wy, Vec4::ZERO).to_array();
-                lit = shares.iter().fold(lit, |lit, share| lit + share);
+            let max = p.max_texel;
+            if x0 >= 1 && x0 + 2 <= max && y0 >= 1 && y0 + 2 <= max {
+                pcf4x4_interior(&layer.depth, layer.size, (x0 - 1) as usize, (y0 - 1) as usize, wx, wy, z, bias)
+            } else {
+                let mut lit = 0.0;
+                let inside = x0 >= 1 && x0 + 2 <= max;
+                for (iy, &wy) in wy.iter().enumerate() {
+                    let sy = (y0 + iy as i32 - 1).clamp(0, max) as usize;
+                    let row = &layer.depth[sy * layer.size..(sy + 1) * layer.size];
+                    let taps = if inside {
+                        Vec4::from_slice(&row[x0 as usize - 1..])
+                    } else {
+                        Vec4::from_array([-1, 0, 1, 2].map(|step| row[(x0 + step).clamp(0, max) as usize]))
+                    };
+                    let open = (taps + bias).cmpge(Vec4::splat(z));
+                    let shares = Vec4::select(open, Vec4::from_array(wx) * wy, Vec4::ZERO).to_array();
+                    lit = shares.iter().fold(lit, |lit, share| lit + share);
+                }
+                lit / 9.0
             }
-            lit / 9.0
         } else {
             let w0x = 2.0 - fx;
             let w1x = 1.0 + fx;
             let w0y = 2.0 - fy;
             let w1y = 1.0 + fy;
-            let hi = size - 0.5;
-            let u0 = (u + (-1.0 - fx + 1.0 / w0x) * effective_softness).clamp(0.5, hi);
-            let u1 = (u + (1.0 - fx + fx / w1x) * effective_softness).clamp(0.5, hi);
-            let v0 = (v + (-1.0 - fy + 1.0 / w0y) * effective_softness).clamp(0.5, hi);
-            let v1 = (v + (1.0 - fy + fy / w1y) * effective_softness).clamp(0.5, hi);
+            let hi = p.hi;
+            let u0 = (u + (-1.0 - fx + 1.0 / w0x) * p.effective_softness).clamp(0.5, hi);
+            let u1 = (u + (1.0 - fx + fx / w1x) * p.effective_softness).clamp(0.5, hi);
+            let v0 = (v + (-1.0 - fy + 1.0 / w0y) * p.effective_softness).clamp(0.5, hi);
+            let v1 = (v + (1.0 - fy + fy / w1y) * p.effective_softness).clamp(0.5, hi);
             let s00 = compare_bilinear(layer, u0, v0, z, bias);
             let s10 = compare_bilinear(layer, u1, v0, z, bias);
             let s01 = compare_bilinear(layer, u0, v1, z, bias);
@@ -618,12 +760,118 @@ impl LightShadow {
     }
 }
 
+#[inline(always)]
+fn sample_pcf_taps(
+    layer: &ShadowLayer,
+    u: f32,
+    v: f32,
+    z: f32,
+    bias: f32,
+    filter_radius: f32,
+    p: &FilterParams,
+) -> f32 {
+    let taps = &PCSS_PCF_TAPS[..p.tap_count];
+    let interior = u - filter_radius >= 0.5
+        && u + filter_radius <= p.interior_hi
+        && v - filter_radius >= 0.5
+        && v + filter_radius <= p.interior_hi;
+    let mut lit = 0.0;
+    if interior {
+        for &(ox, oy) in taps {
+            lit += compare_bilinear_interior(layer, u + ox * filter_radius, v + oy * filter_radius, z, bias);
+        }
+    } else {
+        let hi = p.hi;
+        for &(ox, oy) in taps {
+            let su = (u + ox * filter_radius).clamp(0.5, hi);
+            let sv = (v + oy * filter_radius).clamp(0.5, hi);
+            lit += compare_bilinear(layer, su, sv, z, bias);
+        }
+    }
+    lit * p.inv_tap_count
+}
+
+#[inline(always)]
+fn pcf4x4_interior(
+    depth: &[f32],
+    size: usize,
+    x_start: usize,
+    y_start: usize,
+    wx: [f32; 4],
+    wy: [f32; 4],
+    z: f32,
+    bias: f32,
+) -> f32 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: `cfg(target_feature = "neon")` guarantees NEON support on this target.
+        unsafe { simd_neon::pcf4x4_interior(depth, size, x_start, y_start, wx, wy, z, bias) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: `is_x86_feature_detected!("avx2")` guarantees AVX2 support on this CPU.
+            unsafe { simd_avx2::pcf4x4_interior(depth, size, x_start, y_start, wx, wy, z, bias) }
+        } else if std::arch::is_x86_feature_detected!("sse4.1") {
+            // SAFETY: `is_x86_feature_detected!("sse4.1")` guarantees SSE4.1 support on this CPU.
+            unsafe { simd_sse41::pcf4x4_interior(depth, size, x_start, y_start, wx, wy, z, bias) }
+        } else {
+            pcf4x4_interior_scalar(depth, size, x_start, y_start, wx, wy, z, bias)
+        }
+    }
+    #[cfg(not(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")))]
+    pcf4x4_interior_scalar(depth, size, x_start, y_start, wx, wy, z, bias)
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+#[inline(always)]
+fn pcf4x4_interior_scalar(
+    depth: &[f32],
+    size: usize,
+    x_start: usize,
+    y_start: usize,
+    wx: [f32; 4],
+    wy: [f32; 4],
+    z: f32,
+    bias: f32,
+) -> f32 {
+    let mut col_sum = Vec4::ZERO;
+    let z_v = Vec4::splat(z);
+    for (row_idx, &wy_val) in wy.iter().enumerate() {
+        let base = (y_start + row_idx) * size + x_start;
+        let taps = Vec4::from_slice(&depth[base..base + 4]);
+        let open = (taps + bias).cmpge(z_v);
+        col_sum += Vec4::select(open, Vec4::splat(wy_val), Vec4::ZERO);
+    }
+    (col_sum * Vec4::from_array(wx)).element_sum() / 9.0
+}
+
+#[inline(always)]
+fn compare_bilinear_interior(layer: &ShadowLayer, u: f32, v: f32, z: f32, bias: f32) -> f32 {
+    let px = u - 0.5;
+    let py = v - 0.5;
+    let x0 = px as usize;
+    let y0 = py as usize;
+    let fx = px - x0 as f32;
+    let fy = py - y0 as f32;
+    let row0 = y0 * layer.size + x0;
+    let row1 = row0 + layer.size;
+    let d00 = f32::from(u8::from(layer.depth[row0] + bias >= z));
+    let d10 = f32::from(u8::from(layer.depth[row0 + 1] + bias >= z));
+    let d01 = f32::from(u8::from(layer.depth[row1] + bias >= z));
+    let d11 = f32::from(u8::from(layer.depth[row1 + 1] + bias >= z));
+    let top = d00 + (d10 - d00) * fx;
+    let bot = d01 + (d11 - d01) * fx;
+    top + (bot - top) * fy
+}
+
+#[inline(always)]
 fn compare_bilinear(layer: &ShadowLayer, u: f32, v: f32, z: f32, bias: f32) -> f32 {
     let max = layer.size as i32 - 1;
     let px = (u - 0.5).clamp(0.0, max as f32);
     let py = (v - 0.5).clamp(0.0, max as f32);
-    let x0 = px.floor() as i32;
-    let y0 = py.floor() as i32;
+    let x0 = px as i32;
+    let y0 = py as i32;
     let x1 = (x0 + 1).min(max);
     let y1 = (y0 + 1).min(max);
     let fx = px - x0 as f32;
@@ -632,12 +880,13 @@ fn compare_bilinear(layer: &ShadowLayer, u: f32, v: f32, z: f32, bias: f32) -> f
     let row1 = y1 as usize * layer.size;
     let x0u = x0 as usize;
     let x1u = x1 as usize;
-    let depths =
-        Vec4::new(layer.depth[row0 + x0u], layer.depth[row0 + x1u], layer.depth[row1 + x0u], layer.depth[row1 + x1u]);
-    let lit = Vec4::select((depths + bias).cmpge(Vec4::splat(z)), Vec4::ONE, Vec4::ZERO);
-    let top = lit.x * (1.0 - fx) + lit.y * fx;
-    let bot = lit.z * (1.0 - fx) + lit.w * fx;
-    top * (1.0 - fy) + bot * fy
+    let d00 = f32::from(u8::from(layer.depth[row0 + x0u] + bias >= z));
+    let d10 = f32::from(u8::from(layer.depth[row0 + x1u] + bias >= z));
+    let d01 = f32::from(u8::from(layer.depth[row1 + x0u] + bias >= z));
+    let d11 = f32::from(u8::from(layer.depth[row1 + x1u] + bias >= z));
+    let top = d00 + (d10 - d00) * fx;
+    let bot = d01 + (d11 - d01) * fx;
+    top + (bot - top) * fy
 }
 
 const SAMPLE_SLACK: f32 = 1.0 / 64.0;
@@ -654,14 +903,35 @@ fn pixel_bounds([a, b, c]: &[Vec3; 3], size: usize) -> Option<[usize; 4]> {
 }
 
 fn rasterize(band: &mut [f32], size: usize, first_row: usize, triangle: [Vec3; 3], bounds: [usize; 4]) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: `cfg(target_feature = "neon")` guarantees NEON support on this target.
+        unsafe { simd_neon::rasterize(band, size, first_row, triangle, bounds) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: `is_x86_feature_detected!("avx2")` guarantees AVX2 support on this CPU.
+            unsafe { simd_avx2::rasterize(band, size, first_row, triangle, bounds) };
+        } else if std::arch::is_x86_feature_detected!("sse4.1") {
+            // SAFETY: `is_x86_feature_detected!("sse4.1")` guarantees SSE4.1 support on this CPU.
+            unsafe { simd_sse41::rasterize(band, size, first_row, triangle, bounds) };
+        } else {
+            rasterize_scalar(band, size, first_row, triangle, bounds);
+        }
+    }
+    #[cfg(not(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")))]
+    rasterize_scalar(band, size, first_row, triangle, bounds);
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+fn rasterize_scalar(band: &mut [f32], size: usize, first_row: usize, triangle: [Vec3; 3], bounds: [usize; 4]) {
     let [min_x, min_y, max_x, max_y] = bounds;
     let min_y = min_y.max(first_row);
     let max_y = max_y.min(first_row + band.len() / size);
     let [a, b, c] = triangle;
     let scale = 1.0 / cross2(b - a, c - a);
     let (edge0, edge1) = (c - b, a - c);
-    let dw0_dx = -edge0.y * scale;
-    let dw1_dx = -edge1.y * scale;
     let lane_offsets = Vec4::new(0.0, 1.0, 2.0, 3.0);
     let az = Vec4::splat(a.z);
     let bz = Vec4::splat(b.z);
@@ -684,20 +954,346 @@ fn rasterize(band: &mut [f32], size: usize, first_row: usize, triangle: [Vec3; 3
             let z = w0 * az + w1 * bz + w2 * cz;
             let cur = Vec4::from_slice(chunk);
             let mask = w0.cmpge(zero) & w1.cmpge(zero) & w2.cmpge(zero) & z.cmplt(cur);
-            Vec4::select(mask, z, cur).write_to_slice(chunk);
+            if mask.any() {
+                Vec4::select(mask, z, cur).write_to_slice(chunk);
+            }
             col += 4;
         }
-        if !rem.is_empty() {
-            let mut w0 = (row0 - edge0.y * (base_px + col as f32 - b.x)) * scale;
-            let mut w1 = (row1 - edge1.y * (base_px + col as f32 - c.x)) * scale;
-            for cell in rem {
+        for (i, cell) in rem.iter_mut().enumerate() {
+            let px = base_px + (col + i) as f32;
+            let w0 = (row0 - edge0.y * (px - b.x)) * scale;
+            let w1 = (row1 - edge1.y * (px - c.x)) * scale;
+            let w2 = 1.0 - w0 - w1;
+            let z = w0 * a.z + w1 * b.z + w2 * c.z;
+            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 && z < *cell {
+                *cell = z;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod simd_sse41 {
+    use std::arch::x86_64::*;
+
+    use glam::Vec3;
+
+    use super::cross2;
+
+    #[target_feature(enable = "sse4.1")]
+    pub(super) unsafe fn pcf4x4_interior(
+        depth: &[f32],
+        size: usize,
+        x_start: usize,
+        y_start: usize,
+        wx: [f32; 4],
+        wy: [f32; 4],
+        z: f32,
+        bias: f32,
+    ) -> f32 {
+        let z_v = _mm_set1_ps(z);
+        let bias_v = _mm_set1_ps(bias);
+        let mut col_sum = _mm_setzero_ps();
+        for (row_idx, &wy_val) in wy.iter().enumerate() {
+            let base = (y_start + row_idx) * size + x_start;
+            // SAFETY: caller verified `y_start + 3 < size` and `x_start + 3 < size`.
+            let taps = unsafe { _mm_loadu_ps(depth.as_ptr().add(base)) };
+            let open = _mm_cmpge_ps(_mm_add_ps(taps, bias_v), z_v);
+            col_sum = _mm_add_ps(col_sum, _mm_and_ps(open, _mm_set1_ps(wy_val)));
+        }
+        // SAFETY: `wx` has 4 contiguous `f32` elements.
+        let wx_v = unsafe { _mm_loadu_ps(wx.as_ptr()) };
+        let weighted = _mm_mul_ps(col_sum, wx_v);
+        let mut lanes = [0.0f32; 4];
+        // SAFETY: `lanes` has 4 contiguous `f32` elements.
+        unsafe { _mm_storeu_ps(lanes.as_mut_ptr(), weighted) };
+        (lanes[0] + lanes[1] + lanes[2] + lanes[3]) / 9.0
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    pub(super) unsafe fn rasterize(
+        band: &mut [f32],
+        size: usize,
+        first_row: usize,
+        triangle: [Vec3; 3],
+        bounds: [usize; 4],
+    ) {
+        let [min_x, min_y, max_x, max_y] = bounds;
+        let min_y = min_y.max(first_row);
+        let max_y = max_y.min(first_row + band.len() / size);
+        let [a, b, c] = triangle;
+        let scale = 1.0 / cross2(b - a, c - a);
+        let (edge0, edge1) = (c - b, a - c);
+        let lane_offsets = _mm_setr_ps(0.0, 1.0, 2.0, 3.0);
+        let scale_v = _mm_set1_ps(scale);
+        let e0y_v = _mm_set1_ps(edge0.y);
+        let e1y_v = _mm_set1_ps(edge1.y);
+        let bx_v = _mm_set1_ps(b.x);
+        let cx_v = _mm_set1_ps(c.x);
+        let az_v = _mm_set1_ps(a.z);
+        let bz_v = _mm_set1_ps(b.z);
+        let cz_v = _mm_set1_ps(c.z);
+        let zero_v = _mm_setzero_ps();
+        let one_v = _mm_set1_ps(1.0);
+        for y in min_y..max_y {
+            let py = y as f32 + 0.5;
+            let row0 = edge0.x * (py - b.y);
+            let row1 = edge1.x * (py - c.y);
+            let row0_v = _mm_set1_ps(row0);
+            let row1_v = _mm_set1_ps(row1);
+            let start = (y - first_row) * size;
+            let cells = &mut band[start + min_x..start + max_x];
+            let base_px = min_x as f32 + 0.5;
+            let (chunks, rem) = cells.as_chunks_mut::<4>();
+            let mut col = 0usize;
+            for chunk in chunks {
+                let pxs = _mm_add_ps(_mm_set1_ps(base_px + col as f32), lane_offsets);
+                let w0 = _mm_mul_ps(_mm_sub_ps(row0_v, _mm_mul_ps(e0y_v, _mm_sub_ps(pxs, bx_v))), scale_v);
+                let w1 = _mm_mul_ps(_mm_sub_ps(row1_v, _mm_mul_ps(e1y_v, _mm_sub_ps(pxs, cx_v))), scale_v);
+                let w2 = _mm_sub_ps(_mm_sub_ps(one_v, w0), w1);
+                let inside = _mm_and_ps(_mm_and_ps(_mm_cmpge_ps(w0, zero_v), _mm_cmpge_ps(w1, zero_v)), _mm_cmpge_ps(w2, zero_v));
+                if _mm_movemask_ps(inside) != 0 {
+                    let z = _mm_add_ps(_mm_add_ps(_mm_mul_ps(w0, az_v), _mm_mul_ps(w1, bz_v)), _mm_mul_ps(w2, cz_v));
+                    // SAFETY: `chunk` is `&mut [f32; 4]`.
+                    let cur = unsafe { _mm_loadu_ps(chunk.as_ptr()) };
+                    let mask = _mm_and_ps(inside, _mm_cmplt_ps(z, cur));
+                    if _mm_movemask_ps(mask) != 0 {
+                        let out = _mm_blendv_ps(cur, z, mask);
+                        // SAFETY: `chunk` is `&mut [f32; 4]`.
+                        unsafe { _mm_storeu_ps(chunk.as_mut_ptr(), out) };
+                    }
+                }
+                col += 4;
+            }
+            for (i, cell) in rem.iter_mut().enumerate() {
+                let px = base_px + (col + i) as f32;
+                let w0 = (row0 - edge0.y * (px - b.x)) * scale;
+                let w1 = (row1 - edge1.y * (px - c.x)) * scale;
                 let w2 = 1.0 - w0 - w1;
                 let z = w0 * a.z + w1 * b.z + w2 * c.z;
                 if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 && z < *cell {
                     *cell = z;
                 }
-                w0 += dw0_dx;
-                w1 += dw1_dx;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod simd_avx2 {
+    use std::arch::x86_64::*;
+
+    use glam::Vec3;
+
+    use super::cross2;
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn pcf4x4_interior(
+        depth: &[f32],
+        size: usize,
+        x_start: usize,
+        y_start: usize,
+        wx: [f32; 4],
+        wy: [f32; 4],
+        z: f32,
+        bias: f32,
+    ) -> f32 {
+        let z_v = _mm_set1_ps(z);
+        let bias_v = _mm_set1_ps(bias);
+        let mut col_sum = _mm_setzero_ps();
+        for (row_idx, &wy_val) in wy.iter().enumerate() {
+            let base = (y_start + row_idx) * size + x_start;
+            // SAFETY: caller verified `y_start + 3 < size` and `x_start + 3 < size`.
+            let taps = unsafe { _mm_loadu_ps(depth.as_ptr().add(base)) };
+            let open = _mm_cmpge_ps(_mm_add_ps(taps, bias_v), z_v);
+            col_sum = _mm_add_ps(col_sum, _mm_and_ps(open, _mm_set1_ps(wy_val)));
+        }
+        // SAFETY: `wx` has 4 contiguous `f32` elements.
+        let wx_v = unsafe { _mm_loadu_ps(wx.as_ptr()) };
+        let weighted = _mm_mul_ps(col_sum, wx_v);
+        let mut lanes = [0.0f32; 4];
+        // SAFETY: `lanes` has 4 contiguous `f32` elements.
+        unsafe { _mm_storeu_ps(lanes.as_mut_ptr(), weighted) };
+        (lanes[0] + lanes[1] + lanes[2] + lanes[3]) / 9.0
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn rasterize(
+        band: &mut [f32],
+        size: usize,
+        first_row: usize,
+        triangle: [Vec3; 3],
+        bounds: [usize; 4],
+    ) {
+        let [min_x, min_y, max_x, max_y] = bounds;
+        let min_y = min_y.max(first_row);
+        let max_y = max_y.min(first_row + band.len() / size);
+        let [a, b, c] = triangle;
+        let scale = 1.0 / cross2(b - a, c - a);
+        let (edge0, edge1) = (c - b, a - c);
+        let lane_offsets = _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
+        let scale_v = _mm256_set1_ps(scale);
+        let e0y_v = _mm256_set1_ps(edge0.y);
+        let e1y_v = _mm256_set1_ps(edge1.y);
+        let bx_v = _mm256_set1_ps(b.x);
+        let cx_v = _mm256_set1_ps(c.x);
+        let az_v = _mm256_set1_ps(a.z);
+        let bz_v = _mm256_set1_ps(b.z);
+        let cz_v = _mm256_set1_ps(c.z);
+        let zero_v = _mm256_setzero_ps();
+        let one_v = _mm256_set1_ps(1.0);
+        for y in min_y..max_y {
+            let py = y as f32 + 0.5;
+            let row0 = edge0.x * (py - b.y);
+            let row1 = edge1.x * (py - c.y);
+            let row0_v = _mm256_set1_ps(row0);
+            let row1_v = _mm256_set1_ps(row1);
+            let start = (y - first_row) * size;
+            let cells = &mut band[start + min_x..start + max_x];
+            let base_px = min_x as f32 + 0.5;
+            let (chunks, rem) = cells.as_chunks_mut::<8>();
+            let mut col = 0usize;
+            for chunk in chunks {
+                let pxs = _mm256_add_ps(_mm256_set1_ps(base_px + col as f32), lane_offsets);
+                let w0 = _mm256_mul_ps(_mm256_sub_ps(row0_v, _mm256_mul_ps(e0y_v, _mm256_sub_ps(pxs, bx_v))), scale_v);
+                let w1 = _mm256_mul_ps(_mm256_sub_ps(row1_v, _mm256_mul_ps(e1y_v, _mm256_sub_ps(pxs, cx_v))), scale_v);
+                let w2 = _mm256_sub_ps(_mm256_sub_ps(one_v, w0), w1);
+                let inside = _mm256_and_ps(
+                    _mm256_and_ps(
+                        _mm256_cmp_ps::<_CMP_GE_OQ>(w0, zero_v),
+                        _mm256_cmp_ps::<_CMP_GE_OQ>(w1, zero_v),
+                    ),
+                    _mm256_cmp_ps::<_CMP_GE_OQ>(w2, zero_v),
+                );
+                if _mm256_movemask_ps(inside) != 0 {
+                    let z =
+                        _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(w0, az_v), _mm256_mul_ps(w1, bz_v)), _mm256_mul_ps(w2, cz_v));
+                    // SAFETY: `chunk` is `&mut [f32; 8]`.
+                    let cur = unsafe { _mm256_loadu_ps(chunk.as_ptr()) };
+                    let mask = _mm256_and_ps(inside, _mm256_cmp_ps::<_CMP_LT_OQ>(z, cur));
+                    if _mm256_movemask_ps(mask) != 0 {
+                        let out = _mm256_blendv_ps(cur, z, mask);
+                        // SAFETY: `chunk` is `&mut [f32; 8]`.
+                        unsafe { _mm256_storeu_ps(chunk.as_mut_ptr(), out) };
+                    }
+                }
+                col += 8;
+            }
+            for (i, cell) in rem.iter_mut().enumerate() {
+                let px = base_px + (col + i) as f32;
+                let w0 = (row0 - edge0.y * (px - b.x)) * scale;
+                let w1 = (row1 - edge1.y * (px - c.x)) * scale;
+                let w2 = 1.0 - w0 - w1;
+                let z = w0 * a.z + w1 * b.z + w2 * c.z;
+                if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 && z < *cell {
+                    *cell = z;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod simd_neon {
+    use std::arch::aarch64::*;
+
+    use glam::Vec3;
+
+    use super::cross2;
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn pcf4x4_interior(
+        depth: &[f32],
+        size: usize,
+        x_start: usize,
+        y_start: usize,
+        wx: [f32; 4],
+        wy: [f32; 4],
+        z: f32,
+        bias: f32,
+    ) -> f32 {
+        let z_v = vdupq_n_f32(z);
+        let bias_v = vdupq_n_f32(bias);
+        let zero_v = vdupq_n_f32(0.0);
+        let mut col_sum = zero_v;
+        for (row_idx, &wy_val) in wy.iter().enumerate() {
+            let base = (y_start + row_idx) * size + x_start;
+            // SAFETY: caller verified `y_start + 3 < size` and `x_start + 3 < size`.
+            let taps = unsafe { vld1q_f32(depth.as_ptr().add(base)) };
+            let open = vcgeq_f32(vaddq_f32(taps, bias_v), z_v);
+            col_sum = vaddq_f32(col_sum, vbslq_f32(open, vdupq_n_f32(wy_val), zero_v));
+        }
+        // SAFETY: `wx` has 4 contiguous `f32` elements.
+        let wx_v = unsafe { vld1q_f32(wx.as_ptr()) };
+        vaddvq_f32(vmulq_f32(col_sum, wx_v)) / 9.0
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn rasterize(
+        band: &mut [f32],
+        size: usize,
+        first_row: usize,
+        triangle: [Vec3; 3],
+        bounds: [usize; 4],
+    ) {
+        const OFFSETS: [f32; 4] = [0.0, 1.0, 2.0, 3.0];
+        let [min_x, min_y, max_x, max_y] = bounds;
+        let min_y = min_y.max(first_row);
+        let max_y = max_y.min(first_row + band.len() / size);
+        let [a, b, c] = triangle;
+        let scale = 1.0 / cross2(b - a, c - a);
+        let (edge0, edge1) = (c - b, a - c);
+        // SAFETY: `OFFSETS` has 4 contiguous `f32` elements.
+        let lane_offsets = unsafe { vld1q_f32(OFFSETS.as_ptr()) };
+        let scale_v = vdupq_n_f32(scale);
+        let e0y_v = vdupq_n_f32(edge0.y);
+        let e1y_v = vdupq_n_f32(edge1.y);
+        let bx_v = vdupq_n_f32(b.x);
+        let cx_v = vdupq_n_f32(c.x);
+        let az_v = vdupq_n_f32(a.z);
+        let bz_v = vdupq_n_f32(b.z);
+        let cz_v = vdupq_n_f32(c.z);
+        let zero_v = vdupq_n_f32(0.0);
+        let one_v = vdupq_n_f32(1.0);
+        for y in min_y..max_y {
+            let py = y as f32 + 0.5;
+            let row0 = edge0.x * (py - b.y);
+            let row1 = edge1.x * (py - c.y);
+            let row0_v = vdupq_n_f32(row0);
+            let row1_v = vdupq_n_f32(row1);
+            let start = (y - first_row) * size;
+            let cells = &mut band[start + min_x..start + max_x];
+            let base_px = min_x as f32 + 0.5;
+            let (chunks, rem) = cells.as_chunks_mut::<4>();
+            let mut col = 0usize;
+            for chunk in chunks {
+                let pxs = vaddq_f32(vdupq_n_f32(base_px + col as f32), lane_offsets);
+                let w0 = vmulq_f32(vsubq_f32(row0_v, vmulq_f32(e0y_v, vsubq_f32(pxs, bx_v))), scale_v);
+                let w1 = vmulq_f32(vsubq_f32(row1_v, vmulq_f32(e1y_v, vsubq_f32(pxs, cx_v))), scale_v);
+                let w2 = vsubq_f32(vsubq_f32(one_v, w0), w1);
+                let inside = vandq_u32(vandq_u32(vcgeq_f32(w0, zero_v), vcgeq_f32(w1, zero_v)), vcgeq_f32(w2, zero_v));
+                if vmaxvq_u32(inside) != 0 {
+                    let z = vaddq_f32(vaddq_f32(vmulq_f32(w0, az_v), vmulq_f32(w1, bz_v)), vmulq_f32(w2, cz_v));
+                    // SAFETY: `chunk` is `&mut [f32; 4]`.
+                    let cur = unsafe { vld1q_f32(chunk.as_ptr()) };
+                    let mask = vandq_u32(inside, vcltq_f32(z, cur));
+                    if vmaxvq_u32(mask) != 0 {
+                        let out = vbslq_f32(mask, z, cur);
+                        // SAFETY: `chunk` is `&mut [f32; 4]`.
+                        unsafe { vst1q_f32(chunk.as_mut_ptr(), out) };
+                    }
+                }
+                col += 4;
+            }
+            for (i, cell) in rem.iter_mut().enumerate() {
+                let px = base_px + (col + i) as f32;
+                let w0 = (row0 - edge0.y * (px - b.x)) * scale;
+                let w1 = (row1 - edge1.y * (px - c.x)) * scale;
+                let w2 = 1.0 - w0 - w1;
+                let z = w0 * a.z + w1 * b.z + w2 * c.z;
+                if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 && z < *cell {
+                    *cell = z;
+                }
             }
         }
     }
@@ -907,5 +1503,75 @@ mod tests {
             point_far_w > point_near_w * 2,
             "point elevated penumbra wider than near: near={point_near_w} far={point_far_w}"
         );
+    }
+
+    #[test]
+    fn simd_shadow_rasterize_and_pcf_match_scalar() {
+        let size = 64usize;
+        let triangles = [
+            [Vec3::new(3.2, 4.1, 0.35), Vec3::new(57.8, 12.4, 0.55), Vec3::new(22.5, 59.7, 0.45)],
+            [Vec3::new(10.0, 8.0, 0.25), Vec3::new(45.0, 50.0, 0.65), Vec3::new(5.0, 48.0, 0.40)],
+        ];
+        let mut simd_buf = vec![f32::INFINITY; size * size];
+        let mut scalar_buf = vec![f32::INFINITY; size * size];
+        for tri in triangles {
+            let bounds = pixel_bounds(&tri, size).expect("bounds");
+            rasterize(&mut simd_buf, size, 0, tri, bounds);
+            rasterize_scalar(&mut scalar_buf, size, 0, tri, bounds);
+        }
+        assert_eq!(
+            simd_buf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            scalar_buf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        );
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            let mut sse_buf = vec![f32::INFINITY; size * size];
+            for tri in triangles {
+                let bounds = pixel_bounds(&tri, size).expect("bounds");
+                // SAFETY: `is_x86_feature_detected!("sse4.1")` guarantees SSE4.1 support on this CPU.
+                unsafe { simd_sse41::rasterize(&mut sse_buf, size, 0, tri, bounds) };
+            }
+            assert_eq!(
+                sse_buf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                scalar_buf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            );
+        }
+        for y in 1..size - 3 {
+            for x in 1..size - 3 {
+                let fx = ((x * 7 + y * 3) % 10) as f32 * 0.1;
+                let fy = ((x * 5 + y * 11) % 10) as f32 * 0.1;
+                let wx = [1.0 - fx, 1.0, 1.0, fx];
+                let wy = [1.0 - fy, 1.0, 1.0, fy];
+                let simd_val = pcf4x4_interior(&simd_buf, size, x, y, wx, wy, 0.48, BIAS);
+                let scalar_val = pcf4x4_interior_scalar(&scalar_buf, size, x, y, wx, wy, 0.48, BIAS);
+                assert!((simd_val - scalar_val).abs() < 1e-6, "pcf mismatch at ({x},{y}): {simd_val} vs {scalar_val}");
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("sse4.1") {
+                    // SAFETY: `is_x86_feature_detected!("sse4.1")` guarantees SSE4.1 support on this CPU.
+                    let sse_val = unsafe { simd_sse41::pcf4x4_interior(&simd_buf, size, x, y, wx, wy, 0.48, BIAS) };
+                    assert!((sse_val - scalar_val).abs() < 1e-6, "sse4.1 pcf mismatch at ({x},{y}): {sse_val} vs {scalar_val}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_clip_planes_still_cut_shadow_geometry() {
+        let plan = plan(&[sun()], Vec3::ZERO, 4.0, ShadowMapType::Pcf).expect("plan").remove(0);
+        let triangles = occluder();
+        let positions = triangles.as_flattened();
+        let part = CasterPart {
+            corners: 0..2,
+            bounds: bounds_of(positions),
+            clip_planes: vec![Vec4::new(1.0, 0.0, 0.0, 0.5), Vec4::new(0.0, 0.0, 1.0, 0.0)],
+        };
+        let map = LightShadow::rasterize(
+            plan,
+            &Casters { positions, corners: &[[0, 1, 2], [3, 4, 5]], parts: vec![part] },
+            1,
+        );
+        assert!(map.factor(Vec3::new(-0.25, 0.0, 0.5), Vec3::Y) < 0.2, "kept quadrant casts shadow");
+        assert!(map.factor(Vec3::new(-0.75, 0.0, 0.5), Vec3::Y) > 0.9, "x-clipped region stays lit");
+        assert!(map.factor(Vec3::new(-0.25, 0.0, -0.5), Vec3::Y) > 0.9, "z-clipped region stays lit");
     }
 }
