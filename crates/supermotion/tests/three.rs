@@ -351,6 +351,41 @@ fn a_decal_on_a_bumped_mesh_reaches_the_frame_and_turns_with_it() {
 }
 
 #[test]
+fn a_cut_a_group_deform_and_a_jelly_cage_reach_the_frame() {
+    let stage = Stage::new();
+    let draw = |id: &str, workers| {
+        stage.render("shaped.tsx", id, |job| job.concurrency = Some(workers)).unwrap_or_else(|error| panic!("{error}"))
+    };
+    let is_red = |[red, green, _]: [u8; 3]| red > 128 && green < 64;
+    let cut = &draw("cut", 1)[0];
+    let [red, green, _] = pixel(cut, 40, 30);
+    assert!(green > 128 && red < 64, "the cut face shows its inside: {red} {green}");
+
+    let bent = &draw("bent", 1)[0];
+    assert!(is_red(pixel(bent, 72, 36)) && !is_red(pixel(bent, 36, 36)), "the group pushed its child to the right");
+
+    let caged = draw("caged", 1);
+    assert!(is_red(pixel(&caged[0], 48, 24)), "the box stands in the jelly");
+    let lowest = |image: &Image| (0..TILE.1 * 2).rev().find(|y| is_red(pixel(image, 48, *y))).expect("a box");
+    assert!(lowest(&caged[9]) > lowest(&caged[0]), "the box falls with the jelly");
+    assert!(caged == draw("caged", 4), "the worker count changes nothing");
+}
+
+#[test]
+fn a_model_is_drawn_whole_until_its_first_piece_is_hit() {
+    let stage = Stage::new();
+    let draw = |id: &str, workers| {
+        stage.render("broken.tsx", id, |job| job.concurrency = Some(workers)).unwrap_or_else(|error| panic!("{error}"))
+    };
+    let (whole, broken) = (draw("whole", 1), draw("broken", 1));
+    assert!(broken[0] == whole[0], "the model is not whole before the hit");
+    let green = |(_, rgba): &Image| rgba.as_chunks::<4>().0.iter().filter(|p| p[1] > 128 && p[0] < 64).count();
+    assert_eq!(green(&broken[0]), 0);
+    assert!(green(&broken[23]) > 10, "no cut face shows after the hit");
+    assert!(broken == draw("broken", 4), "the worker count changes nothing");
+}
+
+#[test]
 fn a_side_output_reaches_a_2d_effect_byte_for_byte_and_a_matte_puts_text_behind_an_object() {
     let stage = Stage::new();
     let draw = |id: &str, renderer, workers| {

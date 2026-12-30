@@ -888,6 +888,10 @@ impl SceneAssets {
         Ok(asset)
     }
 
+    pub(crate) fn model_parts(&self, src: &str) -> supermotion_3d::Result<Vec<ModelPart>> {
+        self.model_asset(src)?.evaluate(None, 0.0, false)
+    }
+
     pub(crate) fn font_registry(&self) -> &Arc<FontRegistry> {
         match self.fonts.get() {
             Some(shared) => shared.get(),
@@ -1108,7 +1112,7 @@ impl ThreeScenes {
     }
 
     pub(crate) fn model_parts(&self, src: &str) -> supermotion_3d::Result<Vec<ModelPart>> {
-        self.scene_assets.model_asset(src)?.evaluate(None, 0.0, false)
+        self.scene_assets.model_parts(src)
     }
 
     pub(crate) fn model_info(&self, src: &str) -> supermotion_3d::Result<ModelInfo> {

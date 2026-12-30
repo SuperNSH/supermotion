@@ -518,28 +518,42 @@ function checkedProps(entry: CompositionEntry): { props: Record<string, unknown>
 
 function LiveBaked(props: { entry: CompositionEntry; values: Record<string, unknown>; config: VideoConfig }) {
   const { entry, values, config } = props;
-  const answer = signal<{ bakes: Record<string, BakedData> | null; error?: string }>({ bakes: null });
-  const declared = checkedBakes(entry.id, () => entry.bakes!(values, config))!;
-  if ("error" in declared) {
-    answer.set({ bakes: null, error: declared.error });
-  } else {
-    cleanup(
-      liveBaker()!(
-        { specs: JSON.stringify(declared.specs), fps: config.fps, frames: config.durationInFrames },
-        (bakes) => answer.set({ bakes }),
-        (error) => answer.set({ bakes: null, error }),
-      ),
+  type Live = { names: string[]; bakes: Record<string, BakedData> | null };
+  const answer = signal<{ live: Live | null; error?: string }>({ live: null });
+  let gone = false;
+  let cancel = (): void => {};
+  cleanup(() => {
+    gone = true;
+    cancel();
+  });
+  const declare = (): void => {
+    if (gone) return;
+    const declared = checkedBakes(entry.id, () => entry.bakes!(values, config))!;
+    if ("pending" in declared) {
+      void declared.pending.then(declare);
+      return;
+    }
+    if ("error" in declared) {
+      answer.set({ live: null, error: declared.error });
+      return;
+    }
+    const names = Object.keys(declared.specs);
+    answer.set({ live: { names, bakes: null } });
+    cancel = liveBaker()!(
+      { specs: JSON.stringify(declared.specs), fps: config.fps, frames: config.durationInFrames },
+      (bakes) => answer.set({ live: { names, bakes } }),
+      (error) => answer.set({ live: null, error }),
     );
-  }
-  const names = "specs" in declared ? Object.keys(declared.specs) : [];
+  };
+  declare();
   const Component = entry.component;
   return (
     <>
       {() => {
-        const { bakes, error } = answer();
+        const { live, error } = answer();
         if (error !== undefined) return <Text style={{ color: token("foreground"), fontSize: 14 }}>{error}</Text>;
         return (
-          <LiveBakeContext.Provider value={{ names, bakes }}>
+          <LiveBakeContext.Provider value={live}>
             <Component {...values} />
           </LiveBakeContext.Provider>
         );

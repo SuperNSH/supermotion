@@ -4401,6 +4401,24 @@
     "example": "<Text3D path={ring} pathOffset={frame() / 120}>AROUND</Text3D>"
   },
   {
+    "name": "fracture",
+    "kind": "function",
+    "one_line": "Cuts a 3D model file into solid pieces with inside faces, ready for physics to knock apart.",
+    "plain": ["demolish a house model", "smash a statue to rubble", "crumble a 3d model", "wrecking ball hits a building", "blow up a model"],
+    "technical": ["mesh fracture", "voronoi fracture", "destruction simulation", "rigid body debris"],
+    "related": ["Pieces3D", "physics", "shatter", "Mesh.cut"],
+    "example": "const house = fracture(\"house.glb\", { pieces: 40, at: [1, 3, 2], seed: 4 });"
+  },
+  {
+    "name": "Pieces3D",
+    "kind": "component",
+    "one_line": "Draws a model whole until its first piece breaks loose, then draws every piece where physics put it.",
+    "plain": ["draw the broken model", "show rubble flying off", "model stays whole until hit", "colour inside a broken wall"],
+    "technical": ["fractured mesh", "debris rendering"],
+    "related": ["fracture", "physics", "useBake"],
+    "example": "<Pieces3D of={house} baked=\"crash\" inside={{ color: \"#ffdf9a\" }} />"
+  },
+  {
     "name": "shatter",
     "kind": "function",
     "one_line": "Cuts a card or pane into pieces that can fly apart.",
@@ -5603,5 +5621,212 @@
     "technical": ["water light linking"],
     "related": ["Light.only", "Light.except", "Water3D"],
     "example": "<Water3D size={[40, 40]} lightGroup=\"cast\" />"
+  },
+  {
+"name": "Mesh.cut",
+    "kind": "setting",
+    "one_line": "Cuts a mesh or a loaded model with planes, balls, cylinders, blocks or wedges, and fills the cut faces.",
+    "plain": ["cut a model open", "take a slice of cake", "bite out of a model", "hole through a wall", "saw an object in half"],
+    "technical": ["mesh slicing", "capped cut", "boolean subtract"],
+    "related": ["Mesh", "ball", "wedge", "block", "material.clipPlane"],
+    "example": "<Mesh geometry=\"sphere\" cut={{ away: { kind: \"wedge\", from: 0, to: 90 }, inside: { color: \"#ffe2a0\" } }} />"
+  },
+  {
+    "name": "Lathe3D.cut",
+    "kind": "setting",
+    "one_line": "Cuts a turned shape with planes, balls, cylinders, blocks or wedges, and fills the cut faces.",
+    "plain": ["cut a turned shape open", "show inside of a vase", "quarter out of a bottle", "half a spun profile"],
+    "technical": ["section of a revolved solid"],
+    "related": ["Lathe3D", "Mesh.cut", "planes"],
+    "example": "<Lathe3D points={[[0, -1], [0.6, -1], [0.4, 1], [0, 1]]} cut={{ away: { kind: \"wedge\", from: 0, to: 90 }, inside: { color: \"#ffe2a0\" } }} />"
+  },
+  {
+    "name": "Extrude3D.cut",
+    "kind": "setting",
+    "one_line": "Cuts an extruded shape with planes, balls, cylinders, blocks or wedges, and fills the cut faces.",
+    "plain": ["cut an extruded logo", "chop a corner off a slab", "notch in an extruded outline", "drill an extruded shape"],
+    "technical": ["trimmed extrusion"],
+    "related": ["Extrude3D", "Mesh.cut", "planes"],
+    "example": "<Extrude3D contours={[[[0, 0], [2, 0], [2, 1], [0, 1]]]} depth={0.4} cut={{ away: { kind: \"wedge\", from: 0, to: 90 }, inside: { color: \"#ffe2a0\" } }} />"
+  },
+  {
+    "name": "CustomMesh3D.cut",
+    "kind": "setting",
+    "one_line": "Cuts a mesh made from your own points with planes, balls, cylinders, blocks or wedges, and fills the cut faces.",
+    "plain": ["cut my own mesh", "slice generated triangles", "split a computed surface", "hole in a custom mesh"],
+    "technical": ["polygon mesh clipping"],
+    "related": ["CustomMesh3D", "Mesh.cut", "planes"],
+    "example": "<CustomMesh3D positions={[[0, 0, 0], [2, 0, 0], [0, 2, 0]]} cut={{ away: { kind: \"planes\", planes: [[0, 1, 0, -0.4]] } }} />"
+  },
+  {
+    "name": "Text3D.cut",
+    "kind": "setting",
+    "one_line": "Cuts 3D text with planes, balls, cylinders, blocks or wedges, and fills the cut faces.",
+    "plain": ["cut 3d letters in half", "sliced 3d title", "sword cut through a word", "letters cut by a plane"],
+    "technical": ["trimmed text mesh"],
+    "related": ["Text3D", "Mesh.cut", "planes"],
+    "example": "<Text3D cut={{ away: { kind: \"planes\", planes: [[0, 1, 0, -0.4]] } }}>HALF</Text3D>"
+  },
+  {
+    "name": "Mesh.deform",
+    "kind": "setting",
+    "one_line": "Bends, dents, squashes, smears or twists a mesh or a loaded model, or lets baked jelly physics move it.",
+    "plain": ["bend a 3d model", "dent in a car door", "squash a character on landing", "cartoon stretch along a path", "soft body from any model"],
+    "technical": ["free-form deformation", "cage deformation"],
+    "related": ["Mesh", "bend", "squash", "lattice", "physics"],
+    "example": "<Mesh geometry=\"sphere\" deform={{ kind: \"twist\", at: [0, 0, 0], axis: [0, 1, 0], perUnit: 40 }} />"
+  },
+  {
+    "name": "Lathe3D.deform",
+    "kind": "setting",
+    "one_line": "Bends, dents, squashes, smears or twists a turned shape, or lets baked jelly physics move it.",
+    "plain": ["bend a bottle", "crooked vase", "lean a turned shape", "soft wobbling vase"],
+    "technical": ["revolved mesh deformer"],
+    "related": ["Lathe3D", "Mesh.deform", "twist"],
+    "example": "<Lathe3D points={[[0, -1], [0.6, -1], [0.4, 1], [0, 1]]} deform={{ kind: \"twist\", at: [0, 0, 0], axis: [0, 1, 0], perUnit: 40 }} />"
+  },
+  {
+    "name": "Extrude3D.deform",
+    "kind": "setting",
+    "one_line": "Bends, dents, squashes, smears or twists an extruded shape, or lets baked jelly physics move it.",
+    "plain": ["bend an extruded logo", "curl a flat 3d shape", "wavy extruded slab", "twisted extruded bar"],
+    "technical": ["extrusion deformer"],
+    "related": ["Extrude3D", "Mesh.deform", "twist"],
+    "example": "<Extrude3D contours={[[[0, 0], [2, 0], [2, 1], [0, 1]]]} depth={0.4} deform={{ kind: \"twist\", at: [0, 0, 0], axis: [0, 1, 0], perUnit: 40 }} />"
+  },
+  {
+    "name": "CustomMesh3D.deform",
+    "kind": "setting",
+    "one_line": "Bends, dents, squashes, smears or twists a mesh made from your own points, or lets baked jelly physics move it.",
+    "plain": ["bend my own mesh", "reshape generated triangles", "warp a computed surface", "dent a custom mesh"],
+    "technical": ["vertex deformer"],
+    "related": ["CustomMesh3D", "Mesh.deform", "twist"],
+    "example": "<CustomMesh3D positions={[[0, 0, 0], [2, 0, 0], [0, 2, 0]]} deform={{ kind: \"twist\", at: [0, 0, 0], axis: [0, 1, 0], perUnit: 40 }} />"
+  },
+  {
+    "name": "Text3D.deform",
+    "kind": "setting",
+    "one_line": "Bends, dents, squashes, smears or twists 3D text, or lets baked jelly physics move it.",
+    "plain": ["bend 3d letters", "twisted 3d title", "arched 3d word", "squashed 3d letters"],
+    "technical": ["text mesh deformer"],
+    "related": ["Text3D", "Mesh.deform", "twist"],
+    "example": "<Text3D deform={{ kind: \"twist\", at: [0, 0, 0], axis: [0, 1, 0], perUnit: 40 }}>HALF</Text3D>"
+  },
+  {
+    "name": "Group3D.deform",
+    "kind": "setting",
+    "one_line": "Bends everything in a group together, in the space of the group, lights included.",
+    "plain": ["bend a whole street", "curl up a city", "ground rises like a wave", "bend several models together"],
+    "technical": ["space deformation"],
+    "related": ["Group3D", "bend", "wave", "Mesh.deform"],
+    "example": "<Group3D deform={bend({ at: [0, 0, 0], along: [0, 0, -1], toward: [0, 1, 0], angle: 70, length: 90 })}><Mesh geometry=\"box\" args={[4, 0.2, 90]} /></Group3D>"
+  },
+  {
+    "name": "planes",
+    "kind": "function",
+    "one_line": "A cutting tool bounded by planes [nx, ny, nz, d], for the cut prop.",
+    "plain": ["cut with a flat blade", "saw straight through a model", "remove one side of a model", "flat cut at any angle"],
+    "technical": ["half-space tool"],
+    "related": ["Mesh.cut", "block"],
+    "example": "cut={{ away: planes([[0, 1, 0, -0.5]]) }}"
+  },
+  {
+    "name": "ball",
+    "kind": "function",
+    "one_line": "A round cutting tool with a center and a radius, for the cut prop.",
+    "plain": ["bite mark in a model", "round hole in a house", "scoop out of ice cream", "crater in a surface"],
+    "technical": ["spherical cutter"],
+    "related": ["Mesh.cut", "cylinder"],
+    "example": "cut={{ away: [ball([5.2, 8.8, 3.4], 3.2)], thickness: 0.3 }}"
+  },
+  {
+    "name": "cylinder",
+    "kind": "function",
+    "one_line": "A round cutting tool between two points, for the cut prop.",
+    "plain": ["drill a hole through a model", "bullet hole", "pipe shaped hole", "tunnel through an object"],
+    "technical": ["drill tool"],
+    "related": ["Mesh.cut", "ball"],
+    "example": "cut={{ away: cylinder([0, 0, -2], [0, 0, 2], 0.3) }}"
+  },
+  {
+    "name": "block",
+    "kind": "function",
+    "one_line": "A box-shaped cutting tool with a size, position and rotation, for the cut prop.",
+    "plain": ["keep one chunk of a model", "square hole in a wall", "cut a window opening", "divide a model into pieces"],
+    "technical": ["box cutter"],
+    "related": ["Mesh.cut", "planes"],
+    "example": "cut={{ keep: block([1, 1, 1], { position: [0.5, 0.5, 0] }) }}"
+  },
+  {
+    "name": "wedge",
+    "kind": "function",
+    "one_line": "A cutting tool between two angles around an axis, for the cut prop.",
+    "plain": ["slice of cake", "pie slice out of a model", "quarter cut out of a globe", "cheese wheel with a piece missing"],
+    "technical": ["angular sector cut"],
+    "related": ["Mesh.cut", "block"],
+    "example": "cut={{ away: [wedge({ from: 35, to: 95 })], fill: true, inside: { color: \"#ffe2a0\" } }}"
+  },
+  {
+    "name": "bend",
+    "kind": "function",
+    "one_line": "A deform step that curls everything past a point into an arc, then goes straight on.",
+    "plain": ["curl a road upwards", "street folds up", "bend a bar round", "fold the ground like paper"],
+    "technical": ["bend deformer"],
+    "related": ["Mesh.deform", "Group3D.deform", "twist"],
+    "example": "deform={bend({ at: [0, 0, 0], along: [0, 0, -1], toward: [0, 1, 0], angle: 70, length: 90 })}"
+  },
+  {
+    "name": "dent",
+    "kind": "function",
+    "one_line": "A deform step that pushes the points near a place, softly to nothing at its radius.",
+    "plain": ["dent a car door", "push a hollow into metal", "fist mark in a face", "bump on a surface"],
+    "technical": ["soft push deformer"],
+    "related": ["Mesh.deform", "squash"],
+    "example": "deform={dent({ at: [1, 0.5, 0], radius: 0.6, push: [-0.2, 0, 0] })}"
+  },
+  {
+    "name": "squash",
+    "kind": "function",
+    "one_line": "A deform step that scales along an axis and swells across it, so the volume stays.",
+    "plain": ["body squashes on landing", "flatten and puff out sideways", "stretch a ball while falling", "keep volume when stretched"],
+    "technical": ["squash and stretch", "volume-preserving scale"],
+    "related": ["Mesh.deform", "smear"],
+    "example": "deform={squash({ at: [0, 0, 0], axis: [0, 1, 0], amount: 0.6 })}"
+  },
+  {
+    "name": "smear",
+    "kind": "function",
+    "one_line": "A deform step that pulls what lies behind a point out along the motion.",
+    "plain": ["fist stretches along its path", "cartoon speed stretch", "drag a model behind itself", "ragged motion streaks on a model"],
+    "technical": ["smear frame"],
+    "related": ["Mesh.deform", "squash"],
+    "example": "deform={smear({ at: [0, 0, 0], along: [1, 0, 0], amount: 0.6, ragged: { width: 0.1 } })}"
+  },
+  {
+    "name": "wave",
+    "kind": "function",
+    "one_line": "A deform step that lifts the ground in a ring; move the radius to send it out.",
+    "plain": ["shock ring lifts the ground", "street rolls like water", "ring travels through the floor", "ground pulse from a landing"],
+    "technical": ["radial wave deformer"],
+    "related": ["Group3D.deform", "bend"],
+    "example": "deform={() => wave({ at: [0, 0, 0], radius: frame() * 0.5, width: 2, height: 1.2 })}"
+  },
+  {
+    "name": "twist",
+    "kind": "function",
+    "one_line": "A deform step that turns a model by its distance along an axis.",
+    "plain": ["wring a model like a towel", "spiral a tower", "turn the top of a model", "corkscrew a bar"],
+    "technical": ["twist deformer"],
+    "related": ["Mesh.deform", "bend"],
+    "example": "deform={twist({ at: [0, 0, 0], axis: [0, 1, 0], perUnit: 30 })}"
+  },
+  {
+    "name": "lattice",
+    "kind": "function",
+    "one_line": "A deform step that moves a model by a grid of 2 to 5 points a side around it.",
+    "plain": ["pull a model by grid points", "drag the corners of a model", "reshape a model with handles", "soft box around a model"],
+    "technical": ["free-form deformation", "lattice deformer"],
+    "related": ["Mesh.deform", "physics"],
+    "example": "deform={lattice({ box: [[-1, 0, -1], [1, 2, 1]], points })}"
   }
 ]

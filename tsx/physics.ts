@@ -16,6 +16,16 @@ export type PhysicsPathKey = { frame: number; position: PhysicsPoint; rotation?:
 
 export type PhysicsGoal = { anchor?: PhysicsPoint; path: { frame: number; position: PhysicsPoint }[] };
 
+export type PhysicsRelease = { hit: string; minStrength?: number };
+
+export type PhysicsBurst = {
+  frame: number;
+  position: PhysicsPoint;
+  strength: number;
+  radius: number;
+  lineOfSight?: boolean;
+};
+
 export type PhysicsBodies = PhysicsShape & {
   density?: number;
   friction?: number;
@@ -24,10 +34,12 @@ export type PhysicsBodies = PhysicsShape & {
   ccd?: boolean;
   drag?: number;
   goal?: PhysicsGoal;
+  neighbors?: string[];
 } & (
     | {
         type?: "dynamic" | "fixed";
-        release?: number | number[];
+        release?: number | number[] | PhysicsRelease;
+        supports?: boolean;
         positions: PhysicsPoint | PhysicsPoint[];
         rotations?: PhysicsAngle | PhysicsAngle[];
         velocity?: PhysicsPoint | PhysicsPoint[];
@@ -121,6 +133,7 @@ export type PhysicsOptions = {
   joints?: PhysicsJoint[];
   events?: PhysicsEvents;
   vehicle?: PhysicsVehicle;
+  burst?: PhysicsBurst[];
 };
 
 export function physics(options: PhysicsOptions): PhysicsOptions & { kind: "physics" } {

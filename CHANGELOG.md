@@ -11,6 +11,11 @@
 - `supermotion`: `GroupLook3D` and `RegionLook3D` give some objects, or a disc or ball in the world, their own effect look; `Ink3D` draws ink lines with a width per object, wobble and boil; `Portal3D` and `carry` draw linked doors and what walks through them.
 - `supermotion`: `faceRig` draws a talking, blinking face with moods for one part of a model. `shake3`, `Shake3D`, `cameraPath3D`, `Trail3D` and `hitStop` cover camera shake, camera flights, sword trails and held hits.
 - `supermotion`: `supermotion lipsync` takes `--language` (Rhubarb's `-r phonetic` for any but English) and `--script` (its `-d`).
+- `supermotion`: `cut` on `Mesh`, `CustomMesh3D`, `Extrude3D`, `Text3D` and `Lathe3D` removes the inside of `planes`, `ball`, `cylinder`, `block` and `wedge` tools and fills the cut faces.
+- `supermotion`: `deform` on the same components and on `Group3D` runs `bend`, `dent`, `squash`, `smear`, `wave`, `twist` and `lattice` steps, or lets the jelly of a `physics()` bake carry the model.
+- `supermotion`: `fracture(src, options)` cuts a model file into solid pieces, its `bodies()` hands them to `physics()`, and `Pieces3D` draws the model whole until the first piece is released.
+- `supermotion`: `physics()` takes `release: { hit, minStrength }`, `supports` with `neighbors`, and `burst`. A body with a `release` that is let go gives a `release` event.
+- `supermotion`: a bake holds 256 tracks instead of 64. Physics bakes saved by earlier versions are baked again.
 
 ## [0.2.1] - 2026-12-30
 

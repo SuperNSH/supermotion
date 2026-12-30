@@ -2,9 +2,12 @@ import { Canvas, cleanup, computed, context, effect, Image, signal, Text, untrac
 
 import { parseColor, type Rgba } from "./color-parse";
 import type { LiveBaker } from "./bake";
+import type { Cut3D } from "./cut";
+import type { Deform3D } from "./deform";
 import { type BakedData, ConfigContext, isAudioPass, isLive, isPreview, rootFrame, send, wholeNumber, withSubframe } from "./host";
-import { useKit } from "./kit";
+import { type LiveKit, useKit } from "./kit";
 import { hashSeed, shownNumber } from "./math";
+import { cageReader, cutJson, deformJson, noCage } from "./shape-json";
 
 export type Vec2 = [number, number];
 export type Vec3 = [number, number, number];
@@ -270,7 +273,7 @@ export type BakedInstances3D = {
   colors?: ColorInput3D[];
 };
 
-export type Baked3D = { key: string; track: string; item: number; at: number };
+export type Baked3D = { key: string; track: string; item: number; at: number; from?: Vec3 };
 
 export type BakedPoints3D = { baked: { key: string; track: string; at: number } };
 
@@ -391,7 +394,7 @@ export type SdfNode3D =
   | { op: "intersect"; a: SdfNode3D; b: SdfNode3D; smooth?: number; colorBlend?: number; color?: SdfColor3D }
   | { op: "morph"; from: SdfNode3D; to: SdfNode3D; t: number; bulge?: number; colorBlend?: number; color?: SdfColor3D };
 
-export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
+export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & Shaped3D & {
   objectId?: number;
   lightGroup?: string | string[];
   kind:
@@ -619,6 +622,8 @@ type Transform3D = {
   objectId?: number;
   lightGroup?: string | string[];
 };
+type Bent3D = { deform?: Deform3D | null };
+type Shaped3D = Bent3D & { cut?: Cut3D | null };
 type Solid3D = ShadowFlags3D & Transform3D & { instances?: Instances3D | BakedInstances3D; material?: Material3D };
 
 type SceneValues = {
@@ -657,7 +662,7 @@ export type Decal3D = { map: TextureSource3D; position?: Vec3; rotation?: Vec3; 
 export type Fur3D = { length: number; density?: number; shells?: number; seed?: number };
 
 export type MeshProps = Reactive3D<
-  Solid3D & ModelPose3D & {
+  Solid3D & Shaped3D & ModelPose3D & {
     decals?: Decal3D[];
     fur?: Fur3D;
     geometry?: Geometry;
@@ -681,7 +686,7 @@ export type Reach3D = { end: string; target: Vec3; pole?: Vec3; weight?: number;
 export type LookAt3D = { node: string; target: Vec3; weight?: number };
 
 export type Lathe3DProps = Reactive3D<
-  Solid3D & { points: Vec2[]; segments?: number; phiStart?: number; phiLength?: number; colors?: ColorInput3D[] }
+  Solid3D & Shaped3D & { points: Vec2[]; segments?: number; phiStart?: number; phiLength?: number; colors?: ColorInput3D[] }
 >;
 
 export type Ring3DProps = Reactive3D<Solid3D & { innerRadius?: number; outerRadius?: number; segments?: number }>;
@@ -703,7 +708,7 @@ export type Tube3DProps = Reactive3D<
 >;
 
 export type Extrude3DProps = Reactive3D<
-  Solid3D & { contours: Vec2[][]; depth: number; bevelSize?: number; bevelSegments?: number }
+  Solid3D & Shaped3D & { contours: Vec2[][]; depth: number; bevelSize?: number; bevelSegments?: number }
 >;
 
 export type Sdf3DProps = Reactive3D<
@@ -711,7 +716,7 @@ export type Sdf3DProps = Reactive3D<
 >;
 
 export type CustomMesh3DProps = Reactive3D<
-  Solid3D & {
+  Solid3D & Shaped3D & {
     positions: Vec3[] | BakedPoints3D | null;
     indices?: number[] | BakedIndices3D | null;
     normals?: Vec3[];
@@ -720,7 +725,7 @@ export type CustomMesh3DProps = Reactive3D<
   }
 >;
 
-export type GroupProps = Reactive3D<Transform3D> & { children?: JSX.Element };
+export type GroupProps = Reactive3D<Transform3D & Bent3D> & { children?: JSX.Element };
 
 export type LightProps = Reactive3D<{
   type: "directional" | "point" | "spot" | "ambient" | "hemisphere" | "rectArea";
@@ -904,6 +909,7 @@ export type Letter3D = { index: number; count: number; line: number; char: strin
 export type LetterPose3D = { position?: Vec3; rotation?: Vec3; scale?: number | Vec3 };
 
 type TextValues = ShadowFlags3D &
+  Shaped3D &
   Transform3D & {
     children?: string;
     size?: number;
@@ -1769,6 +1775,9 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     };
     if (obj.objectId !== undefined) out.objectId = objectIdOf(label, obj.objectId);
     if (obj.lightGroup !== undefined) out.lightGroup = groupNames(label, "lightGroup", obj.lightGroup);
+    if (obj.cut) out.cut = cutValue(label, obj.cut);
+    const steps = deformJson(obj.deform, noCage(label));
+    if (steps !== null) out.deform = [{ matrix: IDENTITY, steps }];
     if (obj.geometry !== undefined) out.geometry = obj.geometry;
     if (obj.args !== undefined) out.args = obj.args.map((v) => finite(label, "args", v));
     if (obj.src !== undefined) out.src = obj.src;
@@ -2646,9 +2655,9 @@ export type Preview3dTransport = {
 type PreviewRequest = {
   id: number;
   slotId: string;
-  op: "render" | "bake";
-  fields: { width: number; height: number } | { fps: number; frames: number };
-  field: "scene" | "specs";
+  op: "render" | "bake" | "fracture";
+  fields: { width: number; height: number } | { fps: number; frames: number } | null;
+  field: "scene" | "specs" | "options";
   json: string;
   paths: Preview3dPaths;
   cancelled: boolean;
@@ -2673,6 +2682,7 @@ export type Preview3dClient = {
     onDone: Parameters<LiveBaker>[1],
     onError: (message: string) => void,
   ) => void;
+  fracture: (options: string, paths: Preview3dPaths, onDone: (pieces: unknown) => void, onError: (message: string) => void) => void;
   cancel: (slotId: string) => void;
   dispose: () => void;
 };
@@ -2987,6 +2997,18 @@ export function createPreview3dClient(transport: Preview3dTransport = defaultPre
         onError,
       });
     },
+    fracture: (options, paths, onDone, onError) => {
+      enqueue({
+        slotId: `f${++nextSceneSlot}`,
+        op: "fracture",
+        fields: null,
+        field: "options",
+        json: options,
+        paths,
+        accept: ({ pieces }) => (Array.isArray(pieces) ? () => onDone(pieces) : null),
+        onError,
+      });
+    },
     cancel: (slotId) => {
       pending.delete(slotId);
       if (inFlight !== null && inFlight.slotId === slotId) inFlight.cancelled = true;
@@ -3028,6 +3050,17 @@ export function previewBaker(client: () => Preview3dClient = getPreviewClient): 
       client().cancel(slotId);
     };
   };
+}
+
+export function previewKit(client: () => Preview3dClient = getPreviewClient): LiveKit {
+  return (name, args) =>
+    new Promise((done, failed) => {
+      const refuse = (message: string): void => failed(new Error(message));
+      const paths = publishedPaths();
+      if (name !== "fracture") refuse(`${name} has no preview`);
+      else if (paths === null) refuse("fracture preview needs supermotion preview (no entry path)");
+      else client().fracture(JSON.stringify(args), paths, done, refuse);
+    });
 }
 
 function createSceneDescriptor(
@@ -3377,10 +3410,42 @@ function lightGroupJson(component: string, value: string | string[] | undefined)
   return names === null ? null : JSON.stringify(names);
 }
 
+function cutValue(component: string, cut: Cut3D): Record<string, unknown> {
+  return cutJson(cut, {
+    material: (material) => materialJson(component, material),
+    matrix: (place) => localMatrix(component, place),
+  });
+}
+
+let activeDeform = "";
+
+function bending(component: string, values: Bent3D, to: Collector): Collector {
+  if (isAudioPass()) return to;
+  const readCage = cageReader(component);
+  const readSteps = reactive(() => {
+    const steps = deformJson(values.deform, readCage);
+    return steps === null ? "" : JSON.stringify(steps);
+  });
+  const bent = (emit: Emit): Emit => (world, lights, objects, objectId) => {
+    const steps = readSteps();
+    if (steps === "") return emit(world, lights, objects, objectId);
+    const outer = activeDeform;
+    const firstLight = lights.length;
+    activeDeform = `{"matrix":${formatMatrix(world)},"steps":${steps}}${outer === "" ? "" : `,${outer}`}`;
+    try {
+      emit(world, lights, objects, objectId);
+      for (let i = firstLight; i < lights.length; i++) {
+        if (!lights[i].includes('"deform":[')) lights[i] = `${lights[i].slice(0, -1)},"deform":[${activeDeform}]}`;
+      }
+    } finally {
+      activeDeform = outer;
+    }
+  };
+  return { bump: to.bump, add: (emit) => to.add(bent(emit)) };}
+
 function addObject(
   component: string,
-  values: { objectId?: number; lightGroup?: string | string[] },
-  local: () => Matrix,
+  values: { objectId?: number; lightGroup?: string | string[] } & Shaped3D,  local: () => Matrix,
   parts: Part[],
   pieces?: () => Piece[] | null | undefined,
 ): null {
@@ -3399,23 +3464,28 @@ function addObject(
     }
     return fields.join(",");
   });
+  const readCut = reactive(() => (values.cut ? `,"cut":${JSON.stringify(cutValue(component, values.cut))}` : ""));
   const readPieces = pieces === undefined ? undefined : reactive(pieces);
   let cachedWorld: Matrix | null = null;
   let cachedLocal: Matrix | null = null;
   let cachedBody = "";
   let cachedId = 0;
   let cachedGroup: string | null = null;
-  let cachedPieces: Piece[] | undefined;
+  let cachedCut = "";
+  let cachedDeform = "";  let cachedPieces: Piece[] | undefined;
   let cachedJson = "";
-  const remove = parent.add((world, _lights, objects, inherited) => {
+  const remove = bending(component, values, parent).add((world, _lights, objects, inherited) => {
     const body = readBody();
     if (body === null) return;
+    const cut = readCut();
     const matrix = readLocal();
     const id = readId() || inherited.objectId;
     const group = readGroup() ?? inherited.lightGroup;
     const list = readPieces?.();
     if (list === null) return;
+    const reshaped = cut !== cachedCut || activeDeform !== cachedDeform;
     if (
+      reshaped ||
       world !== cachedWorld ||
       matrix !== cachedLocal ||
       body !== cachedBody ||
@@ -3423,18 +3493,21 @@ function addObject(
       group !== cachedGroup ||
       list !== cachedPieces
     ) {
-      cachedWorld = world;
+      cachedCut = cut;
+      cachedDeform = activeDeform;      cachedWorld = world;
       cachedLocal = matrix;
       cachedBody = body;
       cachedId = id;
       cachedGroup = group;
       cachedPieces = list;
-      const tag = (id === 0 ? "" : `,"objectId":${id}`) + (group === null ? "" : `,"lightGroup":${group}`);
-      const placed = multiply(world, matrix);
+      const deform = activeDeform === "" ? "" : `,"deform":[${activeDeform}]`;
+      const groupTag = group === null ? "" : `,"lightGroup":${group}`;
+      const tag = `${id === 0 ? "" : `,"objectId":${id}`}${groupTag}${cut}${deform}`;      const placed = multiply(world, matrix);
+      const origin = cut === "" ? "" : `,"origin":${formatMatrix(placed)}`;
       cachedJson =
         list === undefined
           ? `{${body},"matrix":${formatMatrix(placed)}${tag}}`
-          : list.map((piece) => `{${piece.fields},${body},"matrix":${formatMatrix(multiply(placed, piece.matrix))}${tag}}`).join(",");
+          : list.map((piece) => `{${piece.fields},${body},"matrix":${formatMatrix(multiply(placed, piece.matrix))}${tag}${origin}}`).join(",");
     }
     if (cachedJson !== "") objects.push(cachedJson);
   });
@@ -3562,7 +3635,8 @@ export function Mesh(props: MeshProps): null {
     if (baked === undefined) return json;
     const { key, track, item } = baked;
     const at = finite(component, "baked.at", baked.at);
-    return `${json},"baked":${JSON.stringify({ key, track, item: finite(component, "baked.item", item), at })}`;
+    const from = baked.from === undefined ? undefined : vec3(component, "baked.from", baked.from);
+    return `${json},"baked":${JSON.stringify({ key, track, item: finite(component, "baked.item", item), at, from })}`;
   };
   return addObject(component, values, () => localMatrix(component, values), [shape, pose, ...solidParts(component, values)]);
 }
@@ -3958,7 +4032,7 @@ export function CustomMesh3D(props: CustomMesh3DProps): null {
 export function Group3D(props: GroupProps): JSX.Element {
   const component = "Group3D";
   const parent = requireParent(component, Scene3DContext());
-  const values = current<Transform3D>(props);
+  const values = current<Transform3D & Bent3D>(props);
   const { collector: inner, emitters } = collector(parent.bump);
   if (!isAudioPass()) {
     const readLocal = reactive(() => localMatrix(component, values));
@@ -3979,7 +4053,7 @@ export function Group3D(props: GroupProps): JSX.Element {
     });
     cleanup(remove);
   }
-  return <Scene3DContext.Provider value={inner}>{props.children}</Scene3DContext.Provider>;
+  return <Scene3DContext.Provider value={bending(component, values, inner)}>{props.children}</Scene3DContext.Provider>;
 }
 
 export function Light(props: LightProps): null {

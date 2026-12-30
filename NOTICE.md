@@ -78,6 +78,12 @@ THE SOFTWARE.
 The `physics()` bake uses rapier3d 0.36.1 and parry3d by Dimforge, licensed under the Apache License, Version 2.0. The
 source is at https://github.com/dimforge/rapier. supermotion uses them unmodified.
 
+## iTriangle and iOverlay
+
+`<Mesh cut>` fills its cut faces with i_triangle 0.54.0 and the i_overlay it depends on, by the iShape-Rust project,
+licensed under the MIT License or the Apache License, Version 2.0. The source is at
+https://github.com/iShape-Rust/iTriangle and https://github.com/iShape-Rust/iOverlay. supermotion uses them unmodified.
+
 ## Lucide icons
 
 `<Icon name="...">` draws icons of lucide-static 1.96.0 by the Lucide contributors, packed in

@@ -20,7 +20,10 @@ use crate::{
     Error,
     assets::AssetResolver,
     bake, bundle,
-    kit::{SharedFonts, three::outline_registered_with_fonts},
+    kit::{
+        SharedFonts,
+        three::{fractured, outline_registered_with_fonts},
+    },
     render::Renderer,
     three::{MAX_SCENE_BYTES, SceneAssets, render_preview_rgba},
 };
@@ -56,6 +59,13 @@ const SPECS: Payload = Payload {
     file_field: "specsFile",
     limit: bake::MAX_SPEC_BYTES,
     over: "lower the counts",
+};
+const FRACTURE: Payload = Payload {
+    what: "a fracture request",
+    field: "options",
+    file_field: "optionsFile",
+    limit: bake::MAX_SPEC_BYTES,
+    over: "shorten the options",
 };
 
 #[derive(Debug, Clone)]
@@ -192,8 +202,12 @@ impl Session {
         match op {
             "ping" => (json!({ "id": id, "ok": true }), false),
             "shutdown" => (json!({ "id": id, "ok": true }), true),
-            "render" | "bake" => {
-                let handled = if op == "bake" { self.handle_bake(&parsed) } else { self.handle_render(&parsed) };
+            "render" | "bake" | "fracture" => {
+                let handled = match op {
+                    "bake" => self.handle_bake(&parsed),
+                    "fracture" => self.handle_fracture(&parsed),
+                    _ => self.handle_render(&parsed),
+                };
                 let reply = match handled {
                     Ok(mut body) => {
                         body.insert("id".to_owned(), id);
@@ -272,6 +286,14 @@ impl Session {
         let (bakes, _) = bake::declared(&composition, &self.resolver, &self.bake_cache, &|| false)
             .map_err(|error| error.to_string())?;
         Ok(Map::from_iter([("bakes".to_owned(), bakes)]))
+    }
+
+    fn handle_fracture(&mut self, req: &Value) -> Result<Map<String, Value>, String> {
+        let text = self.read_payload(req, &FRACTURE)?;
+        let options: Value =
+            serde_json::from_str(&text).map_err(|error| format!("Scene3D preview: invalid options JSON: {error}"))?;
+        let pieces = fractured(&options, |src| self.assets.model_parts(src))?;
+        Ok(Map::from_iter([("pieces".to_owned(), pieces)]))
     }
 
     fn read_payload(&mut self, req: &Value, payload: &Payload) -> Result<String, String> {
@@ -553,6 +575,11 @@ fn outline_text_object(fields: &mut Map<String, Value>, assets: &SceneAssets) ->
     out.insert("material".to_owned(), fields.remove("material").unwrap_or(Value::Null));
     out.insert("castShadow".to_owned(), fields.remove("castShadow").unwrap_or(Value::Bool(true)));
     out.insert("receiveShadow".to_owned(), fields.remove("receiveShadow").unwrap_or(Value::Bool(true)));
+    for name in ["cut", "deform"] {
+        if let Some(value) = fields.remove(name) {
+            out.insert(name.to_owned(), value);
+        }
+    }
     Ok(Some(Value::Object(out)))
 }
 
@@ -865,6 +892,29 @@ mod tests {
             let (reply, _) = session.handle_line(&request.to_string());
             assert_eq!(reply["ok"], false, "{reply}");
             assert!(reply["error"].as_str().unwrap_or_default().contains(message), "{reply}");
+        }
+    }
+
+    #[test]
+    fn a_fracture_request_cuts_a_model_and_says_why_it_cannot() {
+        let (dir, mut session) = test_session(Renderer::Cpu, 64);
+        let cube = include_str!("../../supermotion-3d/tests/fixtures/cube.gltf");
+        fs::write(dir.path().join("cube.gltf"), cube).expect("writes the model");
+        let mut ask = |options: &str| {
+            session.handle_line(&json!({ "op": "fracture", "id": 3, "options": options }).to_string()).0
+        };
+        let reply = ask(r#"{"src":"cube.gltf","pieces":6,"seed":"a"}"#);
+        assert_eq!(reply["ok"], true, "{reply}");
+        let pieces = reply["pieces"].as_array().expect("a list");
+        assert_eq!(pieces.len(), 6);
+        let volume: f64 = pieces.iter().filter_map(|piece| piece["volume"].as_f64()).sum();
+        assert!((volume - 1.0).abs() < 1e-3, "{volume}");
+        for (options, message) in [
+            (r#"{"src":"cube.gltf","pieces":2.5}"#, "fracture: pieces must be a whole number, got 2.5"),
+            (r#"{"src":"cube.gltf","seed":-1}"#, "fracture: seed must be text or a whole number, got -1"),
+            ("{}", "fracture: src must be a string"),
+        ] {
+            assert_eq!(ask(options)["error"], message);
         }
     }
 

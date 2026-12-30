@@ -70,3 +70,7 @@ So on inputs with coincident faces, a one-bit difference in `acos` changes the o
 - UVs, normals and colours through a boolean (boolmesh can carry per-corner values).
 - Self-intersecting inputs, and self-intersections in the results.
 - Models loaded from files.
+
+## What was built instead
+
+`cut` on `Mesh`, `CustomMesh3D`, `Extrude3D`, `Text3D` and `Lathe3D` cuts with planes, balls, cylinders, blocks and wedges. These are all convex, so `crates/supermotion-3d/src/slice.rs` needs no mesh boolean. A tool made from another model still does.

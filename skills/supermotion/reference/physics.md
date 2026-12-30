@@ -1,6 +1,6 @@
 # Physics: Falling, Colliding and Jointed Bodies
 
-`physics()` simulates rigid bodies (objects that move and collide but do not bend) and soft ones (cloth, ropes, jellies, balloons) once, as a bake, and every frame reads the saved result. Declaring it on the composition and reading it with `useBake` are described under "Bakes" in [api.md](api.md). A bake is as long as the composition unless `physics({ frames: 240, ... })` says otherwise, and holds its last state after that. Cloth can tear, a car can drive, and `shatter` cuts a card into pieces that fall.
+`physics()` simulates rigid bodies (objects that move and collide but do not bend) and soft ones (cloth, ropes, jellies, balloons) once, as a bake, and every frame reads the saved result. Declaring it on the composition and reading it with `useBake` are described under "Bakes" in [api.md](api.md). A bake is as long as the composition unless `physics({ frames: 240, ... })` says otherwise, and holds its last state after that. Cloth can tear, a car can drive, `shatter` cuts a card into pieces that fall, and `fracture` does the same to a model.
 
 For a rope or cable that only has to hang and sway, use `catenary` ([three.md](three.md)), which needs no simulation.
 
@@ -34,11 +34,14 @@ Units are metres and seconds, y is up. Each body group is one pose track with th
 | `path` | | Kinematic only, instead of `positions`, `rotations`, `velocity` and `spin`: `[{ frame, position, rotation? }]`, blended linearly and held at both ends. |
 | `joints` | `[]` | Ties between two bodies (below), 10,000 at most. |
 | `vehicle` | | Wheels and a throttle for one body (below). |
-| `positions` | required | One `[x, y, z]` or one per body. 10,000 bodies in all, in 64 body groups at most. |
+| `burst` | `[]` | Pushes away from a point (below), 1,000 at most. |
+| `positions` | required | One `[x, y, z]` or one per body. 10,000 bodies in all, in 256 body groups at most. |
 | `rotations`, `velocity`, `spin` | 0 | Degrees as in `Mesh`, m/s, degrees per second. One value or one per body. The solver caps speed at 400 m/s. |
 | `density`, `friction`, `restitution` | 1, 0.5, 0 | Where two surfaces touch, their values are averaged; the floor has 0.5 and 0. |
 | `start` | 0 | A frame, or one per body. Until then the body is neither in the world nor drawn. |
-| `release` | 0 | Dynamic only: a frame, or one per body. Until then the body is drawn and solid but held still; `velocity` and `spin` apply when it is let go. |
+| `release` | 0 | Dynamic only: a frame, or one per body. Until then the body is drawn and solid but held still; `velocity` and `spin` apply when it is let go. Or `{ hit, minStrength? }`: held until a body of the group `hit` strikes it ("Release on a hit" below). |
+| `supports` | false | Held bodies only: let go when no chain of `neighbors` links it to a `fixed` body any more. |
+| `neighbors` | `[]` | Names of the bodies this one leans on or carries. Only for a group of one body; a link counts both ways. |
 | `ccd` | false | For fast or thin bodies that pass through other moving ones. |
 | `drag` | 1 | How hard the air of `wind` (below) pulls a dynamic body; 0 leaves it alone. |
 
@@ -235,7 +238,7 @@ The wheels are a pose track named after the chassis, `car.wheels`, that turns as
 | `outline` | Its corners from `center`, y up, for `Extrude3D contours` and `hull` points. |
 | `clipPath` | A CSS `polygon()` in pixels that cuts the piece out of a view the size of the card. |
 
-In 3D, each piece is one `hull` body group, held with `release` until the hit. A bake holds 64 body groups, so keep the pieces and everything else within that.
+In 3D, each piece is one `hull` body group, held with `release` until the hit. A bake holds 256 tracks, so keep the pieces and everything else within that. A body group takes one track; a cloth, jelly or balloon takes two.
 
 ```tsx
 const pane = shatter({ width: 5, height: 3, pieces: 48, seed: "pane", impact: [2.2, 1.3] });
@@ -252,6 +255,56 @@ const shards = Object.fromEntries(
 ```
 
 For a flat card, draw one copy of the card per piece with `clipPath: piece.clipPath` and move each with a `transform` around `center`. To let physics move them, make each piece a `hull` group in a flat scene, with `points: piece.points.map(([x, y]) => [x - piece.center[0], y - piece.center[1]])` and `positions` at the card's top left plus `piece.center`. Then `const [x, y, angle] = useBake(name).useTrack(group)(frame())[0]` gives the piece's `translate(x - center[0], y - center[1]) rotate(angle)`; the row is missing until the preview has baked. Adjacent clipped copies leave hairline seams, so show the whole card until it breaks.
+
+## Release on a hit
+
+`release: { hit: "ball", minStrength: 3 }` (a `PhysicsRelease`) holds a body until one of the group `ball` strikes it at 3 m/s or more; `minStrength` is 2 by default. `hit` names another group of dynamic bodies. The body moves on the frame after the touch. It takes the speed of the blow at most, and a heavy striker keeps the rest and goes on through.
+
+With `supports: true`, every release is followed by a check: a held body that no chain of held `neighbors` ties to a `fixed` body is let go too, so a roof comes down when its walls are gone.
+
+Each body with a `release` that is let go gives a `release` event: `a` is the body, `b` the striker (null for a frame or a lost support), `strength` the closing speed (0 without a striker), and `position` the body's origin. `events` settings do not apply to it.
+
+## Bursts
+
+`burst: [{ frame, position, strength, radius, lineOfSight? }]` (each a `PhysicsBurst`) pushes every free dynamic body away from `position` at the start of `frame`. `strength` is the push in newton seconds at the point itself and falls evenly to 0 at `radius`, so light bodies fly further. With `lineOfSight: true` a body behind another one is not pushed. A held body is not pushed, so set the burst a few frames after the release. Soft bodies are not pushed.
+
+## Breaking a model
+
+`fracture(src, options?)` cuts a model file into solid pieces, `bodies()` turns them into body groups, and `Pieces3D` draws them. Call `fracture` at the top of the file: it reads the model while the composition loads.
+
+```tsx
+const house = fracture("house.glb", { pieces: 40, at: [0.9, 3, 2.5], spread: 1.4, seed: 4 });
+
+const crash = () => ({
+  crash: physics({
+    ground: true,
+    bodies: {
+      ball: { shape: "sphere", radius: 0.5, density: 12, positions: [5, 3.6, 14], velocity: [-10, 1, -28], ccd: true },
+      ...house.bodies({ density: 0.4, release: { hit: "ball" }, supports: true, fixedBelow: 1.2 }),
+    },
+  }),
+});
+// in the component, with bakes={crash} on the composition
+<Pieces3D of={house} baked="crash" inside={{ color: "#ffdf9a" }} />
+```
+
+| `FractureOptions` | Default | Notes |
+|---|---|---|
+| `pieces` | 24 | 2 to 200. Fewer come back when a piece would hold no surface. |
+| `at` | the middle | Half the pieces gather round this point, so they are smaller there. Put it where the hit lands. |
+| `spread` | a quarter of `size` | How far from `at` they gather: a number, or one per axis. |
+| `size` | the model's own | The box around the model's middle in which the pieces start. The whole model is cut whatever it is. |
+| `grain` | `[1, 1, 1]` | How long pieces are along each axis: `[1, 4, 1]` gives upright splinters. |
+| `seed` | 1 | A whole number or text. The same model and options give the same pieces. |
+| `thickness`, `fill` | 0, false | As in `cut` ([three.md](three.md)), for models made of single-sided walls. |
+
+The model is cut in its rest pose and its own units, so `Pieces3D` takes no `deform`, and `bodies()` places the pieces where the file has them.
+
+A `Fracture` has `pieces`, a list of `FracturePiece`: `name` (`house-0`, also the name of its body group), `center`, `points` (up to 64 corners from `center`), `planes`, `volume` and `neighbors`. `pieces` and `bodies()` can be read inside `bakes` and in the component, not at the top of the file. `bodies` takes `density`, `friction`, `restitution`, `drag`, `ccd`, `velocity`, `spin`, `release` and `supports` for all pieces (`FractureBodies`), and `fixedBelow`: pieces whose centre is lower than this stay `fixed`.
+
+`Pieces3D` (`Pieces3DProps`) draws the uncut model until the first piece is released, so nothing gives the cuts away, and the pieces after that. `inside` and `insideScale` are the material of the broken faces, `at` is the frame to draw (default: the current one), and the other props are those of `Mesh`. Every piece is a cut of the whole model, so a dense model with many pieces takes long to prepare.
+
+Pieces collide as their convex hulls: a piece of a hollow wall is solid to the others. `examples/features/break.tsx` adds dust, thuds, marks on the ground, a flash and a camera shake, all read from the bake's events.
 
 ## What was run
 

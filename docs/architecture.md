@@ -89,6 +89,9 @@ The preview window runs no driver. `CompositionStage` evaluates the specs and se
 the same key as a render, and the stage then mounts the composition again with it. The helper runs in the app's directory,
 so the file is in that directory's `.supermotion/cache`.
 
+`fracture()` is a kit call in a render and `{"op":"fracture","options"}` to the same helper in the preview. Specs that read
+its pieces before the answer throw `BakePending`, and `declareBakes` and the stage evaluate them again when it arrives.
+
 ## Why one engine and N painters
 
 The engine's work is a small part of a frame: G1 measured 0.008 ms/frame for native animation and

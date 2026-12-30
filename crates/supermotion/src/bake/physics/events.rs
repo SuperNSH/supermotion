@@ -16,6 +16,7 @@ use crate::Error;
 const MAX_LIMIT: u64 = 20_000;
 const HIT: u32 = 0;
 pub(super) const TEAR: u32 = 1;
+pub(super) const RELEASE: u32 = 2;
 const FIELDS: [&str; 3] = ["minStrength", "limit", "cooldownFrames"];
 
 pub(super) struct Settings {
@@ -58,7 +59,31 @@ struct Touch {
     a: Option<u32>,
     b: Option<u32>,
     strength: f32,
+    push: Vector,
     position: Vector,
+}
+
+impl Touch {
+    fn event(&self, rate: u32, fps: f64, frames: u32) -> Option<Event> {
+        let at = (self.step as f64 / f64::from(rate) + self.delay) * fps;
+        let frame = at.floor() as u64;
+        (frame < u64::from(frames)).then(|| Event {
+            frame: frame as u32,
+            sub: (at - at.floor()) as f32,
+            kind: self.kind,
+            a: self.a,
+            b: self.b,
+            strength: self.strength,
+            position: self.position.to_array(),
+        })
+    }
+}
+
+pub(super) struct Blow {
+    pub(super) struck: usize,
+    pub(super) by: usize,
+    pub(super) strength: f32,
+    pub(super) push: Vector,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -75,6 +100,7 @@ pub(super) struct Contacts {
     touching: FxHashSet<[u32; 2]>,
     next_touching: FxHashSet<[u32; 2]>,
     touches: Vec<Touch>,
+    releases: Vec<Touch>,
 }
 
 impl Contacts {
@@ -156,8 +182,10 @@ impl Contacts {
         }
         let item = |data: u128| u32::try_from(data).ok().and_then(|data| data.checked_sub(1));
         let (mut a, mut b) = (item(one.user_data), item(two.user_data));
+        let mut push = pair.total_impulse();
         if a.is_none() || b.is_some_and(|b| a.is_some_and(|a| b < a)) {
             std::mem::swap(&mut a, &mut b);
+            push = -push;
         }
         Some(Touch {
             step,
@@ -167,8 +195,34 @@ impl Contacts {
             a,
             b,
             strength,
+            push,
             position: point + normal * (contact.dist * 0.5),
         })
+    }
+
+    pub(super) fn blows(&self, step: u64) -> impl Iterator<Item = Blow> {
+        let latest = self.touches.iter().rev().take_while(move |touch| touch.step == step);
+        latest.filter_map(|touch| Some((touch.a? as usize, touch.b? as usize, touch))).flat_map(|(a, b, touch)| {
+            let strength = touch.strength;
+            [
+                Blow { struck: a, by: b, strength, push: -touch.push },
+                Blow { struck: b, by: a, strength, push: touch.push },
+            ]
+        })
+    }
+
+    pub(super) fn release(&mut self, step: u64, delay: f64, item: usize, blow: Option<&Blow>, position: Vector) {
+        self.releases.push(Touch {
+            step,
+            kind: RELEASE,
+            delay,
+            pair: [u32::MAX; 2],
+            a: Some(item as u32),
+            b: blow.map(|blow| blow.by as u32),
+            strength: blow.map_or(0.0, |blow| blow.strength),
+            push: Vector::ZERO,
+            position,
+        });
     }
 
     pub(super) fn tear(&mut self, step: u64, dt: f32, item: u32, strength: f32, position: Vector) {
@@ -181,6 +235,7 @@ impl Contacts {
             a: Some(item),
             b: None,
             strength,
+            push: Vector::ZERO,
             position,
         });
     }
@@ -193,29 +248,22 @@ impl Contacts {
         let mut last = BTreeMap::new();
         let mut events = Vec::new();
         for touch in touches {
-            let at = (touch.step as f64 / f64::from(rate) + touch.delay) * fps;
-            let frame = at.floor() as u64;
-            if touch.kind == HIT && touch.strength < settings.min_strength || frame >= u64::from(frames) {
+            if touch.kind == HIT && touch.strength < settings.min_strength {
                 continue;
             }
+            let Some(event) = touch.event(rate, fps, frames) else { continue };
+            let frame = u64::from(event.frame);
             if last.get(&touch.pair).is_some_and(|last| frame < last + settings.cooldown) {
                 continue;
             }
             last.insert(touch.pair, frame);
-            events.push(Event {
-                frame: frame as u32,
-                sub: (at - at.floor()) as f32,
-                kind: touch.kind,
-                a: touch.a,
-                b: touch.b,
-                strength: touch.strength,
-                position: touch.position.to_array(),
-            });
+            events.push(event);
         }
         if events.len() > settings.limit {
             events.sort_by(|a, b| b.strength.total_cmp(&a.strength));
             events.truncate(settings.limit);
         }
+        events.extend(self.releases.iter().filter_map(|touch| touch.event(rate, fps, frames)));
         events
     }
 }

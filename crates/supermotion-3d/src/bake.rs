@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 
 pub const MAX_FRAMES: u32 = 36_000;
 pub const MAX_ITEMS: u32 = 100_000;
-pub const MAX_TRACKS: usize = 64;
+pub const MAX_TRACKS: usize = 256;
 pub const MAX_BYTES: usize = 512 << 20;
 pub const MAX_HEADER_BYTES: usize = 1 << 20;
 pub const MAX_EVENTS: usize = 100_000;

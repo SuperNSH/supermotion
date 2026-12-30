@@ -4,12 +4,13 @@ use std::f32::consts::TAU;
 use std::sync::Arc;
 
 use base64::Engine as _;
-use glam::{EulerRot, Mat4, Quat, Vec2, Vec3, Vec4};
+use glam::{DVec3, EulerRot, Mat4, Quat, Vec2, Vec3, Vec4};
 use serde_json::{Map, Value};
 
 use crate::bake::{Bake, Track, TrackKind};
 use crate::cache::MeshKey;
 use crate::decal::Decal;
+use crate::deform::{self, Deform, Lattice, Route, Streaks, Warp};
 use crate::env_map::{EnvMap, MAX_PANELS, Panel};
 use crate::error::{Error, Result};
 use crate::extrude;
@@ -33,6 +34,7 @@ use crate::sdf::{
     TwistAxis,
 };
 use crate::sky::Sky;
+use crate::slice::{self, Cut, Fill, Tool};
 use crate::surface_maps::{SurfaceMap, normal_from_height, texture_digest};
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 use crate::volume::{MAX_STEPS, Volume, VolumeKind};
@@ -202,6 +204,7 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
         return Err(path::caustics_with_masked_light());
     }
     let mut grouped = Vec::new();
+    bend_lights(root, &mut scene.lights, assets).map_err(|error| Error::new(format!("Light: {}", error.message())))?;
     if let Some(objects) = root.get("objects").and_then(Value::as_array) {
         scene.objects.reserve(objects.len());
         for (index, value) in objects.iter().enumerate() {
@@ -457,6 +460,8 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec
     let receive = flag(fields.get("receiveShadow"), "receiveShadow", true).map_err(fail)?;
     let start = out.len();
     shapes(fields, component, index, assets, out)?;
+    bend_objects(fields, &mut out[start..], assets).map_err(fail)?;
+    cut_objects(fields, start, assets, out).map_err(fail)?;
     for object in &mut out[start..] {
         match object {
             Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } => {
@@ -473,6 +478,379 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec
         }
     }
     Ok(())
+}
+
+const MAX_DEFORM_STEPS: usize = 8;
+const MAX_LATTICE_SIDE: u32 = 5;
+const MAX_CUT_TOOLS: usize = 32;
+
+fn given<'a>(fields: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+    fields.get(key).filter(|value| !value.is_null())
+}
+
+fn check_bends(object: &Object) -> Result<()> {
+    match object {
+        Object::Mesh { .. } | Object::Line { .. } | Object::LineSegments { .. } | Object::Points { .. } => Ok(()),
+        Object::InstancedMesh { .. } => Err(Error::new("deform does not work with instances")),
+        Object::Sprite { .. } => Err(Error::new("deform does not work on a Sprite3D")),
+        Object::Volume(_) => Err(Error::new("deform does not work on a Volume3D")),
+        Object::Reflector { .. } => Err(Error::new("deform does not work on a Reflector3D")),
+        Object::ContactShadows { .. } => Err(Error::new("deform does not work on ContactShadows3D")),
+    }
+}
+
+fn bend_objects(fields: &Map<String, Value>, objects: &mut [Object], assets: &mut dyn Assets) -> Result<()> {
+    let Some(value) = given(fields, "deform").filter(|_| !objects.is_empty()) else { return Ok(()) };
+    objects.iter().try_for_each(check_bends)?;
+    let warps = parse_warps(value, objects, assets)?;
+    if warps.is_empty() {
+        return Ok(());
+    }
+    for object in objects {
+        match object {
+            Object::Mesh { mesh, matrix, .. } => {
+                let (rest, matrix) = (mesh.clone(), *matrix);
+                let key = MeshKey::hashed("deform", deform::digest(&rest, &matrix, &warps));
+                *mesh = assets.mesh(key, &mut || {
+                    let bent = deform::deform(&rest, &matrix, &warps);
+                    bent.check().map(|()| bent)
+                })?;
+            }
+            Object::Line { points, matrix, .. } | Object::Points { positions: points, matrix, .. } => {
+                let route = Route::new(matrix, &warps);
+                points.iter_mut().for_each(|at| *at = route.place(*at));
+            }
+            Object::LineSegments { segments, matrix, .. } => {
+                let route = Route::new(matrix, &warps);
+                segments.iter_mut().flatten().for_each(|at| *at = route.place(*at));
+            }
+            Object::InstancedMesh { .. }
+            | Object::Sprite { .. }
+            | Object::Reflector { .. }
+            | Object::ContactShadows { .. }
+            | Object::Volume(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn bend_lights(root: &Map<String, Value>, lights: &mut [Light], assets: &mut dyn Assets) -> Result<()> {
+    let Some(values) = root.get("lights").and_then(Value::as_array) else { return Ok(()) };
+    for (light, value) in lights.iter_mut().zip(values) {
+        let Some(value) = value.get("deform").filter(|value| !value.is_null()) else { continue };
+        let warps = parse_warps(value, &[], assets)?;
+        let route = Route::new(&Mat4::IDENTITY, &warps);
+        light.position = route.place(light.position);
+        light.target = route.place(light.target);
+    }
+    Ok(())
+}
+
+fn parse_warps(value: &Value, objects: &[Object], assets: &mut dyn Assets) -> Result<Vec<Warp>> {
+    let groups = value.as_array().ok_or_else(|| Error::new("deform must be an array"))?;
+    let mut warps = Vec::with_capacity(groups.len());
+    for group in groups {
+        let group = object(group, "deform")?;
+        let frame = matrix(group.get("matrix"))?;
+        check_transform(&frame)?;
+        let values = group.get("steps").and_then(Value::as_array);
+        let values = values.ok_or_else(|| Error::new("deform steps must be an array"))?;
+        if values.len() > MAX_DEFORM_STEPS {
+            return Err(Error::new(format!("deform takes at most {MAX_DEFORM_STEPS} steps, not {}", values.len())));
+        }
+        let mut steps = Vec::with_capacity(values.len());
+        for value in values {
+            steps.push(parse_deform(value, &frame, objects, assets)?);
+        }
+        warps.push(Warp { matrix: frame, steps });
+    }
+    Ok(deform::moving(warps))
+}
+
+fn direction(value: Option<&Value>, what: &str) -> Result<DVec3> {
+    let way = vec3(value, what)?.as_dvec3();
+    way.try_normalize().ok_or_else(|| Error::new(format!("{what} needs a direction, not [0, 0, 0]")))
+}
+
+fn parse_deform(value: &Value, frame: &Mat4, objects: &[Object], assets: &mut dyn Assets) -> Result<Deform> {
+    let fields = object(value, "deform step")?;
+    let kind = text(fields.get("kind"), "deform step kind")?;
+    let place = |key: &str| vec3(fields.get(key), &format!("{kind} {key}")).map(|at| at.as_dvec3());
+    let way = |key: &str| direction(fields.get(key), &format!("{kind} {key}"));
+    let any = |key: &str| number(fields.get(key), &format!("{kind} {key}")).map(f64::from);
+    let above_zero = |key: &str| positive(fields.get(key), &format!("{kind} {key}")).map(f64::from);
+    Ok(match kind {
+        "bend" => {
+            let (along, wanted) = (way("along")?, way("toward")?);
+            let toward = wanted - along * wanted.dot(along);
+            if toward.length() < 1e-6 {
+                return Err(Error::new("bend toward must point away from the line of along"));
+            }
+            let (radians, length) = (any("angle")?.to_radians(), above_zero("length")?);
+            Deform::Bend { at: place("at")?, along, toward: toward.normalize(), radians, length }
+        }
+        "dent" => Deform::Dent { at: place("at")?, radius: above_zero("radius")?, push: place("push")? },
+        "squash" => Deform::Squash { at: place("at")?, axis: way("axis")?, amount: above_zero("amount")? },
+        "smear" => {
+            let streaks = match given(fields, "ragged") {
+                None => None,
+                Some(value) => {
+                    let ragged = object(value, "smear ragged")?;
+                    Some(Streaks {
+                        width: positive(ragged.get("width"), "smear ragged width")?.into(),
+                        seed: u32_range(ragged.get("seed"), "smear ragged seed", 0, u32::MAX)?,
+                    })
+                }
+            };
+            let amount = positive_or_zero(fields.get("amount"), "smear amount")?.into();
+            Deform::Smear { at: place("at")?, along: way("along")?, amount, streaks }
+        }
+        "wave" => Deform::Wave {
+            at: place("at")?,
+            radius: positive_or_zero(fields.get("radius"), "wave radius")?.into(),
+            width: above_zero("width")?,
+            height: any("height")?,
+        },
+        "twist" => {
+            Deform::Twist { at: place("at")?, axis: way("axis")?, radians_per_unit: any("perUnit")?.to_radians() }
+        }
+        "lattice" => Deform::Lattice(parse_lattice(fields)?),
+        "cage" => Deform::Lattice(parse_cage(fields, frame, objects, assets)?),
+        other => return Err(Error::new(format!("unknown deform step \"{other}\""))),
+    })
+}
+
+fn box_corners(value: &Value, what: &str) -> Result<[DVec3; 2]> {
+    let corners = value.as_array().filter(|corners| corners.len() == 2);
+    let corners = corners.ok_or_else(|| Error::new(format!("{what} must be [low, high]")))?;
+    let (low, high) = (vec3(corners.first(), what)?.as_dvec3(), vec3(corners.last(), what)?.as_dvec3());
+    if low.cmpgt(high).any() {
+        return Err(Error::new(format!("{what} must be [low, high], with every low below its high")));
+    }
+    Ok([low, high])
+}
+
+fn parse_lattice(fields: &Map<String, Value>) -> Result<Lattice> {
+    let corners = given(fields, "box").ok_or_else(|| Error::new("lattice needs a box"))?;
+    let [low, high] = box_corners(corners, "lattice box")?;
+    let values = fields.get("sides").and_then(Value::as_array).filter(|sides| sides.len() == 3);
+    let values = values.ok_or_else(|| Error::new("lattice sides must be three whole numbers"))?;
+    let mut sides = [0; 3];
+    for (side, value) in sides.iter_mut().zip(values) {
+        *side = u32_range(Some(value), "lattice points on a side", 2, MAX_LATTICE_SIDE)? as usize;
+    }
+    let points: Vec<DVec3> =
+        points(fields.get("points"), "lattice points")?.into_iter().map(|at| at.as_dvec3()).collect();
+    let needed: usize = sides.iter().product();
+    if points.len() != needed {
+        return Err(Error::new(format!("a lattice of {sides:?} needs {needed} points, not {}", points.len())));
+    }
+    Ok(Lattice { low, high, sides, points })
+}
+
+fn parse_cage(
+    fields: &Map<String, Value>,
+    frame: &Mat4,
+    objects: &[Object],
+    assets: &mut dyn Assets,
+) -> Result<Lattice> {
+    let baked = BakedPoses::read(object(field(fields, "baked", "a cage")?, "cage baked")?, assets)?;
+    let track = baked.track(TrackKind::Points)?;
+    let sides = deform::grid_sides(&baked_points(&baked, track, 0.0)).ok_or_else(|| {
+        Error::new(format!("a cage needs a jelly: the points of track \"{}\" do not fill a box", baked.name))
+    })?;
+    let [low, high] = match given(fields, "box") {
+        Some(value) => box_corners(value, "cage box")?,
+        None => box_around(objects, frame).ok_or_else(|| Error::new("a cage needs a box here"))?,
+    };
+    let points = baked_points(&baked, track, baked.at).into_iter().map(|at| at.as_dvec3()).collect();
+    Ok(Lattice { low, high, sides, points })
+}
+
+fn box_around(objects: &[Object], frame: &Mat4) -> Option<[DVec3; 2]> {
+    let into = frame.as_dmat4().inverse();
+    let mut found: Option<[DVec3; 2]> = None;
+    for object in objects {
+        let Object::Mesh { mesh, matrix, .. } = object else { continue };
+        let into = into * matrix.as_dmat4();
+        for at in &mesh.positions {
+            let at = into.transform_point3(at.as_dvec3());
+            found = Some(found.map_or([at, at], |[low, high]| [low.min(at), high.max(at)]));
+        }
+    }
+    found
+}
+
+fn cut_objects(
+    fields: &Map<String, Value>,
+    start: usize,
+    assets: &mut dyn Assets,
+    out: &mut Vec<Object>,
+) -> Result<()> {
+    let Some(value) = given(fields, "cut") else { return Ok(()) };
+    let request = object(value, "cut")?;
+    if given(fields, "instances").is_some() {
+        return Err(Error::new("cut does not work with instances"));
+    }
+    let mut tools = Vec::new();
+    if let Some(away) = given(request, "away") {
+        let away = away.as_array().ok_or_else(|| Error::new("cut away must be an array of tools"))?;
+        if away.len() > MAX_CUT_TOOLS {
+            return Err(Error::new(format!("cut takes at most {MAX_CUT_TOOLS} tools, not {}", away.len())));
+        }
+        for tool in away {
+            tools.push(Tool { planes: parse_tool(tool)?, keep: false });
+        }
+    }
+    if let Some(keep) = given(request, "keep") {
+        tools.push(Tool { planes: parse_tool(keep)?, keep: true });
+    }
+    let thickness = match given(request, "thickness") {
+        None => 0.0,
+        value => positive_or_zero(value, "cut thickness")?,
+    };
+    let inside_scale = match given(request, "insideScale") {
+        None => 1.0,
+        value => positive(value, "cut insideScale")?,
+    };
+    let close = flag(request.get("fill"), "cut fill", false)?;
+    let in_world = match given(request, "space") {
+        None => false,
+        value => match text(value, "cut space")? {
+            "object" => false,
+            "world" => true,
+            other => {
+                return Err(Error::new(format!("cut space must be \"object\" or \"world\", not \"{other}\"")));
+            }
+        },
+    };
+    let inside = match given(request, "inside") {
+        None => None,
+        value => Some(material(value, assets)?),
+    };
+    if tools.is_empty() && thickness == 0.0 {
+        return Ok(());
+    }
+    let origin = match given(fields, "origin") {
+        None => baked_placement(fields, assets)?,
+        value => Some(matrix(value)?),
+    };
+    let Some(origin) = origin else { return Ok(()) };
+    check_transform(&origin)?;
+    for object in out.split_off(start) {
+        let Object::Mesh { mesh, matrix, material } = object else {
+            return Err(Error::new("cut works on meshes only"));
+        };
+        if material.shader.as_ref().is_some_and(|shader| shader.vertex_wgsl.is_some()) {
+            return Err(Error::new("cut does not work on a material with a vertex shader"));
+        }
+        check_transform(&matrix)?;
+        let into_tools = if in_world { matrix } else { slice::into_object(&origin, &matrix, &mesh) };
+        let tools: Vec<Tool> = tools.iter().map(|tool| tool.moved(&into_tools)).collect();
+        let fill = (mesh.laid_on.is_empty() && !material.fur).then(|| Fill {
+            thickness: thickness * 3.0 / slice::stretch(&into_tools).element_sum(),
+            close,
+            repeats: slice::stretch(&matrix) / inside_scale,
+        });
+        let digest = slice::digest(&mesh, &tools, fill.as_ref());
+        let mut made: Option<Cut> = None;
+        let skin = assets.mesh(MeshKey::hashed("cut-skin", digest), &mut || {
+            let cut = made.get_or_insert_with(|| slice::cut(&mesh, &tools, fill.as_ref()));
+            Ok(std::mem::take(&mut cut.skin))
+        })?;
+        let caps = assets.mesh(MeshKey::hashed("cut-caps", digest), &mut || {
+            let cut = made.get_or_insert_with(|| slice::cut(&mesh, &tools, fill.as_ref()));
+            Ok(std::mem::take(&mut cut.caps))
+        })?;
+        let face_material = inside.clone().unwrap_or_else(|| untextured(&material));
+        if skin.triangle_count() > 0 {
+            out.push(Object::Mesh { mesh: skin, matrix, material });
+        }
+        if caps.triangle_count() > 0 {
+            out.push(Object::Mesh { mesh: caps, matrix, material: face_material });
+        }
+    }
+    Ok(())
+}
+
+fn untextured(material: &Material) -> Material {
+    let mut plain = material.clone();
+    if plain.emissive_map.take().is_some() {
+        plain.emissive = Vec3::ZERO;
+    }
+    if plain.roughness_map.take().is_some() && plain.metalness_from_roughness {
+        plain.metalness = 0.0;
+        plain.metalness_from_roughness = false;
+    }
+    plain.texture = None;
+    plain.surface_maps = None;
+    plain.normal_map = None;
+    plain.ao_map = None;
+    plain.triplanar = None;
+    plain.set_alpha_map(None);
+    plain.set_light_map(None);
+    plain
+}
+
+fn parse_tool(value: &Value) -> Result<Vec<Vec4>> {
+    let fields = object(value, "a cut tool")?;
+    let kind = text(fields.get("kind"), "cut tool kind")?;
+    let planes = match kind {
+        "planes" => {
+            let planes = fields.get("planes").and_then(Value::as_array);
+            let planes = planes.ok_or_else(|| Error::new("planes must be an array of [nx, ny, nz, d]"))?;
+            planes.iter().map(tool_plane).collect::<Result<Vec<_>>>()?
+        }
+        "ball" => {
+            slice::ball(vec3(fields.get("center"), "ball center")?, positive(fields.get("radius"), "ball radius")?)
+        }
+        "cylinder" => {
+            let (from, to) = (vec3(fields.get("from"), "cylinder from")?, vec3(fields.get("to"), "cylinder to")?);
+            slice::cylinder(from, to, positive(fields.get("radius"), "cylinder radius")?)
+                .ok_or_else(|| Error::new("a cylinder needs two different ends"))?
+        }
+        "block" => {
+            let size = vec3(fields.get("size"), "block size")?;
+            if size.min_element() <= 0.0 {
+                return Err(Error::new(format!("block size must be above 0 on every side, not {size}")));
+            }
+            let matrix = matrix(fields.get("matrix"))?;
+            check_transform(&matrix)?;
+            slice::block(size, &matrix)
+        }
+        "wedge" => {
+            let (from, to) = (number(fields.get("from"), "wedge from")?, number(fields.get("to"), "wedge to")?);
+            if !(to > from && to - from <= 180.0) {
+                return Err(Error::new(format!(
+                    "a wedge opens by more than 0 and at most 180 degrees, not from {from} to {to}"
+                )));
+            }
+            let axis = match text(fields.get("axis"), "wedge axis")? {
+                "x" => 0,
+                "y" => 1,
+                "z" => 2,
+                other => return Err(Error::new(format!("wedge axis must be x, y or z, not \"{other}\""))),
+            };
+            slice::wedge(from.into(), to.into(), axis, vec3(fields.get("at"), "wedge at")?)
+        }
+        other => return Err(Error::new(format!("unknown cut tool \"{other}\""))),
+    };
+    if !slice::has_volume(&planes) {
+        return Err(Error::new(format!("a cut tool has no volume: nothing is inside these {kind}")));
+    }
+    Ok(planes)
+}
+
+fn tool_plane(value: &Value) -> Result<Vec4> {
+    let values = numbers(Some(value), "a cut plane")?;
+    let &[x, y, z, d] = values.as_slice() else {
+        return Err(Error::new(format!("a cut plane needs four numbers, not {}", values.len())));
+    };
+    let length = Vec3::new(x, y, z).length();
+    if length < 1e-9 {
+        return Err(Error::new("a cut plane needs a direction, not [0, 0, 0]"));
+    }
+    Ok(-Vec4::new(x, y, z, d) / length)
 }
 
 const MAX_SUBDIVIDE: u32 = 4;
@@ -2512,13 +2890,16 @@ fn positions(value: Option<&Value>, what: &str, assets: &mut dyn Assets) -> Resu
     let Some(baked) = baked_of(value) else { return points3_any(value, what) };
     let points = BakedPoses::read(object(baked, "positions.baked")?, assets)?;
     let track = points.track(TrackKind::Points)?;
-    let mut out = Vec::with_capacity(track.items as usize);
+    Ok(baked_points(&points, track, points.at))
+}
+
+fn baked_points(baked: &BakedPoses<'_>, track: &Track, at: f64) -> Vec<Vec3> {
     let mut point = [0.0; 3];
-    for item in 0..track.items {
-        points.bake.values(track, item, points.at, &mut point);
-        out.push(Vec3::from_array(point));
-    }
-    Ok(out)
+    let place = |item| {
+        baked.bake.values(track, item, at, &mut point);
+        Vec3::from_array(point)
+    };
+    (0..track.items).map(place).collect()
 }
 
 fn baked_triangles(value: &Value, frame: f64, assets: &mut dyn Assets) -> Result<Vec<u32>> {
@@ -3293,7 +3674,14 @@ fn baked_placement(fields: &Map<String, Value>, assets: &mut dyn Assets) -> Resu
         let (name, items) = (poses.name, track.items);
         return Err(Error::new(format!("track \"{name}\" has no item {item}; it has {items}")));
     }
-    Ok(poses.bake.matrix(track, item, poses.at).map(|pose| own * pose))
+    let from = match given(baked, "from") {
+        None => None,
+        value => Some(Mat4::from_translation(-vec3(value, "baked from")?)),
+    };
+    Ok(poses.bake.matrix(track, item, poses.at).map(|pose| match from {
+        None => own * pose,
+        Some(from) => own * pose * from,
+    }))
 }
 
 fn matrix(value: Option<&Value>) -> Result<Mat4> {
