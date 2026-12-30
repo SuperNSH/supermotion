@@ -8,6 +8,97 @@ const WORKGROUP_X: u32 = 16;
 const WORKGROUP_Y: u32 = 4;
 pub(crate) const BLOCK_WIDTH: u32 = 8;
 const MAX_CACHED_GROUPS: usize = 16;
+#[cfg(any(target_os = "linux", test))]
+const MAX_EXT_CACHED_GROUPS: usize = 16;
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodePlaneFormat {
+    Nv12 = 0,
+    P010le = 1,
+    Yuv420p = 2,
+    Yuv420p10le = 3,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeMatrix {
+    Bt601 = 0,
+    Bt709 = 1,
+    Bt2020 = 2,
+    Smpte240 = 3,
+    Fcc = 4,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeTransfer {
+    Sdr = 0,
+    Pq = 1,
+    Hlg = 2,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeToneMapping {
+    Auto = 0,
+    None = 1,
+    Aces = 2,
+    Neutral = 3,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DecodeParams {
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub matrix: u32,
+    pub full_range: u32,
+    pub transfer: u32,
+    pub tone_mapping: u32,
+    pub wide_gamut: u32,
+    pub siting_left: u32,
+    pub siting_top: u32,
+    pub peak_nits: f32,
+    pub _pad: u32,
+}
+
+impl DecodeParams {
+    pub fn new(
+        width: u32,
+        height: u32,
+        format: DecodePlaneFormat,
+        matrix: DecodeMatrix,
+        full_range: bool,
+        transfer: DecodeTransfer,
+        tone_mapping: DecodeToneMapping,
+        wide_gamut: bool,
+        siting_left: bool,
+        siting_top: bool,
+        peak_nits: f32,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            format: format as u32,
+            matrix: matrix as u32,
+            full_range: u32::from(full_range),
+            transfer: transfer as u32,
+            tone_mapping: tone_mapping as u32,
+            wide_gamut: u32::from(wide_gamut),
+            siting_left: u32::from(siting_left),
+            siting_top: u32::from(siting_top),
+            peak_nits,
+            _pad: 0,
+        }
+    }
+}
+
+struct DecodeConverter {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+}
 
 struct Converter {
     pipeline: wgpu::ComputePipeline,
@@ -24,6 +115,41 @@ struct BiplanarConverter {
 pub(crate) struct ExternalYuv {
     frame: wgpu::Buffer,
     params: (u32, u32, u32),
+    groups: Vec<(wgpu::Texture, wgpu::Buffer, wgpu::BindGroup)>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl ExternalYuv {
+    fn group(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        texture: &wgpu::Texture,
+        dst: &wgpu::Buffer,
+    ) -> &wgpu::BindGroup {
+        if let Some(index) = self.groups.iter().position(|(t, b, _)| t == texture && b == dst) {
+            if index + 1 != self.groups.len() {
+                let entry = self.groups.remove(index);
+                self.groups.push(entry);
+            }
+            return &self.groups.last().expect("group present").2;
+        }
+        let view = texture.create_view(&Default::default());
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nsh yuv ext"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: dst.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.frame.as_entire_binding() },
+            ],
+        });
+        if self.groups.len() >= MAX_EXT_CACHED_GROUPS {
+            self.groups.remove(0);
+        }
+        self.groups.push((texture.clone(), dst.clone(), group));
+        &self.groups.last().expect("group inserted").2
+    }
 }
 
 pub(crate) struct YuvBuffers {
@@ -361,34 +487,210 @@ pub(crate) fn encode_to_external_nv12(
             mapped_at_creation: false,
         }),
         params: (0, 0, 0),
+        groups: Vec::new(),
     });
     if state.params != (width, height, pitch) {
         let words = [width, height, 0, pitch];
         queue.write_buffer(&state.frame, 0, bytemuck::cast_slice(&words));
         state.params = (width, height, pitch);
+        state.groups.clear();
     }
-    let view = texture.create_view(&Default::default());
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("nsh yuv ext"),
-        layout: &converter.layout,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-            wgpu::BindGroupEntry { binding: 1, resource: dst.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: state.frame.as_entire_binding() },
-        ],
-    });
+    let group = state.group(device, &converter.layout, texture, dst);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh yuv ext") });
     {
         let mut pass = encoder
             .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("nsh yuv ext"), timestamp_writes: None });
         pass.set_pipeline(&converter.pipeline);
-        pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(0, group, &[]);
         let blocks = (width / BLOCK_WIDTH, height / 2);
         pass.dispatch_workgroups(blocks.0.div_ceil(WORKGROUP_X), blocks.1.div_ceil(WORKGROUP_Y), 1);
     }
     let done = Arc::new(AtomicBool::new(false));
     let submission = shared.submit_wgpu_tracked(encoder.finish(), waits, Arc::clone(&done));
     Ok((submission, done))
+}
+
+fn decode_converter(shared: &SharedGpuContext) -> &'static DecodeConverter {
+    static CONVERTER: OnceLock<DecodeConverter> = OnceLock::new();
+    CONVERTER.get_or_init(|| {
+        let device = shared.device();
+        let module = shader_module(device);
+        let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty,
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nsh yuv decode"),
+            entries: &[
+                entry(
+                    5,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
+                entry(
+                    6,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
+                entry(
+                    7,
+                    wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                ),
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nsh yuv decode"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("nsh yuv decode"),
+            layout: Some(&pipeline_layout),
+            module,
+            entry_point: Some("decode_yuv_to_rgba"),
+            compilation_options: Default::default(),
+            cache: shared.wgpu_pipeline_cache(),
+        });
+        shared.save_wgpu_pipeline_cache();
+        DecodeConverter { pipeline, layout }
+    })
+}
+
+pub fn decode_to_rgba_texture(
+    shared: &SharedGpuContext,
+    raw_planes: &[u8],
+    params: DecodeParams,
+    dst: &wgpu::Texture,
+) -> Result<wgpu::SubmissionIndex, String> {
+    if params.width == 0 || params.height == 0 {
+        return Err("decode dimensions must be non-zero".to_owned());
+    }
+    if dst.format() != wgpu::TextureFormat::Rgba8Unorm || (dst.width(), dst.height()) != (params.width, params.height) {
+        return Err(format!(
+            "decode destination texture must be rgba8unorm {}x{}, got {:?}",
+            params.width,
+            params.height,
+            (dst.format(), dst.width(), dst.height())
+        ));
+    }
+    let (device, queue) = (shared.device(), shared.queue());
+    let converter = decode_converter(shared);
+    let padded_len = raw_planes.len().next_multiple_of(4).max(4);
+    let src_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("nsh yuv decode src"),
+        size: padded_len as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    if raw_planes.len() == padded_len {
+        queue.write_buffer(&src_buf, 0, raw_planes);
+    } else {
+        let mut padded = Vec::with_capacity(padded_len);
+        padded.extend_from_slice(raw_planes);
+        padded.resize(padded_len, 0);
+        queue.write_buffer(&src_buf, 0, &padded);
+    }
+    let param_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("nsh yuv decode params"),
+        size: std::mem::size_of::<DecodeParams>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&param_buf, 0, bytemuck::bytes_of(&params));
+
+    let dst_view = dst.create_view(&Default::default());
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("nsh yuv decode"),
+        layout: &converter.layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 5, resource: src_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 6, resource: param_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&dst_view) },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh yuv decode") });
+    {
+        let mut pass = encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("nsh yuv decode"), timestamp_writes: None });
+        pass.set_pipeline(&converter.pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(params.width.div_ceil(WORKGROUP_X), params.height.div_ceil(WORKGROUP_Y), 1);
+    }
+    let (submission, _) = shared.submit_wgpu(encoder.finish(), &mut Vec::new(), false);
+    Ok(submission)
+}
+
+pub fn decode_to_rgba(
+    shared: &SharedGpuContext,
+    raw_planes: &[u8],
+    params: DecodeParams,
+    out_rgba: &mut [u8],
+) -> Result<(), String> {
+    let expected = params.width as usize * params.height as usize * 4;
+    if out_rgba.len() != expected {
+        return Err(format!("output buffer is {} bytes, expected {expected}", out_rgba.len()));
+    }
+    let device = shared.device();
+    let dst = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("nsh yuv decode dst"),
+        size: wgpu::Extent3d { width: params.width, height: params.height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let mut waits = Vec::new();
+    let _ = decode_to_rgba_texture(shared, raw_planes, params, &dst)?;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let row_bytes = params.width * 4;
+    let padded_row = row_bytes.div_ceil(align) * align;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("nsh yuv decode readback"),
+        size: u64::from(padded_row) * u64::from(params.height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh yuv decode readback") });
+    encoder.copy_texture_to_buffer(
+        dst.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row),
+                rows_per_image: Some(params.height),
+            },
+        },
+        wgpu::Extent3d { width: params.width, height: params.height, depth_or_array_layers: 1 },
+    );
+    let (copy_sub, _) = shared.submit_wgpu(encoder.finish(), &mut waits, false);
+    let map_state = Arc::new(AtomicU8::new(crate::gpu_lane::MAP_PENDING));
+    if padded_row == row_bytes {
+        crate::gpu_lane::read_mapped(device, &readback, &map_state, copy_sub, "decoded RGBA", out_rgba)?;
+    } else {
+        let mut temp = vec![0u8; (padded_row * params.height) as usize];
+        crate::gpu_lane::read_mapped(device, &readback, &map_state, copy_sub, "decoded RGBA", &mut temp)?;
+        for (y, dst_row) in out_rgba.chunks_exact_mut(row_bytes as usize).enumerate() {
+            let src_start = y * padded_row as usize;
+            dst_row.copy_from_slice(&temp[src_start..src_start + row_bytes as usize]);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -664,5 +966,150 @@ mod tests {
                 assert!(actual[ext_start + w..ext_start + p].iter().all(|&b| b == 0xA5), "UV padding row {row}");
             }
         }
+    }
+
+    #[test]
+    fn gpu_decode_nv12_and_p010_hdr_tonemap_match_reference_levels() {
+        let Ok(shared) = SharedGpuContext::get() else {
+            return;
+        };
+        let _queue = shared.lock_queue();
+        let (width, height) = (16u32, 8u32);
+        let y_count = (width * height) as usize;
+        let c_count = ((width / 2) * (height / 2)) as usize;
+
+        let mut nv12 = vec![88u8; y_count];
+        for _ in 0..c_count {
+            nv12.push(103);
+            nv12.push(206);
+        }
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        let params_sdr = DecodeParams::new(
+            width,
+            height,
+            DecodePlaneFormat::Nv12,
+            DecodeMatrix::Bt709,
+            false,
+            DecodeTransfer::Sdr,
+            DecodeToneMapping::Auto,
+            false,
+            true,
+            false,
+            1000.0,
+        );
+        decode_to_rgba(shared, &nv12, params_sdr, &mut rgba).expect("decode nv12");
+        for px in rgba.as_chunks::<4>().0 {
+            assert!(px[0].abs_diff(224) <= 2, "{px:?}");
+            assert!(px[1].abs_diff(48) <= 2, "{px:?}");
+            assert!(px[2].abs_diff(32) <= 2, "{px:?}");
+            assert_eq!(px[3], 255);
+        }
+
+        let white_203_nits_pq = 64u16 + (876.0f32 * 0.5807) as u16;
+        let mut p010 = Vec::with_capacity((y_count + c_count * 2) * 2);
+        for _ in 0..y_count {
+            p010.extend_from_slice(&(white_203_nits_pq << 6).to_le_bytes());
+        }
+        for _ in 0..c_count {
+            p010.extend_from_slice(&(512u16 << 6).to_le_bytes());
+            p010.extend_from_slice(&(512u16 << 6).to_le_bytes());
+        }
+        for tone in
+            [DecodeToneMapping::Auto, DecodeToneMapping::Aces, DecodeToneMapping::Neutral, DecodeToneMapping::None]
+        {
+            let mut hdr_rgba = vec![0u8; (width * height * 4) as usize];
+            let params_hdr = DecodeParams::new(
+                width,
+                height,
+                DecodePlaneFormat::P010le,
+                DecodeMatrix::Bt2020,
+                false,
+                DecodeTransfer::Pq,
+                tone,
+                true,
+                true,
+                true,
+                1000.0,
+            );
+            decode_to_rgba(shared, &p010, params_hdr, &mut hdr_rgba).expect("decode p010 hdr");
+            let px = &hdr_rgba[..4];
+            match tone {
+                DecodeToneMapping::Auto => assert!(px[0] > 205 && px[0].abs_diff(px[1]) <= 1, "auto={px:?}"),
+                DecodeToneMapping::None => assert!((146..=150).contains(&px[0]), "none={px:?}"),
+                DecodeToneMapping::Aces => assert!(px[0] > 180 && px[0] < 245, "aces={px:?}"),
+                DecodeToneMapping::Neutral => assert!(px[0] > 190 && px[0].abs_diff(px[1]) <= 1, "neutral={px:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn external_yuv_bind_group_cache_is_bounded_with_lru_and_resets_on_params_change() {
+        let Ok(shared) = SharedGpuContext::get() else {
+            return;
+        };
+        let device = shared.device();
+        let (width, height, pitch) = (16u32, 8u32, 256u32);
+        let ext_bytes = u64::from(pitch) * u64::from(height) * 3 / 2;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("yuv lru src"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: SHARED_TEXTURE_USAGES,
+            view_formats: &[],
+        });
+        let make_dst = || {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("yuv lru dst"),
+                size: ext_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        };
+        let buffers: Vec<_> = (0..=MAX_EXT_CACHED_GROUPS).map(|_| make_dst()).collect();
+        let mut held = None;
+        for buf in &buffers[..MAX_EXT_CACHED_GROUPS] {
+            let (sub, _) =
+                encode_to_external_nv12(shared, &mut held, &tex, buf, pitch, &mut Vec::new()).expect("ext nv12");
+            shared.wait_submission(sub).expect("wait");
+        }
+        assert_eq!(held.as_ref().expect("state").groups.len(), MAX_EXT_CACHED_GROUPS);
+
+        let (sub, _) =
+            encode_to_external_nv12(shared, &mut held, &tex, &buffers[0], pitch, &mut Vec::new()).expect("promote 0");
+        shared.wait_submission(sub).expect("wait");
+        let (sub, _) =
+            encode_to_external_nv12(shared, &mut held, &tex, &buffers[MAX_EXT_CACHED_GROUPS], pitch, &mut Vec::new())
+                .expect("insert extra");
+        shared.wait_submission(sub).expect("wait");
+
+        let groups = &held.as_ref().expect("state").groups;
+        assert_eq!(groups.len(), MAX_EXT_CACHED_GROUPS);
+        assert!(groups.iter().any(|(_, b, _)| *b == buffers[0]), "recently used entry stayed");
+        assert!(!groups.iter().any(|(_, b, _)| *b == buffers[1]), "oldest unused entry evicted");
+
+        let (w2, h2) = (24u32, 10u32);
+        let tex2 = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("yuv lru src 2"),
+            size: wgpu::Extent3d { width: w2, height: h2, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: SHARED_TEXTURE_USAGES,
+            view_formats: &[],
+        });
+        let dst2 = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("yuv lru dst 2"),
+            size: u64::from(pitch) * u64::from(h2) * 3 / 2,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let (sub, _) =
+            encode_to_external_nv12(shared, &mut held, &tex2, &dst2, pitch, &mut Vec::new()).expect("resize");
+        shared.wait_submission(sub).expect("wait");
+        assert_eq!(held.as_ref().expect("state").groups.len(), 1);
     }
 }

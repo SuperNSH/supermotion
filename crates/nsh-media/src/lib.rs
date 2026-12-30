@@ -29,7 +29,7 @@ mod synth;
 mod time;
 mod tone;
 mod util;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 mod windows;
 mod writer;
 mod yuv;
@@ -40,23 +40,25 @@ pub use apple::{
     VtPassthroughEncoder,
 };
 pub use decode::{
-    AudioShape, DecoderKill, Decoders, HARD_DECODER_CAP, MediaShape, ScaledPictures, SourceInfo, VideoShape,
-    VideoSource, probe_shape, probe_source, read_ffmpeg,
+    AudioShape, DecodeMode, DecoderKill, Decoders, HARD_DECODER_CAP, HwDecodeBackend, HwDecodePlaneFormat,
+    HwDecodeProbe, HwDecodeSelection, MediaShape, ScaledPictures, SourceInfo, VideoShape, VideoSource,
+    probe_hw_decoders, probe_hw_decoders_with, probe_shape, probe_source, read_ffmpeg, resolve_hw_decode,
+    resolve_hw_decode_with,
 };
 pub use duck::{ActiveClip, Duck, LoopCurve, active_clips, source_seconds};
 pub use effects::{Compress, EFFECTS_VERSION, Effects, EqBand, EqKind, Reverb, effected_wav};
-pub use encoder::{Backend, Encoder, EncoderCancel, check_backend};
+pub use encoder::{Backend, Encoder, EncoderCancel, SphericalProjection, check_backend};
 pub use error::{MediaError, code};
 pub use ffmpeg::{
     AudioInput, Codec, Container, EncodeSummary, EncoderConfig, FfmpegEncoder, FfmpegProcess, Hardware, Loudness,
     MAX_PLAYBACK_RATE, MIN_PLAYBACK_RATE, PixelFormat, Preset, SubtitleTrack, Tune, WholeMix, add_subtitles,
-    encode_audio, encode_segment_audio, encode_webp, ffmpeg_binary, ffmpeg_installed, join_segments,
-    join_segments_with_audio, resolve_hardware, subtitle_codec,
+    default_bitrate_bps, encode_audio, encode_segment_audio, encode_webp, ffmpeg_binary, ffmpeg_installed,
+    join_segments, join_segments_with_audio, resolve_hardware, subtitle_codec,
 };
 pub use frame::{BufferPool, Frame, FrameLayout};
 #[cfg(target_os = "linux")]
 pub use gstreamer::GStreamerEncoder;
-pub use mp4::splice_mp4;
+pub use mp4::{inject_spherical_metadata, splice_mp4};
 #[cfg(target_os = "linux")]
 pub use nvenc_direct::{
     ExternalMemorySlotSpec, NvencCancel, NvencDirectEncoder, NvencPixelBuffer, NvencPixelPool, nvenc_direct_probe,

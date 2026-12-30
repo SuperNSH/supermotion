@@ -4,7 +4,7 @@ use std::{
     path::Path,
 };
 
-use crate::MediaError;
+use crate::{MediaError, SphericalProjection};
 
 const MAX_MOOV: u64 = 64 * 1024 * 1024;
 const COPY_BUF_LEN: usize = 64 * 1024;
@@ -296,6 +296,249 @@ pub fn splice_mp4<P: AsRef<Path>>(segments: &[P], output: &Path) -> Result<(), M
         if merged.total_mdat_payload.checked_add(8).is_some_and(|n| n <= u64::from(u32::MAX)) { 8u64 } else { 16u64 };
     let (moov, _) = build_faststart_moov(&parsed[0], &merged, ftyp.len() as u64, mdat_header_len)?;
     write_spliced_file(segments, &parsed, ftyp, &moov, merged.total_mdat_payload, output)
+}
+
+pub fn inject_spherical_metadata(path: &Path, projection: SphericalProjection) -> Result<(), MediaError> {
+    let mut file = File::open(path).map_err(|err| MediaError::io(format!("open {}", path.display()), err))?;
+    let Some((at, old)) = find_moov_with_offset(&mut file)
+        .map_err(|err| MediaError::io(format!("scan MP4 boxes in {}", path.display()), err))?
+    else {
+        return Err(invalid(format!("{} does not contain an MP4 moov box", path.display())));
+    };
+    let new = inject_spherical_in_moov(&old, at, projection)?;
+    if new == old {
+        return Ok(());
+    }
+    if new.len() == old.len() {
+        drop(file);
+        let mut writable = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|err| MediaError::io(format!("open {} for writing", path.display()), err))?;
+        writable
+            .seek(SeekFrom::Start(at))
+            .and_then(|_| writable.write_all(&new))
+            .map_err(|err| MediaError::io(format!("update moov in {}", path.display()), err))?;
+        return Ok(());
+    }
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(format!(".{}.spherical", std::process::id()));
+    let mut out = File::create_new(&beside).map_err(|err| MediaError::io(format!("create {}", path.display()), err))?;
+    let done = (|| -> io::Result<()> {
+        file.rewind()?;
+        io::copy(&mut (&mut file).take(at), &mut out)?;
+        out.write_all(&new)?;
+        file.seek(SeekFrom::Start(at + old.len() as u64))?;
+        io::copy(&mut file, &mut out)?;
+        out.flush()?;
+        Ok(())
+    })();
+    drop(out);
+    drop(file);
+    let done = done.and_then(|()| fs::rename(&beside, path));
+    if done.is_err() {
+        let _ = fs::remove_file(&beside);
+    }
+    done.map_err(|err| MediaError::io(format!("write spherical MP4 {}", path.display()), err))
+}
+
+fn find_moov_with_offset(file: &mut File) -> io::Result<Option<(u64, Vec<u8>)>> {
+    let length = file.metadata()?.len();
+    let mut at = 0u64;
+    while length.saturating_sub(at) >= 8 {
+        let mut head = [0u8; 16];
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(&mut head[..8])?;
+        let mut size = u64::from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]));
+        if size == 0 {
+            size = length - at;
+        } else if size == 1 && length - at >= 16 {
+            file.read_exact(&mut head[8..])?;
+            size = u64::from_be_bytes(head[8..16].try_into().unwrap_or([0; 8]));
+        }
+        if size < 8 || size > length - at {
+            break;
+        }
+        if &head[4..8] == b"moov" {
+            if size > MAX_MOOV {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "moov box exceeds limit"));
+            }
+            let mut moov = vec![0u8; size as usize];
+            file.seek(SeekFrom::Start(at))?;
+            file.read_exact(&mut moov)?;
+            return Ok(Some((at, moov)));
+        }
+        at += size;
+    }
+    Ok(None)
+}
+
+fn build_full_box(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Result<Vec<u8>, MediaError> {
+    let mut full = Vec::with_capacity(4 + body.len());
+    let header = (u32::from(version) << 24) | (flags & 0x00ff_ffff);
+    full.extend_from_slice(&header.to_be_bytes());
+    full.extend_from_slice(body);
+    let mut out = Vec::with_capacity(8 + full.len());
+    write_box(&mut out, kind, &full)?;
+    Ok(out)
+}
+
+fn build_spherical_boxes(projection: SphericalProjection) -> Result<Vec<u8>, MediaError> {
+    let st3d = build_full_box(b"st3d", 0, 0, &[projection.stereo_mode()])?;
+    let svhd = build_full_box(b"svhd", 0, 0, b"supermotion\0")?;
+    let prhd = build_full_box(b"prhd", 0, 0, &[0u8; 12])?;
+    let equi = build_full_box(b"equi", 0, 0, &[0u8; 16])?;
+    let mut proj_body = Vec::with_capacity(prhd.len() + equi.len());
+    proj_body.extend_from_slice(&prhd);
+    proj_body.extend_from_slice(&equi);
+    let mut proj = Vec::with_capacity(8 + proj_body.len());
+    write_box(&mut proj, b"proj", &proj_body)?;
+    let mut sv3d_body = Vec::with_capacity(svhd.len() + proj.len());
+    sv3d_body.extend_from_slice(&svhd);
+    sv3d_body.extend_from_slice(&proj);
+    let mut sv3d = Vec::with_capacity(8 + sv3d_body.len());
+    write_box(&mut sv3d, b"sv3d", &sv3d_body)?;
+    let mut both = Vec::with_capacity(st3d.len() + sv3d.len());
+    both.extend_from_slice(&st3d);
+    both.extend_from_slice(&sv3d);
+    Ok(both)
+}
+
+fn is_visual_sample_entry(kind: &[u8; 4]) -> bool {
+    matches!(
+        kind,
+        b"avc1"
+            | b"avc3"
+            | b"hvc1"
+            | b"hev1"
+            | b"av01"
+            | b"vp09"
+            | b"mp4v"
+            | b"apch"
+            | b"apcn"
+            | b"apcs"
+            | b"apco"
+            | b"ap4h"
+    )
+}
+
+fn inject_spherical_in_moov(moov: &[u8], moov_at: u64, projection: SphericalProjection) -> Result<Vec<u8>, MediaError> {
+    let spherical = build_spherical_boxes(projection)?;
+    let mut grown = 0i64;
+    for _ in 0..4 {
+        let mut injected = false;
+        let candidate = rebuild_spherical(moov, grown, moov_at, &spherical, &mut injected)?;
+        if !injected {
+            return Err(invalid("MP4 moov contains no supported video sample entry for spherical metadata"));
+        }
+        let next_grown = candidate.len() as i64 - moov.len() as i64;
+        if next_grown == grown {
+            return Ok(candidate);
+        }
+        grown = next_grown;
+    }
+    Err(invalid("MP4 moov size did not stabilize when patching spherical metadata"))
+}
+
+fn rebuild_spherical(
+    mut input: &[u8],
+    grown: i64,
+    moov_at: u64,
+    spherical: &[u8],
+    injected: &mut bool,
+) -> Result<Vec<u8>, MediaError> {
+    let mut out = Vec::with_capacity(input.len() + spherical.len());
+    while !input.is_empty() {
+        let raw_size = be_u32(input, 0).ok_or_else(|| invalid("truncated MP4 box header"))?;
+        let kind: [u8; 4] = input.get(4..8).ok_or_else(|| invalid("truncated MP4 box type"))?.try_into().unwrap();
+        let (size, header_len) = match raw_size {
+            0 => (input.len(), 8usize),
+            1 => {
+                let large = be_u64(input, 8)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| invalid("invalid extended MP4 box size"))?;
+                (large, 16usize)
+            }
+            n => (n as usize, 8usize),
+        };
+        let (one, rest) = input.split_at_checked(size).ok_or_else(|| invalid("truncated MP4 box payload"))?;
+        if size < header_len {
+            return Err(invalid("malformed MP4 box size"));
+        }
+        let body = &one[header_len..];
+        let new_body = match &kind {
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => {
+                rebuild_spherical(body, grown, moov_at, spherical, injected)?
+            }
+            b"stsd" => {
+                let (fields, inner) = body.split_at_checked(8).ok_or_else(|| invalid("truncated MP4 stsd box"))?;
+                let mut rebuilt = fields.to_vec();
+                rebuilt.extend_from_slice(&rebuild_spherical(inner, grown, moov_at, spherical, injected)?);
+                rebuilt
+            }
+            other if is_visual_sample_entry(other) => {
+                let (fields, inner) = body
+                    .split_at_checked(VISUAL_SAMPLE_ENTRY_HEADER_LEN)
+                    .ok_or_else(|| invalid("truncated MP4 visual sample entry"))?;
+                let mut rebuilt = fields.to_vec();
+                for (child_kind, child_body) in boxes(inner) {
+                    if &child_kind != b"st3d" && &child_kind != b"sv3d" {
+                        write_box(&mut rebuilt, &child_kind, child_body)?;
+                    }
+                }
+                rebuilt.extend_from_slice(spherical);
+                *injected = true;
+                rebuilt
+            }
+            b"stco" => return_patched_offsets(&mut out, body, 4, grown, moov_at, &mut input, rest)?,
+            b"co64" => return_patched_offsets(&mut out, body, 8, grown, moov_at, &mut input, rest)?,
+            b"mvex" => return Err(invalid("cannot inject spherical metadata into fragmented MP4")),
+            _ => body.to_vec(),
+        };
+        if &kind != b"stco" && &kind != b"co64" {
+            write_box(&mut out, &kind, &new_body)?;
+            input = rest;
+        }
+    }
+    Ok(out)
+}
+
+fn return_patched_offsets<'a>(
+    out: &mut Vec<u8>,
+    body: &[u8],
+    width: usize,
+    grown: i64,
+    moov_at: u64,
+    input: &mut &'a [u8],
+    rest: &'a [u8],
+) -> Result<Vec<u8>, MediaError> {
+    let count = be_u32(body, 4).ok_or_else(|| invalid("truncated chunk offset table"))? as usize;
+    let table_len = count
+        .checked_mul(width)
+        .and_then(|n| n.checked_add(8))
+        .ok_or_else(|| invalid("chunk offset table overflow"))?;
+    if body.len() < table_len {
+        return Err(invalid("truncated chunk offset entries"));
+    }
+    let mut offsets = Vec::with_capacity(count);
+    let mut need_co64 = width == 8;
+    for i in 0..count {
+        let at = 8 + i * width;
+        let offset = if width == 4 { u64::from(be_u32(body, at).unwrap_or(0)) } else { be_u64(body, at).unwrap_or(0) };
+        let moved = if offset > moov_at {
+            offset.checked_add_signed(grown).ok_or_else(|| invalid("chunk offset overflow after spherical patch"))?
+        } else {
+            offset
+        };
+        if moved > u64::from(u32::MAX) {
+            need_co64 = true;
+        }
+        offsets.push(moved);
+    }
+    let (kind, patched_body) = build_chunk_offsets(need_co64, &offsets)?;
+    write_box(out, &kind, &patched_body)?;
+    *input = rest;
+    Ok(Vec::new())
 }
 
 fn scan_top_level(path: &Path, segment_index: usize) -> Result<TopLevel, MediaError> {
@@ -2144,5 +2387,99 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("outside mdat"));
+    }
+
+    #[test]
+    fn injects_sv3d_and_st3d_into_faststart_and_tail_moov_and_updates_stco() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spherical.mp4");
+
+        let tail_bytes = build_segment_bytes(&SegmentSpec {
+            mvhd_timescale: 1000,
+            mdhd_timescale: 30_000,
+            codec: *b"avc1",
+            width: 1920,
+            height: 960,
+            config_kind: *b"avcC",
+            config: default_avcc(),
+            samples: &[b"frame-0", b"frame-1"],
+            stts: &[(2, 1000)],
+            stss: Some(&[1]),
+            ctts: None,
+            stsc: &[(1, 2, 1)],
+            use_co64: false,
+            elst: None,
+            extra_trak: None,
+            extra_moov_box: None,
+        });
+        fs::write(&path, &tail_bytes).unwrap();
+        inject_spherical_metadata(&path, SphericalProjection::TopBottom).unwrap();
+
+        let parsed_tail = parse_segment(&path, 0).unwrap();
+        let stsd = boxes(&parsed_tail.format.stsd_body[8..]);
+        let entry_children = boxes(&stsd[0].1[VISUAL_SAMPLE_ENTRY_HEADER_LEN..]);
+        let st3d = body_of(&entry_children, b"st3d").expect("st3d present");
+        assert_eq!(st3d, &[0, 0, 0, 0, 1]);
+        let sv3d = body_of(&entry_children, b"sv3d").expect("sv3d present");
+        let sv3d_children = boxes(sv3d);
+        assert!(body_of(&sv3d_children, b"svhd").is_some());
+        let proj = body_of(&sv3d_children, b"proj").expect("proj present");
+        let proj_children = boxes(proj);
+        assert!(body_of(&proj_children, b"prhd").is_some());
+        assert!(body_of(&proj_children, b"equi").is_some());
+        assert_eq!(read_samples_from_file(&path, &parsed_tail), vec![b"frame-0".to_vec(), b"frame-1".to_vec()]);
+
+        let fast_path = dir.path().join("spherical-faststart.mp4");
+        let ftyp = boxed(b"ftyp", b"isom\0\0\x02\0isomiso2avc1mp41");
+        let top = scan_top_level(&path, 0).unwrap();
+        let mdat_payload = b"fast-0fast-1";
+        let moov_placeholder = boxed(b"moov", &top.moov_body);
+        let first_offset = (ftyp.len() + moov_placeholder.len() + 8) as u64;
+        let mut stbl = Vec::new();
+        stbl.extend_from_slice(&boxed(b"stsd", &make_video_stsd(b"avc1", 1920, 960, b"avcC", &default_avcc())));
+        stbl.extend_from_slice(&boxed(b"stts", &build_stts(&[(2, 1000)]).unwrap()));
+        stbl.extend_from_slice(&boxed(
+            b"stsc",
+            &build_stsc(&[StscEntry { first_chunk: 1, samples_per_chunk: 2, sample_desc_index: 1 }]).unwrap(),
+        ));
+        stbl.extend_from_slice(&boxed(b"stsz", &build_stsz(&[6, 6]).unwrap()));
+        let (_, stco_body) = build_chunk_offsets(false, &[first_offset]).unwrap();
+        stbl.extend_from_slice(&boxed(b"stco", &stco_body));
+        let minf = [boxed(b"vmhd", &[0u8; 12]), boxed(b"stbl", &stbl)].concat();
+        let mdia =
+            [boxed(b"mdhd", &make_mdhd_v0(30_000, 2000)), boxed(b"hdlr", &make_hdlr(b"vide")), boxed(b"minf", &minf)]
+                .concat();
+        let trak = boxed(b"trak", &[boxed(b"tkhd", &make_tkhd_v0(1, 2000)), boxed(b"mdia", &mdia)].concat());
+        let moov = boxed(b"moov", &[boxed(b"mvhd", &make_mvhd_v0(30_000, 2000)), trak].concat());
+        let actual_first = (ftyp.len() + moov.len() + 8) as u64;
+        let mut fast_moov_stbl = Vec::new();
+        fast_moov_stbl
+            .extend_from_slice(&boxed(b"stsd", &make_video_stsd(b"avc1", 1920, 960, b"avcC", &default_avcc())));
+        fast_moov_stbl.extend_from_slice(&boxed(b"stts", &build_stts(&[(2, 1000)]).unwrap()));
+        fast_moov_stbl.extend_from_slice(&boxed(
+            b"stsc",
+            &build_stsc(&[StscEntry { first_chunk: 1, samples_per_chunk: 2, sample_desc_index: 1 }]).unwrap(),
+        ));
+        fast_moov_stbl.extend_from_slice(&boxed(b"stsz", &build_stsz(&[6, 6]).unwrap()));
+        let (_, actual_stco) = build_chunk_offsets(false, &[actual_first]).unwrap();
+        fast_moov_stbl.extend_from_slice(&boxed(b"stco", &actual_stco));
+        let fast_minf = [boxed(b"vmhd", &[0u8; 12]), boxed(b"stbl", &fast_moov_stbl)].concat();
+        let fast_mdia = [
+            boxed(b"mdhd", &make_mdhd_v0(30_000, 2000)),
+            boxed(b"hdlr", &make_hdlr(b"vide")),
+            boxed(b"minf", &fast_minf),
+        ]
+        .concat();
+        let fast_trak = boxed(b"trak", &[boxed(b"tkhd", &make_tkhd_v0(1, 2000)), boxed(b"mdia", &fast_mdia)].concat());
+        let fast_moov = boxed(b"moov", &[boxed(b"mvhd", &make_mvhd_v0(30_000, 2000)), fast_trak].concat());
+        let mdat = boxed(b"mdat", mdat_payload);
+        fs::write(&fast_path, [&ftyp[..], &fast_moov, &mdat].concat()).unwrap();
+
+        inject_spherical_metadata(&fast_path, SphericalProjection::LeftRight).unwrap();
+        let parsed_fast = parse_segment(&fast_path, 0).unwrap();
+        let fast_stsd = boxes(&parsed_fast.format.stsd_body[8..]);
+        let fast_children = boxes(&fast_stsd[0].1[VISUAL_SAMPLE_ENTRY_HEADER_LEN..]);
+        assert_eq!(body_of(&fast_children, b"st3d").unwrap(), &[0, 0, 0, 0, 2]);
+        assert_eq!(read_samples_from_file(&fast_path, &parsed_fast), vec![b"fast-0".to_vec(), b"fast-1".to_vec()]);
     }
 }

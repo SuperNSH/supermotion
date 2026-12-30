@@ -710,11 +710,17 @@ fn apply_encode_config(
         cfg.write_u32(rc + RC_AVERAGE_BIT_RATE_OFFSET, 0);
         cfg.write_u8(rc + RC_TARGET_QUALITY_OFFSET, 0);
         cfg.write_u8(rc + RC_TARGET_QUALITY_LSB_OFFSET, 0);
-    } else {
-        let cq = nvenc_cq(config.codec, config.crf);
+    } else if let Some(crf) = config.crf {
+        let cq = nvenc_cq(config.codec, Some(crf));
         cfg.write_u32(rc + RC_RATE_CONTROL_MODE_OFFSET, NV_ENC_PARAMS_RC_VBR);
         cfg.write_u32(rc + RC_AVERAGE_BIT_RATE_OFFSET, 0);
         cfg.write_u8(rc + RC_TARGET_QUALITY_OFFSET, cq);
+        cfg.write_u8(rc + RC_TARGET_QUALITY_LSB_OFFSET, 0);
+    } else {
+        let default_bps = crate::default_bitrate_bps(config.size.width, config.size.height, config.fps, config.codec);
+        cfg.write_u32(rc + RC_RATE_CONTROL_MODE_OFFSET, NV_ENC_PARAMS_RC_VBR);
+        cfg.write_u32(rc + RC_AVERAGE_BIT_RATE_OFFSET, default_bps.min(u64::from(u32::MAX)) as u32);
+        cfg.write_u8(rc + RC_TARGET_QUALITY_OFFSET, 0);
         cfg.write_u8(rc + RC_TARGET_QUALITY_LSB_OFFSET, 0);
     }
 
@@ -2413,6 +2419,9 @@ impl NvencDirectEncoder {
                 self.frames_written, self.config.frames
             )));
         }
+        if let Some(projection) = self.config.spherical {
+            crate::mp4::inject_spherical_metadata(&self.config.output, projection)?;
+        }
         let bytes = std::fs::metadata(&self.config.output)
             .map_err(|error| MediaError::io(format!("stat {}", self.config.output.display()), error))?
             .len();
@@ -2573,7 +2582,7 @@ impl Drop for NvencDirectEncoder {
 
 #[cfg(target_os = "linux")]
 fn enlarge_muxer_pipe(pipe: &ChildStdin) {
-    const PIPE_BUF_SIZES: [libc::c_int; 2] = [1 << 20, 512 << 10];
+    const PIPE_BUF_SIZES: [libc::c_int; 3] = [4 << 20, 1 << 20, 512 << 10];
     // SAFETY: `pipe` is an open pipe fd and `F_SETPIPE_SZ` accepts a single `c_int` byte count.
     unsafe {
         for size in PIPE_BUF_SIZES {
@@ -2843,6 +2852,16 @@ mod tests {
         assert_eq!(bcfg.read_u32(40 + 28), 24_000_000);
         assert_eq!(bcfg.read_u32(168 + 200), 0);
         assert_eq!(bcfg.read_u16(40 + 90), 0);
+
+        let mut scaled_default = test_config("out.mp4", Codec::H264, 30);
+        scaled_default.size = FrameSize::new(3840, 2160);
+        scaled_default.fps = Fps::new(60, 1);
+        scaled_default.crf = None;
+        scaled_default.bitrate = None;
+        let mut scfg = EncodeConfigBuf::new_versioned(NV_ENC_CONFIG_VER);
+        apply_encode_config(&mut scfg, &scaled_default, 1).unwrap();
+        assert_eq!(scfg.read_u32(40 + 20), crate::default_bitrate_bps(3840, 2160, Fps::new(60, 1), Codec::H264) as u32);
+        assert_eq!(scfg.read_u8(40 + 88), 0);
 
         let mut draft = test_config("out.mp4", Codec::H264, 120);
         draft.draft = true;

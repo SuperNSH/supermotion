@@ -1,6 +1,4 @@
-//! The native Windows encoder: Media Foundation's sink writer, with H.264 or HEVC and AAC in an MP4. The audio is
-//! mixed on its own thread, so throttling on one stream never stalls the other.
-
+#[cfg(target_os = "windows")]
 use std::{
     ffi::c_void,
     iter::once,
@@ -15,23 +13,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "windows")]
 use windows::{
     Win32::{
         Foundation::HMODULE,
         Media::MediaFoundation::{
             CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
-            CODECAPI_AVEncMPVDefaultBPictureCount, ICodecAPI, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaType,
-            IMFSample, IMFSinkWriter, MF_LOW_LATENCY, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
-            MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
-            MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
-            MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
-            MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
-            MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-            MF_SINK_WRITER_ALL_STREAMS, MF_SINK_WRITER_DISABLE_THROTTLING, MF_SINK_WRITER_STATISTICS, MF_VERSION,
-            MFAudioFormat_AAC, MFAudioFormat_PCM, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
-            MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER, MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_HEVC,
-            MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
-            MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_Quality,
+            CODECAPI_AVEncMPVDefaultBPictureCount, ICodecAPI, IMFActivate, IMFAttributes, IMFDXGIDeviceManager,
+            IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter, MF_LOW_LATENCY,
+            MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+            MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
+            MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+            MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+            MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+            MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_ALL_STREAMS, MF_SINK_WRITER_D3D_MANAGER,
+            MF_SINK_WRITER_DISABLE_THROTTLING, MF_SINK_WRITER_STATISTICS, MF_VERSION, MFAudioFormat_AAC,
+            MFAudioFormat_PCM, MFCreateDXGISurfaceBuffer, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
+            MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_FRIENDLY_NAME_Attribute,
+            MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+            MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
+            eAVEncCommonRateControlMode_Quality,
         },
         System::{
             Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
@@ -39,65 +40,152 @@ use windows::{
             Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_UI4},
         },
     },
-    core::{GUID, HRESULT, Interface, PCSTR, PCWSTR},
+    core::{GUID, HRESULT, IUnknown, Interface, PCSTR, PCWSTR, PWSTR},
 };
 
+use crate::{Codec, EncoderConfig, Fps, FrameSize, Hardware, MediaError};
+#[cfg(target_os = "windows")]
 use crate::{
-    Codec, Container, EncodeSummary, EncoderConfig, Fps, Frame, FrameSize, Hardware, MediaError, colour_tags,
+    Container, EncodeSummary, Frame, USER_LOG_TARGET, colour_tags,
     mix::{MIX_RATE, Mixer, to_i16},
     yuv,
 };
 
-/// AAC at 192 kbit/s, the rate of the other paths.
+#[cfg(target_os = "windows")]
 const AAC_BYTES_PER_SECOND: u32 = 24_000;
-/// The AAC-LC profile level indicator that Media Foundation's AAC encoder expects.
+#[cfg(target_os = "windows")]
 const AAC_PROFILE_LEVEL: u32 = 0x29;
-/// The H.264 High profile (eAVEncH264VProfile_High).
+#[cfg(target_os = "windows")]
 const H264_PROFILE_HIGH: u32 = 100;
-/// MF_E_TOPO_CODEC_NOT_FOUND and MF_E_INVALIDMEDIATYPE.
+#[cfg(any(target_os = "windows", test))]
 const CODEC_NOT_FOUND: i32 = 0xC00D_5212_u32 as i32;
+#[cfg(any(target_os = "windows", test))]
 const INVALID_MEDIA_TYPE: i32 = 0xC00D_36B4_u32 as i32;
-/// MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER: the software encoders.
 const ENUM_SOFTWARE: u32 = 0x1 | 0x40;
-/// MFT_ENUM_FLAG_ALL: software and hardware encoders.
+const ENUM_HARDWARE: u32 = 0x4 | 0x40;
 const ENUM_ALL: u32 = 0x3F;
-/// How long a stop waits for the audio thread to end before it is left running.
+#[cfg(target_os = "windows")]
 const STOP_LIMIT: Duration = Duration::from_secs(3);
-/// How long the audio may go without a written frame before the encode fails.
+#[cfg(target_os = "windows")]
 const AUDIO_STALL_LIMIT: Duration = Duration::from_secs(30);
+#[cfg(target_os = "windows")]
 const POLL: Duration = Duration::from_millis(10);
+#[cfg(target_os = "windows")]
 const IDLE_POLL: Duration = Duration::from_millis(50);
+#[cfg(target_os = "windows")]
 const BACKPRESSURE_POLL: Duration = Duration::from_millis(1);
+#[cfg(target_os = "windows")]
 const MAX_QUEUED_SAMPLES: u64 = 12;
+#[cfg(target_os = "windows")]
 const MAX_QUEUED_BYTES: u32 = 64 * 1024 * 1024;
 const NV12_STRIDE_ALIGN: usize = 64;
+#[cfg(target_os = "windows")]
 const MF_64_BYTE_ALIGNMENT: u32 = 63;
+#[cfg(target_os = "windows")]
 const QUALITY_VS_SPEED_DEFAULT: u32 = 33;
+#[cfg(target_os = "windows")]
 const QUALITY_VS_SPEED_DRAFT: u32 = 0;
+#[cfg(target_os = "windows")]
+const MIX_RATE_WINDOWS: u32 = MIX_RATE;
+#[cfg(not(target_os = "windows"))]
+#[cfg_attr(not(test), allow(dead_code))]
+const MIX_RATE_WINDOWS: u32 = 48_000;
 
-/// A video encode through Media Foundation's sink writer. See the module comment.
+#[cfg(target_os = "windows")]
+const D3D_DRIVER_TYPE_HARDWARE: u32 = 1;
+#[cfg(target_os = "windows")]
+const D3D11_SDK_VERSION: u32 = 7;
+#[cfg(target_os = "windows")]
+const D3D11_CREATE_DEVICE_BGRA_SUPPORT: u32 = 0x20;
+#[cfg(target_os = "windows")]
+const D3D11_CREATE_DEVICE_VIDEO_SUPPORT: u32 = 0x800;
+#[cfg(target_os = "windows")]
+const DXGI_FORMAT_NV12: u32 = 103;
+#[cfg(target_os = "windows")]
+const D3D11_USAGE_DEFAULT: u32 = 0;
+#[cfg(target_os = "windows")]
+const D3D11_BIND_SHADER_RESOURCE: u32 = 0x8;
+#[cfg(target_os = "windows")]
+const D3D11_BIND_RENDER_TARGET: u32 = 0x20;
+#[cfg(target_os = "windows")]
+const IID_ID3D10_MULTITHREAD: GUID = GUID::from_u128(0x9b7e4e00_342c_4106_a19f_4f2704f689f0);
+#[cfg(target_os = "windows")]
+const IID_ID3D11_TEXTURE2D: GUID = GUID::from_u128(0x6f15aaf2_d208_4e89_9ab4_489535d34f9c);
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct D3d11Texture2dDesc {
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+    array_size: u32,
+    format: u32,
+    sample_count: u32,
+    sample_quality: u32,
+    usage: u32,
+    bind_flags: u32,
+    cpu_access_flags: u32,
+    misc_flags: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct D3d11SubresourceData {
+    sys_mem: *const c_void,
+    sys_mem_pitch: u32,
+    sys_mem_slice_pitch: u32,
+}
+
+pub(crate) fn check_windows_hardware(hardware: Hardware) -> Result<(), MediaError> {
+    match hardware {
+        Hardware::VideoToolbox => Err(MediaError::invalid_config("VideoToolbox is only available on macOS")),
+        Hardware::Vaapi => Err(MediaError::invalid_config("VAAPI is only available on Linux")),
+        Hardware::Auto | Hardware::Software | Hardware::Nvenc | Hardware::Qsv | Hardware::Amf => Ok(()),
+    }
+}
+
+pub(crate) fn hardware_enum_flags(hardware: Hardware) -> u32 {
+    match hardware {
+        Hardware::Software => ENUM_SOFTWARE,
+        Hardware::Nvenc | Hardware::Qsv | Hardware::Amf => ENUM_HARDWARE,
+        Hardware::Auto | Hardware::VideoToolbox | Hardware::Vaapi => ENUM_ALL,
+    }
+}
+
+pub(crate) fn requires_hardware_mft(hardware: Hardware) -> bool {
+    matches!(hardware, Hardware::Nvenc | Hardware::Qsv | Hardware::Amf)
+}
+
+pub(crate) fn vendor_matches_hardware(hardware: Hardware, friendly_name: &str) -> bool {
+    let lower = friendly_name.to_ascii_lowercase();
+    match hardware {
+        Hardware::Nvenc => lower.contains("nvidia") || lower.contains("nvenc"),
+        Hardware::Qsv => lower.contains("intel") || lower.contains("quick sync") || lower.contains("qsv"),
+        Hardware::Amf => lower.contains("amd") || lower.contains("radeon") || lower.contains("amf"),
+        Hardware::Auto | Hardware::Software | Hardware::VideoToolbox | Hardware::Vaapi => true,
+    }
+}
+
+#[cfg(target_os = "windows")]
 pub struct WindowsEncoder {
     config: EncoderConfig,
-    /// Checked by `new`; moved to the audio thread when the sink opens.
     mixer: Option<Mixer>,
-    /// Set by a cancel, by a failed audio write, or by Drop. Both threads check it.
     stop: Arc<AtomicBool>,
-    /// The audio thread's first error, reported by the next call on the writer thread.
     audio_error: Arc<Mutex<Option<MediaError>>>,
-    /// Created by the first `write_frame`, on the writer thread.
     sink: Option<Sink>,
     frames_written: u64,
     finished: bool,
 }
 
-// SAFETY: `new` creates no COM object. The sink is created by the first `write_frame`, on the writer thread, which
-// owns the encoder from then on; the mixer and the flags are plain Rust values.
+#[cfg(target_os = "windows")]
+// SAFETY: `new` creates no COM object; the sink is created on the writer thread and the flags are plain Rust values.
 unsafe impl Send for WindowsEncoder {}
 
+#[cfg(target_os = "windows")]
 impl WindowsEncoder {
-    /// Checks what can be checked without Media Foundation, then probes that an encoder for the codec is installed.
     pub(crate) fn new(config: EncoderConfig) -> Result<Self, MediaError> {
         config.validate()?;
+        check_windows_hardware(config.hardware)?;
         if !matches!(config.codec, Codec::H264 | Codec::Hevc) {
             return Err(MediaError::invalid_config(format!(
                 "{} is not supported by Media Foundation; use --encoder ffmpeg",
@@ -121,8 +209,14 @@ impl WindowsEncoder {
             Some(Mixer::open(&config.audio, config.duration_s(), config.loudness.as_ref())?)
         };
         if !encoder_installed(config.codec, config.hardware)? {
+            let detail = match config.hardware {
+                Hardware::Nvenc => "NVIDIA NVENC Media Foundation",
+                Hardware::Qsv => "Intel QSV Media Foundation",
+                Hardware::Amf => "AMD AMF Media Foundation",
+                _ => "Media Foundation",
+            };
             return Err(MediaError::invalid_config(format!(
-                "no {} encoder is installed on this Windows; use --encoder ffmpeg",
+                "no {} {detail} encoder is installed on this Windows; use --encoder ffmpeg or --hardware software",
                 codec_label(config.codec)
             )));
         }
@@ -141,12 +235,10 @@ impl WindowsEncoder {
         &self.config
     }
 
-    /// The flag that stops this encode; set from another thread.
     pub(crate) fn cancel_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.stop)
     }
 
-    /// Writes one video frame. The audio is written by its own thread.
     pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
         if self.finished {
             return Err(MediaError::writer("the encoder is already finishing"));
@@ -177,7 +269,6 @@ impl WindowsEncoder {
         Ok(())
     }
 
-    /// Ends the video, waits for the audio thread, and finalises the file.
     pub fn finish(mut self) -> Result<EncodeSummary, MediaError> {
         self.finished = true;
         if self.frames_written != self.config.frames {
@@ -192,6 +283,9 @@ impl WindowsEncoder {
         sink.finish()?;
         colour_tags::tag_bt709(&self.config.output)
             .map_err(|error| MediaError::io(format!("tagging {}", self.config.output.display()), error))?;
+        if let Some(projection) = self.config.spherical {
+            crate::mp4::inject_spherical_metadata(&self.config.output, projection)?;
+        }
         let bytes = std::fs::metadata(&self.config.output)
             .map_err(|error| MediaError::io(format!("stat {}", self.config.output.display()), error))?
             .len();
@@ -203,12 +297,12 @@ impl WindowsEncoder {
         })
     }
 
-    /// The error that ended the encode: the audio thread's, if it failed, else a cancel.
     fn stopped(&self) -> MediaError {
         lock(&self.audio_error).take().unwrap_or_else(|| MediaError::writer("the encode was cancelled"))
     }
 }
 
+#[cfg(target_os = "windows")]
 impl Drop for WindowsEncoder {
     fn drop(&mut self) {
         if self.finished {
@@ -221,33 +315,164 @@ impl Drop for WindowsEncoder {
     }
 }
 
-/// The sink writer, shared with the audio thread. Each thread calls it for its own stream, which Media Foundation
-/// allows, and both threads are initialised as multithreaded (MTA) COM.
+#[cfg(target_os = "windows")]
 #[derive(Clone)]
 struct SharedWriter(IMFSinkWriter);
 
-// SAFETY: the sink writer is an MTA object. The audio thread and the writer thread call it for different streams, and
-// the clone lives in the audio thread only.
+#[cfg(target_os = "windows")]
+// SAFETY: the sink writer is MTA and each thread accesses a different stream.
 unsafe impl Send for SharedWriter {}
 
-/// The writer and its audio thread. Field order matters: the writer is released before `_startup` shuts Media
-/// Foundation and COM down on the writer thread.
+#[cfg(target_os = "windows")]
+struct DxgiDevice {
+    device: IUnknown,
+    manager: IMFDXGIDeviceManager,
+}
+
+#[cfg(target_os = "windows")]
+impl DxgiDevice {
+    fn open(api: &Api) -> Result<Self, String> {
+        let create_d3d11 = api.d3d11_create_device.as_ref().map_err(Clone::clone)?;
+        let create_mgr = api.create_dxgi_manager.as_ref().map_err(Clone::clone)?;
+        let mut raw_device: *mut c_void = ptr::null_mut();
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        // SAFETY: `raw_device` receives an owned ID3D11Device reference; null adapter picks the default hardware GPU.
+        let hr = unsafe {
+            create_d3d11(
+                ptr::null_mut(),
+                D3D_DRIVER_TYPE_HARDWARE,
+                ptr::null_mut(),
+                flags,
+                ptr::null(),
+                0,
+                D3D11_SDK_VERSION,
+                &mut raw_device,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if hr.is_err() || raw_device.is_null() {
+            return Err(format!("D3D11CreateDevice failed (HRESULT 0x{:08X})", hr.0 as u32));
+        }
+        // SAFETY: D3D11CreateDevice succeeded and returned a non-null owned COM pointer.
+        let device = unsafe { IUnknown::from_raw(raw_device) };
+        enable_d3d11_multithread(&device);
+
+        let mut reset_token = 0u32;
+        let mut raw_mgr: *mut c_void = ptr::null_mut();
+        // SAFETY: `reset_token` and `raw_mgr` are valid stack out-pointers.
+        let mgr_hr = unsafe { create_mgr(&mut reset_token, &mut raw_mgr) };
+        if mgr_hr.is_err() || raw_mgr.is_null() {
+            return Err(format!("MFCreateDXGIDeviceManager failed (HRESULT 0x{:08X})", mgr_hr.0 as u32));
+        }
+        // SAFETY: MFCreateDXGIDeviceManager succeeded and returned an owned IMFDXGIDeviceManager reference.
+        let manager = unsafe { IMFDXGIDeviceManager::from_raw(raw_mgr) };
+        // SAFETY: `device` is an active ID3D11Device and `reset_token` came from MFCreateDXGIDeviceManager.
+        unsafe { manager.ResetDevice(&device, reset_token) }
+            .map_err(|err| format!("IMFDXGIDeviceManager::ResetDevice failed ({err})"))?;
+        Ok(Self { device, manager })
+    }
+
+    fn create_nv12_sample(
+        &self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+        time: i64,
+        duration: i64,
+    ) -> Option<IMFSample> {
+        let desc = D3d11Texture2dDesc {
+            width,
+            height,
+            mip_levels: 1,
+            array_size: 1,
+            format: DXGI_FORMAT_NV12,
+            sample_count: 1,
+            sample_quality: 0,
+            usage: D3D11_USAGE_DEFAULT,
+            bind_flags: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
+            cpu_access_flags: 0,
+            misc_flags: 0,
+        };
+        let init = D3d11SubresourceData {
+            sys_mem: bytes.as_ptr().cast(),
+            sys_mem_pitch: stride as u32,
+            sys_mem_slice_pitch: 0,
+        };
+        let raw_device = self.device.as_raw();
+        let vtable = unsafe { *(raw_device as *const *const *const c_void) };
+        // SAFETY: ID3D11Device vtable slot 5 is CreateTexture2D(This, pDesc, pInitialData, ppTexture2D).
+        let create_tex2d: unsafe extern "system" fn(
+            *mut c_void,
+            *const D3d11Texture2dDesc,
+            *const D3d11SubresourceData,
+            *mut *mut c_void,
+        ) -> HRESULT = unsafe { std::mem::transmute(*vtable.add(5)) };
+        let mut raw_tex: *mut c_void = ptr::null_mut();
+        // SAFETY: `desc` and `init` describe the contiguous NV12 buffer `bytes` for `CreateTexture2D`.
+        let hr = unsafe { create_tex2d(raw_device, &desc, &init, &mut raw_tex) };
+        if hr.is_err() || raw_tex.is_null() {
+            return None;
+        }
+        // SAFETY: CreateTexture2D succeeded and returned an owned ID3D11Texture2D COM pointer.
+        let tex = unsafe { IUnknown::from_raw(raw_tex) };
+        // SAFETY: `tex` implements ID3D11Texture2D (`IID_ID3D11_TEXTURE2D`) and stays live until buffer drops.
+        let buffer = unsafe { MFCreateDXGISurfaceBuffer(&IID_ID3D11_TEXTURE2D, &tex, 0, false) }.ok()?;
+        // SAFETY: `buffer` is a live IMFMediaBuffer wrapping `tex`; `GetMaxLength` returns the DXGI surface's byte length.
+        let max_len = unsafe { buffer.GetMaxLength() }.ok()?;
+        // SAFETY: `max_len` is within the buffer's maximum capacity.
+        unsafe { buffer.SetCurrentLength(max_len) }.ok()?;
+        let api = api().ok()?;
+        let mut sample_raw: *mut c_void = ptr::null_mut();
+        // SAFETY: `sample_raw` is a valid out pointer.
+        if unsafe { (api.create_sample)(&mut sample_raw) }.is_err() || sample_raw.is_null() {
+            return None;
+        }
+        // SAFETY: create_sample succeeded and returned an owned IMFSample pointer.
+        let sample = unsafe { IMFSample::from_raw(sample_raw) };
+        // SAFETY: sample and buffer are live COM objects; times are in 100 ns units.
+        unsafe {
+            sample.AddBuffer(&buffer).ok()?;
+            sample.SetSampleTime(time).ok()?;
+            sample.SetSampleDuration(duration).ok()?;
+        }
+        Some(sample)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn enable_d3d11_multithread(device: &IUnknown) {
+    let mut raw_mt: *mut c_void = ptr::null_mut();
+    // SAFETY: queries ID3D10Multithread from a live ID3D11Device.
+    if unsafe { device.query(&IID_ID3D10_MULTITHREAD, &mut raw_mt) }.is_ok() && !raw_mt.is_null() {
+        // SAFETY: `raw_mt` is an owned ID3D10Multithread reference.
+        let mt = unsafe { IUnknown::from_raw(raw_mt) };
+        let ptr = mt.as_raw();
+        // SAFETY: ID3D10Multithread vtable slot 5 is SetMultithreadProtected(BOOL) -> BOOL.
+        unsafe {
+            let vtable = *(ptr as *const *const *const c_void);
+            let set_mt: unsafe extern "system" fn(*mut c_void, i32) -> i32 = std::mem::transmute(*vtable.add(5));
+            let _ = set_mt(ptr, 1);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 struct Sink {
     writer: SharedWriter,
+    dxgi: Option<DxgiDevice>,
     video_stream: u32,
     audio: Option<JoinHandle<()>>,
-    /// Set by a cancel, a failed write, or a failed finish: both threads stop, and a blocked write is flushed.
     stop: Arc<AtomicBool>,
-    /// Set by finish once the video has ended: the audio thread may end after its work.
     release: Arc<AtomicBool>,
-    /// Audio frames written so far; finish waits no longer than `AUDIO_STALL_LIMIT` without a change.
     progress: Arc<AtomicU64>,
     audio_error: Arc<Mutex<Option<MediaError>>>,
     _startup: Startup,
 }
 
+#[cfg(target_os = "windows")]
 impl Sink {
-    /// Opens the file and its streams, and starts the audio thread with the mixer.
     fn open(
         config: &EncoderConfig,
         mixer: Option<Mixer>,
@@ -257,7 +482,27 @@ impl Sink {
         let api = api()?;
         remove_reserved(&config.output)?;
         let startup = Startup::new(api)?;
-        let attributes = sink_attributes(api, config)?;
+        let dxgi = if config.hardware == Hardware::Software {
+            None
+        } else {
+            match DxgiDevice::open(api) {
+                Ok(dxgi) => Some(dxgi),
+                Err(reason) => {
+                    if requires_hardware_mft(config.hardware) {
+                        return Err(MediaError::native(format!(
+                            "Media Foundation D3D11/DXGI initialization failed for {}: {reason}",
+                            codec_label(config.codec)
+                        )));
+                    }
+                    log::warn!(
+                        target: USER_LOG_TARGET,
+                        "Windows Media Foundation D3D11/DXGI device unavailable ({reason}); continuing without DXGI device manager"
+                    );
+                    None
+                }
+            }
+        };
+        let attributes = sink_attributes(api, config, dxgi.as_ref())?;
         let url: Vec<u16> = config.output.as_os_str().encode_wide().chain(once(0)).collect();
         let mut raw: *mut c_void = ptr::null_mut();
         // SAFETY: the URL is NUL-terminated and lives for the call; no byte stream is given; the attributes are live.
@@ -297,18 +542,23 @@ impl Sink {
             }
             _ => None,
         };
-        Ok(Self { writer, video_stream, audio, stop, release, progress, audio_error, _startup: startup })
+        Ok(Self { writer, dxgi, video_stream, audio, stop, release, progress, audio_error, _startup: startup })
     }
 
     fn write_video(&self, index: u64, frame: &Frame, fps: Fps) -> Result<(), MediaError> {
         let stride = aligned_nv12_stride(frame.size().width);
         let bytes = yuv::nv12(frame, stride)?;
         let start = video_time(index, fps);
-        let sample = sample_from(&bytes, start, video_time(index + 1, fps) - start)?;
+        let duration = video_time(index + 1, fps) - start;
+        let sample = match self.dxgi.as_ref().and_then(|dxgi| {
+            dxgi.create_nv12_sample(&bytes, frame.size().width, frame.size().height, stride, start, duration)
+        }) {
+            Some(dxgi_sample) => dxgi_sample,
+            None => sample_from(&bytes, start, duration)?,
+        };
         write_sample(&self.writer.0, self.video_stream, &sample, &self.stop)
     }
 
-    /// Ends the video stream, waits for the audio thread, and finalises the file.
     fn finish(mut self) -> Result<(), MediaError> {
         // SAFETY: NotifyEndOfSegment marks the end of the video stream; no video sample follows it.
         if let Err(error) = unsafe { self.writer.0.NotifyEndOfSegment(self.video_stream) } {
@@ -331,7 +581,6 @@ impl Sink {
         unsafe { self.writer.0.Finalize() }.map_err(|error| mf_error("finishing the file", &error, None))
     }
 
-    /// Waits for the audio thread. It fails when no audio frame is written for `AUDIO_STALL_LIMIT`.
     fn wait_audio(&self, audio: JoinHandle<()>) -> Result<(), MediaError> {
         let mut seen = self.progress.load(Ordering::Acquire);
         let mut changed = Instant::now();
@@ -361,7 +610,6 @@ impl Sink {
         }
     }
 
-    /// Stops both threads and releases the audio thread within `STOP_LIMIT`. A thread that does not end is left running.
     fn halt(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.release.store(true, Ordering::Release);
@@ -374,14 +622,12 @@ impl Sink {
         }
     }
 
-    /// Releases the writer after an encode that did not finish.
     fn abandon(mut self) {
         self.halt();
     }
 }
 
-/// The audio thread: the mix is written, then the thread holds its stream open until the encode ends or stops. On a
-/// failure or a stop it flushes the writer, which releases a write that the video thread is blocked in.
+#[cfg(target_os = "windows")]
 fn run_audio_thread(
     writer: SharedWriter,
     mixer: Mixer,
@@ -397,7 +643,6 @@ fn run_audio_thread(
             if outcome.is_err() || stop.load(Ordering::Acquire) {
                 flush_all(&writer.0);
             }
-            // The clone is released before COM is undone on this thread.
             drop(writer);
             drop(com);
             outcome
@@ -413,6 +658,7 @@ fn run_audio_thread(
     }
 }
 
+#[cfg(target_os = "windows")]
 fn audio_session(
     writer: &SharedWriter,
     mixer: Mixer,
@@ -428,7 +674,7 @@ fn audio_session(
     Ok(())
 }
 
-/// Writes the mix to the audio stream, as fast as the writer takes it, then ends the stream.
+#[cfg(target_os = "windows")]
 fn write_audio(
     writer: &SharedWriter,
     mut mixer: Mixer,
@@ -454,15 +700,16 @@ fn write_audio(
     unsafe { writer.0.NotifyEndOfSegment(stream) }.map_err(|error| mf_error("ending the audio", &error, None))
 }
 
-/// Flushes every stream of the writer, which ends any write that is blocked. An error leaves the wait to its limit.
+#[cfg(target_os = "windows")]
 fn flush_all(writer: &IMFSinkWriter) {
     // SAFETY: flushing every stream is allowed at any time on a live writer.
     let _ = unsafe { writer.Flush(MF_SINK_WRITER_ALL_STREAMS.0) };
 }
 
-/// COM on the current thread, as a multithreaded apartment. Undone by Drop on the same thread.
+#[cfg(target_os = "windows")]
 struct Com;
 
+#[cfg(target_os = "windows")]
 impl Com {
     fn new() -> Result<Self, MediaError> {
         // SAFETY: initialises COM on this thread; Drop undoes it on the same thread.
@@ -473,6 +720,7 @@ impl Com {
     }
 }
 
+#[cfg(target_os = "windows")]
 impl Drop for Com {
     fn drop(&mut self) {
         // SAFETY: balances the successful CoInitializeEx on this thread.
@@ -480,12 +728,13 @@ impl Drop for Com {
     }
 }
 
-/// Media Foundation for the process, started on the writer thread. Drop shuts it down, then COM is undone.
+#[cfg(target_os = "windows")]
 struct Startup {
     api: &'static Api,
     _com: Com,
 }
 
+#[cfg(target_os = "windows")]
 impl Startup {
     fn new(api: &'static Api) -> Result<Self, MediaError> {
         let com = Com::new()?;
@@ -495,15 +744,32 @@ impl Startup {
     }
 }
 
+#[cfg(target_os = "windows")]
 impl Drop for Startup {
     fn drop(&mut self) {
-        // SAFETY: balances the MFStartup in Startup::new. A failed shutdown has nothing left to undo.
+        // SAFETY: balances the MFStartup in Startup::new.
         let _ = unsafe { (self.api.shutdown)() };
     }
 }
 
-/// The Media Foundation entry points this encoder calls, resolved by name from mfplat.dll and mfreadwrite.dll. A
-/// static import would stop the executable from starting on a machine without them.
+#[cfg(target_os = "windows")]
+type D3d11CreateDeviceFn = unsafe extern "system" fn(
+    *mut c_void,
+    u32,
+    *mut c_void,
+    u32,
+    *const u32,
+    u32,
+    u32,
+    *mut *mut c_void,
+    *mut u32,
+    *mut *mut c_void,
+) -> HRESULT;
+
+#[cfg(target_os = "windows")]
+type CreateDxgiManagerFn = unsafe extern "system" fn(*mut u32, *mut *mut c_void) -> HRESULT;
+
+#[cfg(target_os = "windows")]
 struct Api {
     startup: unsafe extern "system" fn(u32, u32) -> HRESULT,
     shutdown: unsafe extern "system" fn() -> HRESULT,
@@ -520,18 +786,24 @@ struct Api {
         *mut *mut *mut c_void,
         *mut u32,
     ) -> HRESULT,
+    create_dxgi_manager: Result<CreateDxgiManagerFn, String>,
+    d3d11_create_device: Result<D3d11CreateDeviceFn, String>,
 }
 
+#[cfg(target_os = "windows")]
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 
-/// The Media Foundation entry points, loaded on first use. Missing ones are a typed error.
+#[cfg(target_os = "windows")]
 fn api() -> Result<&'static Api, MediaError> {
     API.get_or_init(load_api).as_ref().map_err(|message| MediaError::native(message.clone()))
 }
 
+#[cfg(target_os = "windows")]
 fn load_api() -> Result<Api, String> {
     let mfplat = module("mfplat.dll")?;
     let mfreadwrite = module("mfreadwrite.dll")?;
+    let create_dxgi_manager = symbol(mfplat, "MFCreateDXGIDeviceManager");
+    let d3d11_create_device = module("d3d11.dll").and_then(|d3d11| symbol(d3d11, "D3D11CreateDevice"));
     Ok(Api {
         startup: symbol(mfplat, "MFStartup")?,
         shutdown: symbol(mfplat, "MFShutdown")?,
@@ -541,10 +813,12 @@ fn load_api() -> Result<Api, String> {
         create_sample: symbol(mfplat, "MFCreateSample")?,
         create_sink_writer: symbol(mfreadwrite, "MFCreateSinkWriterFromURL")?,
         enum_encoders: symbol(mfplat, "MFTEnumEx")?,
+        create_dxgi_manager,
+        d3d11_create_device,
     })
 }
 
-/// Loads a DLL from the system directory only, never from the current directory or PATH.
+#[cfg(target_os = "windows")]
 fn module(name: &str) -> Result<HMODULE, String> {
     let wide: Vec<u16> = name.encode_utf16().chain(once(0)).collect();
     // SAFETY: the name is NUL-terminated and lives for the call; no file handle is given.
@@ -552,6 +826,7 @@ fn module(name: &str) -> Result<HMODULE, String> {
         .map_err(|error| format!("Media Foundation is not installed: {name} could not be loaded ({error})"))
 }
 
+#[cfg(target_os = "windows")]
 fn symbol<T: Copy>(module: HMODULE, name: &str) -> Result<T, String> {
     let mut bytes = name.as_bytes().to_vec();
     bytes.push(0);
@@ -562,15 +837,31 @@ fn symbol<T: Copy>(module: HMODULE, name: &str) -> Result<T, String> {
     Ok(unsafe { std::mem::transmute_copy::<unsafe extern "system" fn() -> isize, T>(&address) })
 }
 
-/// Whether an encoder for `codec` is installed: a software one only under the Software option. The probe runs on its
-/// own thread, which starts and stops Media Foundation itself.
+#[cfg(target_os = "windows")]
+fn activate_friendly_name(activate: &IMFActivate) -> Option<String> {
+    let mut raw_ptr = PWSTR::null();
+    let mut len = 0u32;
+    // SAFETY: GetAllocatedString allocates a wide string via CoTaskMemAlloc that we free below.
+    unsafe { activate.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut raw_ptr, &mut len) }.ok()?;
+    if raw_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `raw_ptr` is NUL-terminated UTF-16 allocated by GetAllocatedString.
+    let text = unsafe { raw_ptr.to_string() }.ok();
+    // SAFETY: `raw_ptr` was allocated with CoTaskMemAlloc by GetAllocatedString.
+    unsafe { CoTaskMemFree(Some(raw_ptr.as_ptr().cast())) };
+    text
+}
+
+#[cfg(target_os = "windows")]
 fn encoder_installed(codec: Codec, hardware: Hardware) -> Result<bool, MediaError> {
     let api = api()?;
     let subtype = match codec {
         Codec::Hevc => MFVideoFormat_HEVC,
         _ => MFVideoFormat_H264,
     };
-    let flags = if hardware == Hardware::Software { ENUM_SOFTWARE } else { ENUM_ALL };
+    let flags = hardware_enum_flags(hardware);
+    let _ = MFT_ENUM_FLAG_HARDWARE;
     thread::scope(|scope| {
         scope
             .spawn(move || -> Result<bool, MediaError> {
@@ -593,33 +884,50 @@ fn encoder_installed(codec: Codec, hardware: Hardware) -> Result<bool, MediaErro
                     "looking for an encoder",
                     None,
                 )?;
+                let mut matched = false;
                 for index in 0..count as usize {
                     // SAFETY: MFTEnumEx returns `count` owned IMFActivate references in its array.
-                    drop(unsafe { IMFActivate::from_raw(*activates.add(index)) });
+                    let activate = unsafe { IMFActivate::from_raw(*activates.add(index)) };
+                    if !requires_hardware_mft(hardware) {
+                        matched = true;
+                    } else if let Some(name) = activate_friendly_name(&activate)
+                        && vendor_matches_hardware(hardware, &name)
+                    {
+                        matched = true;
+                    }
+                    drop(activate);
                 }
                 if !activates.is_null() {
                     // SAFETY: the array was allocated by MFTEnumEx with CoTaskMemAlloc.
                     unsafe { CoTaskMemFree(Some(activates.cast_const().cast())) };
                 }
-                Ok(count > 0)
+                Ok(matched)
             })
             .join()
             .unwrap_or_else(|_| Err(MediaError::writer("the encoder probe thread panicked")))
     })
 }
 
-fn sink_attributes(api: &Api, config: &EncoderConfig) -> Result<IMFAttributes, MediaError> {
-    let attributes = attributes(api, 3)?;
+#[cfg(target_os = "windows")]
+fn sink_attributes(api: &Api, config: &EncoderConfig, dxgi: Option<&DxgiDevice>) -> Result<IMFAttributes, MediaError> {
+    let count = if dxgi.is_some() { 4 } else { 3 };
+    let attributes = attributes(api, count)?;
     set_u32(&attributes, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, u32::from(config.hardware != Hardware::Software))?;
     // why: Media Foundation's built-in throttler sleeps on Windows' coarse 15.6 ms timer; write_sample bounds queues instead.
     set_u32(&attributes, &MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
     if config.draft {
         let _ = set_u32(&attributes, &MF_LOW_LATENCY, 1);
     }
+    if let Some(dxgi) = dxgi {
+        // SAFETY: `dxgi.manager` is a live IMFDXGIDeviceManager on this thread.
+        unsafe { attributes.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &dxgi.manager) }
+            .map_err(|error| mf_error("attaching the DXGI device manager", &error, None))?;
+    }
     // why: MF_MPEG4SINK_MOOV_BEFORE_MDAT fails Finalize() with E_ACCESSDENIED (0x80070005) on MFCreateSinkWriterFromURL's byte stream.
     Ok(attributes)
 }
 
+#[cfg(target_os = "windows")]
 fn add_video_stream(writer: &IMFSinkWriter, config: &EncoderConfig) -> Result<u32, MediaError> {
     let subject = Some((codec_label(config.codec), Some(config.size)));
     let (subtype, profile) = match config.codec {
@@ -644,6 +952,7 @@ fn add_video_stream(writer: &IMFSinkWriter, config: &EncoderConfig) -> Result<u3
     Ok(stream)
 }
 
+#[cfg(target_os = "windows")]
 fn configure_codec_api(writer: &IMFSinkWriter, stream: u32, config: &EncoderConfig) {
     let mut raw: *mut c_void = ptr::null_mut();
     // SAFETY: GUIDs live for the call; `raw` receives an owned ICodecAPI reference on success.
@@ -668,6 +977,7 @@ fn configure_codec_api(writer: &IMFSinkWriter, stream: u32, config: &EncoderConf
     }
 }
 
+#[cfg(target_os = "windows")]
 fn set_codec_u32(codec_api: &ICodecAPI, key: &GUID, value: u32) {
     let variant = VARIANT {
         Anonymous: VARIANT_0 {
@@ -684,11 +994,11 @@ fn set_codec_u32(codec_api: &ICodecAPI, key: &GUID, value: u32) {
     let _ = unsafe { codec_api.SetValue(key, &variant) };
 }
 
-fn aligned_nv12_stride(width: u32) -> usize {
+pub(crate) fn aligned_nv12_stride(width: u32) -> usize {
     (width as usize).next_multiple_of(NV12_STRIDE_ALIGN)
 }
 
-/// Adds the AAC output stream and sets 16-bit stereo 48 kHz PCM input for it. Returns the stream index.
+#[cfg(target_os = "windows")]
 fn add_audio_stream(writer: &IMFSinkWriter) -> Result<u32, MediaError> {
     let subject = Some(("AAC", None));
     let output = media_type()?;
@@ -714,13 +1024,14 @@ fn add_audio_stream(writer: &IMFSinkWriter) -> Result<u32, MediaError> {
     Ok(stream)
 }
 
+#[cfg(target_os = "windows")]
 fn set_audio_common(media: &IMFMediaType) -> Result<(), MediaError> {
     set_u32(media, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
     set_u32(media, &MF_MT_AUDIO_SAMPLES_PER_SECOND, MIX_RATE)?;
     set_u32(media, &MF_MT_AUDIO_NUM_CHANNELS, 2)
 }
 
-/// A video media type with the frame geometry and the BT.709 tags, for the output or the NV12 input.
+#[cfg(target_os = "windows")]
 fn video_type(config: &EncoderConfig, subtype: &GUID) -> Result<IMFMediaType, MediaError> {
     let media = media_type()?;
     set_guid(&media, &MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -736,31 +1047,32 @@ fn video_type(config: &EncoderConfig, subtype: &GUID) -> Result<IMFMediaType, Me
     Ok(media)
 }
 
-/// The average bit rate in bits per second: the bit rate set, else the rate for the CRF, else 12 Mbit/s. The CRF
-/// rate is 12 Mbit/s at CRF 18 and halves for every 6 steps higher, the x264 rule of thumb. It is not calibrated.
-fn video_bitrate(config: &EncoderConfig) -> Result<u32, MediaError> {
+pub(crate) fn video_bitrate(config: &EncoderConfig) -> Result<u32, MediaError> {
+    let default_bps = crate::default_bitrate_bps(config.size.width, config.size.height, config.fps, config.codec);
     let bits = match (config.bitrate, config.crf) {
         (Some(bitrate), _) => bitrate,
-        (None, Some(crf)) => (12_000_000.0 * 2f64.powf((18.0 - f64::from(crf)) / 6.0)).round() as u64,
-        (None, None) => 12_000_000,
+        (None, Some(crf)) => (default_bps as f64 * 2f64.powf((18.0 - f64::from(crf)) / 6.0)).round() as u64,
+        (None, None) => default_bps,
     };
     u32::try_from(bits).map_err(|_| MediaError::invalid_config(format!("bit rate {bits} is too large")))
 }
 
-/// The video frame `index` starts at, in 100 ns units. Computed from the index, so the times never drift.
+#[cfg_attr(not(test), allow(dead_code))]
 fn video_time(index: u64, fps: Fps) -> i64 {
     (u128::from(index) * u128::from(fps.den()) * 10_000_000 / u128::from(fps.num())) as i64
 }
 
-/// The audio frame `index` starts at, in 100 ns units.
+#[cfg_attr(not(test), allow(dead_code))]
 fn audio_time(index: u64) -> i64 {
-    (u128::from(index) * 10_000_000 / u128::from(MIX_RATE)) as i64
+    (u128::from(index) * 10_000_000 / u128::from(MIX_RATE_WINDOWS)) as i64
 }
 
+#[cfg(target_os = "windows")]
 fn pack(high: u32, low: u32) -> u64 {
     (u64::from(high) << 32) | u64::from(low)
 }
 
+#[cfg(target_os = "windows")]
 fn codec_label(codec: Codec) -> &'static str {
     match codec {
         Codec::Hevc => "HEVC",
@@ -768,7 +1080,7 @@ fn codec_label(codec: Codec) -> &'static str {
     }
 }
 
-/// A sample holding `bytes`, at `time` for `duration` (100 ns units).
+#[cfg(target_os = "windows")]
 fn sample_from(bytes: &[u8], time: i64, duration: i64) -> Result<IMFSample, MediaError> {
     let api = api()?;
     let mut buffer_raw: *mut c_void = ptr::null_mut();
@@ -802,12 +1114,14 @@ fn sample_from(bytes: &[u8], time: i64, duration: i64) -> Result<IMFSample, Medi
     Ok(sample)
 }
 
+#[cfg(target_os = "windows")]
 fn write_sample(writer: &IMFSinkWriter, stream: u32, sample: &IMFSample, stop: &AtomicBool) -> Result<(), MediaError> {
     wait_for_capacity(writer, stream, stop)?;
     // SAFETY: the writer is writing and the sample matches the stream's input type.
     unsafe { writer.WriteSample(stream, sample) }.map_err(|error| mf_error("writing a sample", &error, None))
 }
 
+#[cfg(target_os = "windows")]
 fn wait_for_capacity(writer: &IMFSinkWriter, stream: u32, stop: &AtomicBool) -> Result<(), MediaError> {
     loop {
         if stop.load(Ordering::Acquire) {
@@ -829,6 +1143,7 @@ fn wait_for_capacity(writer: &IMFSinkWriter, stream: u32, stop: &AtomicBool) -> 
     }
 }
 
+#[cfg(target_os = "windows")]
 fn attributes(api: &Api, count: u32) -> Result<IMFAttributes, MediaError> {
     let mut raw: *mut c_void = ptr::null_mut();
     // SAFETY: the out pointer is valid for one write.
@@ -837,6 +1152,7 @@ fn attributes(api: &Api, count: u32) -> Result<IMFAttributes, MediaError> {
     Ok(unsafe { IMFAttributes::from_raw(raw) })
 }
 
+#[cfg(target_os = "windows")]
 fn media_type() -> Result<IMFMediaType, MediaError> {
     let api = api()?;
     let mut raw: *mut c_void = ptr::null_mut();
@@ -846,22 +1162,25 @@ fn media_type() -> Result<IMFMediaType, MediaError> {
     Ok(unsafe { IMFMediaType::from_raw(raw) })
 }
 
+#[cfg(target_os = "windows")]
 fn set_u32(attributes: &IMFAttributes, key: &GUID, value: u32) -> Result<(), MediaError> {
     // SAFETY: the key is a live GUID for the duration of the call.
     unsafe { attributes.SetUINT32(key, value) }.map_err(|error| mf_error("setting a media attribute", &error, None))
 }
 
+#[cfg(target_os = "windows")]
 fn set_u64(attributes: &IMFAttributes, key: &GUID, value: u64) -> Result<(), MediaError> {
     // SAFETY: the key is a live GUID for the duration of the call.
     unsafe { attributes.SetUINT64(key, value) }.map_err(|error| mf_error("setting a media attribute", &error, None))
 }
 
+#[cfg(target_os = "windows")]
 fn set_guid(attributes: &IMFAttributes, key: &GUID, value: &GUID) -> Result<(), MediaError> {
     // SAFETY: both GUIDs are live for the duration of the call.
     unsafe { attributes.SetGUID(key, value) }.map_err(|error| mf_error("setting a media attribute", &error, None))
 }
 
-/// Removes the empty file the render reserved for the output. A file with content is kept, and the encode fails.
+#[cfg(target_os = "windows")]
 fn remove_reserved(output: &Path) -> Result<(), MediaError> {
     match std::fs::metadata(output) {
         Ok(metadata) if metadata.len() == 0 => std::fs::remove_file(output)
@@ -872,17 +1191,16 @@ fn remove_reserved(output: &Path) -> Result<(), MediaError> {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn check(result: HRESULT, context: &str, subject: Subject<'_>) -> Result<(), MediaError> {
     result.ok().map_err(|error| mf_error(context, &error, subject))
 }
 
-/// What a Media Foundation call was for: the codec, and for a video stream its frame size.
+#[cfg(any(target_os = "windows", test))]
 type Subject<'a> = Option<(&'a str, Option<FrameSize>)>;
 
-/// A Media Foundation failure with its context and HRESULT. For a stream, a missing encoder and a refused media type
-/// each get a message that names the codec.
-fn mf_error(context: &str, error: &windows::core::Error, subject: Subject<'_>) -> MediaError {
-    let code = error.code().0;
+#[cfg(any(target_os = "windows", test))]
+fn format_mf_error(context: &str, code: i32, detail: &str, subject: Subject<'_>) -> MediaError {
     if let Some((codec, size)) = subject {
         if code == CODEC_NOT_FOUND {
             return MediaError::invalid_config(format!(
@@ -897,9 +1215,15 @@ fn mf_error(context: &str, error: &windows::core::Error, subject: Subject<'_>) -
             ));
         }
     }
-    MediaError::native(format!("{context}: {error} (HRESULT 0x{:08X})", code as u32))
+    MediaError::native(format!("{context}: {detail} (HRESULT 0x{:08X})", code as u32))
 }
 
+#[cfg(target_os = "windows")]
+fn mf_error(context: &str, error: &windows::core::Error, subject: Subject<'_>) -> MediaError {
+    format_mf_error(context, error.code().0, &error.to_string(), subject)
+}
+
+#[cfg(target_os = "windows")]
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -913,7 +1237,6 @@ mod tests {
         let fps = Fps::new(30_000, 1001);
         assert_eq!(video_time(0, fps), 0);
         assert_eq!(video_time(1, fps), 333_666);
-        // 30000 frames are exactly 1001 seconds.
         assert_eq!(video_time(30_000, fps), 10_010_000_000);
     }
 
@@ -924,13 +1247,41 @@ mod tests {
     }
 
     #[test]
-    fn bit_rate_from_crf_halves_every_six_steps() {
-        let mut config = EncoderConfig::new("out.mp4", FrameSize::new(2, 2), Fps::new(30, 1), 1, Codec::H264);
+    fn bit_rate_from_crf_halves_every_six_steps_and_scales_with_resolution() {
+        let mut config = EncoderConfig::new("out.mp4", FrameSize::new(1920, 1080), Fps::new(30, 1), 1, Codec::H264);
         assert_eq!(video_bitrate(&config).unwrap(), 12_000_000);
         config.crf = Some(24);
         assert_eq!(video_bitrate(&config).unwrap(), 6_000_000);
         config.bitrate = Some(8_000_000);
         assert_eq!(video_bitrate(&config).unwrap(), 8_000_000);
+
+        let small = EncoderConfig::new("small.mp4", FrameSize::new(320, 180), Fps::new(30, 1), 1, Codec::H264);
+        assert!(video_bitrate(&small).unwrap() <= 2_000_000);
+        let uhd = EncoderConfig::new("uhd.mp4", FrameSize::new(3840, 2160), Fps::new(60, 1), 1, Codec::H264);
+        let uhd_bps = video_bitrate(&uhd).unwrap();
+        assert!((35_000_000..=50_000_000).contains(&uhd_bps), "4k60={uhd_bps}");
+    }
+
+    #[test]
+    fn hardware_enum_flags_and_vendor_filters_enforce_explicit_hardware() {
+        assert_eq!(hardware_enum_flags(Hardware::Software), ENUM_SOFTWARE);
+        assert_eq!(hardware_enum_flags(Hardware::Auto), ENUM_ALL);
+        assert_eq!(hardware_enum_flags(Hardware::Nvenc), ENUM_HARDWARE);
+        assert_eq!(hardware_enum_flags(Hardware::Qsv), ENUM_HARDWARE);
+        assert_eq!(hardware_enum_flags(Hardware::Amf), ENUM_HARDWARE);
+        assert!(requires_hardware_mft(Hardware::Nvenc));
+        assert!(requires_hardware_mft(Hardware::Qsv));
+        assert!(requires_hardware_mft(Hardware::Amf));
+        assert!(!requires_hardware_mft(Hardware::Auto));
+        assert!(!requires_hardware_mft(Hardware::Software));
+
+        assert!(vendor_matches_hardware(Hardware::Nvenc, "NVIDIA H.264 Encoder MFT"));
+        assert!(!vendor_matches_hardware(Hardware::Nvenc, "Microsoft H264 Encoder MFT"));
+        assert!(vendor_matches_hardware(Hardware::Qsv, "Intel Quick Sync Video H.264 Encoder MFT"));
+        assert!(vendor_matches_hardware(Hardware::Amf, "AMD Radeon HEVC Encoder MFT"));
+        assert!(check_windows_hardware(Hardware::VideoToolbox).is_err());
+        assert!(check_windows_hardware(Hardware::Vaapi).is_err());
+        assert!(check_windows_hardware(Hardware::Nvenc).is_ok());
     }
 
     #[test]
@@ -945,18 +1296,18 @@ mod tests {
     #[test]
     fn a_missing_encoder_and_a_refused_media_type_have_their_own_messages() {
         let subject = Some(("H.264", None));
-        let missing =
-            mf_error("adding the video stream", &windows::core::Error::from(HRESULT(CODEC_NOT_FOUND)), subject);
+        let missing = format_mf_error("adding the video stream", CODEC_NOT_FOUND, "missing", subject);
         assert!(missing.to_string().contains("no H.264 encoder is installed"), "{missing}");
-        let refused = mf_error(
+        let refused = format_mf_error(
             "setting the NV12 input",
-            &windows::core::Error::from(HRESULT(INVALID_MEDIA_TYPE)),
+            INVALID_MEDIA_TYPE,
+            "invalid",
             Some(("H.264", Some(FrameSize::new(2, 2)))),
         );
         let text = refused.to_string();
         assert!(text.contains("Media Foundation refused H.264 at 2x2"), "{text}");
         assert!(text.contains("HRESULT 0xC00D36B4"), "{text}");
-        let other = mf_error("adding the video stream", &windows::core::Error::from(HRESULT(-1)), subject);
+        let other = format_mf_error("adding the video stream", -1, "err", subject);
         assert!(other.to_string().contains("HRESULT 0xFFFFFFFF"), "{other}");
     }
 }

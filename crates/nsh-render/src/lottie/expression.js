@@ -461,40 +461,215 @@
     maskFeather: ["f", "Mask Feather", "ADBE Mask Feather"],
   };
 
+  const IDENTITY4 = [
+    [1, 0, 0, 0],
+    [0, 1, 0, 0],
+    [0, 0, 1, 0],
+    [0, 0, 0, 1],
+  ];
+  const mul4 = (a, b) =>
+    a.map((row) => [0, 1, 2, 3].map((col) => row[0] * b[0][col] + row[1] * b[1][col] + row[2] * b[2][col] + row[3] * b[3][col]));
+  const translation4 = ([x, y, z]) => [
+    [1, 0, 0, x],
+    [0, 1, 0, y],
+    [0, 0, 1, z],
+    [0, 0, 0, 1],
+  ];
+  const turn4 = (axis, degrees) => {
+    const rad = (degrees * Math.PI) / 180;
+    const [sin, cos] = [Math.sin(rad), Math.cos(rad)];
+    const [first, second] = [[1, 2], [2, 0], [0, 1]][axis];
+    const m = IDENTITY4.map((r) => r.slice());
+    m[first][first] = cos;
+    m[first][second] = -sin;
+    m[second][first] = sin;
+    m[second][second] = cos;
+    return m;
+  };
+  const turns4 = ([x, y, z]) => mul4(mul4(turn4(0, x), turn4(1, y)), turn4(2, z));
+  const flat4 = ([a, b, c, d, e, f]) => [
+    [a, c, 0, e],
+    [b, d, 0, f],
+    [0, 0, 1, 0],
+    [0, 0, 0, 1],
+  ];
+  const skew2 = (skew, axis) => {
+    if (!skew) return [1, 0, 0, 1, 0, 0];
+    const [a, t] = [(-axis * Math.PI) / 180, Math.tan((Math.max(-85, Math.min(85, skew)) * Math.PI) / 180)];
+    const [cos, sin] = [Math.cos(a), Math.sin(a)];
+    return [1 + cos * sin * t, sin * sin * t, -cos * cos * t, 1 - cos * sin * t, 0, 0];
+  };
+  const inv4 = (m) => {
+    const left = m.map((r) => r.slice());
+    const right = IDENTITY4.map((r) => r.slice());
+    for (let col = 0; col < 4; col += 1) {
+      let pivot = col;
+      for (let row = col + 1; row < 4; row += 1) {
+        if (Math.abs(left[row][col]) > Math.abs(left[pivot][col])) pivot = row;
+      }
+      if (Math.abs(left[pivot][col]) < 1e-12) fail("the layer has no size, so a point cannot be converted into it");
+      [left[col], left[pivot]] = [left[pivot], left[col]];
+      [right[col], right[pivot]] = [right[pivot], right[col]];
+      const scale = 1 / left[col][col];
+      for (let i = 0; i < 4; i += 1) {
+        left[col][i] *= scale;
+        right[col][i] *= scale;
+      }
+      for (let row = 0; row < 4; row += 1) {
+        if (row === col) continue;
+        const factor = left[row][col];
+        for (let i = 0; i < 4; i += 1) {
+          left[row][i] -= factor * left[col][i];
+          right[row][i] -= factor * right[col][i];
+        }
+      }
+    }
+    return right;
+  };
+  const triple = (value, fallback) => {
+    const list = Array.isArray(value) ? value : [value];
+    return [list[0] ?? fallback, list[1] ?? fallback, list[2] ?? fallback];
+  };
   const layerByIndex = (comp, index, frame) => {
     const data = comp.data.layers.find((layer) => layer.ind === index);
     return data ? layerOf(data, comp, frame) : fail("the composition has no layer " + index);
   };
   const localMatrix = (layer, frame) => {
-    if (layer.ddd === 1) fail("a conversion between the space of 3D layers is not supported");
+    const inSpace = layer.ddd === 1;
     const transform = transformOf(layer.ks ?? {}, frame);
-    const [[ax, ay], [px, py], scale] = [transform.anchorPoint, transform.position, transform.scale].map(plain);
-    const [sx, sy] = [scale[0] / 100, (scale[1] ?? scale[0]) / 100];
-    const angle = (plain(transform.rotation) * Math.PI) / 180;
-    const [cos, sin] = [Math.cos(angle), Math.sin(angle)];
-    const [a, b, c, d] = [cos * sx, sin * sx, -sin * sy, cos * sy];
-    return [a, b, c, d, px - a * ax - c * ay, py - b * ax - d * ay];
+    const a = triple(plain(transform.anchorPoint), 0);
+    const p = triple(plain(transform.position), 0);
+    const rawScale = plain(transform.scale);
+    const even = Array.isArray(rawScale) ? (rawScale[0] ?? 100) : rawScale;
+    const s = Array.isArray(rawScale) ? [even, rawScale[1] ?? even, rawScale[2] ?? 100] : [even, even, 100];
+    let rz = plain(transform.rotation) ?? 0;
+    let rx = plain(transform.xRotation) ?? 0;
+    let ry = plain(transform.yRotation) ?? 0;
+    let orientation = triple(plain(transform.orientation), 0);
+    if (layer.ao === 1) {
+      const step = 0.01 * fps;
+      const before = triple(plain(transformOf(layer.ks ?? {}, frame - step).position), 0);
+      const after = triple(plain(transformOf(layer.ks ?? {}, frame + step).position), 0);
+      const [dx, dy] = [after[0] - before[0], after[1] - before[1]];
+      if (Math.abs(dx) + Math.abs(dy) > 1e-12) rz += (Math.atan2(dy, dx) * 180) / Math.PI;
+    }
+    if (!inSpace) {
+      p[2] = 0;
+      a[2] = 0;
+      s[2] = 100;
+      rx = 0;
+      ry = 0;
+      orientation = [0, 0, 0];
+    }
+    const stretch = [
+      [s[0] / 100, 0, 0, 0],
+      [0, s[1] / 100, 0, 0],
+      [0, 0, s[2] / 100, 0],
+      [0, 0, 0, 1],
+    ];
+    const skew = flat4(skew2(plain(transform.skew) ?? 0, plain(transform.skewAxis) ?? 0));
+    let m = translation4(p);
+    m = mul4(m, turns4(orientation));
+    m = mul4(m, turns4([rx, ry, rz]));
+    m = mul4(m, skew);
+    m = mul4(m, stretch);
+    return mul4(m, translation4([-a[0], -a[1], -a[2]]));
   };
   const worldMatrix = (layer, comp, frame, depth = 0) => {
     if (depth > 64) fail("the parent layers form a loop");
     const own = localMatrix(layer, frame);
     const parent = comp.data.layers.find((other) => other.ind === layer.parent);
     if (layer.parent === undefined || layer.parent === null || !parent) return own;
-    const [a, b, c, d, e, f] = worldMatrix(parent, comp, frame, depth + 1);
-    const [g, h, i, j, k, l] = own;
-    return [a * g + c * h, b * g + d * h, a * i + c * j, b * i + d * j, a * k + c * l + e, b * k + d * l + f];
+    return mul4(worldMatrix(parent, comp, frame, depth + 1), own);
   };
-  const onto = ([a, b, c, d, e, f], point, isPoint) => {
-    const [x, y, ...rest] = plain(point);
-    const move = isPoint ? 1 : 0;
-    return [a * x + c * y + e * move, b * x + d * y + f * move, ...rest];
+  const has3dAncestor = (layer, comp, depth = 0) => {
+    if (layer.ddd === 1) return true;
+    if (depth > 64 || layer.parent === undefined || layer.parent === null) return false;
+    const parent = comp.data.layers.find((other) => other.ind === layer.parent);
+    return parent ? has3dAncestor(parent, comp, depth + 1) : false;
   };
-  const from = ([a, b, c, d, e, f], point, isPoint) => {
-    const [x, y, ...rest] = plain(point);
-    const size = a * d - b * c;
-    if (size === 0) fail("the layer has no size, so a point cannot be converted into it");
-    const [u, v] = isPoint ? [x - e, y - f] : [x, y];
-    return [(d * u - c * v) / size, (a * v - b * u) / size, ...rest];
+  const cameraViewMatrix = (comp, frame) => {
+    if (!comp.data.layers.some((entry) => entry.ddd === 1)) return null;
+    const [w, h] = [comp.width ?? root.w, comp.height ?? root.h];
+    const cam = comp.data.layers.find((entry) => entry.ty === 13 && entry.hd !== true && frame >= (entry.ip ?? 0) && frame < (entry.op ?? Infinity));
+    let camMat;
+    let zoom;
+    if (cam) {
+      const t = transformOf(cam.ks ?? {}, frame);
+      const pos = triple(plain(t.position), 0);
+      let look = IDENTITY4;
+      if (cam.ks?.a !== undefined) {
+        const target = triple(plain(t.anchorPoint), 0);
+        const [dx, dy, dz] = [target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]];
+        const yaw = (Math.atan2(dx, dz) * 180) / Math.PI;
+        const pitch = (Math.atan2(-dy, Math.hypot(dx, dz)) * 180) / Math.PI;
+        look = mul4(turn4(1, yaw), turn4(0, pitch));
+      }
+      const orient = triple(plain(t.orientation), 0);
+      const rot = [plain(t.xRotation) ?? 0, plain(t.yRotation) ?? 0, plain(t.rotation) ?? 0];
+      camMat = mul4(mul4(mul4(translation4(pos), look), turns4(orient)), turns4(rot));
+      if (cam.parent !== undefined && cam.parent !== null) {
+        const parent = comp.data.layers.find((other) => other.ind === cam.parent);
+        if (parent) camMat = mul4(worldMatrix(parent, comp, frame), camMat);
+      }
+      zoom = plain(read(cam.pe, frame, 0, "pe"));
+      if (!(zoom > 0)) fail("the camera has no zoom");
+    } else {
+      zoom = Math.hypot(w, h);
+      camMat = translation4([w / 2, h / 2, -zoom]);
+    }
+    const [cx, cy] = [w / 2, h / 2];
+    const proj = [
+      [1, 0, cx / zoom, 0],
+      [0, 1, cy / zoom, 0],
+      [0, 0, 1, -zoom],
+      [0, 0, 1 / zoom, 0],
+    ];
+    return mul4(proj, inv4(camMat));
+  };
+  const linear4 = (m) => [
+    [m[0][0], m[0][1], m[0][2], 0],
+    [m[1][0], m[1][1], m[1][2], 0],
+    [m[2][0], m[2][1], m[2][2], 0],
+    [0, 0, 0, 1],
+  ];
+  const projectPoint = (m, point, isPoint, keep3d, perspective) => {
+    const raw = plain(point);
+    const [x, y, z = 0] = raw;
+    const w = isPoint ? 1 : 0;
+    const rx = m[0][0] * x + m[0][1] * y + m[0][2] * z + m[0][3] * w;
+    const ry = m[1][0] * x + m[1][1] * y + m[1][2] * z + m[1][3] * w;
+    const rz = m[2][0] * x + m[2][1] * y + m[2][2] * z + m[2][3] * w;
+    const rw = m[3][0] * x + m[3][1] * y + m[3][2] * z + m[3][3] * w;
+    const [ox, oy, oz] = perspective && isPoint && Math.abs(rw) > 1e-12 ? [rx / rw, ry / rw, rz / rw] : [rx, ry, rz];
+    return keep3d || raw.length >= 3 ? [ox, oy, oz, ...raw.slice(3)] : [ox, oy];
+  };
+  const onto = (m, point, isPoint, keep3d, perspective) => projectPoint(m, point, isPoint, keep3d, perspective);
+  const from = (m, point, isPoint, keep3d, perspective) => {
+    const raw = plain(point);
+    if (!isPoint) return projectPoint(inv4(linear4(m)), raw, false, keep3d, false);
+    if (perspective && raw.length < 3) {
+      const [x, y] = raw;
+      const a00 = m[0][0] - x * m[3][0];
+      const a01 = m[0][1] - x * m[3][1];
+      const b0 = x * m[3][3] - m[0][3];
+      const a10 = m[1][0] - y * m[3][0];
+      const a11 = m[1][1] - y * m[3][1];
+      const b1 = y * m[3][3] - m[1][3];
+      const det2 = a00 * a11 - a01 * a10;
+      if (Math.abs(det2) > 1e-12) {
+        const lx = (b0 * a11 - a01 * b1) / det2;
+        const ly = (a00 * b1 - b0 * a10) / det2;
+        return keep3d ? [lx, ly, 0] : [lx, ly];
+      }
+    }
+    const inv = inv4(m);
+    if (perspective) {
+      const [x, y, z = 0] = raw;
+      const denom = inv[3][0] * x + inv[3][1] * y + inv[3][2] * z + inv[3][3];
+      if (Math.abs(denom) > 1e-12) return projectPoint(inv, [x, y, z], true, keep3d, true);
+    }
+    return projectPoint(inv, raw, true, keep3d, false);
   };
   const layerOf = (data, comp, frame) => {
     const transform = transformOf(data.ks ?? {}, frame);
@@ -503,8 +678,17 @@
     const mask = (name) => accessor(MASKS, (key) => read(named(data.masksProperties ?? [], plain(name), "the mask")[key], frame, 0, key));
     const content = contentsOf(data.shapes ?? [], frame);
     const moment = (seconds) => (seconds === undefined ? frame : plain(seconds) * fps);
-    const convert = (direction, isPoint) => (point, seconds) =>
-      direction(worldMatrix(data, comp, moment(seconds)), point, isPoint);
+    const keep3d = has3dAncestor(data, comp);
+    const convertWorld = (direction, isPoint) => (point, seconds) => {
+      const when = moment(seconds);
+      return direction(worldMatrix(data, comp, when), point, isPoint, keep3d, false);
+    };
+    const convertComp = (direction, isPoint) => (point, seconds) => {
+      const when = moment(seconds);
+      const world = worldMatrix(data, comp, when);
+      const view = cameraViewMatrix(comp, when);
+      return direction(view ? mul4(view, world) : world, point, isPoint, keep3d, Boolean(view));
+    };
     const size = (whole, solid) => data[whole] ?? data[solid] ?? comp.data[whole];
     const pick = (name) => {
       if (CONTENTS.includes(name)) return content;
@@ -541,14 +725,14 @@
       effect,
       mask,
       content,
-      toComp: convert(onto, true),
-      fromComp: convert(from, true),
-      toWorld: convert(onto, true),
-      fromWorld: convert(from, true),
-      toCompVec: convert(onto, false),
-      fromCompVec: convert(from, false),
-      toWorldVec: convert(onto, false),
-      fromWorldVec: convert(from, false),
+      toComp: convertComp(onto, true),
+      fromComp: convertComp(from, true),
+      toWorld: convertWorld(onto, true),
+      fromWorld: convertWorld(from, true),
+      toCompVec: convertComp(onto, false),
+      fromCompVec: convertComp(from, false),
+      toWorldVec: convertWorld(onto, false),
+      fromWorldVec: convertWorld(from, false),
     });
     for (const name of Object.keys(TRANSFORM)) {
       Object.defineProperty(layer, name, { get: () => transform[name], configurable: true });

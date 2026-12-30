@@ -56,6 +56,7 @@ pub(super) struct LottieImage {
 
 pub(super) enum Content {
     Nothing,
+    Adjustment { size: Option<[f64; 2]> },
     Shapes(Shapes),
     Solid { rgb: [f64; 3], size: [f64; 2] },
     Image { image: Arc<LottieImage>, size: [f64; 2] },
@@ -373,6 +374,22 @@ impl<'a> Reader<'a> {
             Ok([width?, height?])
         };
         let kind = integer_of(raw.get("ty"), &format!("{where_} type"), -1)?;
+        let is_adjustment = is_set(raw.get("adjustmentLayer"))
+            || is_set(raw.get("al"))
+            || is_set(raw.get("ad"))
+            || (kind == 5 && raw.get("t").is_none_or(Value::is_null));
+        if is_adjustment {
+            let sw = size_of(raw, ["sw", "sh"])?;
+            let wh = size_of(raw, ["w", "h"])?;
+            let size = if sw[0] > 0.0 && sw[1] > 0.0 {
+                Some(sw)
+            } else if wh[0] > 0.0 && wh[1] > 0.0 {
+                Some(wh)
+            } else {
+                None
+            };
+            return Ok(Content::Adjustment { size });
+        }
         Ok(match kind {
             0 => {
                 let (id, asset) = self.asset(raw, where_)?;

@@ -77,6 +77,8 @@ pub struct SharedGpuContext {
     persistent_cache: Option<PersistentCacheHandle>,
     wgpu_pipeline_cache: Option<WgpuPipelineCache>,
     queue_lock: Mutex<()>,
+    #[cfg(target_os = "macos")]
+    metal_canvas_lock: Mutex<()>,
     peak_vram_bytes: AtomicU64,
     tracked_vram_bytes: AtomicU64,
 }
@@ -115,8 +117,22 @@ impl QueueSync {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) struct MetalCanvasGuard<'a> {
+    _guard: MutexGuard<'a, ()>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MetalCanvasGuard<'_> {
+    fn drop(&mut self) {
+        HOLDS_METAL_CANVAS.set(false);
+    }
+}
+
 thread_local! {
     static HOLDS_QUEUE: Cell<bool> = const { Cell::new(false) };
+    #[cfg(target_os = "macos")]
+    static HOLDS_METAL_CANVAS: Cell<bool> = const { Cell::new(false) };
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     static HOLDS_GANESH_QUEUE: Cell<Option<usize>> = const { Cell::new(None) };
 }
@@ -239,6 +255,8 @@ impl SharedGpuContext {
             persistent_cache,
             wgpu_pipeline_cache,
             queue_lock: Mutex::new(()),
+            #[cfg(target_os = "macos")]
+            metal_canvas_lock: Mutex::new(()),
             peak_vram_bytes: AtomicU64::new(0),
             tracked_vram_bytes: AtomicU64::new(0),
         })
@@ -349,6 +367,16 @@ impl SharedGpuContext {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn lock_metal_canvas(&self) -> Option<MetalCanvasGuard<'_>> {
+        if self.backend != wgpu::Backend::Metal || HOLDS_METAL_CANVAS.get() {
+            return None;
+        }
+        let guard = self.metal_canvas_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        HOLDS_METAL_CANVAS.set(true);
+        Some(MetalCanvasGuard { _guard: guard })
+    }
+
     // why: vkQueueSubmit needs external synchronization, and wgpu's VkQueue[0] is shared across threads.
     pub fn lock_queue(&self) -> QueueGuard<'_> {
         if self.backend != wgpu::Backend::Vulkan || HOLDS_QUEUE.get() {
@@ -416,8 +444,16 @@ impl SharedGpuContext {
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(crate) fn recycle_unused_sync(&self, sync: QueueSync) {
+        const MAX_CACHED_SEMAPHORES: usize = 128;
         if let Some(native) = &self.native {
-            native.pool.free_semaphores.lock().unwrap_or_else(PoisonError::into_inner).push(sync.0);
+            let mut pool = native.pool.free_semaphores.lock().unwrap_or_else(PoisonError::into_inner);
+            if pool.len() < MAX_CACHED_SEMAPHORES {
+                pool.push(sync.0);
+                return;
+            }
+            drop(pool);
+            // SAFETY: semaphore is idle/unused and pool reached capacity.
+            unsafe { native.device.destroy_semaphore(sync.0, None) };
         }
     }
 
@@ -486,7 +522,7 @@ impl SharedGpuContext {
             return (submission, None);
         }
         let pending_waits = std::mem::take(waits);
-        let signal = if signal_for_skia { self.create_wgpu_signal_sync() } else { None };
+        let signal = if signal_for_skia { self.acquire_skia_signal_sync() } else { None };
         let _queue = self.lock_queue();
         let mut staged = false;
         // SAFETY: only stages semaphores on wgpu's VkQueue[0] while `lock_queue` serializes access.
@@ -740,7 +776,7 @@ impl SharedGpuContext {
             return None;
         }
         let native = self.native.as_ref()?;
-        let sync = self.create_wgpu_signal_sync()?;
+        let sync = self.acquire_skia_signal_sync()?;
         let _queue = self.lock_queue();
         let info = ash::vk::SubmitInfo::default().signal_semaphores(std::slice::from_ref(&sync.0));
         // SAFETY: `lock_queue` externally synchronizes VkQueue[0], and a signal-only submit happens after all prior submits on VkQueue[0].
@@ -1040,7 +1076,15 @@ mod tests {
     fn the_shared_device_has_the_adapters_stable_features_and_limits_for_gpu_views() {
         let shared = shared();
         let adapter = shared.adapter();
-        assert_eq!(shared.device().features(), adapter.features() - wgpu::Features::all_experimental_mask());
+        let mut expected = adapter.features() - wgpu::Features::all_experimental_mask();
+        if should_enable_ray_query(
+            shared.backend(),
+            adapter.features(),
+            std::env::var_os("SUPERMOTION_RAY_QUERY").as_deref(),
+        ) {
+            expected |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+        }
+        assert_eq!(shared.device().features(), expected);
         let (device, wanted) = (shared.device().limits(), adapter.limits());
         assert_eq!(device.max_storage_buffers_per_shader_stage, wanted.max_storage_buffers_per_shader_stage);
         assert_eq!(device.max_compute_workgroup_size_x, wanted.max_compute_workgroup_size_x);

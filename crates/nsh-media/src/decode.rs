@@ -9,20 +9,21 @@ use std::{
     path::{Path, PathBuf},
     process::{ChildStdout, Command, ExitStatus, Stdio},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use serde_json::Value;
 
 use crate::{
-    BufferPool, FrameSize, MediaError,
+    BufferPool, FrameSize, MediaError, USER_LOG_TARGET,
     ffmpeg::{FfmpegProcess, ffmpeg_binary},
     picture::{Developer, Picture, View},
-    planes::{Chroma, Colour, Converter, PlaneFormat, Planes, Siting, YuvMatrix},
+    planes::{Chroma, Colour, Converter, PlaneFormat, PlanePacking, Planes, Siting, YuvMatrix, stretch_rows},
     probe::{ffprobe_binary, ffprobe_error, number, number_f64, parse_fps, text},
     tone::{DEFAULT_PEAK_NITS, ToneMapping, Transfer},
     util::stderr_tail,
@@ -687,16 +688,404 @@ fn tag(stream: &Value, key: &str) -> Option<String> {
     stream["tags"][key].as_str().map(str::to_string)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HwDecodeBackend {
+    #[default]
+    Auto,
+    Software,
+    VideoToolbox,
+    Nvdec,
+    D3d11va,
+}
+
+impl HwDecodeBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Software => "software",
+            Self::VideoToolbox => "videotoolbox",
+            Self::Nvdec => "nvdec",
+            Self::D3d11va => "d3d11va",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DecodeMode {
+    #[default]
+    Auto,
+    StrictHardware,
+    SoftwareOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HwDecodePlaneFormat {
+    Nv12,
+    P010le,
+}
+
+impl HwDecodePlaneFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nv12 => "nv12",
+            Self::P010le => "p010le",
+        }
+    }
+
+    fn packing(self) -> PlanePacking {
+        match self {
+            Self::Nv12 => PlanePacking::Biplanar,
+            Self::P010le => PlanePacking::P010,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HwDecodeSelection {
+    pub backend: HwDecodeBackend,
+    pub plane_format: HwDecodePlaneFormat,
+    pub use_cuvid: bool,
+    pub codec: String,
+}
+
+impl HwDecodeSelection {
+    pub fn input_arguments(&self) -> Vec<OsString> {
+        match self.backend {
+            HwDecodeBackend::VideoToolbox => vec!["-hwaccel".into(), "videotoolbox".into()],
+            HwDecodeBackend::Nvdec if self.use_cuvid => {
+                if let Some(decoder) = cuvid_decoder_for(&self.codec) {
+                    vec!["-c:v".into(), decoder.into()]
+                } else {
+                    vec!["-hwaccel".into(), "cuda".into()]
+                }
+            }
+            HwDecodeBackend::Nvdec => vec!["-hwaccel".into(), "cuda".into()],
+            HwDecodeBackend::D3d11va => vec!["-hwaccel".into(), "d3d11va".into()],
+            HwDecodeBackend::Auto | HwDecodeBackend::Software => Vec::new(),
+        }
+    }
+
+    pub fn pix_fmt(&self) -> &'static str {
+        self.plane_format.as_str()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HwDecodeProbe {
+    pub hwaccels: Vec<String>,
+    pub cuvid_decoders: Vec<String>,
+    pub available_backends: Vec<HwDecodeBackend>,
+    pub uses_cuvid: bool,
+}
+
+const HW_DECODE_PROBE_SIZE: u32 = 256;
+const HW_DECODE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn cuvid_decoder_for(codec: &str) -> Option<&'static str> {
+    match codec {
+        "h264" => Some("h264_cuvid"),
+        "hevc" => Some("hevc_cuvid"),
+        "vp9" => Some("vp9_cuvid"),
+        "av1" => Some("av1_cuvid"),
+        _ => None,
+    }
+}
+
+fn hw_decode_supported_codec(backend: HwDecodeBackend, codec: &str) -> bool {
+    match backend {
+        HwDecodeBackend::VideoToolbox => matches!(codec, "h264" | "hevc" | "vp9" | "av1" | "prores"),
+        HwDecodeBackend::Nvdec | HwDecodeBackend::D3d11va => matches!(codec, "h264" | "hevc" | "vp9" | "av1"),
+        HwDecodeBackend::Auto | HwDecodeBackend::Software => false,
+    }
+}
+
+fn hw_decode_plane_format(pix_fmt: &str) -> Option<HwDecodePlaneFormat> {
+    match pix_fmt {
+        "yuv420p" | "yuvj420p" | "nv12" => Some(HwDecodePlaneFormat::Nv12),
+        "yuv420p10le" | "p010le" => Some(HwDecodePlaneFormat::P010le),
+        _ => None,
+    }
+}
+
+fn parse_hwaccels_listing(stdout: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.eq_ignore_ascii_case("Hardware acceleration methods:"))
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn parse_cuvid_decoders(stdout: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let flags = parts.next()?;
+            if flags.len() != 6 || !flags.starts_with('V') {
+                return None;
+            }
+            let name = parts.next()?;
+            name.ends_with("_cuvid").then(|| name.to_string())
+        })
+        .collect()
+}
+
+pub fn probe_hw_decoders_with(
+    hwaccels: &[String],
+    cuvid_decoders: &[String],
+    platform_candidates: &[HwDecodeBackend],
+    live_probe: impl Fn(HwDecodeBackend, bool) -> bool,
+) -> HwDecodeProbe {
+    let mut available_backends = Vec::new();
+    let mut uses_cuvid = false;
+    for &backend in platform_candidates {
+        match backend {
+            HwDecodeBackend::VideoToolbox => {
+                if hwaccels.iter().any(|h| h == "videotoolbox") && live_probe(backend, false) {
+                    available_backends.push(backend);
+                }
+            }
+            HwDecodeBackend::Nvdec => {
+                let has_cuda = hwaccels.iter().any(|h| h == "cuda");
+                let has_cuvid = cuvid_decoders.iter().any(|d| d == "h264_cuvid");
+                if has_cuda && live_probe(backend, false) {
+                    available_backends.push(backend);
+                } else if has_cuvid && live_probe(backend, true) {
+                    uses_cuvid = true;
+                    available_backends.push(backend);
+                }
+            }
+            HwDecodeBackend::D3d11va => {
+                if hwaccels.iter().any(|h| h == "d3d11va") && live_probe(backend, false) {
+                    available_backends.push(backend);
+                }
+            }
+            HwDecodeBackend::Auto | HwDecodeBackend::Software => {}
+        }
+    }
+    HwDecodeProbe {
+        hwaccels: hwaccels.to_vec(),
+        cuvid_decoders: cuvid_decoders.to_vec(),
+        available_backends,
+        uses_cuvid,
+    }
+}
+
+fn platform_hw_decode_candidates() -> &'static [HwDecodeBackend] {
+    if cfg!(target_os = "macos") {
+        &[HwDecodeBackend::VideoToolbox]
+    } else if cfg!(target_os = "linux") {
+        &[HwDecodeBackend::Nvdec]
+    } else if cfg!(target_os = "windows") {
+        &[HwDecodeBackend::Nvdec, HwDecodeBackend::D3d11va]
+    } else {
+        &[]
+    }
+}
+
+fn live_probe_hw_decoder(binary: &str, sample_clip: Option<&Path>, backend: HwDecodeBackend, use_cuvid: bool) -> bool {
+    let Some(clip) = sample_clip else {
+        return false;
+    };
+    let sel =
+        HwDecodeSelection { backend, plane_format: HwDecodePlaneFormat::Nv12, use_cuvid, codec: "h264".to_owned() };
+    let mut command = Command::new(binary);
+    command.args(["-hide_banner", "-loglevel", "error"]);
+    command.args(sel.input_arguments());
+    command.arg("-i").arg(clip);
+    command.args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1"]);
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    let Ok(child) = command.spawn() else {
+        return false;
+    };
+    let process = FfmpegProcess::new(child);
+    process.wait(Some(HW_DECODE_PROBE_TIMEOUT)).is_ok_and(|status| status.success())
+}
+
+fn make_probe_clip(binary: &str) -> Option<tempfile::NamedTempFile> {
+    let clip = tempfile::Builder::new().prefix("nsh-hwdec-probe-").suffix(".mp4").tempfile().ok()?;
+    let output = Command::new(binary)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c=black:s={HW_DECODE_PROBE_SIZE}x{HW_DECODE_PROBE_SIZE}:d=0.1:r=10"),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-frames:v",
+            "1",
+        ])
+        .arg(clip.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    output.status.success().then_some(clip)
+}
+
+pub fn probe_hw_decoders() -> &'static HwDecodeProbe {
+    static PROBE: OnceLock<HwDecodeProbe> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        let binary = ffmpeg_binary();
+        let hwaccels = Command::new(&binary)
+            .args(["-hide_banner", "-hwaccels"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| parse_hwaccels_listing(&out.stdout))
+            .unwrap_or_default();
+        let cuvid_decoders = Command::new(&binary)
+            .args(["-hide_banner", "-decoders"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| parse_cuvid_decoders(&out.stdout))
+            .unwrap_or_default();
+        let clip = make_probe_clip(&binary);
+        let clip_path = clip.as_ref().map(tempfile::NamedTempFile::path);
+        probe_hw_decoders_with(&hwaccels, &cuvid_decoders, platform_hw_decode_candidates(), |backend, cuvid| {
+            live_probe_hw_decoder(&binary, clip_path, backend, cuvid)
+        })
+    })
+}
+
+pub fn resolve_hw_decode_with(
+    codec: &str,
+    pix_fmt: &str,
+    width: u32,
+    height: u32,
+    has_alpha: bool,
+    mode: DecodeMode,
+    preferred: HwDecodeBackend,
+    probe: &HwDecodeProbe,
+) -> Result<Option<HwDecodeSelection>, MediaError> {
+    if mode == DecodeMode::SoftwareOnly || preferred == HwDecodeBackend::Software {
+        return Ok(None);
+    }
+    let fail_or_fallback = |reason: String| -> Result<Option<HwDecodeSelection>, MediaError> {
+        if mode == DecodeMode::StrictHardware {
+            return Err(MediaError::native(reason));
+        }
+        log::warn!(target: USER_LOG_TARGET, "{reason}; falling back to deterministic CPU video decode");
+        Ok(None)
+    };
+    if has_alpha {
+        return fail_or_fallback(format!(
+            "hardware decode skipped for {codec} ({pix_fmt}): alpha channel requires CPU decode"
+        ));
+    }
+    if !(width.is_multiple_of(2) && height.is_multiple_of(2)) {
+        return fail_or_fallback(format!(
+            "hardware decode skipped for {width}x{height}: odd dimensions require CPU decode"
+        ));
+    }
+    let Some(plane_format) = hw_decode_plane_format(pix_fmt) else {
+        return fail_or_fallback(format!(
+            "hardware decode skipped for {codec} ({pix_fmt}): pixel format has no NV12/P010 hardware decode mapping"
+        ));
+    };
+    let candidates: Vec<HwDecodeBackend> = match preferred {
+        HwDecodeBackend::Auto => probe.available_backends.clone(),
+        explicit => {
+            if !probe.available_backends.contains(&explicit) {
+                return fail_or_fallback(format!(
+                    "requested hardware decoder {} is unavailable on this host",
+                    explicit.as_str()
+                ));
+            }
+            vec![explicit]
+        }
+    };
+    for backend in candidates {
+        if hw_decode_supported_codec(backend, codec) {
+            return Ok(Some(HwDecodeSelection {
+                backend,
+                plane_format,
+                use_cuvid: backend == HwDecodeBackend::Nvdec && probe.uses_cuvid,
+                codec: codec.to_owned(),
+            }));
+        }
+    }
+    fail_or_fallback(format!("no compatible hardware video decoder available for {codec} ({pix_fmt})"))
+}
+
+pub fn resolve_hw_decode(
+    codec: &str,
+    pix_fmt: &str,
+    width: u32,
+    height: u32,
+    has_alpha: bool,
+    mode: DecodeMode,
+    preferred: HwDecodeBackend,
+) -> Result<Option<HwDecodeSelection>, MediaError> {
+    if mode == DecodeMode::SoftwareOnly || preferred == HwDecodeBackend::Software {
+        return Ok(None);
+    }
+    resolve_hw_decode_with(codec, pix_fmt, width, height, has_alpha, mode, preferred, probe_hw_decoders())
+}
+
 #[derive(Clone, Debug)]
 pub struct VideoSource {
     path: PathBuf,
     info: Arc<SourceInfo>,
     developer: Option<Arc<Developer>>,
+    hw_decode: Option<HwDecodeSelection>,
+    decode_mode: DecodeMode,
 }
 
 impl VideoSource {
     pub fn open(path: &Path, killer: &DecoderKill) -> Result<Self, MediaError> {
         Ok(Self::with_info(path, probe_source(path, killer)?))
+    }
+
+    pub fn open_with_hw(
+        path: &Path,
+        killer: &DecoderKill,
+        mode: DecodeMode,
+        preferred: HwDecodeBackend,
+    ) -> Result<Self, MediaError> {
+        let mut source = Self::open(path, killer)?;
+        source.configure_hw_decode(mode, preferred)?;
+        Ok(source)
+    }
+
+    pub fn configure_hw_decode(&mut self, mode: DecodeMode, preferred: HwDecodeBackend) -> Result<(), MediaError> {
+        self.decode_mode = mode;
+        if self.info.native {
+            self.hw_decode = None;
+            return Ok(());
+        }
+        let has_alpha = holds_alpha(&self.info.pix_fmt);
+        self.hw_decode = resolve_hw_decode(
+            &self.info.codec,
+            &self.info.pix_fmt,
+            self.info.width,
+            self.info.height,
+            has_alpha,
+            mode,
+            preferred,
+        )?;
+        Ok(())
+    }
+
+    pub fn hw_decode(&self) -> Option<&HwDecodeSelection> {
+        self.hw_decode.as_ref()
     }
 
     #[cfg(target_os = "macos")]
@@ -707,7 +1096,13 @@ impl VideoSource {
 
     fn with_info(path: &Path, info: SourceInfo) -> Self {
         let developer = info.planes.map(|planes| Arc::new(Developer::new(planes, info.stretched_width)));
-        Self { path: path.to_path_buf(), info: Arc::new(info), developer }
+        Self {
+            path: path.to_path_buf(),
+            info: Arc::new(info),
+            developer,
+            hw_decode: None,
+            decode_mode: DecodeMode::SoftwareOnly,
+        }
     }
 
     pub fn level_for(&self, scale: f32) -> u32 {
@@ -837,13 +1232,23 @@ struct Decoder {
 
 impl Decoder {
     fn open(source: &VideoSource, start: usize, killer: &DecoderKill, generation: u64) -> Result<Self, MediaError> {
+        Self::open_with_hw(source, start, killer, generation, source.hw_decode.as_ref())
+    }
+
+    fn open_with_hw(
+        source: &VideoSource,
+        start: usize,
+        killer: &DecoderKill,
+        generation: u64,
+        hw: Option<&HwDecodeSelection>,
+    ) -> Result<Self, MediaError> {
         if killer.generation() != generation {
             return Err(decode_cancelled());
         }
         let binary = ffmpeg_binary();
         let mut command = Command::new(&binary);
         command
-            .args(decode_arguments(source, source.seek_for(start)))
+            .args(decode_arguments(source, source.seek_for(start), hw))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -917,9 +1322,12 @@ impl Drop for Decoder {
     }
 }
 
-fn decode_arguments(source: &VideoSource, start: Option<f64>) -> Vec<OsString> {
+fn decode_arguments(source: &VideoSource, start: Option<f64>, hw: Option<&HwDecodeSelection>) -> Vec<OsString> {
     let info = source.info();
     let mut args: Vec<OsString> = vec!["-v".into(), "error".into()];
+    if let Some(hw) = hw {
+        args.extend(hw.input_arguments());
+    }
     if let Some(seconds) = start {
         args.push("-ss".into());
         args.push(format!("{seconds:.6}").into());
@@ -936,7 +1344,13 @@ fn decode_arguments(source: &VideoSource, start: Option<f64>) -> Vec<OsString> {
         args.push("-vf".into());
         args.push(filter.into());
     }
-    let pix_fmt = if source.developer.is_some() { info.pix_fmt.as_str() } else { "rgba" };
+    let pix_fmt = if let Some(hw) = hw {
+        hw.pix_fmt()
+    } else if source.developer.is_some() {
+        info.pix_fmt.as_str()
+    } else {
+        "rgba"
+    };
     args.extend(["-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"].map(OsString::from));
     args
 }
@@ -955,7 +1369,29 @@ impl Drop for Raw {
 
 struct Decoded {
     raw: Option<Raw>,
+    hw_packing: Option<PlanePacking>,
     made: Vec<(View, Picture)>,
+}
+
+fn develop_hw_planes(
+    planes: Planes,
+    stretched_width: Option<u32>,
+    packing: PlanePacking,
+    raw: &[u8],
+    view: View,
+    pool: &BufferPool,
+) -> Picture {
+    let converter = Converter::new_packed(planes, view.tone, packing);
+    let (width, height) = (planes.width as u32 >> view.level, planes.height as u32 >> view.level);
+    let mut rgba = pool.take(converter.output_len(view.level));
+    converter.convert(raw, view.level, &mut rgba);
+    let Some(stretched) = stretched_width else {
+        return Picture::pooled(width, height, rgba, pool);
+    };
+    let mut wide = pool.take(stretched as usize * height as usize * 4);
+    stretch_rows(&rgba, width as usize, stretched as usize, &mut wide);
+    pool.give(rgba);
+    Picture::pooled(stretched, height, wide, pool)
 }
 
 impl Decoded {
@@ -966,14 +1402,24 @@ impl Decoded {
         index: usize,
         raw_pool: &BufferPool,
         rgba_pool: &BufferPool,
+        hw_packing: Option<PlanePacking>,
     ) -> Self {
         let Some(developer) = &source.developer else {
             let picture = Picture::pooled(source.info.width, source.info.height, bytes, rgba_pool);
-            return Self { raw: None, made: vec![(View::default(), picture)] };
+            return Self { raw: None, hw_packing: None, made: vec![(View::default(), picture)] };
         };
-        let made = (index >= demand.from).then(|| (demand.view, developer.develop(&bytes, demand.view, rgba_pool)));
+        let made = (index >= demand.from).then(|| {
+            let picture = match (hw_packing, source.info.planes) {
+                (Some(packing), Some(planes)) => {
+                    develop_hw_planes(planes, source.info.stretched_width, packing, &bytes, demand.view, rgba_pool)
+                }
+                _ => developer.develop(&bytes, demand.view, rgba_pool),
+            };
+            (demand.view, picture)
+        });
         Self {
             raw: Some(Raw { bytes, raw_pool: raw_pool.clone(), rgba_pool: rgba_pool.clone() }),
+            hw_packing,
             made: made.into_iter().collect(),
         }
     }
@@ -983,7 +1429,12 @@ impl Decoded {
             return Some(picture.clone());
         }
         let (developer, raw) = (source.developer.as_ref()?, self.raw.as_ref()?);
-        let picture = developer.develop(&raw.bytes, view, &raw.rgba_pool);
+        let picture = match (self.hw_packing, source.info.planes) {
+            (Some(packing), Some(planes)) => {
+                develop_hw_planes(planes, source.info.stretched_width, packing, &raw.bytes, view, &raw.rgba_pool)
+            }
+            _ => developer.develop(&raw.bytes, view, &raw.rgba_pool),
+        };
         self.made.push((view, picture.clone()));
         Some(picture)
     }
@@ -1001,6 +1452,8 @@ enum Frames {
     Ffmpeg(Decoder),
     #[cfg(target_os = "macos")]
     Apple(Box<crate::apple::video::FrameReader>),
+    #[cfg(test)]
+    Mock(VecDeque<Result<Vec<u8>, MediaError>>),
 }
 
 impl Frames {
@@ -1020,6 +1473,8 @@ impl Frames {
             Self::Ffmpeg(decoder) => Some(decoder.process.clone()),
             #[cfg(target_os = "macos")]
             Self::Apple(_) => None,
+            #[cfg(test)]
+            Self::Mock(_) => None,
         }
     }
 
@@ -1028,6 +1483,15 @@ impl Frames {
             Self::Ffmpeg(decoder) => decoder.read_into(frame),
             #[cfg(target_os = "macos")]
             Self::Apple(reader) => reader.read_into(frame),
+            #[cfg(test)]
+            Self::Mock(queue) => match queue.pop_front() {
+                Some(Ok(bytes)) => {
+                    frame[..bytes.len()].copy_from_slice(&bytes);
+                    Ok(true)
+                }
+                Some(Err(error)) => Err(error),
+                None => Ok(false),
+            },
         }
     }
 }
@@ -1126,7 +1590,7 @@ impl Feed {
 
 #[allow(clippy::too_many_arguments, reason = "the state of one thread")]
 fn read_ahead(
-    mut decoder: Frames,
+    decoder: Frames,
     source: &VideoSource,
     start: usize,
     demand: &Mutex<Demand>,
@@ -1136,9 +1600,29 @@ fn read_ahead(
     raw_pool: BufferPool,
     rgba_pool: BufferPool,
 ) {
+    read_ahead_with(decoder, source, start, demand, sender, killer.clone(), generation, raw_pool, rgba_pool, || {
+        Decoder::open_with_hw(source, start, &killer, generation, None).map(Frames::Ffmpeg)
+    });
+}
+
+#[allow(clippy::too_many_arguments, reason = "the state of one thread")]
+fn read_ahead_with(
+    mut decoder: Frames,
+    source: &VideoSource,
+    start: usize,
+    demand: &Mutex<Demand>,
+    sender: &SyncSender<Frame>,
+    killer: DecoderKill,
+    generation: u64,
+    raw_pool: BufferPool,
+    rgba_pool: BufferPool,
+    open_sw: impl FnOnce() -> Result<Frames, MediaError>,
+) {
+    let mut hw_packing = source.hw_decode.as_ref().map(|hw| hw.plane_format.packing());
     let frame_len = source.raw_len();
     let frame_pool = if source.developer.is_some() { &raw_pool } else { &rgba_pool };
     let mut index = start;
+    let mut open_sw = Some(open_sw);
     loop {
         if killer.generation() != generation {
             let _ = sender.try_send(Err(decode_cancelled()));
@@ -1148,7 +1632,7 @@ fn read_ahead(
         let frame = match decoder.read_into(&mut buffer) {
             Ok(true) => {
                 let demand = *demand.lock().unwrap_or_else(PoisonError::into_inner);
-                Ok((index, Decoded::new(source, buffer, demand, index, &raw_pool, &rgba_pool)))
+                Ok((index, Decoded::new(source, buffer, demand, index, &raw_pool, &rgba_pool, hw_packing)))
             }
             Ok(false) => {
                 frame_pool.give(buffer);
@@ -1158,6 +1642,48 @@ fn read_ahead(
                 return;
             }
             Err(error) => {
+                if index == start
+                    && source.hw_decode.is_some()
+                    && source.decode_mode == DecodeMode::Auto
+                    && let Some(open_sw) = open_sw.take()
+                {
+                    log::warn!(
+                        target: USER_LOG_TARGET,
+                        "Hardware video decode failed ({error}); falling back to deterministic CPU decode"
+                    );
+                    if let Ok(mut sw_decoder) = open_sw() {
+                        let mut sw_buf = frame_pool.take(frame_len);
+                        let retry = match sw_decoder.read_into(&mut sw_buf) {
+                            Ok(true) => {
+                                let demand = *demand.lock().unwrap_or_else(PoisonError::into_inner);
+                                hw_packing = None;
+                                decoder = sw_decoder;
+                                frame_pool.give(buffer);
+                                Ok((index, Decoded::new(source, sw_buf, demand, index, &raw_pool, &rgba_pool, None)))
+                            }
+                            Ok(false) => {
+                                frame_pool.give(buffer);
+                                frame_pool.give(sw_buf);
+                                return;
+                            }
+                            Err(sw_err) => {
+                                frame_pool.give(buffer);
+                                frame_pool.give(sw_buf);
+                                Err(sw_err)
+                            }
+                        };
+                        if killer.generation() != generation {
+                            let _ = sender.try_send(Err(decode_cancelled()));
+                            return;
+                        }
+                        let failed = retry.is_err();
+                        if sender.send(retry).is_err() || failed {
+                            return;
+                        }
+                        index += 1;
+                        continue;
+                    }
+                }
                 frame_pool.give(buffer);
                 Err(error)
             }
@@ -1209,6 +1735,11 @@ impl Reader {
         decoded.picture(&self.source, view)
     }
 
+    fn raw_planes(&self, index: usize) -> Option<&[u8]> {
+        let (_, decoded) = self.window.iter().rev().find(|(at, _)| *at == index)?;
+        decoded.raw.as_ref().map(|raw| raw.bytes.as_slice())
+    }
+
     fn push(&mut self, index: usize, decoded: Decoded) {
         if self.window.len() == self.window_len {
             self.window.pop_front();
@@ -1222,6 +1753,8 @@ pub struct Decoders {
     generation: u64,
     limit: usize,
     ahead: usize,
+    decode_mode: DecodeMode,
+    hw_backend: HwDecodeBackend,
     readers: Vec<Reader>,
     raw_pool: BufferPool,
     rgba_pool: BufferPool,
@@ -1238,6 +1771,8 @@ impl Decoders {
             generation,
             limit: limit.max(1),
             ahead: READ_AHEAD,
+            decode_mode: DecodeMode::SoftwareOnly,
+            hw_backend: HwDecodeBackend::Auto,
             readers: Vec::new(),
             raw_pool: BufferPool::default(),
             rgba_pool: BufferPool::default(),
@@ -1245,6 +1780,20 @@ impl Decoders {
             pass: 0,
             starts: 0,
         }
+    }
+
+    pub fn with_hw_decode(mut self, mode: DecodeMode, backend: HwDecodeBackend) -> Self {
+        self.decode_mode = mode;
+        self.hw_backend = backend;
+        self
+    }
+
+    pub fn decode_mode(&self) -> DecodeMode {
+        self.decode_mode
+    }
+
+    pub fn hw_backend(&self) -> HwDecodeBackend {
+        self.hw_backend
     }
 
     fn ensure_active(&mut self) -> Result<(), MediaError> {
@@ -1272,8 +1821,30 @@ impl Decoders {
         self.picture(source, k, View::default())
     }
 
+    pub fn raw_frame(&mut self, source: &VideoSource, k: usize) -> Result<Option<Vec<u8>>, MediaError> {
+        let _ = self.picture(source, k, View::default())?;
+        let k = k.min(source.info().frames().saturating_sub(1));
+        for reader in &self.readers {
+            if reader.holds(source, k)
+                && let Some(raw) = reader.raw_planes(k)
+            {
+                return Ok(Some(raw.to_vec()));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn picture(&mut self, source: &VideoSource, k: usize, view: View) -> Result<Picture, MediaError> {
         self.ensure_active()?;
+        let effective_source =
+            if self.decode_mode != DecodeMode::SoftwareOnly && source.decode_mode == DecodeMode::SoftwareOnly {
+                let mut cloned = source.clone();
+                cloned.configure_hw_decode(self.decode_mode, self.hw_backend)?;
+                std::borrow::Cow::Owned(cloned)
+            } else {
+                std::borrow::Cow::Borrowed(source)
+            };
+        let source = effective_source.as_ref();
         let k = k.min(source.info().frames().saturating_sub(1));
         let view = source.nearest(view);
         self.stamp += 1;
@@ -1501,6 +2072,8 @@ mod tests {
         VideoSource {
             path: PathBuf::from("clip.mov"),
             developer: None,
+            hw_decode: None,
+            decode_mode: DecodeMode::SoftwareOnly,
             info: Arc::new(SourceInfo {
                 codec: "qtrle".into(),
                 width: 2,
@@ -1606,5 +2179,254 @@ mod tests {
         let filter = clip.filter().unwrap();
         assert!(filter.starts_with("scale=in_color_matrix=bt709:in_range=tv"), "{filter}");
         assert!(filter.ends_with("scale=4:2"), "{filter}");
+    }
+
+    #[test]
+    fn hw_decode_probing_and_strict_vs_auto_fallback_contract() {
+        let probe = probe_hw_decoders_with(
+            &["videotoolbox".into(), "cuda".into(), "d3d11va".into()],
+            &["h264_cuvid".into()],
+            &[HwDecodeBackend::VideoToolbox, HwDecodeBackend::Nvdec, HwDecodeBackend::D3d11va],
+            |_, _| true,
+        );
+        assert_eq!(
+            probe.available_backends,
+            vec![HwDecodeBackend::VideoToolbox, HwDecodeBackend::Nvdec, HwDecodeBackend::D3d11va]
+        );
+
+        let cuvid_probe =
+            probe_hw_decoders_with(&[], &["h264_cuvid".into()], &[HwDecodeBackend::Nvdec], |_, use_cuvid| use_cuvid);
+        assert_eq!(cuvid_probe.available_backends, vec![HwDecodeBackend::Nvdec]);
+        assert!(cuvid_probe.uses_cuvid);
+
+        let sel_8 = resolve_hw_decode_with(
+            "h264",
+            "yuv420p",
+            1920,
+            1080,
+            false,
+            DecodeMode::StrictHardware,
+            HwDecodeBackend::Auto,
+            &probe,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sel_8.plane_format, HwDecodePlaneFormat::Nv12);
+        assert_eq!(sel_8.pix_fmt(), "nv12");
+        assert_eq!(sel_8.input_arguments(), vec![OsString::from("-hwaccel"), OsString::from("videotoolbox")]);
+
+        let sel_10 = resolve_hw_decode_with(
+            "hevc",
+            "yuv420p10le",
+            3840,
+            2160,
+            false,
+            DecodeMode::StrictHardware,
+            HwDecodeBackend::Nvdec,
+            &cuvid_probe,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sel_10.plane_format, HwDecodePlaneFormat::P010le);
+        assert_eq!(sel_10.pix_fmt(), "p010le");
+        assert_eq!(sel_10.input_arguments(), vec![OsString::from("-c:v"), OsString::from("hevc_cuvid")]);
+
+        let empty_probe = HwDecodeProbe {
+            hwaccels: Vec::new(),
+            cuvid_decoders: Vec::new(),
+            available_backends: Vec::new(),
+            uses_cuvid: false,
+        };
+        assert!(
+            resolve_hw_decode_with(
+                "h264",
+                "yuv420p",
+                1920,
+                1080,
+                false,
+                DecodeMode::StrictHardware,
+                HwDecodeBackend::Auto,
+                &empty_probe,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            resolve_hw_decode_with(
+                "h264",
+                "yuv420p",
+                1920,
+                1080,
+                false,
+                DecodeMode::Auto,
+                HwDecodeBackend::Auto,
+                &empty_probe,
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_hw_decode_with(
+                "h264",
+                "yuv420p",
+                1920,
+                1080,
+                false,
+                DecodeMode::SoftwareOnly,
+                HwDecodeBackend::Auto,
+                &probe,
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn live_probe_rejects_backend_when_probe_clip_is_none() {
+        assert!(!live_probe_hw_decoder("ffmpeg", None, HwDecodeBackend::VideoToolbox, false));
+        assert!(!live_probe_hw_decoder("ffmpeg", None, HwDecodeBackend::Nvdec, true));
+        let probe = probe_hw_decoders_with(
+            &["videotoolbox".into(), "cuda".into(), "d3d11va".into()],
+            &["h264_cuvid".into()],
+            &[HwDecodeBackend::VideoToolbox, HwDecodeBackend::Nvdec, HwDecodeBackend::D3d11va],
+            |backend, cuvid| live_probe_hw_decoder("ffmpeg", None, backend, cuvid),
+        );
+        assert!(probe.available_backends.is_empty());
+        assert!(!probe.uses_cuvid);
+    }
+
+    #[test]
+    fn auto_hw_to_sw_fallback_clears_hw_packing_for_subsequent_frames_and_reader_views() {
+        for (pix_fmt, plane_format, hw_plane_format, samples) in [
+            (
+                "yuv420p",
+                PlaneFormat { chroma: Chroma::Yuv420, depth: 8, alpha: false },
+                HwDecodePlaneFormat::Nv12,
+                false,
+            ),
+            (
+                "yuv420p10le",
+                PlaneFormat { chroma: Chroma::Yuv420, depth: 10, alpha: false },
+                HwDecodePlaneFormat::P010le,
+                true,
+            ),
+        ] {
+            let planes =
+                Planes { format: plane_format, colour: Colour::default(), premultiplied: false, width: 4, height: 4 };
+            let developer = Developer::new(planes, None);
+            let mut source = source(vec![0.0, 0.04, 0.08], vec![0]);
+            let info = Arc::make_mut(&mut source.info);
+            info.codec = "h264".into();
+            info.width = 4;
+            info.height = 4;
+            info.pix_fmt = pix_fmt.into();
+            info.planes = Some(planes);
+            source.developer = Some(Arc::new(developer));
+            source.decode_mode = DecodeMode::Auto;
+            source.hw_decode = Some(HwDecodeSelection {
+                backend: HwDecodeBackend::VideoToolbox,
+                plane_format: hw_plane_format,
+                use_cuvid: false,
+                codec: "h264".into(),
+            });
+
+            let make_planar_frame = |y_val: u16, u_val: u16, v_val: u16| -> Vec<u8> {
+                if !samples {
+                    let mut out = vec![y_val as u8; 16];
+                    out.extend(std::iter::repeat_n(u_val as u8, 4));
+                    out.extend(std::iter::repeat_n(v_val as u8, 4));
+                    out
+                } else {
+                    let mut out = Vec::with_capacity(48);
+                    for _ in 0..16 {
+                        out.extend_from_slice(&y_val.to_le_bytes());
+                    }
+                    for _ in 0..4 {
+                        out.extend_from_slice(&u_val.to_le_bytes());
+                    }
+                    for _ in 0..4 {
+                        out.extend_from_slice(&v_val.to_le_bytes());
+                    }
+                    out
+                }
+            };
+
+            let f0 = make_planar_frame(128, 40, 220);
+            let f1 = make_planar_frame(160, 50, 210);
+            let f2 = make_planar_frame(90, 60, 200);
+
+            let raw_pool = BufferPool::default();
+            let rgba_pool = BufferPool::default();
+            let killer = DecoderKill::default();
+            let generation = killer.generation();
+            let demand = Arc::new(Mutex::new(Demand { from: 1, view: View::default() }));
+            let (sender, receiver) = mpsc::sync_channel(4);
+
+            let hw_frames = Frames::Mock(VecDeque::from([Err(MediaError::ffmpeg_failed("hw failed", "init"))]));
+            let sw_frames = Frames::Mock(VecDeque::from([Ok(f0.clone()), Ok(f1.clone()), Ok(f2.clone())]));
+
+            let thread_source = source.clone();
+            let thread_demand = Arc::clone(&demand);
+            let thread_killer = killer.clone();
+            let thread_raw = raw_pool.clone();
+            let thread_rgba = rgba_pool.clone();
+            let worker = thread::spawn(move || {
+                read_ahead_with(
+                    hw_frames,
+                    &thread_source,
+                    0,
+                    &thread_demand,
+                    &sender,
+                    thread_killer,
+                    generation,
+                    thread_raw,
+                    thread_rgba,
+                    move || Ok(sw_frames),
+                );
+            });
+
+            let feed = Feed {
+                demand,
+                process: None,
+                killer,
+                generation,
+                frames: Some(receiver),
+                worker: Some(worker),
+                next: 0,
+            };
+            let mut reader = Reader {
+                source: source.clone(),
+                feed: Some(feed),
+                window: VecDeque::new(),
+                window_len: 4,
+                pass: 0,
+                stamp: 0,
+            };
+            while let Some((index, decoded)) = reader.feed.as_mut().unwrap().next_frame().unwrap() {
+                reader.push(index, decoded);
+            }
+            reader.feed = None;
+
+            let ref_pool = BufferPool::default();
+            let ref_dev = source.developer.as_ref().unwrap();
+            let down_view = View { level: 1, tone: ToneMapping::Auto };
+
+            let p0 = reader.picture(0, View::default()).unwrap();
+            let expected0 = ref_dev.develop(&f0, View::default(), &ref_pool);
+            assert_eq!(p0.rgba().as_slice(), expected0.rgba().as_slice());
+
+            let p1 = reader.picture(1, View::default()).unwrap();
+            let expected1 = ref_dev.develop(&f1, View::default(), &ref_pool);
+            assert_eq!(p1.rgba().as_slice(), expected1.rgba().as_slice());
+            let wrong1 = develop_hw_planes(planes, None, hw_plane_format.packing(), &f1, View::default(), &ref_pool);
+            assert_ne!(p1.rgba().as_slice(), wrong1.rgba().as_slice());
+
+            let p1_down = reader.picture(1, down_view).unwrap();
+            let expected1_down = ref_dev.develop(&f1, down_view, &ref_pool);
+            assert_eq!(p1_down.rgba().as_slice(), expected1_down.rgba().as_slice());
+
+            let p2 = reader.picture(2, View::default()).unwrap();
+            let expected2 = ref_dev.develop(&f2, View::default(), &ref_pool);
+            assert_eq!(p2.rgba().as_slice(), expected2.rgba().as_slice());
+        }
     }
 }

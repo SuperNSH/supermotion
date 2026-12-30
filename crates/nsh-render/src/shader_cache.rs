@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -310,11 +310,60 @@ fn decode_entry<'a>(bytes: &'a [u8], expected_key: &[u8]) -> Result<&'a [u8], De
     Ok(stored_data)
 }
 
+const MAX_MEM_CACHE_BYTES: usize = 16 * 1024 * 1024;
+type CachedShaderEntry = (Box<[u8]>, Box<[u8]>);
+
+#[derive(Default)]
+struct MemReadCache {
+    entries: HashMap<u128, CachedShaderEntry>,
+    order: VecDeque<u128>,
+    bytes: usize,
+}
+
+impl MemReadCache {
+    fn get(&self, hash: u128, key: &[u8]) -> Option<&[u8]> {
+        self.entries.get(&hash).and_then(|(k, v)| (&**k == key).then_some(&**v))
+    }
+
+    fn insert(&mut self, hash: u128, key: &[u8], value: &[u8]) {
+        self.insert_with_limit(hash, key, value, MAX_MEM_CACHE_BYTES);
+    }
+
+    fn insert_with_limit(&mut self, hash: u128, key: &[u8], value: &[u8], max_bytes: usize) {
+        let entry_bytes = key.len() + value.len();
+        if entry_bytes > max_bytes {
+            return;
+        }
+        self.remove(hash);
+        while self.bytes + entry_bytes > max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((k, v)) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(k.len() + v.len());
+            }
+        }
+        self.entries.insert(hash, (key.into(), value.into()));
+        self.order.push_back(hash);
+        self.bytes = self.bytes.saturating_add(entry_bytes);
+    }
+
+    fn remove(&mut self, hash: u128) {
+        if let Some((k, v)) = self.entries.remove(&hash) {
+            self.bytes = self.bytes.saturating_sub(k.len() + v.len());
+            if let Some(pos) = self.order.iter().position(|&h| h == hash) {
+                self.order.remove(pos);
+            }
+        }
+    }
+}
+
 pub(crate) struct DiskShaderCache {
     dir: PathBuf,
     max_total_bytes: u64,
     max_entry_bytes: usize,
     index: Mutex<Index>,
+    mem: Mutex<MemReadCache>,
     seq: AtomicU64,
     loads: AtomicU64,
     hits: AtomicU64,
@@ -340,6 +389,7 @@ impl DiskShaderCache {
             max_total_bytes,
             max_entry_bytes,
             index: Mutex::new(index),
+            mem: Mutex::new(MemReadCache::default()),
             seq: AtomicU64::new(0),
             loads: AtomicU64::new(0),
             hits: AtomicU64::new(0),
@@ -351,15 +401,24 @@ impl DiskShaderCache {
         self.loads.fetch_add(1, Ordering::Relaxed);
         let key_bytes = key.as_bytes();
         let hash = hash_key(key_bytes);
+        if let Some(hit) =
+            self.mem.lock().unwrap_or_else(PoisonError::into_inner).get(hash, key_bytes).map(Data::new_copy)
+        {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Some(hit);
+        }
         let name = format!("{hash:032x}.bin");
         let path = self.dir.join(&name);
         let bytes = fs::read(&path).ok()?;
         match decode_entry(&bytes, key_bytes) {
             Ok(data) => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
-                Some(Data::new_copy(data))
+                let out = Data::new_copy(data);
+                self.mem.lock().unwrap_or_else(PoisonError::into_inner).insert(hash, key_bytes, data);
+                Some(out)
             }
             Err(DecodeError::Corrupt) => {
+                self.mem.lock().unwrap_or_else(PoisonError::into_inner).remove(hash);
                 let mut index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Ok(current) = fs::read(&path)
                     && matches!(decode_entry(&current, key_bytes), Err(DecodeError::Corrupt))
@@ -387,6 +446,7 @@ impl DiskShaderCache {
             return;
         }
         let hash = hash_key(key_bytes);
+        self.mem.lock().unwrap_or_else(PoisonError::into_inner).remove(hash);
         let name = format!("{hash:032x}.bin");
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let tmp_path = self.dir.join(format!("{hash:032x}.{}.{seq}.tmp", std::process::id()));
@@ -806,5 +866,30 @@ mod tests {
         assert!(!store.save(&[5u8; 9]));
         assert!(store.load().is_none());
         assert!(!store.path.exists());
+    }
+
+    #[test]
+    fn mem_read_cache_keeps_order_synchronized_across_reinsert_remove_and_eviction() {
+        let mut cache = MemReadCache::default();
+        let limit = 8;
+        cache.insert_with_limit(1, b"k1", b"v1", limit);
+        cache.insert_with_limit(2, b"k2", b"v2", limit);
+        cache.insert_with_limit(1, b"k1", b"v1", limit);
+        cache.insert_with_limit(3, b"k3", b"v3", limit);
+
+        assert_eq!(cache.order.len(), cache.entries.len());
+        assert_eq!(cache.get(1, b"k1"), Some(&b"v1"[..]));
+        assert_eq!(cache.get(2, b"k2"), None);
+        assert_eq!(cache.get(3, b"k3"), Some(&b"v3"[..]));
+
+        cache.remove(1);
+        assert_eq!(cache.order.len(), cache.entries.len());
+        cache.insert_with_limit(1, b"k1", b"v1", limit);
+        cache.insert_with_limit(4, b"k4", b"v4", limit);
+
+        assert_eq!(cache.order.len(), cache.entries.len());
+        assert_eq!(cache.get(3, b"k3"), None);
+        assert_eq!(cache.get(1, b"k1"), Some(&b"v1"[..]));
+        assert_eq!(cache.get(4, b"k4"), Some(&b"v4"[..]));
     }
 }

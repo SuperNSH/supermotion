@@ -31,6 +31,13 @@ pub(crate) enum Chroma {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlanePacking {
+    Planar,
+    Biplanar,
+    P010,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PlaneFormat {
     pub(crate) chroma: Chroma,
     pub(crate) depth: u32,
@@ -38,6 +45,15 @@ pub(crate) struct PlaneFormat {
 }
 
 impl PlaneFormat {
+    #[cfg(test)]
+    pub(crate) fn from_hw_name(name: &str) -> Option<(Self, PlanePacking)> {
+        match name {
+            "nv12" => Some((Self { chroma: Chroma::Yuv420, depth: 8, alpha: false }, PlanePacking::Biplanar)),
+            "p010le" => Some((Self { chroma: Chroma::Yuv420, depth: 10, alpha: false }, PlanePacking::P010)),
+            other => Self::from_name(other).map(|fmt| (fmt, PlanePacking::Planar)),
+        }
+    }
+
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         let (body, alpha) = match name.strip_prefix("yuva") {
             Some(body) => (body, true),
@@ -167,6 +183,7 @@ impl Planes {
 #[derive(Clone, Debug)]
 pub(crate) struct Converter {
     planes: Planes,
+    packing: PlanePacking,
     curve: Option<ToneCurve>,
     integer: IntegerMatrix,
     real: RealMatrix,
@@ -195,6 +212,10 @@ struct RealMatrix {
 
 impl Converter {
     pub(crate) fn new(planes: Planes, tone: ToneMapping) -> Self {
+        Self::new_packed(planes, tone, PlanePacking::Planar)
+    }
+
+    pub(crate) fn new_packed(planes: Planes, tone: ToneMapping, packing: PlanePacking) -> Self {
         let colour = planes.colour;
         let curve = (tone != ToneMapping::None && planes.is_tone_mapped())
             .then(|| ToneCurve::new(colour.transfer, colour.peak_nits, tone));
@@ -215,6 +236,7 @@ impl Converter {
         let fixed = |value: f64| (value * 255.0 * f64::from(1u32 << shift)).round() as i32;
         Self {
             planes,
+            packing,
             curve,
             integer: IntegerMatrix {
                 shift,
@@ -263,10 +285,22 @@ impl Converter {
         // why: the HDR curve bends, so averaged PQ or HLG samples map to another colour than the mapped pixels' average.
         if level > 0 && self.curve.is_some() {
             self.average_rows(raw, level, rows, rgba);
-        } else if self.planes.format.depth == 8 {
-            self.convert_samples(raw, level, rows, rgba);
         } else {
-            self.convert_samples(raw.as_chunks::<2>().0, level, rows, rgba);
+            match self.packing {
+                PlanePacking::Planar => {
+                    if self.planes.format.depth == 8 {
+                        self.convert_samples(raw, level, rows, rgba);
+                    } else {
+                        self.convert_samples(raw.as_chunks::<2>().0, level, rows, rgba);
+                    }
+                }
+                PlanePacking::Biplanar => {
+                    self.convert_samples_biplanar(raw, level, rows, rgba, u8::value);
+                }
+                PlanePacking::P010 => {
+                    self.convert_samples_biplanar(raw.as_chunks::<2>().0, level, rows, rgba, p010_value);
+                }
+            }
         }
     }
 
@@ -296,6 +330,124 @@ impl Converter {
                 }
             }
         });
+    }
+
+    fn convert_samples_biplanar<S: Copy + Sync>(
+        &self,
+        raw: &[S],
+        level: u32,
+        rows: Range<usize>,
+        rgba: &mut [u8],
+        decode: fn(S) -> i32,
+    ) {
+        let Planes { format, width: full_width, height: full_height, .. } = self.planes;
+        let (chroma_width, chroma_height) = format.chroma_size(full_width, full_height);
+        let (luma_plane, uv_plane) = raw.split_at(full_width * full_height);
+        let width = full_width >> level;
+        let (mut luma, mut cb, mut cr) = (vec![0i32; width], vec![0i32; width], vec![0i32; width]);
+        let mut scratch_cb = vec![0i32; chroma_width + 1];
+        let mut scratch_cr = vec![0i32; chroma_width + 1];
+        for (y, out) in rows.zip(rgba.chunks_exact_mut(width * 4)) {
+            box_row_with(luma_plane, full_width, y, level, &mut luma, decode);
+            self.chroma_row_biplanar(
+                uv_plane,
+                (chroma_width, chroma_height),
+                y,
+                level,
+                &mut scratch_cb,
+                &mut scratch_cr,
+                &mut cb,
+                &mut cr,
+                decode,
+            );
+            let out = out.as_chunks_mut::<4>().0;
+            match &self.curve {
+                Some(curve) => self.tone_mapped_row(curve, &luma, &cb, &cr, y, out),
+                None => self.plain_row(&luma, &cb, &cr, y, out),
+            }
+        }
+    }
+
+    fn chroma_row_biplanar<S: Copy>(
+        &self,
+        uv_plane: &[S],
+        (width, height): (usize, usize),
+        y: usize,
+        level: u32,
+        scratch_cb: &mut [i32],
+        scratch_cr: &mut [i32],
+        out_cb: &mut [i32],
+        out_cr: &mut [i32],
+        decode: fn(S) -> i32,
+    ) {
+        let siting = self.planes.colour.siting;
+        let halved_rows = self.planes.format.chroma == Chroma::Yuv420;
+        let row = |index: usize| {
+            let start = index.min(height - 1) * width * 2;
+            &uv_plane[start..start + width * 2]
+        };
+        if level == 0 {
+            let (first, second, weight) = match (halved_rows, siting.top, y % 2) {
+                (false, _, _) => (y, y, 4),
+                (true, true, 0) => (y / 2, y / 2, 4),
+                (true, true, _) => (y / 2, y / 2 + 1, 2),
+                (true, false, 0) => (y / 2, (y / 2).saturating_sub(1), 3),
+                (true, false, _) => (y / 2, y / 2 + 1, 3),
+            };
+            let near_row = row(first);
+            let far_row = row(second);
+            for col in 0..width {
+                scratch_cb[col] = decode(near_row[col * 2]) * weight + decode(far_row[col * 2]) * (4 - weight);
+                scratch_cr[col] = decode(near_row[col * 2 + 1]) * weight + decode(far_row[col * 2 + 1]) * (4 - weight);
+            }
+            scratch_cb[width] = scratch_cb[width - 1];
+            scratch_cr[width] = scratch_cr[width - 1];
+            for (scratch, out) in [(scratch_cb, out_cb), (scratch_cr, out_cr)] {
+                let (pairs, last) = out.as_chunks_mut::<2>();
+                if siting.left {
+                    for (pair, near) in pairs.iter_mut().zip(scratch.windows(2)) {
+                        *pair = [near[0] * 4, (near[0] + near[1]) * 2];
+                    }
+                    last.iter_mut().for_each(|value| *value = scratch[width - 1] * 4);
+                } else {
+                    let mut before = scratch[0];
+                    for (pair, near) in pairs.iter_mut().zip(scratch.windows(2)) {
+                        *pair = [before + 3 * near[0], 3 * near[0] + near[1]];
+                        before = near[0];
+                    }
+                    last.iter_mut().for_each(|value| *value = before + 3 * scratch[width - 1]);
+                }
+            }
+            return;
+        }
+        let across = 1usize << (level - 1);
+        let down = if halved_rows { across } else { across * 2 };
+        scratch_cb.fill(0);
+        scratch_cr.fill(0);
+        for (index, weight) in box_weights(down, halved_rows && siting.top) {
+            let r = row(y * down + index);
+            for col in 0..width {
+                scratch_cb[col] += decode(r[col * 2]) * weight;
+                scratch_cr[col] += decode(r[col * 2 + 1]) * weight;
+            }
+        }
+        scratch_cb[width] = scratch_cb[width - 1];
+        scratch_cr[width] = scratch_cr[width - 1];
+        let shift = across.trailing_zeros() + down.trailing_zeros();
+        let half = (1i32 << shift) >> 1;
+        for (scratch, out) in [(scratch_cb, out_cb), (scratch_cr, out_cr)] {
+            if siting.left {
+                for (x, value) in out.iter_mut().enumerate() {
+                    let block = &scratch[x * across..=(x + 1) * across];
+                    let sum = 4 * block.iter().sum::<i32>() - block[0] - 3 * block[across];
+                    *value = (sum + half) >> shift;
+                }
+            } else {
+                for (value, block) in out.iter_mut().zip(scratch.chunks_exact(across)) {
+                    *value = (4 * block.iter().sum::<i32>() + half) >> shift;
+                }
+            }
+        }
     }
 
     fn convert_samples<S: Sample>(&self, raw: &[S], level: u32, rows: Range<usize>, rgba: &mut [u8]) {
@@ -595,6 +747,11 @@ impl Sample for [u8; 2] {
     }
 }
 
+#[inline(always)]
+fn p010_value(sample: [u8; 2]) -> i32 {
+    i32::from(u16::from_le_bytes(sample) >> 6)
+}
+
 fn box_weights(count: usize, cosited: bool) -> impl Iterator<Item = (usize, i32)> {
     let last = if cosited { count + 1 } else { count };
     (0..last).map(move |index| match (cosited, index) {
@@ -605,17 +762,21 @@ fn box_weights(count: usize, cosited: bool) -> impl Iterator<Item = (usize, i32)
 }
 
 fn box_row<S: Sample>(plane: &[S], stride: usize, y: usize, level: u32, out: &mut [i32]) {
+    box_row_with(plane, stride, y, level, out, S::value);
+}
+
+fn box_row_with<S: Copy>(plane: &[S], stride: usize, y: usize, level: u32, out: &mut [i32], decode: fn(S) -> i32) {
     let side = 1usize << level;
     if level == 0 {
-        for (value, sample) in out.iter_mut().zip(&plane[y * stride..(y + 1) * stride]) {
-            *value = sample.value() << FRACTION_BITS;
+        for (value, &sample) in out.iter_mut().zip(&plane[y * stride..(y + 1) * stride]) {
+            *value = decode(sample) << FRACTION_BITS;
         }
         return;
     }
     out.fill(0);
     for row in plane[y * side * stride..(y + 1) * side * stride].chunks_exact(stride) {
         for (value, block) in out.iter_mut().zip(row.chunks_exact(side)) {
-            *value += block.iter().map(|sample| sample.value()).sum::<i32>();
+            *value += block.iter().map(|&sample| decode(sample)).sum::<i32>();
         }
     }
     match (2 * level).checked_sub(FRACTION_BITS) {
@@ -911,5 +1072,67 @@ mod tests {
             plain_row_scalar(converter.integer, &biases, &luma10, &cb10, &cr10, &mut want);
             assert_eq!(got, want, "10-bit row {y}");
         }
+    }
+
+    #[test]
+    fn nv12_and_p010_biplanar_match_planar_conversion() {
+        let shape8 = planes(Chroma::Yuv420, 8, 16, 12, bt709(false));
+        let (cw, ch) = shape8.format.chroma_size(16, 12);
+        let y8: Vec<u8> = (0..16 * 12).map(|i| (16 + (i * 19 % 219)) as u8).collect();
+        let cb8: Vec<u8> = (0..cw * ch).map(|i| (80 + (i * 17 % 96)) as u8).collect();
+        let cr8: Vec<u8> = (0..cw * ch).map(|i| (90 + (i * 23 % 96)) as u8).collect();
+        let mut planar8 = Vec::new();
+        planar8.extend_from_slice(&y8);
+        planar8.extend_from_slice(&cb8);
+        planar8.extend_from_slice(&cr8);
+        let mut nv12 = y8.clone();
+        for (&u, &v) in cb8.iter().zip(&cr8) {
+            nv12.push(u);
+            nv12.push(v);
+        }
+        let c_planar8 = Converter::new_packed(shape8, ToneMapping::Auto, PlanePacking::Planar);
+        let c_nv12 = Converter::new_packed(shape8, ToneMapping::Auto, PlanePacking::Biplanar);
+        for level in 0..=1 {
+            let (mut out_p, mut out_b) = (vec![0u8; c_planar8.output_len(level)], vec![0u8; c_nv12.output_len(level)]);
+            c_planar8.convert(&planar8, level, &mut out_p);
+            c_nv12.convert(&nv12, level, &mut out_b);
+            assert_eq!(out_b, out_p, "nv12 level {level}");
+        }
+
+        let hdr = Colour {
+            matrix: YuvMatrix::Bt2020,
+            transfer: Transfer::Pq,
+            wide_gamut: true,
+            siting: Siting { left: true, top: true },
+            ..Colour::default()
+        };
+        let shape10 = planes(Chroma::Yuv420, 10, 16, 12, hdr);
+        let y10: Vec<u16> = (0..16 * 12).map(|i| 64 + ((i * 53) % 876) as u16).collect();
+        let cb10: Vec<u16> = (0..cw * ch).map(|i| 384 + ((i * 29) % 256) as u16).collect();
+        let cr10: Vec<u16> = (0..cw * ch).map(|i| 384 + ((i * 41) % 256) as u16).collect();
+        let planar10: Vec<u8> = y10.iter().chain(&cb10).chain(&cr10).flat_map(|s| s.to_le_bytes()).collect();
+        let p010: Vec<u8> = y10
+            .iter()
+            .copied()
+            .chain(cb10.iter().zip(&cr10).flat_map(|(&u, &v)| [u, v]))
+            .flat_map(|s| (s << 6).to_le_bytes())
+            .collect();
+        let c_planar10 = Converter::new_packed(shape10, ToneMapping::Auto, PlanePacking::Planar);
+        let c_p010 = Converter::new_packed(shape10, ToneMapping::Auto, PlanePacking::P010);
+        for level in 0..=1 {
+            let (mut out_p, mut out_b) = (vec![0u8; c_planar10.output_len(level)], vec![0u8; c_p010.output_len(level)]);
+            c_planar10.convert(&planar10, level, &mut out_p);
+            c_p010.convert(&p010, level, &mut out_b);
+            assert_eq!(out_b, out_p, "p010 level {level}");
+        }
+
+        assert_eq!(
+            PlaneFormat::from_hw_name("nv12"),
+            Some((PlaneFormat { chroma: Chroma::Yuv420, depth: 8, alpha: false }, PlanePacking::Biplanar))
+        );
+        assert_eq!(
+            PlaneFormat::from_hw_name("p010le"),
+            Some((PlaneFormat { chroma: Chroma::Yuv420, depth: 10, alpha: false }, PlanePacking::P010))
+        );
     }
 }

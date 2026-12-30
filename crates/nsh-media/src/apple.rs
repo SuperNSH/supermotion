@@ -76,8 +76,6 @@ mod audio;
 pub(crate) mod pcm;
 pub(crate) mod video;
 
-const DEFAULT_BITRATE: i64 = 12_000_000;
-
 const POLL: Duration = Duration::from_millis(1);
 
 const FINISH_POLL: Duration = Duration::from_millis(10);
@@ -115,8 +113,7 @@ pub struct AppleEncoder {
     video_finished: bool,
 }
 
-// SAFETY: built on the engine thread, then moved once to the writer thread, which makes every later call.
-// The creating thread keeps no Objective-C object, so none is used from two threads; the cancel flag is atomic.
+// SAFETY: built on the engine thread, then moved once to the writer thread with an atomic cancel flag.
 unsafe impl Send for AppleEncoder {}
 
 impl AppleEncoder {
@@ -287,6 +284,9 @@ impl AppleEncoder {
 
     pub fn finish(mut self) -> Result<EncodeSummary, MediaError> {
         guarded("finishing the video", || self.finish_body())?;
+        if let Some(projection) = self.config.spherical {
+            crate::mp4::inject_spherical_metadata(&self.config.output, projection)?;
+        }
         let bytes = std::fs::metadata(&self.config.output)
             .map_err(|error| MediaError::io(format!("stat {}", self.config.output.display()), error))?
             .len();
@@ -382,10 +382,11 @@ impl AppleEncoder {
                         "cannot append a 420v pixel buffer to a straight-alpha codec",
                     ));
                 }
-                painted.0.clone()
+                painted.wait_gpu().map_err(MediaError::native)?;
+                painted.buffer.clone()
             }
             None => {
-                let buffer = self.pool.checkout()?.0;
+                let buffer = self.pool.checkout()?.buffer;
                 {
                     let lock = PixelLock::new(&buffer, CVPixelBufferLockFlags(0))?;
                     fill(&lock, frame, self.alpha)?;
@@ -1132,7 +1133,9 @@ impl VtSession {
                     let status = set_vt_property(session, kVTCompressionPropertyKey_Quality, value.as_ref());
                     if status == kVTPropertyNotSupportedErr {
                         // why: software H.264 refuses Quality when hardware encoders are busy, so fall back to bitrate.
-                        let fallback = CFNumber::new_i64(DEFAULT_BITRATE);
+                        let default_bps =
+                            crate::default_bitrate_bps(config.size.width, config.size.height, config.fps, config.codec);
+                        let fallback = CFNumber::new_i64(default_bps as i64);
                         set_vt_property_checked(
                             session,
                             kVTCompressionPropertyKey_AverageBitRate,
@@ -1146,7 +1149,9 @@ impl VtSession {
                     }
                 }
                 (None, None) => {
-                    let value = CFNumber::new_i64(DEFAULT_BITRATE);
+                    let default_bps =
+                        crate::default_bitrate_bps(config.size.width, config.size.height, config.fps, config.codec);
+                    let value = CFNumber::new_i64(default_bps as i64);
                     set_vt_property_checked(
                         session,
                         kVTCompressionPropertyKey_AverageBitRate,
@@ -1381,7 +1386,7 @@ impl VtPassthroughEncoder {
         let writer = unsafe { AVAssetWriter::assetWriterWithURL_fileType_error(&url, file_type) }
             .map_err(|error| native_error("creating the writer", &error))?;
         // SAFETY: setters called before startWriting.
-        unsafe { writer.setShouldOptimizeForNetworkUse(true) };
+        unsafe { writer.setShouldOptimizeForNetworkUse(config.faststart) };
         unsafe { writer.setMovieTimeScale(timescale) };
 
         let video_type = constant!(AVMediaTypeVideo);
@@ -1476,6 +1481,10 @@ impl VtPassthroughEncoder {
 
     pub fn config(&self) -> &EncoderConfig {
         &self.config
+    }
+
+    pub(crate) fn cancel_handle(&self) -> AppleCancel {
+        self.cancel.clone()
     }
 
     pub fn codec_type(&self) -> CMVideoCodecType {
@@ -1657,9 +1666,12 @@ impl VtPassthroughEncoder {
         }
         let worker = (chunk_idx % count) as usize;
         let buffer = match frame.apple_pixel_buffer() {
-            Some(painted) => painted.0.clone(),
+            Some(painted) => {
+                painted.wait_gpu().map_err(MediaError::native)?;
+                painted.buffer.clone()
+            }
             None => {
-                let buffer = self.pool.checkout()?.0;
+                let buffer = self.pool.checkout()?.buffer;
                 {
                     let lock = PixelLock::new(&buffer, CVPixelBufferLockFlags(0))?;
                     fill(&lock, frame, Alpha::Opaque)?;
@@ -1701,6 +1713,9 @@ impl VtPassthroughEncoder {
 
     pub fn finish(mut self) -> Result<EncodeSummary, MediaError> {
         guarded("finishing the passthrough video", || self.finish_body())?;
+        if let Some(projection) = self.config.spherical {
+            crate::mp4::inject_spherical_metadata(&self.config.output, projection)?;
+        }
         let bytes = std::fs::metadata(&self.config.output)
             .map_err(|error| MediaError::io(format!("stat {}", self.config.output.display()), error))?
             .len();
@@ -1911,7 +1926,10 @@ fn compression_properties(config: &EncoderConfig) -> Result<Retained<NSDictionar
             entries.push((constant!(AVVideoQualityKey), number(NSNumber::numberWithFloat(quality_for_crf(crf)))));
         }
         (None, None) => {
-            entries.push((constant!(AVVideoAverageBitRateKey), number(NSNumber::numberWithLongLong(DEFAULT_BITRATE))));
+            let default_bps =
+                crate::default_bitrate_bps(config.size.width, config.size.height, config.fps, config.codec);
+            entries
+                .push((constant!(AVVideoAverageBitRateKey), number(NSNumber::numberWithLongLong(default_bps as i64))));
         }
     }
     entries.push((constant!(AVVideoAllowFrameReorderingKey), number(NSNumber::numberWithBool(true))));
@@ -2120,21 +2138,54 @@ impl ApplePixelPool {
     }
 
     pub fn checkout(&self) -> Result<ApplePixelBuffer, MediaError> {
-        new_pixel_buffer(&self.pool).map(ApplePixelBuffer)
+        new_pixel_buffer(&self.pool)
+            .map(|buffer| ApplePixelBuffer { buffer, gpu_wait: Mutex::new(GpuWaitState::Ready) })
     }
 }
 
-pub struct ApplePixelBuffer(CFRetained<CVPixelBuffer>);
+type GpuWaitFn = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
-// SAFETY: a CVPixelBuffer is a refcounted CF object; its pixels are only touched under its lock or by the GPU before
-// the frame is handed over.
+enum GpuWaitState {
+    Ready,
+    Pending(GpuWaitFn),
+    Failed(String),
+}
+
+pub struct ApplePixelBuffer {
+    buffer: CFRetained<CVPixelBuffer>,
+    gpu_wait: Mutex<GpuWaitState>,
+}
+
+// SAFETY: CVPixelBuffer is a refcounted CF object whose pixels are only accessed under lock or before handoff.
 unsafe impl Send for ApplePixelBuffer {}
 // SAFETY: as above; shared access only reads under a read-only lock.
 unsafe impl Sync for ApplePixelBuffer {}
 
 impl ApplePixelBuffer {
+    pub fn set_gpu_wait(&self, wait: impl FnOnce() -> Result<(), String> + Send + 'static) {
+        *lock(&self.gpu_wait) = GpuWaitState::Pending(Box::new(wait));
+    }
+
+    pub fn wait_gpu(&self) -> Result<(), String> {
+        let mut state = lock(&self.gpu_wait);
+        match std::mem::replace(&mut *state, GpuWaitState::Ready) {
+            GpuWaitState::Ready => Ok(()),
+            GpuWaitState::Failed(message) => {
+                *state = GpuWaitState::Failed(message.clone());
+                Err(message)
+            }
+            GpuWaitState::Pending(wait) => match wait() {
+                Ok(()) => Ok(()),
+                Err(message) => {
+                    *state = GpuWaitState::Failed(message.clone());
+                    Err(message)
+                }
+            },
+        }
+    }
+
     pub fn io_surface(&self) -> Option<CFRetained<IOSurfaceRef>> {
-        CVPixelBufferGetIOSurface(Some(&self.0))
+        CVPixelBufferGetIOSurface(Some(&self.buffer))
     }
 
     pub fn plane_io_surface(&self, plane: usize) -> Option<CFRetained<IOSurfaceRef>> {
@@ -2143,7 +2194,7 @@ impl ApplePixelBuffer {
     }
 
     pub fn pixel_format(&self) -> u32 {
-        CVPixelBufferGetPixelFormatType(&self.0)
+        CVPixelBufferGetPixelFormatType(&self.buffer)
     }
 
     pub fn format(&self) -> Option<ApplePixelFormat> {
@@ -2159,7 +2210,7 @@ impl ApplePixelBuffer {
     }
 
     pub fn plane_count(&self) -> usize {
-        CVPixelBufferGetPlaneCount(&self.0)
+        CVPixelBufferGetPlaneCount(&self.buffer)
     }
 
     pub fn plane_size(&self, plane: usize) -> Option<FrameSize> {
@@ -2167,20 +2218,21 @@ impl ApplePixelBuffer {
             return None;
         }
         Some(FrameSize::new(
-            CVPixelBufferGetWidthOfPlane(&self.0, plane) as u32,
-            CVPixelBufferGetHeightOfPlane(&self.0, plane) as u32,
+            CVPixelBufferGetWidthOfPlane(&self.buffer, plane) as u32,
+            CVPixelBufferGetHeightOfPlane(&self.buffer, plane) as u32,
         ))
     }
 
     pub fn size(&self) -> FrameSize {
-        FrameSize::new(CVPixelBufferGetWidth(&self.0) as u32, CVPixelBufferGetHeight(&self.0) as u32)
+        FrameSize::new(CVPixelBufferGetWidth(&self.buffer) as u32, CVPixelBufferGetHeight(&self.buffer) as u32)
     }
 
     pub(crate) fn straight_rgba(&self) -> Result<Vec<u8>, MediaError> {
         if self.is_420v() {
             return Err(MediaError::native("cannot read straight RGBA directly from a 420v biplanar pixel buffer"));
         }
-        let lock = PixelLock::new(&self.0, CVPixelBufferLockFlags::ReadOnly)?;
+        self.wait_gpu().map_err(MediaError::native)?;
+        let lock = PixelLock::new(&self.buffer, CVPixelBufferLockFlags::ReadOnly)?;
         let (width, height) = (CVPixelBufferGetWidth(lock.buffer), CVPixelBufferGetHeight(lock.buffer));
         let stride = CVPixelBufferGetBytesPerRow(lock.buffer);
         let base = CVPixelBufferGetBaseAddress(lock.buffer);
@@ -2200,7 +2252,8 @@ impl ApplePixelBuffer {
         if !self.is_420v() {
             return Err(MediaError::native("cannot read NV12 planes from a non-420v pixel buffer"));
         }
-        let lock = PixelLock::new(&self.0, CVPixelBufferLockFlags::ReadOnly)?;
+        self.wait_gpu().map_err(MediaError::native)?;
+        let lock = PixelLock::new(&self.buffer, CVPixelBufferLockFlags::ReadOnly)?;
         let (width, height) = (CVPixelBufferGetWidth(lock.buffer), CVPixelBufferGetHeight(lock.buffer));
         if !(width.is_multiple_of(2) && height.is_multiple_of(2)) || CVPixelBufferGetPlaneCount(lock.buffer) < 2 {
             return Err(MediaError::native("the 420v pixel buffer is missing its Y or UV plane"));
@@ -2264,14 +2317,12 @@ fn fill(lock: &PixelLock<'_>, frame: &Frame, alpha: Alpha) -> Result<(), MediaEr
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
-        // SAFETY: `cfg(target_feature = "neon")` guarantees NEON; the size/stride/length checks above ensure
-        // `base` is valid for `height` rows of `stride` bytes (`stride >= row`) and disjoint from `frame.data()`.
+        // SAFETY: NEON is enabled and the size/stride checks ensure `base` covers `height` rows disjoint from `frame.data()`.
         unsafe { simd_neon::fill(frame.data(), base.cast::<u8>(), row, height, stride, alpha) };
     }
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     for (y, source) in frame.data().chunks_exact(row).enumerate() {
-        // SAFETY: the buffer is locked, so `base` is valid for `height` rows of `stride` bytes. This row lies
-        // inside those rows, and nothing else references the buffer while the loop runs.
+        // SAFETY: buffer is locked across `height` rows of `stride` bytes and no other reference aliases this row.
         let target = unsafe { std::slice::from_raw_parts_mut(base.cast::<u8>().add(y * stride), row) };
         convert_row(source, target, alpha);
     }
@@ -2313,8 +2364,7 @@ mod simd_neon {
     #[target_feature(enable = "neon")]
     pub(super) unsafe fn fill(rgba: &[u8], base: *mut u8, row: usize, height: usize, stride: usize, alpha: Alpha) {
         for (y, source) in rgba.chunks_exact(row).take(height).enumerate() {
-            // SAFETY: caller guarantees `base` is valid for `height` rows of `stride` bytes (`stride >= row`)
-            // and disjoint from `rgba`.
+            // SAFETY: caller guarantees `base` spans `height` rows of `stride >= row` bytes disjoint from `rgba`.
             let target = unsafe { std::slice::from_raw_parts_mut(base.add(y * stride), row) };
             let source = source.as_chunks::<4>().0;
             let target = target.as_chunks_mut::<4>().0;
@@ -2632,7 +2682,7 @@ mod tests {
             let rgba = Frame::filled(size, [index * 40, 200, 30, 255]);
             let buffer = pool.checkout().unwrap();
             {
-                let lock = PixelLock::new(&buffer.0, CVPixelBufferLockFlags(0)).unwrap();
+                let lock = PixelLock::new(&buffer.buffer, CVPixelBufferLockFlags(0)).unwrap();
                 fill(&lock, &rgba, Alpha::Opaque).unwrap();
             }
             assert!(buffer.io_surface().is_some(), "the pool's buffers are IOSurface-backed");
@@ -2723,7 +2773,7 @@ mod tests {
             let v_val = 128u8.wrapping_sub(index * 10);
             let buffer = pool.checkout().unwrap();
             {
-                let lock = PixelLock::new(&buffer.0, CVPixelBufferLockFlags(0)).unwrap();
+                let lock = PixelLock::new(&buffer.buffer, CVPixelBufferLockFlags(0)).unwrap();
                 let y_stride = CVPixelBufferGetBytesPerRowOfPlane(lock.buffer, 0);
                 let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(lock.buffer, 1);
                 let y_base = CVPixelBufferGetBaseAddressOfPlane(lock.buffer, 0).cast::<u8>();
@@ -2759,7 +2809,7 @@ mod tests {
         let (width, height) = (size.width as usize, size.height as usize);
         let buffer = pool.checkout().unwrap();
         {
-            let lock = PixelLock::new(&buffer.0, CVPixelBufferLockFlags(0)).unwrap();
+            let lock = PixelLock::new(&buffer.buffer, CVPixelBufferLockFlags(0)).unwrap();
             let y_stride = CVPixelBufferGetBytesPerRowOfPlane(lock.buffer, 0);
             let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(lock.buffer, 1);
             let y_base = CVPixelBufferGetBaseAddressOfPlane(lock.buffer, 0).cast::<u8>();
@@ -2952,5 +3002,81 @@ mod tests {
         let info = crate::probe(&output).unwrap();
         assert_eq!(info.codec, "h264");
         assert_eq!(info.frames, 3);
+    }
+
+    #[test]
+    fn wait_gpu_serializes_concurrent_callers_and_replays_errors() {
+        let pool = ApplePixelPool::new(FrameSize::new(16, 16)).unwrap();
+        let buffer = Arc::new(pool.checkout().unwrap());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let finished = Arc::new(AtomicBool::new(false));
+        let calls_hook = Arc::clone(&calls);
+        let finished_hook = Arc::clone(&finished);
+        buffer.set_gpu_wait(move || {
+            calls_hook.fetch_add(1, Ordering::SeqCst);
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            finished_hook.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+
+        let b1 = Arc::clone(&buffer);
+        let t1 = thread::spawn(move || b1.wait_gpu());
+        entered_rx.recv().unwrap();
+
+        let second_started = Arc::new(AtomicBool::new(false));
+        let second_started_flag = Arc::clone(&second_started);
+        let second_saw_finished = Arc::new(AtomicBool::new(false));
+        let second_saw_finished_flag = Arc::clone(&second_saw_finished);
+        let b2 = Arc::clone(&buffer);
+        let finished_t2 = Arc::clone(&finished);
+        let t2 = thread::spawn(move || {
+            second_started_flag.store(true, Ordering::SeqCst);
+            let res = b2.wait_gpu();
+            second_saw_finished_flag.store(finished_t2.load(Ordering::SeqCst), Ordering::SeqCst);
+            res
+        });
+
+        while !second_started.load(Ordering::SeqCst) {
+            thread::yield_now();
+        }
+        thread::sleep(Duration::from_millis(20));
+        assert!(!finished.load(Ordering::SeqCst));
+        assert!(!t2.is_finished(), "second caller must block until GPU wait completes");
+
+        release_tx.send(()).unwrap();
+        assert_eq!(t1.join().unwrap(), Ok(()));
+        assert_eq!(t2.join().unwrap(), Ok(()));
+        assert!(second_saw_finished.load(Ordering::SeqCst));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let err_buf = Arc::new(pool.checkout().unwrap());
+        let (err_entered_tx, err_entered_rx) = std::sync::mpsc::channel();
+        let (err_release_tx, err_release_rx) = std::sync::mpsc::channel();
+        let err_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let err_calls_hook = Arc::clone(&err_calls);
+        err_buf.set_gpu_wait(move || {
+            err_calls_hook.fetch_add(1, Ordering::SeqCst);
+            let _ = err_entered_tx.send(());
+            let _ = err_release_rx.recv();
+            Err("gpu timeout".to_owned())
+        });
+
+        let e1 = Arc::clone(&err_buf);
+        let et1 = thread::spawn(move || e1.wait_gpu());
+        err_entered_rx.recv().unwrap();
+
+        let e2 = Arc::clone(&err_buf);
+        let et2 = thread::spawn(move || e2.wait_gpu());
+        thread::sleep(Duration::from_millis(20));
+        assert!(!et2.is_finished());
+
+        err_release_tx.send(()).unwrap();
+        assert_eq!(et1.join().unwrap().unwrap_err(), "gpu timeout");
+        assert_eq!(et2.join().unwrap().unwrap_err(), "gpu timeout");
+        assert_eq!(err_buf.wait_gpu().unwrap_err(), "gpu timeout");
+        assert_eq!(err_calls.load(Ordering::SeqCst), 1);
     }
 }

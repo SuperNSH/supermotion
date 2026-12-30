@@ -473,11 +473,191 @@ fn text_follows_a_mask_and_can_have_an_outline() {
 
 #[test]
 fn a_letter_no_font_can_draw_is_an_error() {
-    let error = expect_error(still(
-        &animation(json!([text_layer(json!({"t": "\u{0627}\u{0628}"}), json!({}))]), json!({})),
-        0.0,
-    ));
-    assert!(error.contains("\"Title\"") && error.contains("shaper"), "{error}");
+    let root = animation(json!([text_layer(json!({"t": "\u{10FFFE}"}), json!({}))]), json!({}));
+    let source = LottieSource { fonts: Some(Arc::new(crate::fonts::FontRegistry::new(false))), ..Default::default() };
+    let parsed = parse_animation(root.to_string().as_bytes(), &source).unwrap();
+    let error = expect_error(
+        LottieScene {
+            animation: parsed,
+            frame: 0.0,
+            fps: 30.0,
+            options: LottieOptions::default(),
+            pixel_size: (SIZE as u32, SIZE as u32),
+            font_version: 0,
+        }
+        .render_rgba(),
+    );
+    assert!(error.contains("\"Title\"") && error.contains("no font"), "{error}");
+}
+
+#[test]
+fn arabic_and_emoji_text_layers_shape_and_render() {
+    let mut arabic_layer =
+        text_layer(json!({"t": "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}", "s": 12, "j": 1}), json!({}));
+    arabic_layer["ks"] = json!({"p": {"k": [14, 12]}});
+    let arabic_rgba = draw(json!([arabic_layer]));
+    let arabic_ink: usize = arabic_rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 32).count();
+    assert!(arabic_ink > 0, "Arabic shaped text renders pixels");
+
+    let mut emoji_layer = text_layer(json!({"t": "\u{1F600}", "s": 12}), json!({}));
+    emoji_layer["ks"] = json!({"p": {"k": [2, 13]}});
+    let emoji_rgba = draw(json!([emoji_layer]));
+    let emoji_ink: usize = emoji_rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 32).count();
+    assert!(emoji_ink > 0, "Color emoji text renders pixels");
+}
+
+#[test]
+fn ddd_expressions_propagate_3d_matrices_and_spaces() {
+    let mut root = json!({
+        "v": "5.7.4", "fr": 30, "ip": 0, "op": 30, "w": 16, "h": 16, "ddd": 1, "assets": [],
+        "layers": [
+            {
+                "ddd": 1, "ind": 1, "ty": 3, "nm": "Parent3D", "ip": 0, "op": 30,
+                "ks": {"p": {"k": [10, 20, 30]}, "ry": {"k": 90}}
+            },
+            {
+                "ddd": 1, "ind": 2, "ty": 1, "nm": "Child3D", "parent": 1, "sc": "#ff0000", "sw": 4, "sh": 4, "ip": 0, "op": 30,
+                "ks": {
+                    "p": {"k": [0, 0, 5], "x": "var w = toWorld([1, 2, 3]); var b = fromWorld(w); [b[0], b[1], b[2]]"}
+                }
+            },
+            {
+                "ddd": 1, "ind": 3, "ty": 3, "nm": "Probe", "parent": 1, "ip": 0, "op": 30,
+                "ks": {
+                    "p": {"k": [0, 0, 0], "x": "var w = thisComp.layer('Parent3D').toWorld([0, 0, 4]); var c = thisComp.layer('Parent3D').toComp([0, 0, 0]); [w[0], w[1], c[0]]"}
+                }
+            }
+        ]
+    });
+    let prog = expression::Program::of(root.as_object_mut().unwrap()).unwrap().unwrap();
+    let child_id = root["layers"][1]["ks"]["p"]["$id"].as_u64().unwrap() as u32;
+    let probe_id = root["layers"][2]["ks"]["p"]["$id"].as_u64().unwrap() as u32;
+    let child_p = prog.vector(child_id, 0.0).unwrap();
+    assert!(
+        (child_p[0] - 1.0).abs() < 1e-6 && (child_p[1] - 2.0).abs() < 1e-6 && (child_p[2] - 3.0).abs() < 1e-6,
+        "{child_p:?}"
+    );
+    let probe_p = prog.vector(probe_id, 0.0).unwrap();
+    assert!(
+        (probe_p[0] - 14.0).abs() < 1e-5 && (probe_p[1] - 20.0).abs() < 1e-5 && probe_p[2].is_finite(),
+        "{probe_p:?}"
+    );
+
+    let rendered = still(&root, 0.0).unwrap();
+    assert_eq!(rendered.len(), SIZE * SIZE * 4);
+}
+
+#[test]
+fn ddd_from_comp_and_from_comp_vec_round_trip_with_and_without_camera() {
+    let mut no_cam = json!({
+        "v": "5.7.4", "fr": 30, "ip": 0, "op": 30, "w": 100, "h": 80, "ddd": 1, "assets": [],
+        "layers": [
+            {
+                "ddd": 1, "ind": 1, "ty": 3, "nm": "Parent3D", "ip": 0, "op": 30,
+                "ks": {"p": {"k": [40, 30, 50]}, "rx": {"k": 25}, "ry": {"k": -35}}
+            },
+            {
+                "ddd": 1, "ind": 2, "ty": 3, "nm": "ChildPt", "parent": 1, "ip": 0, "op": 30,
+                "ks": {
+                    "p": {"k": [10, -5, 20], "x": "var c = toComp([1.5, -2.5, 3.5]); var b = fromComp(c); [b[0], b[1], b[2]]"}
+                }
+            },
+            {
+                "ddd": 1, "ind": 3, "ty": 3, "nm": "ChildVec", "parent": 1, "ip": 0, "op": 30,
+                "ks": {
+                    "p": {"k": [10, -5, 20], "x": "var v = toCompVec([0.75, -1.25, 2.5]); var b = fromCompVec(v); [b[0], b[1], b[2]]"}
+                }
+            },
+            {
+                "ddd": 1, "ind": 4, "ty": 3, "nm": "Plane2D", "parent": 1, "ip": 0, "op": 30,
+                "ks": {
+                    "p": {"k": [10, -5, 20], "x": "var c = toComp([7, -9, 0]); var b = fromComp([c[0], c[1]]); [b[0], b[1], b[2]]"}
+                }
+            }
+        ]
+    });
+    let prog = expression::Program::of(no_cam.as_object_mut().unwrap()).unwrap().unwrap();
+    let pt_id = no_cam["layers"][1]["ks"]["p"]["$id"].as_u64().unwrap() as u32;
+    let vec_id = no_cam["layers"][2]["ks"]["p"]["$id"].as_u64().unwrap() as u32;
+    let plane_id = no_cam["layers"][3]["ks"]["p"]["$id"].as_u64().unwrap() as u32;
+    let pt = prog.vector(pt_id, 0.0).unwrap();
+    assert!((pt[0] - 1.5).abs() < 1e-6 && (pt[1] + 2.5).abs() < 1e-6 && (pt[2] - 3.5).abs() < 1e-6, "{pt:?}");
+    let vec = prog.vector(vec_id, 0.0).unwrap();
+    assert!((vec[0] - 0.75).abs() < 1e-6 && (vec[1] + 1.25).abs() < 1e-6 && (vec[2] - 2.5).abs() < 1e-6, "{vec:?}");
+    let plane = prog.vector(plane_id, 0.0).unwrap();
+    assert!((plane[0] - 7.0).abs() < 1e-6 && (plane[1] + 9.0).abs() < 1e-6 && plane[2].abs() < 1e-6, "{plane:?}");
+
+    let mut with_cam = json!({
+        "v": "5.7.4", "fr": 30, "ip": 0, "op": 30, "w": 200, "h": 120, "ddd": 1, "assets": [],
+        "layers": [
+            {
+                "ddd": 1, "ind": 1, "ty": 13, "nm": "Camera", "ip": 0, "op": 30,
+                "pe": {"k": 150},
+                "ks": {"p": {"k": [120, 40, -180]}, "a": {"k": [80, 60, 20]}}
+            },
+            {
+                "ddd": 1, "ind": 2, "ty": 3, "nm": "Card", "ip": 0, "op": 30,
+                "ks": {
+                    "p": {"k": [70, 55, 30], "x": "var c = toComp([4, -6, 8]); var b = fromComp(c); [b[0], b[1], b[2]]"},
+                    "rx": {"k": 15}, "ry": {"k": 40}, "rz": {"k": -20}
+                }
+            },
+            {
+                "ddd": 1, "ind": 3, "ty": 3, "nm": "CardVec", "ip": 0, "op": 30,
+                "ks": {
+                    "p": {"k": [70, 55, 30], "x": "var v = toCompVec([1, 2, -3]); var b = fromCompVec(v); [b[0], b[1], b[2]]"},
+                    "rx": {"k": 15}, "ry": {"k": 40}, "rz": {"k": -20}
+                }
+            }
+        ]
+    });
+    let prog = expression::Program::of(with_cam.as_object_mut().unwrap()).unwrap().unwrap();
+    let cam_pt_id = with_cam["layers"][1]["ks"]["p"]["$id"].as_u64().unwrap() as u32;
+    let cam_vec_id = with_cam["layers"][2]["ks"]["p"]["$id"].as_u64().unwrap() as u32;
+    let cam_pt = prog.vector(cam_pt_id, 0.0).unwrap();
+    assert!(
+        (cam_pt[0] - 4.0).abs() < 1e-6 && (cam_pt[1] + 6.0).abs() < 1e-6 && (cam_pt[2] - 8.0).abs() < 1e-6,
+        "{cam_pt:?}"
+    );
+    let cam_vec = prog.vector(cam_vec_id, 0.0).unwrap();
+    assert!(
+        (cam_vec[0] - 1.0).abs() < 1e-6 && (cam_vec[1] - 2.0).abs() < 1e-6 && (cam_vec[2] + 3.0).abs() < 1e-6,
+        "{cam_vec:?}"
+    );
+}
+
+#[test]
+fn adjustment_layers_apply_effects_and_masks_to_underlying_layers() {
+    let values =
+        |list: Value| -> Value { list.as_array().unwrap().iter().map(|v| json!({"ty": 0, "v": {"k": v}})).collect() };
+    let tint = json!({"ty": 20, "nm": "Tint", "ef": values(json!([[0, 0, 0, 1], [0, 0, 1, 1], 100]))});
+    let adj_ty5 = json!({
+        "ty": 5, "nm": "Adj", "ip": 0, "op": 30,
+        "ks": {"o": {"k": 100}},
+        "masksProperties": [mask("a", square(0.0, 0.0, 8.0), json!({}))],
+        "ef": [tint]
+    });
+    let rgba = draw(json!([adj_ty5, solid("#ffffff", json!({}))]));
+    assert_eq!(pixel(&rgba, 4, 4), BLUE, "masked adjustment tints left top blue");
+    assert_eq!(pixel(&rgba, 12, 12), [255, 255, 255, 255], "outside adjustment mask remains white");
+
+    let adj_flag = json!({
+        "ty": 1, "nm": "AdjSolid", "adjustmentLayer": true, "sc": "#00ff00", "sw": 16, "sh": 16, "ip": 0, "op": 30,
+        "ks": {"o": {"k": 100}},
+        "ef": [tint]
+    });
+    let full = draw(json!([adj_flag, solid("#ffffff", json!({}))]));
+    assert_eq!(pixel(&full, 12, 12), BLUE, "adjustmentLayer flag applies Tint instead of drawing solid green");
+}
+
+#[test]
+fn uncached_remote_image_is_rejected_without_loader() {
+    let root = animation(
+        json!([{"ty": 2, "nm": "Remote", "refId": "r"}]),
+        json!({"assets": [{"id": "r", "w": 8, "h": 8, "u": "https://example.com/", "p": "pic.png"}]}),
+    );
+    let err = expect_error(parse(&root));
+    assert!(err.contains("https://example.com/pic.png") && err.contains("remote"), "{err}");
 }
 
 #[test]

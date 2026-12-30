@@ -36,6 +36,10 @@ pub use gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame};
 pub use gpu_context::VulkanExternalBuffer;
 pub use gpu_context::{GpuAdapterInfo, NO_GANESH, QueueGuard, SharedGpuContext};
 pub use gpu_view::{GPU_VIEW_FRAME, GpuViewTextures, GpuViews};
+pub use gpu_yuv::{
+    DecodeMatrix, DecodeParams, DecodePlaneFormat, DecodeToneMapping, DecodeTransfer, decode_to_rgba,
+    decode_to_rgba_texture,
+};
 pub use images::{ImageStore, StillSvg};
 pub use lottie::{
     LottieAnimation, LottieDirection, LottieInfo, LottieLoop, LottieMarker, LottieOptions, LottieOverrides,

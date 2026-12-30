@@ -259,9 +259,10 @@ impl LottieScene {
         let size = [animation.width, animation.height];
         let canvas = surface.canvas();
         canvas.clear(Color::TRANSPARENT);
+        let cx = Cx::new(&self.options.colors, animation.program.as_ref());
         let painter = Painter {
             canvas,
-            cx: Cx::new(&self.options.colors, animation.program.as_ref()),
+            cx: &cx,
             fonts: &animation.fonts,
             font_version: self.font_version,
             fps: animation.fps,
@@ -269,7 +270,7 @@ impl LottieScene {
         };
         painter.fit(&fit_of(self.options.resize_mode, size, [f64::from(width), f64::from(height)]));
         painter.comp(&animation.root, time, size);
-        painter.cx.finish()
+        cx.finish()
     }
 }
 
@@ -409,8 +410,23 @@ pub fn parse_animation(bytes: &[u8], source: &LottieSource<'_>) -> Result<Arc<Lo
         if path.starts_with("data:") {
             return crate::decode_data_uri(path);
         }
-        if path.starts_with("http://") || path.starts_with("https://") {
-            return Err("a render does not read files from the network: put the file beside the animation".to_owned());
+        let is_http = |s: &str| {
+            let b = s.as_bytes();
+            b.get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+                || b.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+        };
+        if is_http(path) || is_http(folder) {
+            let url = if is_http(path) {
+                path.to_owned()
+            } else {
+                format!("{}/{}", folder.trim_end_matches('/'), path.trim_start_matches('/'))
+            };
+            return match source.loader {
+                Some(loader) => loader(&url),
+                None => {
+                    Err(format!("remote URL {url:?} is not allowed without a policy-checked cache or network opt-in"))
+                }
+            };
         }
         if let Some(bundle) = bundle.as_ref().filter(|_| !path.starts_with("asset:/")) {
             return bundle.asset(folder, path);

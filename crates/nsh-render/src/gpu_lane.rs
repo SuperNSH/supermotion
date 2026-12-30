@@ -209,6 +209,11 @@ impl GpuLane {
         self.shared
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn lock_metal_canvas(&self) -> Option<crate::gpu_context::MetalCanvasGuard<'static>> {
+        self.shared.lock_metal_canvas()
+    }
+
     pub(crate) fn lock_ganesh_queue(&self) -> QueueGuard<'static> {
         self.context.lock_queue()
     }
@@ -353,12 +358,12 @@ impl GpuLane {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn write_biplanar_io_surface(
+    pub(crate) fn write_biplanar_io_surface_async(
         &self,
         src: &wgpu::Texture,
         y_surface: &objc2_io_surface::IOSurfaceRef,
         uv_surface: &objc2_io_surface::IOSurfaceRef,
-    ) -> Result<(), String> {
+    ) -> Result<wgpu::SubmissionIndex, String> {
         let (width, height) = (src.width(), src.height());
         if !gpu_yuv::fits_biplanar(width, height) {
             return Err(format!("a {width}x{height} frame needs even non-zero dimensions for 420v"));
@@ -375,15 +380,29 @@ impl GpuLane {
         let mut encoder =
             self.shared.device().create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh 420v") });
         gpu_yuv::encode_biplanar(self.shared, &mut encoder, src, &plane_y, &plane_uv)?;
-        let submission = self.shared.queue().submit([encoder.finish()]);
-        self.shared
-            .device()
-            .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
-            .map_err(|error| format!("waiting for the 420v IOSurface write: {error}"))?;
-        Ok(())
+        Ok(self.shared.queue().submit([encoder.finish()]))
     }
 
     #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
+    pub(crate) fn write_biplanar_io_surface(
+        &mut self,
+        src: &wgpu::Texture,
+        y_surface: &objc2_io_surface::IOSurfaceRef,
+        uv_surface: &objc2_io_surface::IOSurfaceRef,
+    ) -> Result<(), String> {
+        let submission = self.write_biplanar_io_surface_async(src, y_surface, uv_surface)?;
+        self.shared.wait_submission(submission)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn finish_on_gpu_async(&mut self) -> Option<wgpu::SubmissionIndex> {
+        self.context.flush_and_submit().ok()?;
+        Some(self.shared.queue().submit([]))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
     pub(crate) fn finish_on_gpu(&mut self) -> bool {
         self.context.flush_submit_and_sync_cpu().is_ok()
     }
@@ -445,7 +464,7 @@ impl GpuLane {
             if !surface.wait(&backend, true) {
                 let _ = self.shared.device().poll(wgpu::PollType::wait_indefinitely());
                 for sync in syncs {
-                    self.shared.destroy_sync(sync);
+                    self.shared.recycle_unused_sync(sync);
                 }
             }
         }
@@ -466,7 +485,7 @@ impl GpuLane {
         } else {
             let _ = self.shared.device().poll(wgpu::PollType::wait_indefinitely());
             for sync in self.pending_skia_waits.drain(..) {
-                self.shared.destroy_sync(sync);
+                self.shared.recycle_unused_sync(sync);
             }
         }
     }
@@ -821,13 +840,13 @@ impl GpuLane {
             let _ = self.context.submit(gpu::SyncCpu::Yes);
             self.gpu_in_flight = false;
             for sync in self.pending_wgpu_waits.drain(..) {
-                self.shared.destroy_sync(sync);
+                self.shared.recycle_unused_sync(sync);
             }
         }
         if !self.pending_skia_waits.is_empty() {
             let _ = self.shared.device().poll(wgpu::PollType::wait_indefinitely());
             for sync in self.pending_skia_waits.drain(..) {
-                self.shared.destroy_sync(sync);
+                self.shared.recycle_unused_sync(sync);
             }
         }
         if self.shared.is_multi_queue() && self.gpu_in_flight && !self.held.is_empty() {

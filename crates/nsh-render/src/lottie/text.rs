@@ -4,7 +4,10 @@ use std::{
 };
 
 use serde_json::Value;
-use skia_safe::{Data, Font, FontMgr, FontStyle, Path, PathVerb, Typeface, font_style::Slant};
+use skia_safe::{
+    Data, Font, FontMgr, FontStyle, PaintJoin, Path, PathVerb, Picture, PictureRecorder, Point, Rect, Typeface,
+    font_style::Slant,
+};
 
 use super::{
     eval::{Cx, unit},
@@ -15,7 +18,11 @@ use super::{
     three::{Mat4, flat, mul4},
     value::{Ease, PathProp, VecProp, expression_of, path_value_of, prop_of, prop_or},
 };
-use crate::fonts::FontRegistry;
+use crate::{
+    emoji,
+    fonts::{FontRegistry, FontSet},
+    text::{NATURAL_WIDTH, ParagraphSpec, RunStyle, TextRun, TextShape, TextShaper, TextStroke, paragraph_from_spec},
+};
 
 const CHAR_UNITS: f64 = 100.0;
 const LINE_HEIGHT: f64 = 1.2;
@@ -39,6 +46,7 @@ pub(super) struct FontBook {
     faces: HashMap<String, FontFace>,
     glyphs: Mutex<HashMap<GlyphKey, Glyph>>,
     registry: Option<Arc<FontRegistry>>,
+    shaper_registry: Option<Arc<FontRegistry>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -106,19 +114,22 @@ impl FontBook {
         load: FontLoader<'_>,
     ) -> Result<Self, String> {
         let mut faces = HashMap::new();
-        if registry.is_none() {
-            return Ok(Self { faces, glyphs: Mutex::default(), registry });
-        }
+        let Some(registry) = registry else {
+            return Ok(Self { faces, glyphs: Mutex::default(), registry: None, shaper_registry: None });
+        };
+        let mut embedded_bytes: Vec<Vec<u8>> = Vec::new();
         let list = root.get("fonts").and_then(|fonts| fonts.get("list")).and_then(Value::as_array);
         for entry in list.into_iter().flatten() {
             let font = rec_of(entry, "font")?;
             let text = |key: &str| font.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
             let (name, style_name, path) = (text("fName"), text("fStyle"), text("fPath"));
             let is_file = integer_of(font.get("origin"), "font origin", 0)? == 3 || path.starts_with("data:");
-            let embedded = if is_file && !path.is_empty() && !path.starts_with("http") {
+            let embedded = if (is_file || path.starts_with("http")) && !path.is_empty() {
                 let bytes = load(&path).map_err(|error| format!("Lottie: font {name:?}: {error}"))?;
                 let face = FontMgr::new().new_from_data(Data::new_copy(&bytes), None);
-                Some(face.ok_or_else(|| format!("Lottie: font {name:?} is not a TrueType or OpenType file"))?)
+                let face = face.ok_or_else(|| format!("Lottie: font {name:?} is not a TrueType or OpenType file"))?;
+                embedded_bytes.push(bytes);
+                Some(face)
             } else {
                 None
             };
@@ -134,6 +145,18 @@ impl FontBook {
                 },
             );
         }
+        let shaper_registry = if embedded_bytes.is_empty() {
+            registry.clone()
+        } else {
+            let combined = FontRegistry::new(registry.system_fonts());
+            for existing in registry.range(0, registry.version() as usize) {
+                let _ = combined.register(existing.data.as_bytes());
+            }
+            for bytes in embedded_bytes {
+                let _ = combined.register(&bytes);
+            }
+            Arc::new(combined)
+        };
         let mut glyphs = HashMap::new();
         for entry in root.get("chars").and_then(Value::as_array).into_iter().flatten() {
             let raw = rec_of(entry, "character")?;
@@ -153,7 +176,7 @@ impl FontBook {
                 },
             );
         }
-        Ok(Self { faces, glyphs: Mutex::new(glyphs), registry })
+        Ok(Self { faces, glyphs: Mutex::new(glyphs), registry: Some(registry), shaper_registry: Some(shaper_registry) })
     }
 
     fn face(&self, name: &str) -> FontFace {
@@ -510,6 +533,9 @@ impl TextDef {
     ) -> Result<Vec<LetterDraw>, String> {
         let doc = self.doc_at(cx, time);
         let face = fonts.book.face(&doc.font);
+        if needs_paragraph_shaping(&doc.text) {
+            return self.shaped_paragraph(cx, time, &doc, &face, fonts.book);
+        }
         let mut letters = letters_of(&doc, |cluster| fonts.glyph(&face, cluster))?;
         let animators: Vec<Animated> = self
             .animators
@@ -564,6 +590,7 @@ impl TextDef {
             draws.push(LetterDraw {
                 matrix: mul4(&mul4(&flat(&place), &look.motion(guide.is_some())), &glyph_at),
                 outline: glyph.clone(),
+                picture: None,
                 opacity: unit(look.opacity),
                 fill: look.fill.map(|rgb| with_alpha(override_color(&rgb, cx.colors), look.fill_opacity)),
                 stroke: look
@@ -576,6 +603,166 @@ impl TextDef {
         }
         Ok(draws)
     }
+
+    fn shaped_paragraph(
+        &self,
+        cx: &Cx<'_>,
+        time: f64,
+        doc: &TextDoc,
+        face: &FontFace,
+        book: &FontBook,
+    ) -> Result<Vec<LetterDraw>, String> {
+        let registry =
+            book.shaper_registry.as_ref().ok_or_else(|| "Lottie text shaping requires a font registry".to_owned())?;
+        let text = doc.text.replace('\r', "\n");
+        let rtl = text.chars().any(is_rtl_char);
+        let align = match doc.justify {
+            1 => nsh_core::TextAlign::Right,
+            2 => nsh_core::TextAlign::Center,
+            3..=6 => nsh_core::TextAlign::Justify,
+            _ if rtl => nsh_core::TextAlign::Right,
+            _ => nsh_core::TextAlign::Left,
+        };
+        let max_width = doc.box_size.map(|[w, _]| (w as f32).max(1.0));
+        let shape = TextShape {
+            text: text.clone(),
+            family: Some(face.family.clone()),
+            font_size: doc.size.max(0.0) as f32,
+            font_weight: (*face.style.weight()).clamp(1, 1000) as u16,
+            italic: face.style.slant() != Slant::Upright,
+            variant: nsh_core::FontVariant::default(),
+            variations: nsh_core::FontVariationSettings::default(),
+            letter_spacing: doc.tracking as f32,
+            line_height: doc.line_height.max(0.0) as f32,
+            align,
+            max_width,
+            max_lines: 0,
+        };
+        let shaped = TextShaper::new(registry).shape(&shape, &[]);
+        let animators: Vec<Animated> = self
+            .animators
+            .iter()
+            .map(|animator| Animated {
+                weights: animator.selector.weights(cx, time, &[Letter::default()]),
+                values: animator.values.iter().map(|(kind, prop)| (*kind, cx.vec(prop, time))).collect(),
+            })
+            .collect();
+        let look = if animators.is_empty() { Look::of(doc, &[], 0) } else { Look::of(doc, &animators, 0) };
+        let fill = look.fill.as_ref().map(|rgb| with_alpha(override_color(rgb, cx.colors), look.fill_opacity));
+        let stroke = look
+            .stroke
+            .as_ref()
+            .filter(|_| look.stroke_width > 0.0)
+            .map(|rgb| with_alpha(override_color(rgb, cx.colors), look.stroke_opacity));
+        let utf16_total: u32 = text.encode_utf16().count() as u32;
+        let to_u32_rgba = |[r, g, b, a]: [f32; 4]| -> u32 {
+            u32::from_be_bytes([
+                (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+            ])
+        };
+        let mut font_set = FontSet::new(registry.system_fonts());
+        font_set.sync(registry, registry.version());
+        let build_and_paint =
+            |canvas: &skia_safe::Canvas, color: u32, stroke_spec: Option<TextStroke>, at: [f32; 2]| {
+                let run_style = RunStyle {
+                    color,
+                    font_size: shape.font_size,
+                    font_weight: shape.font_weight,
+                    family: shape.family.as_deref().map(Arc::<str>::from),
+                    italic: shape.italic,
+                    letter_spacing: shape.letter_spacing,
+                    line_height: shape.line_height,
+                    line_height_multiple: 0.0,
+                    underline: false,
+                    line_through: false,
+                    decoration_color: None,
+                    decoration_style: nsh_core::DecorationStyle::Solid,
+                    decoration_thickness: None,
+                    features: Vec::new(),
+                    axes: &[],
+                    background: None,
+                    baseline_shift: 0.0,
+                    hidden: false,
+                };
+                let no_wrap = max_width.is_none() && matches!(align, nsh_core::TextAlign::Left);
+                let spec = ParagraphSpec {
+                    text: text.clone(),
+                    runs: vec![TextRun { start: 0, end: utf16_total, style: run_style }],
+                    align,
+                    max_lines: 0,
+                    ellipsize: nsh_core::EllipsizeMode::Clip,
+                    no_wrap,
+                    rtl,
+                    locale: None,
+                    shadow: None,
+                    strut: None,
+                    stroke: stroke_spec,
+                    placeholders: Vec::new(),
+                };
+                let mut paragraph = paragraph_from_spec(&font_set, &spec);
+                let wrap = max_width.unwrap_or_else(|| if no_wrap { NATURAL_WIDTH } else { shaped.width.max(1.0) });
+                paragraph.layout(wrap);
+                paragraph.paint(canvas, Point::new(at[0], at[1]));
+            };
+        let [ox, oy] = if let Some([bx, by]) = doc.box_position.filter(|_| doc.box_size.is_some()) {
+            [bx as f32, by as f32]
+        } else {
+            let x = match doc.justify {
+                1 => -shaped.width,
+                2 => -shaped.width / 2.0,
+                _ => 0.0,
+            };
+            [x, -shaped.ascent - doc.baseline_shift as f32]
+        };
+        let pad = (look.stroke_width as f32).max(0.0) + shape.font_size * 0.5 + 4.0;
+        let width = max_width.unwrap_or(shaped.width).max(1.0);
+        let height = shaped.height.max(shape.font_size).max(1.0);
+        let bounds = Rect::from_xywh(ox - pad, oy - pad, width + 2.0 * pad, height + 2.0 * pad);
+        let mut recorder = PictureRecorder::new();
+        let canvas = recorder.begin_recording(bounds, false);
+        let paint_fill = || {
+            if let Some(c) = fill {
+                build_and_paint(canvas, to_u32_rgba(c), None, [ox, oy]);
+            }
+        };
+        let paint_stroke = || {
+            if let Some(c) = stroke {
+                let s = TextStroke { width: look.stroke_width as f32, color: to_u32_rgba(c), join: PaintJoin::Round };
+                build_and_paint(canvas, 0x0000_0000, Some(s), [ox, oy]);
+            }
+        };
+        if doc.stroke_over_fill {
+            paint_fill();
+            paint_stroke();
+        } else {
+            paint_stroke();
+            paint_fill();
+        }
+        let Some(picture) = recorder.finish_recording_as_picture(Some(&bounds)) else {
+            return Ok(Vec::new());
+        };
+        Ok(vec![LetterDraw {
+            matrix: look.motion(false),
+            outline: Path::new(),
+            picture: Some(picture),
+            opacity: unit(look.opacity),
+            fill: None,
+            stroke: None,
+            stroke_width: 0.0,
+            stroke_over_fill: doc.stroke_over_fill,
+        }])
+    }
+}
+
+fn needs_paragraph_shaping(text: &str) -> bool {
+    text.chars().any(needs_shaping) || emoji::runs(text).any(|(coloured, _)| coloured)
+}
+
+fn is_rtl_char(character: char) -> bool {
+    matches!(character, '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFC}')
 }
 
 fn with_alpha([r, g, b, a]: [f32; 4], alpha: f64) -> [f32; 4] {
@@ -585,6 +772,7 @@ fn with_alpha([r, g, b, a]: [f32; 4], alpha: f64) -> [f32; 4] {
 pub(super) struct LetterDraw {
     pub(super) matrix: Mat4,
     pub(super) outline: Path,
+    pub(super) picture: Option<Picture>,
     pub(super) opacity: f64,
     pub(super) fill: Option<[f32; 4]>,
     pub(super) stroke: Option<[f32; 4]>,

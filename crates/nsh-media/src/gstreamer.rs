@@ -29,7 +29,6 @@ const AAC_ENCODERS: &[&str] = &["fdkaacenc", "avenc_aac", "voaacenc", "faac"];
 #[cfg(target_os = "linux")]
 const OPUS_ENCODERS: &[&str] = &["opusenc"];
 
-const DEFAULT_BITS_PER_SECOND: u64 = 12_000_000;
 const VP9_CEILING_BITS_PER_SECOND: u64 = 50_000_000;
 const MAX_VP9_THREADS: usize = 8;
 #[cfg(target_os = "linux")]
@@ -71,9 +70,9 @@ fn vp9_threads() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(MAX_VP9_THREADS)
 }
 
-pub(crate) fn video_element(element: &str, crf: Option<u8>, bitrate: Option<u64>) -> String {
+pub(crate) fn video_element(element: &str, crf: Option<u8>, bitrate: Option<u64>, default_bitrate: u64) -> String {
     let crf = crf.unwrap_or(18);
-    let kilobits = bitrate.unwrap_or(DEFAULT_BITS_PER_SECOND).div_ceil(1000);
+    let kilobits = bitrate.unwrap_or(default_bitrate).div_ceil(1000);
     match element {
         "x264enc" => match bitrate {
             Some(_) => format!("x264enc pass=cbr bitrate={kilobits} speed-preset=veryfast"),
@@ -94,7 +93,7 @@ pub(crate) fn video_element(element: &str, crf: Option<u8>, bitrate: Option<u64>
                 ),
             }
         }
-        "openh264enc" => format!("openh264enc bitrate={}", bitrate.unwrap_or(DEFAULT_BITS_PER_SECOND)),
+        "openh264enc" => format!("openh264enc bitrate={}", bitrate.unwrap_or(default_bitrate)),
         other => format!("{other} bitrate={kilobits}"),
     }
 }
@@ -318,7 +317,9 @@ impl GStreamerEncoder {
             };
             Some(name.ok_or_else(|| missing_element(role))?)
         };
-        let video = video_element(video_name, config.crf, config.bitrate);
+        let default_bitrate =
+            crate::default_bitrate_bps(config.size.width, config.size.height, config.fps, config.codec);
+        let video = video_element(video_name, config.crf, config.bitrate, default_bitrate);
         let stride = padded_stride(config.size.width);
         let blocksize = stride * config.size.height as usize * 3 / 2;
         let wav = audio_name.map(|_| audio_path(&config.output));
@@ -421,6 +422,9 @@ impl GStreamerEncoder {
         }
         if let Some(wav) = self.audio_file.take() {
             std::fs::remove_file(&wav).map_err(|error| MediaError::io(format!("remove {}", wav.display()), error))?;
+        }
+        if let Some(projection) = self.config.spherical {
+            crate::mp4::inject_spherical_metadata(&self.config.output, projection)?;
         }
         let bytes = std::fs::metadata(&self.config.output)
             .map_err(|error| MediaError::io(format!("stat {}", self.config.output.display()), error))?
@@ -696,17 +700,24 @@ mod tests {
 
     #[test]
     fn x264_maps_crf_and_bitrate_to_its_rate_control() {
-        assert_eq!(video_element("x264enc", Some(18), None), "x264enc pass=qual quantizer=18 speed-preset=veryfast");
         assert_eq!(
-            video_element("x264enc", Some(18), Some(8_000_000)),
+            video_element("x264enc", Some(18), None, 12_000_000),
+            "x264enc pass=qual quantizer=18 speed-preset=veryfast"
+        );
+        assert_eq!(
+            video_element("x264enc", Some(18), Some(8_000_000), 12_000_000),
             "x264enc pass=cbr bitrate=8000 speed-preset=veryfast"
         );
     }
 
     #[test]
     fn hardware_encoders_take_a_bit_rate_in_kilobits() {
-        assert_eq!(video_element("vah264enc", Some(18), None), "vah264enc bitrate=12000");
-        assert_eq!(video_element("nvh264enc", None, Some(5_000_500)), "nvh264enc bitrate=5001");
+        let scaled = crate::default_bitrate_bps(320, 180, Fps::new(30, 1), Codec::H264);
+        assert_eq!(
+            video_element("vah264enc", Some(18), None, scaled),
+            format!("vah264enc bitrate={}", scaled.div_ceil(1000))
+        );
+        assert_eq!(video_element("nvh264enc", None, Some(5_000_500), 12_000_000), "nvh264enc bitrate=5001");
     }
 
     #[test]
@@ -714,16 +725,17 @@ mod tests {
         let threads = vp9_threads();
         assert!((1..=MAX_VP9_THREADS).contains(&threads));
         assert_eq!(
-            video_element("vp9enc", Some(32), None),
+            video_element("vp9enc", Some(32), None, 9_600_000),
             format!(
                 "vp9enc end-usage=cq cq-level=32 target-bitrate=50000000 deadline=1000000 row-mt=true threads={threads}"
             )
         );
         assert_eq!(
-            video_element("vp9enc", None, Some(4_000_000)),
+            video_element("vp9enc", None, Some(4_000_000), 9_600_000),
             format!("vp9enc end-usage=vbr target-bitrate=4000000 deadline=1000000 row-mt=true threads={threads}")
         );
-        assert_eq!(video_element("openh264enc", None, None), "openh264enc bitrate=12000000");
+        let hd_bps = crate::default_bitrate_bps(1920, 1080, Fps::new(30, 1), Codec::H264);
+        assert_eq!(video_element("openh264enc", None, None, hd_bps), "openh264enc bitrate=12000000");
     }
 
     #[test]

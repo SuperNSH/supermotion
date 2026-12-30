@@ -1,10 +1,10 @@
 use std::cell::Cell;
 
 use skia_safe::{
-    AlphaType, BlendMode, Canvas, ClipOp, ColorType, Data, FilterMode, Image, ImageInfo, MipmapMode, Paint as SkPaint,
-    PaintCap, PaintJoin, PaintStyle, Path, Rect, SamplingOptions,
+    AlphaType, BlendMode, Canvas, ClipOp, Color, ColorType, Data, FilterMode, Image, ImageInfo, M44, MipmapMode,
+    Paint as SkPaint, PaintCap, PaintJoin, PaintStyle, Path, Rect, SamplingOptions,
     canvas::{SaveLayerRec, SrcRectConstraint},
-    images,
+    images, surfaces,
 };
 
 use super::{
@@ -25,7 +25,7 @@ const MIN_REACH: f64 = std::f64::consts::SQRT_2;
 
 pub(super) struct Painter<'a> {
     pub(super) canvas: &'a Canvas,
-    pub(super) cx: Cx<'a>,
+    pub(super) cx: &'a Cx<'a>,
     pub(super) fonts: &'a FontBook,
     pub(super) font_version: u32,
     pub(super) fps: f64,
@@ -37,6 +37,7 @@ struct Stage<'a> {
     comp: &'a Comp,
     time: f64,
     view: Option<View>,
+    size: [f64; 2],
 }
 
 struct Drawn<'a> {
@@ -45,6 +46,7 @@ struct Drawn<'a> {
     place: Mat4,
     picture: Option<Picture>,
     letters: Vec<LetterDraw>,
+    backdrop: Option<(Image, M44)>,
     alpha: f64,
     extent: Option<Rect>,
     bounds: Rect,
@@ -110,6 +112,7 @@ impl Content {
     fn size(&self) -> Option<[f64; 2]> {
         match self {
             Self::Solid { size, .. } | Self::Image { size, .. } | Self::Precomp { size, .. } => Some(*size),
+            Self::Adjustment { size } => *size,
             _ => None,
         }
     }
@@ -141,14 +144,18 @@ impl<'a> Painter<'a> {
         let extent = match (&drawn.layer.content, &drawn.picture) {
             (Content::Shapes(_), Some(picture)) => extent_of_nodes(picture, &picture.nodes),
             (Content::Text(_), _) => drawn.letters.iter().map(extent_of_letter).reduce(join),
+            (Content::Adjustment { size }, _) => Some(bounds_of(size.unwrap_or(drawn.stage.size))),
             (content, _) => content.size().map(bounds_of),
         };
         drawn.bounds = extent.unwrap_or_default();
         drawn.extent = Some(drawn.bounds.with_outset((room, room)));
-        let bounds = drawn.layer.content.size().map(bounds_of);
+        let bounds = match &drawn.layer.content {
+            Content::Adjustment { size } => Some(bounds_of(size.unwrap_or(drawn.stage.size))),
+            content => content.size().map(bounds_of),
+        };
         let mut extent = drawn.extent;
         for effect in &drawn.layer.effects {
-            let step = effect.at(&self.cx, drawn.stage.time, bounds);
+            let step = effect.at(self.cx, drawn.stage.time, bounds);
             let input = extent;
             extent = match &step {
                 Step::Filter(filter) => input.map(|input| filter.compute_fast_bounds(input)),
@@ -180,7 +187,7 @@ impl<'a> Painter<'a> {
             return;
         }
         self.depth.set(self.depth.get() + 1);
-        let stage = Stage { comp, time, view: self.view(comp, time, size) };
+        let stage = Stage { comp, time, view: self.view(comp, time, size), size };
         let shown: Vec<usize> = (0..comp.layers.len())
             .rev()
             .filter(|index| {
@@ -188,6 +195,71 @@ impl<'a> Painter<'a> {
                 !layer.hidden && !layer.is_matte_source && is_visible(layer, time)
             })
             .collect();
+        let has_adjustment =
+            shown.iter().any(|&index| matches!(comp.layers[index].content, Content::Adjustment { .. }));
+        if has_adjustment {
+            let info = self.canvas.image_info();
+            let scratch = self
+                .canvas
+                .new_surface(&info, None)
+                .or_else(|| surfaces::raster_n32_premul((info.width().max(1), info.height().max(1))));
+            if let Some(mut scratch) = scratch {
+                scratch.canvas().clear(Color::TRANSPARENT);
+                scratch.canvas().set_matrix(&self.canvas.local_to_device());
+                for run in shown.chunk_by(|a, b| comp.layers[*a].in_space && comp.layers[*b].in_space) {
+                    let mut run = run.to_vec();
+                    if let Some(view) = stage.view.filter(|_| run.len() > 1) {
+                        let mut depths: Vec<(f64, usize)> =
+                            run.iter().map(|index| (self.depth_of(&stage, &view, *index), *index)).collect();
+                        depths.sort_by(|a, b| b.0.total_cmp(&a.0));
+                        run = depths.into_iter().map(|(_, index)| index).collect();
+                    }
+                    for index in run {
+                        if matches!(comp.layers[index].content, Content::Adjustment { .. }) {
+                            let backdrop = scratch.image_snapshot();
+                            let layer = &comp.layers[index];
+                            let opacity = layer.transform.opacity(self.cx, time);
+                            if opacity <= 0.0 {
+                                continue;
+                            }
+                            let replaces = layer.masks.is_empty()
+                                && opacity >= 1.0
+                                && layer.blend == NORMAL
+                                && layer.matte.is_none();
+                            if replaces {
+                                scratch.canvas().clear(Color::TRANSPARENT);
+                            }
+                            let sub = Painter {
+                                canvas: scratch.canvas(),
+                                cx: self.cx,
+                                fonts: self.fonts,
+                                font_version: self.font_version,
+                                fps: self.fps,
+                                depth: Cell::new(self.depth.get()),
+                            };
+                            sub.adjustment_layer(&stage, index, backdrop);
+                        } else {
+                            let sub = Painter {
+                                canvas: scratch.canvas(),
+                                cx: self.cx,
+                                fonts: self.fonts,
+                                font_version: self.font_version,
+                                fps: self.fps,
+                                depth: Cell::new(self.depth.get()),
+                            };
+                            sub.layer(&stage, index);
+                        }
+                    }
+                }
+                let result = scratch.image_snapshot();
+                self.canvas.save();
+                self.canvas.reset_matrix();
+                self.canvas.draw_image(&result, (0, 0), None);
+                self.canvas.restore();
+                self.depth.set(self.depth.get() - 1);
+                return;
+            }
+        }
         for run in shown.chunk_by(|a, b| comp.layers[*a].in_space && comp.layers[*b].in_space) {
             let mut run = run.to_vec();
             if let Some(view) = stage.view.filter(|_| run.len() > 1) {
@@ -214,7 +286,7 @@ impl<'a> Painter<'a> {
             if layer.hidden || !is_visible(layer, time) {
                 continue;
             }
-            let own = layer.transform.camera(&self.cx, time);
+            let own = layer.transform.camera(self.cx, time);
             let above = layer.parent.map(|parent| self.world(comp, parent, time));
             let camera = above.map_or(own, |above| mul4(&above, &own));
             let view = View::new(&camera, self.cx.num(zoom, time), size);
@@ -230,22 +302,76 @@ impl<'a> Painter<'a> {
         let layer = &stage.comp.layers[index];
         let center = match layer.content.size() {
             Some([width, height]) => [width / 2.0, height / 2.0],
-            None => layer.transform.anchor(&self.cx, stage.time),
+            None => layer.transform.anchor(self.cx, stage.time),
         };
         view.depth(&self.world(stage.comp, index, stage.time), center)
     }
 
     fn world(&self, comp: &Comp, index: usize, time: f64) -> Mat4 {
         let layer = &comp.layers[index];
-        let own = layer.transform.at(&self.cx, time, layer.in_space, layer.follows_path);
+        let own = layer.transform.at(self.cx, time, layer.in_space, layer.follows_path);
         match layer.parent {
             Some(parent) => mul4(&self.world(comp, parent, time), &own),
             None => own,
         }
     }
 
+    fn adjustment_layer(&self, stage: &Stage<'_>, index: usize, backdrop: Image) {
+        let (cx, time) = (self.cx, stage.time);
+        if cx.has_failed() {
+            return;
+        }
+        if let Err(error) = cx.count_layer() {
+            return cx.fail(error);
+        }
+        let layer = &stage.comp.layers[index];
+        let opacity = layer.transform.opacity(cx, time);
+        if opacity <= 0.0 {
+            return;
+        }
+        let world = self.world(stage.comp, index, time);
+        let place = match stage.view.filter(|_| layer.in_space) {
+            Some(view) => view.onto_screen(&world),
+            None => flat(&on_plane(&world)),
+        };
+        if !is_finite4(&place) {
+            return cx.fail(format!("Lottie: layer {:?} has a transform that is not finite", layer.name));
+        }
+        let mut combined = self.canvas.local_to_device();
+        combined.pre_concat(&to_m44(&place));
+        let Some(inv) = combined.invert() else {
+            return;
+        };
+        let is_bare = layer.effects.is_empty() && layer.styles.is_empty() && layer.masks.is_empty();
+        let mut alpha = opacity;
+        let drawn_alpha = if is_bare { std::mem::replace(&mut alpha, 1.0) } else { 1.0 };
+        let mut drawn = Drawn {
+            stage: *stage,
+            layer,
+            place,
+            picture: None,
+            letters: Vec::new(),
+            backdrop: Some((backdrop, inv)),
+            alpha: drawn_alpha,
+            extent: None,
+            bounds: Rect::default(),
+            steps: Vec::new(),
+        };
+        let mut paint = |matte: Option<(MatteKind, usize)>| {
+            self.placed(&place, || self.styled(&mut drawn));
+            if let Some((kind, source)) = matte {
+                self.within(&matte_paint(kind.luma, kind.inverted), || self.source(stage, source));
+            }
+        };
+        if alpha < 1.0 || layer.blend != NORMAL || layer.matte.is_some() {
+            self.within(&layer_paint(alpha, layer.blend), || paint(layer.matte));
+        } else {
+            paint(None);
+        }
+    }
+
     fn layer(&self, stage: &Stage<'_>, index: usize) {
-        let (cx, time) = (&self.cx, stage.time);
+        let (cx, time) = (self.cx, stage.time);
         if cx.has_failed() {
             return;
         }
@@ -271,13 +397,14 @@ impl<'a> Painter<'a> {
             place,
             picture: None,
             letters: Vec::new(),
+            backdrop: None,
             alpha: 1.0,
             extent: None,
             bounds: Rect::default(),
             steps: Vec::new(),
         };
         match &layer.content {
-            Content::Nothing | Content::Camera { .. } => return,
+            Content::Nothing | Content::Camera { .. } | Content::Adjustment { .. } => return,
             Content::Shapes(shapes) => match shapes.at(cx, time) {
                 Ok(picture) => drawn.picture = Some(picture),
                 Err(error) => return cx.fail(error),
@@ -336,7 +463,7 @@ impl<'a> Painter<'a> {
         let drawn = &*drawn;
         let pass = |below: bool| {
             for style in layer.styles.iter().filter(|style| style.is_below() == below) {
-                if let Some(filter) = style.at(&self.cx, drawn.stage.time, self.pixel(), drawn.bounds) {
+                if let Some(filter) = style.at(self.cx, drawn.stage.time, self.pixel(), drawn.bounds) {
                     let mut paint = layer_paint(1.0, style.blend());
                     paint.set_image_filter(filter);
                     self.within_extent(&paint, drawn.extent, || self.with_effects(drawn, drawn.steps.len()));
@@ -484,6 +611,16 @@ impl<'a> Painter<'a> {
         let layer = drawn.layer;
         match &layer.content {
             Content::Nothing | Content::Camera { .. } => {}
+            Content::Adjustment { .. } => {
+                if let Some((backdrop, inv)) = &drawn.backdrop {
+                    self.canvas.save();
+                    self.canvas.concat_44(inv);
+                    let mut paint = smooth_paint();
+                    paint.set_alpha_f(drawn.alpha as f32);
+                    self.canvas.draw_image(backdrop, (0, 0), Some(&paint));
+                    self.canvas.restore();
+                }
+            }
             Content::Shapes(_) => {
                 if let Some(picture) = &drawn.picture {
                     self.nodes(picture, &picture.nodes, drawn.alpha);
@@ -542,6 +679,18 @@ impl<'a> Painter<'a> {
     fn letter(&self, letter: &LetterDraw) {
         if !is_finite4(&letter.matrix) {
             return self.cx.fail("Lottie: a letter has a transform that is not finite".to_owned());
+        }
+        if let Some(picture) = &letter.picture {
+            self.placed(&letter.matrix, || {
+                if letter.opacity < 1.0 {
+                    let mut paint = smooth_paint();
+                    paint.set_alpha_f(letter.opacity as f32);
+                    self.canvas.draw_picture(picture, None, Some(&paint));
+                } else {
+                    self.canvas.draw_picture(picture, None, None);
+                }
+            });
+            return;
         }
         let draw = |alpha: f64| {
             let fill = |color: [f32; 4]| {
@@ -642,8 +791,13 @@ fn extent_of_nodes(picture: &Picture, nodes: &[Node]) -> Option<Rect> {
 }
 
 fn extent_of_letter(letter: &LetterDraw) -> Rect {
-    let reach = (letter.stroke_width / 2.0 * MIN_REACH) as f32;
-    let bounds = letter.outline.bounds().with_outset((reach, reach));
+    let bounds = match &letter.picture {
+        Some(picture) => picture.cull_rect(),
+        None => {
+            let reach = (letter.stroke_width / 2.0 * MIN_REACH) as f32;
+            letter.outline.bounds().with_outset((reach, reach))
+        }
+    };
     let corners = bounds.to_quad(None).map(|corner| {
         let [x, y, _] = place(&letter.matrix, [f64::from(corner.x), f64::from(corner.y), 0.0]);
         skia_safe::Point::new(x as f32, y as f32)

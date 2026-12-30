@@ -1,5 +1,7 @@
+use std::{fmt, str::FromStr};
+
 #[cfg(target_os = "macos")]
-use crate::apple::{AppleCancel, AppleEncoder};
+use crate::apple::{AppleCancel, AppleEncoder, VtPassthroughEncoder};
 #[cfg(target_os = "linux")]
 use crate::gstreamer::GStreamerEncoder;
 #[cfg(target_os = "linux")]
@@ -20,10 +22,61 @@ pub enum Backend {
     Native,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SphericalProjection {
+    Equirectangular,
+    Mono,
+    TopBottom,
+    LeftRight,
+}
+
+impl SphericalProjection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Equirectangular => "equirectangular",
+            Self::Mono => "mono",
+            Self::TopBottom => "top-bottom",
+            Self::LeftRight => "left-right",
+        }
+    }
+
+    pub(crate) fn stereo_mode(self) -> u8 {
+        match self {
+            Self::Equirectangular | Self::Mono => 0,
+            Self::TopBottom => 1,
+            Self::LeftRight => 2,
+        }
+    }
+}
+
+impl fmt::Display for SphericalProjection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SphericalProjection {
+    type Err = MediaError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "equirectangular" => Ok(Self::Equirectangular),
+            "mono" => Ok(Self::Mono),
+            "top-bottom" | "top_bottom" => Ok(Self::TopBottom),
+            "left-right" | "left_right" => Ok(Self::LeftRight),
+            other => Err(MediaError::invalid_config(format!(
+                "unsupported spherical projection '{other}'; expected equirectangular, mono, top-bottom or left-right"
+            ))),
+        }
+    }
+}
+
 pub enum Encoder {
     Ffmpeg(Box<FfmpegEncoder>),
     #[cfg(target_os = "macos")]
     Apple(Box<AppleEncoder>),
+    #[cfg(target_os = "macos")]
+    ApplePassthrough(Box<VtPassthroughEncoder>),
     #[cfg(target_os = "windows")]
     Windows(Box<WindowsEncoder>),
     #[cfg(target_os = "linux")]
@@ -80,6 +133,8 @@ impl Encoder {
             Self::Ffmpeg(encoder) => encoder.config(),
             #[cfg(target_os = "macos")]
             Self::Apple(encoder) => encoder.config(),
+            #[cfg(target_os = "macos")]
+            Self::ApplePassthrough(encoder) => encoder.config(),
             #[cfg(target_os = "windows")]
             Self::Windows(encoder) => encoder.config(),
             #[cfg(target_os = "linux")]
@@ -93,7 +148,7 @@ impl Encoder {
         match self {
             Self::Ffmpeg(encoder) => encoder.encoder_name(),
             #[cfg(target_os = "macos")]
-            Self::Apple(_) => "apple_videotoolbox",
+            Self::Apple(_) | Self::ApplePassthrough(_) => "apple_videotoolbox",
             #[cfg(target_os = "windows")]
             Self::Windows(_) => "windows_mf",
             #[cfg(target_os = "linux")]
@@ -108,6 +163,15 @@ impl Encoder {
             Self::Ffmpeg(encoder) => encoder.write_frame(frame),
             #[cfg(target_os = "macos")]
             Self::Apple(encoder) => {
+                let is_420v = frame.layout() == FrameLayout::Nv12
+                    && frame.apple_pixel_buffer().is_some_and(crate::apple::ApplePixelBuffer::is_420v);
+                if frame.layout() != FrameLayout::Rgba && !is_420v {
+                    return Err(MediaError::invalid_frame("the native encoders take straight RGBA frames"));
+                }
+                encoder.write_frame(frame)
+            }
+            #[cfg(target_os = "macos")]
+            Self::ApplePassthrough(encoder) => {
                 let is_420v = frame.layout() == FrameLayout::Nv12
                     && frame.apple_pixel_buffer().is_some_and(crate::apple::ApplePixelBuffer::is_420v);
                 if frame.layout() != FrameLayout::Rgba && !is_420v {
@@ -139,6 +203,8 @@ impl Encoder {
             Self::Ffmpeg(encoder) => encoder.finish(),
             #[cfg(target_os = "macos")]
             Self::Apple(encoder) => encoder.finish(),
+            #[cfg(target_os = "macos")]
+            Self::ApplePassthrough(encoder) => encoder.finish(),
             #[cfg(target_os = "windows")]
             Self::Windows(encoder) => encoder.finish(),
             #[cfg(target_os = "linux")]
@@ -152,6 +218,7 @@ impl Encoder {
     pub fn zero_copy_pool(&self) -> Option<crate::ApplePixelPool> {
         match self {
             Self::Apple(encoder) => encoder.zero_copy_pool(),
+            Self::ApplePassthrough(encoder) => encoder.zero_copy_pool(),
             _ => None,
         }
     }
@@ -160,6 +227,7 @@ impl Encoder {
     pub fn zero_copy_420v_pool(&self) -> Option<crate::ApplePixelPool> {
         match self {
             Self::Apple(encoder) => encoder.zero_copy_420v_pool(),
+            Self::ApplePassthrough(encoder) => encoder.zero_copy_420v_pool(),
             _ => None,
         }
     }
@@ -177,6 +245,8 @@ impl Encoder {
             Self::Ffmpeg(encoder) => EncoderCancel::Ffmpeg(encoder.process()),
             #[cfg(target_os = "macos")]
             Self::Apple(encoder) => EncoderCancel::Apple(encoder.cancel_handle()),
+            #[cfg(target_os = "macos")]
+            Self::ApplePassthrough(encoder) => EncoderCancel::Apple(encoder.cancel_handle()),
             #[cfg(target_os = "windows")]
             Self::Windows(encoder) => EncoderCancel::Windows(encoder.cancel_flag()),
             #[cfg(target_os = "linux")]
@@ -290,7 +360,11 @@ pub fn check_backend(backend: Backend, codec: Codec) -> Result<(), MediaError> {
 
 #[cfg(target_os = "macos")]
 fn native(config: EncoderConfig) -> Result<Encoder, MediaError> {
-    AppleEncoder::new(config).map(|encoder| Encoder::Apple(Box::new(encoder)))
+    if VtPassthroughEncoder::supports(&config) {
+        VtPassthroughEncoder::new(config).map(|encoder| Encoder::ApplePassthrough(Box::new(encoder)))
+    } else {
+        AppleEncoder::new(config).map(|encoder| Encoder::Apple(Box::new(encoder)))
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -323,5 +397,21 @@ mod tests {
             let message = reject_ffmpeg_only(&config).unwrap_err().to_string();
             assert!(message.contains(layout.as_str()) && message.contains("--encoder ffmpeg"), "{message}");
         }
+    }
+
+    #[test]
+    fn spherical_projection_parses_and_maps_stereo_modes() {
+        use super::SphericalProjection;
+        assert_eq!("equirectangular".parse::<SphericalProjection>().unwrap(), SphericalProjection::Equirectangular);
+        assert_eq!("mono".parse::<SphericalProjection>().unwrap(), SphericalProjection::Mono);
+        assert_eq!("top-bottom".parse::<SphericalProjection>().unwrap(), SphericalProjection::TopBottom);
+        assert_eq!("top_bottom".parse::<SphericalProjection>().unwrap(), SphericalProjection::TopBottom);
+        assert_eq!("left-right".parse::<SphericalProjection>().unwrap(), SphericalProjection::LeftRight);
+        assert_eq!("LEFT_RIGHT".parse::<SphericalProjection>().unwrap(), SphericalProjection::LeftRight);
+        assert!("cubemap".parse::<SphericalProjection>().is_err());
+        assert_eq!(SphericalProjection::Equirectangular.stereo_mode(), 0);
+        assert_eq!(SphericalProjection::Mono.stereo_mode(), 0);
+        assert_eq!(SphericalProjection::TopBottom.stereo_mode(), 1);
+        assert_eq!(SphericalProjection::LeftRight.stereo_mode(), 2);
     }
 }

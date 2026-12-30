@@ -26,10 +26,11 @@ use std::{
 use tempfile::TempPath;
 
 use crate::{
-    Backend, Duck, Fps, Frame, FrameLayout, FrameSize, LoopCurve, MediaError, USER_LOG_TARGET,
+    Backend, Duck, Fps, Frame, FrameLayout, FrameSize, LoopCurve, MediaError, SphericalProjection, USER_LOG_TARGET,
     duck::{MIN_RAMP_S, ducker_for, voice_spans},
     loudness::{LOUDNESS_TRUE_PEAK_DBTP, LoudnessMeasure, silent_mix},
     mix::Mixer,
+    mp4::inject_spherical_metadata,
     probe::{StreamShape, audio_stream},
     util::{env_binary, stderr_tail},
 };
@@ -406,6 +407,18 @@ impl Preset {
             Self::Slower | Self::VerySlow => "p7",
         }
     }
+
+    fn qsv(self) -> &'static str {
+        match self {
+            Self::UltraFast | Self::SuperFast | Self::VeryFast => "veryfast",
+            Self::Faster => "faster",
+            Self::Fast => "fast",
+            Self::Medium => "medium",
+            Self::Slow => "slow",
+            Self::Slower => "slower",
+            Self::VerySlow => "veryslow",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -438,6 +451,23 @@ pub enum Hardware {
     Software,
     VideoToolbox,
     Nvenc,
+    Qsv,
+    Amf,
+    Vaapi,
+}
+
+pub fn default_bitrate_bps(width: u32, height: u32, fps: Fps, codec: Codec) -> u64 {
+    let pixels = f64::from(width.max(1)) * f64::from(height.max(1));
+    let pixel_ratio = pixels / (1920.0 * 1080.0);
+    let fps_val = fps.as_f64().clamp(1.0, 240.0);
+    let fps_ratio = fps_val / 30.0;
+    let codec_factor = match codec {
+        Codec::Hevc | Codec::Vp9 | Codec::Av1 => 0.80,
+        _ => 1.0,
+    };
+    let raw = 12_000_000.0 * pixel_ratio.powf(0.72) * fps_ratio.powf(0.50) * codec_factor;
+    let rounded = (raw / 1000.0).round() as u64 * 1000;
+    rounded.clamp(500_000, 80_000_000)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -550,6 +580,7 @@ pub struct EncoderConfig {
     pub frames_before: bool,
     pub frames_after: bool,
     pub subtitles: Vec<SubtitleTrack>,
+    pub spherical: Option<SphericalProjection>,
 }
 
 impl EncoderConfig {
@@ -583,6 +614,7 @@ impl EncoderConfig {
             frames_before: false,
             frames_after: false,
             subtitles: Vec::new(),
+            spherical: None,
         }
     }
 
@@ -782,6 +814,9 @@ impl EncoderConfig {
         if !self.subtitles.is_empty() {
             subtitle_codec(container)?;
         }
+        if self.spherical.is_some() && !matches!(container, Container::Mp4 | Container::Mov) {
+            return Err(MediaError::invalid_config("spherical projection metadata requires an .mp4 or .mov output"));
+        }
         self.loudness.as_ref().map_or(Ok(()), Loudness::validate)?;
         self.effective_hardware()?;
         Ok(())
@@ -814,6 +849,9 @@ impl EncoderConfig {
         for name in ["-hide_banner", "-loglevel", "error", "-y"] {
             flag(&mut args, name);
         }
+        if hardware == Hardware::Vaapi {
+            pair(&mut args, "-vaapi_device", vaapi_device());
+        }
         pair(&mut args, "-f", "rawvideo");
         pair(&mut args, "-pix_fmt", self.input.as_str());
         pair(&mut args, "-s", self.size.to_string());
@@ -839,7 +877,9 @@ impl EncoderConfig {
                 let color_range = color_range_for(out_pix_fmt);
                 pair(&mut args, "-vf", video_filter(self.codec, out_pix_fmt, self.input, hardware));
                 self.push_codec_args(&mut args, hardware);
-                pair(&mut args, "-pix_fmt", out_pix_fmt);
+                if hardware != Hardware::Vaapi {
+                    pair(&mut args, "-pix_fmt", out_pix_fmt);
+                }
                 pair(&mut args, "-colorspace", "bt709");
                 pair(&mut args, "-color_primaries", "bt709");
                 pair(&mut args, "-color_trc", "bt709");
@@ -958,6 +998,18 @@ impl EncoderConfig {
         }
     }
 
+    fn qsv_amf_vaapi_incompatible_option(&self, backend: Hardware) -> Option<&'static str> {
+        if self.tune.is_some() {
+            Some("--tune")
+        } else if self.pix_fmt.is_some_and(|format| !hw_420_supports_pix_fmt(self.codec, format)) {
+            Some("--pixel-format")
+        } else if self.preset.is_some() && backend == Hardware::Vaapi {
+            Some("--preset")
+        } else {
+            None
+        }
+    }
+
     fn hardware_request(&self) -> Result<Hardware, MediaError> {
         match self.hardware {
             Hardware::Software => Ok(Hardware::Software),
@@ -977,9 +1029,45 @@ impl EncoderConfig {
                 ))),
                 _ => Ok(Hardware::Nvenc),
             },
+            Hardware::Qsv => {
+                if let Some(option) = self.qsv_amf_vaapi_incompatible_option(Hardware::Qsv) {
+                    Err(MediaError::invalid_config(format!(
+                        "{option} is not supported by QSV for {}; use --hardware software",
+                        self.codec
+                    )))
+                } else {
+                    Ok(Hardware::Qsv)
+                }
+            }
+            Hardware::Amf => {
+                if let Some(option) = self.qsv_amf_vaapi_incompatible_option(Hardware::Amf) {
+                    Err(MediaError::invalid_config(format!(
+                        "{option} is not supported by AMF for {}; use --hardware software",
+                        self.codec
+                    )))
+                } else {
+                    Ok(Hardware::Amf)
+                }
+            }
+            Hardware::Vaapi => {
+                if let Some(option) = self.qsv_amf_vaapi_incompatible_option(Hardware::Vaapi) {
+                    Err(MediaError::invalid_config(format!(
+                        "{option} is not supported by VAAPI for {}; use --hardware software",
+                        self.codec
+                    )))
+                } else {
+                    Ok(Hardware::Vaapi)
+                }
+            }
             Hardware::Auto => {
-                if cfg!(target_os = "linux") {
-                    if self.nvenc_incompatible_option().is_some() { Ok(Hardware::Software) } else { Ok(Hardware::Auto) }
+                if cfg!(any(target_os = "linux", target_os = "windows")) {
+                    if self.nvenc_incompatible_option().is_some()
+                        && self.qsv_amf_vaapi_incompatible_option(Hardware::Qsv).is_some()
+                    {
+                        Ok(Hardware::Software)
+                    } else {
+                        Ok(Hardware::Auto)
+                    }
                 } else if self.needs_software() {
                     Ok(Hardware::Software)
                 } else {
@@ -1010,36 +1098,60 @@ impl EncoderConfig {
 
     fn resolved_hardware(&self) -> Result<Hardware, MediaError> {
         let hardware = resolve_hardware(self.codec, self.hardware_request()?)?;
-        if hardware != Hardware::Nvenc {
-            return Ok(hardware);
-        }
-        let Some(encoder) = nvenc_encoder(self.codec) else {
-            return Ok(Hardware::Software);
-        };
-        if !nvenc_supports_size(self.codec, self.size) {
-            if self.hardware == Hardware::Nvenc {
-                let ((min_w, min_h), (max_w, max_h)) = nvenc_size_limits(self.codec);
-                return Err(MediaError::invalid_config(format!(
-                    "{encoder} supports {min_w}x{min_h}..={max_w}x{max_h}, got {}; use --hardware software",
-                    self.size
-                )));
+        if self.hardware == Hardware::Auto {
+            match hardware {
+                Hardware::Nvenc if self.nvenc_incompatible_option().is_some() => return Ok(Hardware::Software),
+                Hardware::Qsv | Hardware::Amf | Hardware::Vaapi
+                    if self.qsv_amf_vaapi_incompatible_option(hardware).is_some() =>
+                {
+                    return Ok(Hardware::Software);
+                }
+                _ => {}
             }
-            log::warn!(
-                target: USER_LOG_TARGET,
-                "NVENC skipped for {encoder}: frame size {} is outside hardware limits; using software encoder",
-                self.size
-            );
-            return Ok(Hardware::Software);
         }
-        let pix_fmt = out_pix_fmt(self.codec, self.resolved_pix_fmt(), self.input, Hardware::Nvenc);
-        if pix_fmt == "nv12" {
-            return Ok(Hardware::Nvenc);
+        if hardware == Hardware::Nvenc {
+            let Some(encoder) = nvenc_encoder(self.codec) else {
+                return Ok(Hardware::Software);
+            };
+            if !nvenc_supports_size(self.codec, self.size) {
+                if self.hardware == Hardware::Nvenc {
+                    let ((min_w, min_h), (max_w, max_h)) = nvenc_size_limits(self.codec);
+                    return Err(MediaError::invalid_config(format!(
+                        "{encoder} supports {min_w}x{min_h}..={max_w}x{max_h}, got {}; use --hardware software",
+                        self.size
+                    )));
+                }
+                log::warn!(
+                    target: USER_LOG_TARGET,
+                    "NVENC skipped for {encoder}: frame size {} is outside hardware limits; using software encoder",
+                    self.size
+                );
+                return Ok(Hardware::Software);
+            }
+            let pix_fmt = out_pix_fmt(self.codec, self.resolved_pix_fmt(), self.input, Hardware::Nvenc);
+            if pix_fmt == "nv12" {
+                return Ok(Hardware::Nvenc);
+            }
+            if self.hardware == Hardware::Nvenc {
+                ensure_nvenc_available(encoder, pix_fmt)?;
+                return Ok(Hardware::Nvenc);
+            }
+            return Ok(if nvenc_usable(encoder, pix_fmt) { Hardware::Nvenc } else { Hardware::Software });
         }
-        if self.hardware == Hardware::Nvenc {
-            ensure_nvenc_available(encoder, pix_fmt)?;
-            return Ok(Hardware::Nvenc);
+        if matches!(hardware, Hardware::Qsv | Hardware::Amf | Hardware::Vaapi) {
+            let encoder = hw_encoder_for(self.codec, hardware);
+            let pix_fmt = out_pix_fmt(self.codec, self.resolved_pix_fmt(), self.input, hardware);
+            if let Some(encoder) = encoder {
+                if self.hardware == hardware {
+                    ensure_hw_encoder_available(hardware_label(hardware), encoder, hardware, pix_fmt)?;
+                    return Ok(hardware);
+                }
+                if pix_fmt != "nv12" && !hw_encoder_usable(hardware, encoder, pix_fmt) {
+                    return Ok(Hardware::Software);
+                }
+            }
         }
-        Ok(if nvenc_usable(encoder, pix_fmt) { Hardware::Nvenc } else { Hardware::Software })
+        Ok(hardware)
     }
 
     fn ensure_software_encoder(&self) -> Result<(), MediaError> {
@@ -1069,6 +1181,9 @@ impl EncoderConfig {
                 self.push_videotoolbox_args(args);
             }
             Codec::H264 if nvenc => self.push_nvenc_args(args, "h264_nvenc"),
+            Codec::H264 if hardware == Hardware::Qsv => self.push_qsv_args(args, "h264_qsv"),
+            Codec::H264 if hardware == Hardware::Amf => self.push_amf_args(args, "h264_amf"),
+            Codec::H264 if hardware == Hardware::Vaapi => self.push_vaapi_args(args, "h264_vaapi"),
             Codec::H264 => {
                 pair(args, "-c:v", "libx264");
                 pair(args, "-preset", self.preset_or(Preset::VeryFast).name());
@@ -1084,6 +1199,9 @@ impl EncoderConfig {
                 pair(args, "-tag:v", "hvc1");
             }
             Codec::Hevc if nvenc => self.push_nvenc_args(args, "hevc_nvenc"),
+            Codec::Hevc if hardware == Hardware::Qsv => self.push_qsv_args(args, "hevc_qsv"),
+            Codec::Hevc if hardware == Hardware::Amf => self.push_amf_args(args, "hevc_amf"),
+            Codec::Hevc if hardware == Hardware::Vaapi => self.push_vaapi_args(args, "hevc_vaapi"),
             Codec::Hevc => {
                 pair(args, "-c:v", "libx265");
                 pair(args, "-preset", self.preset_or(Preset::VeryFast).name());
@@ -1197,8 +1315,84 @@ impl EncoderConfig {
         }
     }
 
+    fn default_bitrate(&self) -> u64 {
+        self.bitrate.unwrap_or_else(|| default_bitrate_bps(self.size.width, self.size.height, self.fps, self.codec))
+    }
+
     fn videotoolbox_bitrate(&self) -> String {
-        self.bitrate.unwrap_or(12_000_000).to_string()
+        self.default_bitrate().to_string()
+    }
+
+    fn push_qsv_args(&self, args: &mut Vec<OsString>, encoder: &'static str) {
+        pair(args, "-c:v", encoder);
+        pair(args, "-preset", self.preset_or(Preset::Medium).qsv());
+        self.push_gop(args);
+        if let Some(rate) = self.max_rate {
+            pair(args, "-maxrate", rate.to_string());
+            pair(args, "-bufsize", (rate * 2).to_string());
+        }
+        if let Some(bitrate) = self.bitrate {
+            pair(args, "-b:v", bitrate.to_string());
+        } else if let Some(crf) = self.crf {
+            pair(args, "-global_quality", crf.to_string());
+        } else {
+            pair(args, "-b:v", self.default_bitrate().to_string());
+        }
+        if self.codec == Codec::Hevc {
+            pair(args, "-tag:v", "hvc1");
+        }
+    }
+
+    fn push_amf_args(&self, args: &mut Vec<OsString>, encoder: &'static str) {
+        pair(args, "-c:v", encoder);
+        let quality = match self.preset_or(Preset::Medium) {
+            Preset::UltraFast | Preset::SuperFast | Preset::VeryFast => "speed",
+            Preset::Faster | Preset::Fast | Preset::Medium => "balanced",
+            Preset::Slow | Preset::Slower | Preset::VerySlow => "quality",
+        };
+        pair(args, "-quality", quality);
+        self.push_gop(args);
+        if let Some(rate) = self.max_rate {
+            pair(args, "-maxrate", rate.to_string());
+            pair(args, "-bufsize", (rate * 2).to_string());
+        }
+        if let Some(bitrate) = self.bitrate {
+            pair(args, "-rc", "vbr_latency");
+            pair(args, "-b:v", bitrate.to_string());
+        } else if let Some(crf) = self.crf {
+            let qp = crf.clamp(1, 51).to_string();
+            pair(args, "-rc", "cqp");
+            pair(args, "-qp_i", &qp);
+            pair(args, "-qp_p", &qp);
+            if self.codec == Codec::H264 {
+                pair(args, "-qp_b", &qp);
+            }
+        } else {
+            pair(args, "-rc", "vbr_latency");
+            pair(args, "-b:v", self.default_bitrate().to_string());
+        }
+        if self.codec == Codec::Hevc {
+            pair(args, "-tag:v", "hvc1");
+        }
+    }
+
+    fn push_vaapi_args(&self, args: &mut Vec<OsString>, encoder: &'static str) {
+        pair(args, "-c:v", encoder);
+        self.push_gop(args);
+        if let Some(rate) = self.max_rate {
+            pair(args, "-maxrate", rate.to_string());
+            pair(args, "-bufsize", (rate * 2).to_string());
+        }
+        if let Some(bitrate) = self.bitrate {
+            pair(args, "-b:v", bitrate.to_string());
+        } else if let Some(crf) = self.crf {
+            pair(args, "-qp", crf.clamp(1, 51).to_string());
+        } else {
+            pair(args, "-b:v", self.default_bitrate().to_string());
+        }
+        if self.codec == Codec::Hevc {
+            pair(args, "-tag:v", "hvc1");
+        }
     }
 
     fn push_videotoolbox_args(&self, args: &mut Vec<OsString>) {
@@ -1374,19 +1568,50 @@ fn requested_hardware(codec: Codec, hardware: Hardware) -> Result<Hardware, Medi
             Ok(Hardware::VideoToolbox)
         }
         Hardware::Nvenc => {
-            if !cfg!(target_os = "linux") {
-                return Err(MediaError::invalid_config("NVENC is only available on Linux"));
+            if !cfg!(any(target_os = "linux", target_os = "windows")) {
+                return Err(MediaError::invalid_config("NVENC is only available on Linux and Windows"));
             }
             if nvenc_encoder(codec).is_none() {
                 return Err(MediaError::invalid_config(format!("NVENC cannot encode {codec}; use software")));
             }
             Ok(Hardware::Nvenc)
         }
+        Hardware::Qsv => {
+            if !cfg!(any(target_os = "linux", target_os = "windows")) {
+                return Err(MediaError::invalid_config("QSV is only available on Linux and Windows"));
+            }
+            if qsv_encoder(codec).is_none() {
+                return Err(MediaError::invalid_config(format!("QSV cannot encode {codec}; use software")));
+            }
+            Ok(Hardware::Qsv)
+        }
+        Hardware::Amf => {
+            if !cfg!(any(target_os = "linux", target_os = "windows")) {
+                return Err(MediaError::invalid_config("AMF is only available on Windows and Linux"));
+            }
+            if amf_encoder(codec).is_none() {
+                return Err(MediaError::invalid_config(format!("AMF cannot encode {codec}; use software")));
+            }
+            Ok(Hardware::Amf)
+        }
+        Hardware::Vaapi => {
+            if !cfg!(target_os = "linux") {
+                return Err(MediaError::invalid_config("VAAPI is only available on Linux"));
+            }
+            if vaapi_encoder(codec).is_none() {
+                return Err(MediaError::invalid_config(format!("VAAPI cannot encode {codec}; use software")));
+            }
+            Ok(Hardware::Vaapi)
+        }
         Hardware::Auto => {
             if cfg!(target_os = "macos") && videotoolbox_encoder(codec).is_some() {
                 Ok(Hardware::VideoToolbox)
-            } else if cfg!(target_os = "linux") && nvenc_encoder(codec).is_some() {
-                Ok(Hardware::Nvenc)
+            } else if (cfg!(target_os = "linux")
+                && (nvenc_encoder(codec).is_some() || vaapi_encoder(codec).is_some() || qsv_encoder(codec).is_some()))
+                || (cfg!(target_os = "windows")
+                    && (nvenc_encoder(codec).is_some() || qsv_encoder(codec).is_some() || amf_encoder(codec).is_some()))
+            {
+                Ok(Hardware::Auto)
             } else {
                 Ok(Hardware::Software)
             }
@@ -1459,6 +1684,10 @@ pub fn resolve_hardware(codec: Codec, requested: Hardware) -> Result<Hardware, M
             && let Some(encoder) = nvenc_encoder(codec)
         {
             ensure_nvenc_available(encoder, "nv12")?;
+        } else if matches!(hardware, Hardware::Qsv | Hardware::Amf | Hardware::Vaapi)
+            && let Some(encoder) = hw_encoder_for(codec, hardware)
+        {
+            ensure_hw_encoder_available(hardware_label(hardware), encoder, hardware, "nv12")?;
         } else if hardware == Hardware::VideoToolbox
             && let Some(encoder) = videotoolbox_encoder(codec)
         {
@@ -1479,7 +1708,33 @@ pub fn resolve_hardware(codec: Codec, requested: Hardware) -> Result<Hardware, M
                 nvenc_usable(encoder, "nv12")
             }))
         }
-        Hardware::Auto | Hardware::Software => Ok(Hardware::Software),
+        Hardware::Auto => {
+            let candidates: &[Hardware] = if cfg!(target_os = "linux") {
+                &[Hardware::Nvenc, Hardware::Vaapi, Hardware::Qsv]
+            } else if cfg!(target_os = "windows") {
+                &[Hardware::Nvenc, Hardware::Qsv, Hardware::Amf]
+            } else {
+                &[]
+            };
+            let listed = ffmpeg_encoders();
+            for &candidate in candidates {
+                let selected = match candidate {
+                    Hardware::Nvenc => {
+                        choose_auto_hardware_with(nvenc_encoder(codec), listed, Hardware::Nvenc, |encoder| {
+                            nvenc_usable(encoder, "nv12")
+                        })
+                    }
+                    other => choose_auto_hardware_with(hw_encoder_for(codec, other), listed, other, |encoder| {
+                        hw_encoder_usable(other, encoder, "nv12")
+                    }),
+                };
+                if selected != Hardware::Software {
+                    return Ok(selected);
+                }
+            }
+            Ok(Hardware::Software)
+        }
+        Hardware::Qsv | Hardware::Amf | Hardware::Vaapi | Hardware::Software => Ok(Hardware::Software),
     }
 }
 
@@ -1510,6 +1765,76 @@ fn nvenc_encoder(codec: Codec) -> Option<&'static str> {
         | Codec::Apng
         | Codec::Gif => None,
     }
+}
+
+fn qsv_encoder(codec: Codec) -> Option<&'static str> {
+    match codec {
+        Codec::H264 => Some("h264_qsv"),
+        Codec::Hevc => Some("hevc_qsv"),
+        _ => None,
+    }
+}
+
+fn amf_encoder(codec: Codec) -> Option<&'static str> {
+    match codec {
+        Codec::H264 => Some("h264_amf"),
+        Codec::Hevc => Some("hevc_amf"),
+        _ => None,
+    }
+}
+
+fn vaapi_encoder(codec: Codec) -> Option<&'static str> {
+    match codec {
+        Codec::H264 => Some("h264_vaapi"),
+        Codec::Hevc => Some("hevc_vaapi"),
+        _ => None,
+    }
+}
+
+fn hw_encoder_for(codec: Codec, hardware: Hardware) -> Option<&'static str> {
+    match hardware {
+        Hardware::VideoToolbox => videotoolbox_encoder(codec),
+        Hardware::Nvenc => nvenc_encoder(codec),
+        Hardware::Qsv => qsv_encoder(codec),
+        Hardware::Amf => amf_encoder(codec),
+        Hardware::Vaapi => vaapi_encoder(codec),
+        Hardware::Auto | Hardware::Software => None,
+    }
+}
+
+fn hardware_label(hardware: Hardware) -> &'static str {
+    match hardware {
+        Hardware::Auto => "Auto",
+        Hardware::Software => "Software",
+        Hardware::VideoToolbox => "VideoToolbox",
+        Hardware::Nvenc => "NVENC",
+        Hardware::Qsv => "QSV",
+        Hardware::Amf => "AMF",
+        Hardware::Vaapi => "VAAPI",
+    }
+}
+
+fn hw_420_supports_pix_fmt(codec: Codec, pix_fmt: PixelFormat) -> bool {
+    match codec {
+        Codec::H264 => pix_fmt == PixelFormat::Yuv420p,
+        Codec::Hevc => matches!(pix_fmt, PixelFormat::Yuv420p | PixelFormat::Yuv420p10le),
+        _ => false,
+    }
+}
+
+fn vaapi_device() -> String {
+    if let Ok(path) = std::env::var("SUPERMOTION_VAAPI_DEVICE")
+        && !path.is_empty()
+    {
+        return path;
+    }
+    for index in 128..136 {
+        let candidate = format!("/dev/dri/renderD{index}");
+        if Path::new(&candidate).exists() {
+            return candidate;
+        }
+    }
+    "/dev/dri/renderD128".to_owned()
 }
 
 fn nvenc_supports_pix_fmt(codec: Codec, pix_fmt: PixelFormat) -> bool {
@@ -1682,8 +2007,97 @@ fn probe_nvenc_capabilities_with(binary: &str, encoder: &str, pix_fmt: &str) -> 
 
 type NvencProbeKey = (String, &'static str, &'static str);
 
+fn ensure_hw_encoder_available(
+    label: &str,
+    encoder: &'static str,
+    hardware: Hardware,
+    pix_fmt: &'static str,
+) -> Result<(), MediaError> {
+    if let Some(listed) = ffmpeg_encoders()
+        && !listed.contains(encoder)
+    {
+        return Err(MediaError::invalid_config(format!(
+            "this ffmpeg has no {encoder} encoder; install an ffmpeg built with {label} or use --hardware software"
+        )));
+    }
+    if !hw_encoder_usable(hardware, encoder, pix_fmt) {
+        return Err(MediaError::invalid_config(format!(
+            "{encoder} ({pix_fmt}) failed its runtime probe; check {label} drivers, GPU codec support and ffmpeg build, or use --hardware software"
+        )));
+    }
+    Ok(())
+}
+
+fn hw_probe_args(hardware: Hardware, encoder: &str, pix_fmt: &str) -> Vec<OsString> {
+    if hardware == Hardware::Nvenc {
+        return nvenc_probe_args(encoder, pix_fmt);
+    }
+    let mut args = Vec::new();
+    for name in ["-hide_banner", "-loglevel", "error"] {
+        flag(&mut args, name);
+    }
+    if hardware == Hardware::Vaapi {
+        pair(&mut args, "-vaapi_device", vaapi_device());
+    }
+    pair(&mut args, "-f", "rawvideo");
+    pair(&mut args, "-pix_fmt", pix_fmt);
+    pair(&mut args, "-s", format!("{NVENC_PROBE_SIZE}x{NVENC_PROBE_SIZE}"));
+    pair(&mut args, "-r", "1");
+    pair(&mut args, "-i", "pipe:0");
+    if hardware == Hardware::Vaapi {
+        pair(&mut args, "-vf", format!("format={pix_fmt},hwupload"));
+    }
+    pair(&mut args, "-frames:v", "1");
+    pair(&mut args, "-c:v", encoder);
+    match hardware {
+        Hardware::Qsv => {
+            pair(&mut args, "-preset", "medium");
+        }
+        Hardware::Amf => {
+            pair(&mut args, "-quality", "balanced");
+        }
+        Hardware::Vaapi | Hardware::Auto | Hardware::Software | Hardware::VideoToolbox | Hardware::Nvenc => {}
+    }
+    pair(&mut args, "-f", "null");
+    args.push(OsString::from("-"));
+    args
+}
+
+fn probe_hw_encoder_with(binary: &str, hardware: Hardware, encoder: &str, pix_fmt: &str) -> Result<(), String> {
+    let args = hw_probe_args(hardware, encoder, pix_fmt);
+    run_nvenc_probe(binary, &args, pix_fmt)
+}
+
+fn hw_encoder_usable(hardware: Hardware, encoder: &'static str, pix_fmt: &'static str) -> bool {
+    type HwProbeKey = (String, u8, &'static str, &'static str);
+    static CACHE: OnceLock<Mutex<HashMap<HwProbeKey, bool>>> = OnceLock::new();
+    let binary = ffmpeg_binary();
+    let tag = match hardware {
+        Hardware::Qsv => 1,
+        Hardware::Amf => 2,
+        Hardware::Vaapi => 3,
+        _ => 0,
+    };
+    let key = (binary.clone(), tag, encoder, pix_fmt);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
+        return cached;
+    }
+    let result = probe_hw_encoder_with(&binary, hardware, encoder, pix_fmt);
+    let usable = result.is_ok();
+    if let Err(detail) = result {
+        log::warn!(
+            target: USER_LOG_TARGET,
+            "{} probe for {encoder} ({pix_fmt}) failed: {detail}; falling back to next encoder",
+            hardware_label(hardware)
+        );
+    }
+    cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, usable);
+    usable
+}
+
 fn nvenc_capabilities(encoder: &'static str, pix_fmt: &'static str) -> NvencCapabilities {
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", target_os = "windows")) {
         return NvencCapabilities::default();
     }
     static CACHE: OnceLock<Mutex<HashMap<NvencProbeKey, NvencCapabilities>>> = OnceLock::new();
@@ -1987,9 +2401,15 @@ impl FfmpegEncoder {
         match self.config.codec {
             Codec::H264 if hardware == Hardware::VideoToolbox => "h264_videotoolbox",
             Codec::H264 if hardware == Hardware::Nvenc => "h264_nvenc",
+            Codec::H264 if hardware == Hardware::Qsv => "h264_qsv",
+            Codec::H264 if hardware == Hardware::Amf => "h264_amf",
+            Codec::H264 if hardware == Hardware::Vaapi => "h264_vaapi",
             Codec::H264 => "libx264",
             Codec::Hevc if hardware == Hardware::VideoToolbox => "hevc_videotoolbox",
             Codec::Hevc if hardware == Hardware::Nvenc => "hevc_nvenc",
+            Codec::Hevc if hardware == Hardware::Qsv => "hevc_qsv",
+            Codec::Hevc if hardware == Hardware::Amf => "hevc_amf",
+            Codec::Hevc if hardware == Hardware::Vaapi => "hevc_vaapi",
             Codec::Hevc => "libx265",
             Codec::HevcAlpha => "hevc_videotoolbox",
             Codec::ProResProxy | Codec::ProResLt | Codec::ProRes422Standard | Codec::ProRes422 | Codec::ProRes4444 => {
@@ -2057,6 +2477,9 @@ impl FfmpegEncoder {
                 "the encoder received {} of {} frames",
                 self.frames_written, self.config.frames
             )));
+        }
+        if let Some(projection) = self.config.spherical {
+            inject_spherical_metadata(&self.config.output, projection)?;
         }
         let bytes = std::fs::metadata(&self.config.output)
             .map_err(|error| MediaError::io(format!("stat {}", self.config.output.display()), error))?
@@ -2204,6 +2627,9 @@ pub fn join_segments_with_audio(
             output.status.to_string(),
             stderr_tail(&String::from_utf8_lossy(&output.stderr)),
         ));
+    }
+    if let Some(projection) = config.spherical {
+        inject_spherical_metadata(&config.output, projection)?;
     }
     Ok(())
 }
@@ -2401,8 +2827,8 @@ fn out_pix_fmt(codec: Codec, pix_fmt: PixelFormat, input: FrameLayout, hardware:
             _ => {}
         }
     }
-    if hardware == Hardware::Nvenc {
-        // why: nvenc accepts nv12 for 8-bit 4:2:0 and p010le for 10-bit 4:2:0 without extra swscale conversion.
+    if matches!(hardware, Hardware::Nvenc | Hardware::Qsv | Hardware::Amf | Hardware::Vaapi) {
+        // why: hardware encoders take nv12 for 8-bit 4:2:0 and p010le for 10-bit 4:2:0 without extra swscale conversion.
         match (input, pix_fmt) {
             (FrameLayout::Nv12 | FrameLayout::Rgba, PixelFormat::Yuv420p) => return "nv12",
             (_, PixelFormat::Yuv420p10le) => return "p010le",
@@ -2420,17 +2846,24 @@ fn color_range_for(out_pix_fmt: &str) -> &'static str {
 fn video_filter(codec: Codec, out_pix_fmt: &str, input: FrameLayout, hardware: Hardware) -> String {
     // why: output -colorspace/-color_range flags do not tag rawvideo input frames, so setparams is required to avoid BT.601 mismatch.
     const TAGS: &str = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+    let vaapi_suffix = if hardware == Hardware::Vaapi { ",hwupload" } else { "" };
     match input {
-        FrameLayout::Yuv420p => return TAGS.to_owned(),
-        FrameLayout::Nv12 if matches!(hardware, Hardware::VideoToolbox | Hardware::Nvenc) && out_pix_fmt == "nv12" => {
+        FrameLayout::Yuv420p => return format!("{TAGS}{vaapi_suffix}"),
+        FrameLayout::Nv12
+            if matches!(hardware, Hardware::VideoToolbox | Hardware::Nvenc | Hardware::Qsv | Hardware::Amf)
+                && out_pix_fmt == "nv12" =>
+        {
             return TAGS.to_owned();
         }
-        FrameLayout::Nv12 => return format!("{TAGS},format={out_pix_fmt}"),
+        FrameLayout::Nv12 if hardware == Hardware::Vaapi && out_pix_fmt == "nv12" => {
+            return format!("{TAGS},hwupload");
+        }
+        FrameLayout::Nv12 => return format!("{TAGS},format={out_pix_fmt}{vaapi_suffix}"),
         FrameLayout::Rgba => {}
     }
     let range = color_range_for(out_pix_fmt);
     let chain = format!(
-        "scale=out_color_matrix=bt709:out_range={range},format={out_pix_fmt},setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range={range}"
+        "scale=out_color_matrix=bt709:out_range={range},format={out_pix_fmt},setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range={range}{vaapi_suffix}"
     );
     if codec == Codec::HevcAlpha {
         return format!("premultiply=inplace=1,{chain}");
@@ -3297,9 +3730,10 @@ mod tests {
         }
         let mut config = config(Codec::H264, "out.mp4");
         config.hardware = Hardware::VideoToolbox;
+        let expected = default_bitrate_bps(320, 240, Fps::new(30, 1), Codec::H264).to_string();
         let args = args(&config);
         assert!(has_pair(&args, "-c:v", "h264_videotoolbox"));
-        assert!(has_pair(&args, "-b:v", "12000000"));
+        assert!(has_pair(&args, "-b:v", &expected));
         assert!(!args.contains(&"-crf".to_string()));
     }
 
@@ -3908,10 +4342,11 @@ mod tests {
     fn hevc_alpha_premultiplies_before_the_yuv_conversion() {
         let mut config = EncoderConfig::new("out.mov", FrameSize::new(320, 240), Fps::new(30, 1), 30, Codec::HevcAlpha);
         config.hardware = Hardware::VideoToolbox;
+        let expected = default_bitrate_bps(320, 240, Fps::new(30, 1), Codec::HevcAlpha).to_string();
         let args = args(&config);
         assert!(has_pair(&args, "-c:v", "hevc_videotoolbox"));
         assert!(has_pair(&args, "-alpha_quality", "1"));
-        assert!(has_pair(&args, "-b:v", "12000000"));
+        assert!(has_pair(&args, "-b:v", &expected));
         assert!(has_pair(&args, "-tag:v", "hvc1"));
         assert!(has_pair(&args, "-pix_fmt", "ayuv"));
         assert!(!args.contains(&"-crf".to_string()));
@@ -4713,9 +5148,76 @@ mod tests {
         assert_eq!(vp9.hardware_request().unwrap(), Hardware::Nvenc);
         assert!(vp9.effective_hardware().is_err());
 
-        if !cfg!(target_os = "linux") {
-            assert!(ok.validate().unwrap_err().to_string().contains("NVENC is only available on Linux"));
+        if !cfg!(any(target_os = "linux", target_os = "windows")) {
+            assert!(ok.validate().unwrap_err().to_string().contains("NVENC is only available on Linux and Windows"));
         }
+    }
+
+    #[test]
+    fn default_bitrate_scales_with_resolution_fps_and_codec() {
+        assert_eq!(default_bitrate_bps(1920, 1080, Fps::new(30, 1), Codec::H264), 12_000_000);
+        let tiny_30 = default_bitrate_bps(320, 180, Fps::new(30, 1), Codec::H264);
+        assert!((500_000..=2_000_000).contains(&tiny_30), "320x180@30={tiny_30}");
+        let tiny_60 = default_bitrate_bps(320, 180, Fps::new(60, 1), Codec::H264);
+        assert!(tiny_60 <= 2_000_000 && tiny_60 > tiny_30, "320x180@60={tiny_60}");
+        let hd_720 = default_bitrate_bps(1280, 720, Fps::new(30, 1), Codec::H264);
+        assert!((5_000_000..=8_500_000).contains(&hd_720), "720p30={hd_720}");
+        let uhd_h264 = default_bitrate_bps(3840, 2160, Fps::new(60, 1), Codec::H264);
+        assert!((35_000_000..=50_000_000).contains(&uhd_h264), "4k60 h264={uhd_h264}");
+        let uhd_hevc = default_bitrate_bps(3840, 2160, Fps::new(60, 1), Codec::Hevc);
+        assert!((35_000_000..=50_000_000).contains(&uhd_hevc), "4k60 hevc={uhd_hevc}");
+        assert!(uhd_hevc < uhd_h264);
+    }
+
+    #[test]
+    fn qsv_amf_and_vaapi_args_and_probes_build_expected_commands() {
+        let mut qsv_cfg = config(Codec::H264, "out.mp4");
+        qsv_cfg.crf = None;
+        qsv_cfg.size = FrameSize::new(1920, 1080);
+        let qsv_args = args_of(&qsv_cfg, |cfg, out| cfg.push_qsv_args(out, "h264_qsv"));
+        assert!(has_pair(&qsv_args, "-c:v", "h264_qsv"));
+        assert!(has_pair(&qsv_args, "-preset", "medium"));
+        assert!(has_pair(&qsv_args, "-b:v", "12000000"));
+
+        let mut amf_cfg = config(Codec::Hevc, "out.mp4");
+        amf_cfg.crf = Some(20);
+        let amf_args = args_of(&amf_cfg, |cfg, out| cfg.push_amf_args(out, "hevc_amf"));
+        assert!(has_pair(&amf_args, "-c:v", "hevc_amf"));
+        assert!(has_pair(&amf_args, "-rc", "cqp"));
+        assert!(has_pair(&amf_args, "-qp_i", "20"));
+        assert!(has_pair(&amf_args, "-qp_p", "20"));
+        assert!(has_pair(&amf_args, "-tag:v", "hvc1"));
+
+        let mut vaapi_cfg = config(Codec::H264, "out.mp4");
+        vaapi_cfg.crf = Some(22);
+        let vaapi_args = args_of(&vaapi_cfg, |cfg, out| cfg.push_vaapi_args(out, "h264_vaapi"));
+        assert!(has_pair(&vaapi_args, "-c:v", "h264_vaapi"));
+        assert!(has_pair(&vaapi_args, "-qp", "22"));
+        assert!(video_filter(Codec::H264, "nv12", FrameLayout::Rgba, Hardware::Vaapi).ends_with(",hwupload"));
+
+        let qsv_probe = strings(hw_probe_args(Hardware::Qsv, "h264_qsv", "nv12"));
+        assert!(has_pair(&qsv_probe, "-s", "256x256"));
+        assert!(has_pair(&qsv_probe, "-c:v", "h264_qsv"));
+        assert!(has_pair(&qsv_probe, "-f", "null"));
+
+        let amf_probe = strings(hw_probe_args(Hardware::Amf, "h264_amf", "nv12"));
+        assert!(has_pair(&amf_probe, "-s", "256x256"));
+        assert!(has_pair(&amf_probe, "-c:v", "h264_amf"));
+        assert!(has_pair(&amf_probe, "-quality", "balanced"));
+
+        let vaapi_probe = strings(hw_probe_args(Hardware::Vaapi, "h264_vaapi", "nv12"));
+        assert!(has_pair(&vaapi_probe, "-s", "256x256"));
+        assert!(has_pair(&vaapi_probe, "-c:v", "h264_vaapi"));
+        assert!(vaapi_probe.iter().any(|a| a == "-vaapi_device"));
+        assert!(has_pair(&vaapi_probe, "-vf", "format=nv12,hwupload"));
+
+        let mut spherical_webm = config(Codec::Vp9, "out.webm");
+        spherical_webm.spherical = Some(SphericalProjection::Equirectangular);
+        assert!(spherical_webm.validate().is_err());
+
+        let mut spherical_mp4 = config(Codec::H264, "out.mp4");
+        spherical_mp4.spherical = Some(SphericalProjection::Equirectangular);
+        assert!(spherical_mp4.validate().is_ok());
     }
 }
 

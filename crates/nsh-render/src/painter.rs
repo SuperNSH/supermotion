@@ -255,6 +255,84 @@ pub trait TextureSource: Send + Sync {
 
 type SvgDomEntry = (Weak<[u8]>, skia_safe::svg::Dom);
 
+struct LruCache<K, V> {
+    entries: HashMap<K, (u64, V)>,
+    order: VecDeque<(u64, K)>,
+    clock: u64,
+    limit: usize,
+}
+
+impl<K: Copy + Eq + std::hash::Hash, V> LruCache<K, V> {
+    fn new(limit: usize) -> Self {
+        Self { entries: HashMap::default(), order: VecDeque::new(), clock: 0, limit: limit.max(1) }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.clock = 0;
+    }
+
+    fn touch(&mut self, key: &K) -> bool {
+        let Some((stamp, _)) = self.entries.get_mut(key) else {
+            return false;
+        };
+        self.clock = self.clock.wrapping_add(1);
+        *stamp = self.clock;
+        self.order.push_back((self.clock, *key));
+        self.maybe_compact();
+        true
+    }
+
+    fn peek(&self, key: &K) -> Option<&V> {
+        self.entries.get(key).map(|(_, value)| value)
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        if self.touch(key) { self.peek(key) } else { None }
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            *entry = (stamp, value);
+            self.order.push_back((stamp, key));
+            self.maybe_compact();
+            return;
+        }
+        while self.entries.len() >= self.limit {
+            if !self.evict_one() {
+                break;
+            }
+        }
+        self.entries.insert(key, (stamp, value));
+        self.order.push_back((stamp, key));
+        self.maybe_compact();
+    }
+
+    fn evict_one(&mut self) -> bool {
+        while let Some((stamp, old_key)) = self.order.pop_front() {
+            if self.entries.get(&old_key).is_some_and(|(current, _)| *current == stamp) {
+                self.entries.remove(&old_key);
+                return true;
+            }
+        }
+        if let Some(arbitrary) = self.entries.keys().next().copied() {
+            self.entries.remove(&arbitrary);
+            return true;
+        }
+        false
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.order.len() > self.limit.saturating_mul(2) {
+            let entries = &self.entries;
+            self.order.retain(|(stamp, key)| entries.get(key).is_some_and(|(current, _)| *current == *stamp));
+        }
+    }
+}
+
 #[derive(Clone)]
 struct TextPictureEntry {
     color_hash: u64,
@@ -264,11 +342,16 @@ struct TextPictureEntry {
     picture: SkPicture,
 }
 
-#[derive(Default)]
 struct SharedTextPictureCache {
-    entries: HashMap<u64, TextPictureEntry>,
+    entries: LruCache<u64, TextPictureEntry>,
     hits: usize,
     misses: usize,
+}
+
+impl Default for SharedTextPictureCache {
+    fn default() -> Self {
+        Self { entries: LruCache::new(PARAGRAPH_CACHE_LIMIT), hits: 0, misses: 0 }
+    }
 }
 
 impl SharedTextPictureCache {
@@ -283,7 +366,7 @@ pub struct Painter {
     registry: Arc<FontRegistry>,
     surface: Option<Surface>,
     surface_size: (i32, i32),
-    paragraphs: HashMap<u64, Paragraph>,
+    paragraphs: LruCache<u64, Paragraph>,
     text_pictures: SharedTextPictureCache,
     svg_doms: HashMap<(usize, u32), SvgDomEntry>,
     failed_images: HashMap<Arc<str>, String>,
@@ -334,7 +417,7 @@ impl Painter {
             registry: Arc::new(FontRegistry::new(false)),
             surface: None,
             surface_size: (0, 0),
-            paragraphs: HashMap::default(),
+            paragraphs: LruCache::new(PARAGRAPH_CACHE_LIMIT),
             text_pictures: SharedTextPictureCache::default(),
             svg_doms: HashMap::default(),
             failed_images: HashMap::default(),
@@ -556,8 +639,21 @@ impl Painter {
         total: u32,
         io_surface: &objc2_io_surface::IOSurfaceRef,
     ) -> Result<(), RenderError> {
+        let submission = self.paint_blended_into_io_surface_async(parts, total, io_surface)?;
+        let shared = self.gpu_context().ok_or_else(|| RenderError::gpu_renderer("missing GPU context"))?;
+        shared.wait_submission(submission).map_err(RenderError::gpu_renderer)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn paint_blended_into_io_surface_async(
+        &mut self,
+        parts: &[(DisplayList, u32)],
+        total: u32,
+        io_surface: &objc2_io_surface::IOSurfaceRef,
+    ) -> Result<wgpu::SubmissionIndex, RenderError> {
         let Some((width, height)) = self.blend_size(parts)? else {
-            return Ok(());
+            let shared = self.gpu_context().ok_or_else(|| RenderError::gpu_renderer("missing GPU context"))?;
+            return Ok(shared.queue().submit([]));
         };
         let failed = RenderError::readback(width, height);
         self.blend_parts(parts, total, (width, height), Resolve::Target, |lane, _| {
@@ -568,12 +664,11 @@ impl Painter {
             let mut paint = SkPaint::default();
             paint.set_blend_mode(BlendMode::Src);
             target.surface.canvas().draw_image(&image, (0, 0), Some(&paint));
-            if lane.finish_on_gpu() {
-                lane.return_io_surface_target(target.surface, target.key);
-                Ok(())
-            } else {
-                Err(RenderError::readback(width, height))
-            }
+            let Some(submission) = lane.finish_on_gpu_async() else {
+                return Err(RenderError::readback(width, height));
+            };
+            lane.return_io_surface_target(target.surface, target.key);
+            Ok(submission)
         })
     }
 
@@ -585,19 +680,36 @@ impl Painter {
         y_surface: &objc2_io_surface::IOSurfaceRef,
         uv_surface: &objc2_io_surface::IOSurfaceRef,
     ) -> Result<bool, RenderError> {
-        if !self.supports_biplanar_io_surface() {
+        let Some(submission) = self.paint_blended_into_420v_io_surface_async(parts, total, y_surface, uv_surface)?
+        else {
             return Ok(false);
+        };
+        let shared = self.gpu_context().ok_or_else(|| RenderError::gpu_renderer("missing GPU context"))?;
+        shared.wait_submission(submission).map_err(RenderError::gpu_renderer)?;
+        Ok(true)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn paint_blended_into_420v_io_surface_async(
+        &mut self,
+        parts: &[(DisplayList, u32)],
+        total: u32,
+        y_surface: &objc2_io_surface::IOSurfaceRef,
+        uv_surface: &objc2_io_surface::IOSurfaceRef,
+    ) -> Result<Option<wgpu::SubmissionIndex>, RenderError> {
+        if !self.supports_biplanar_io_surface() {
+            return Ok(None);
         }
         let Some((width, height)) =
             self.blend_size(parts)?.filter(|(width, height)| gpu_yuv::fits_biplanar(*width, *height))
         else {
-            return Ok(false);
+            return Ok(None);
         };
-        self.blend_parts(parts, total, (width, height), Resolve::Target, |lane, _| {
+        let submission = self.blend_parts(parts, total, (width, height), Resolve::Target, |lane, _| {
             let target = lane.blend_target().ok_or_else(|| RenderError::readback(width, height))?;
-            lane.write_biplanar_io_surface(&target, y_surface, uv_surface).map_err(RenderError::gpu_renderer)
+            lane.write_biplanar_io_surface_async(&target, y_surface, uv_surface).map_err(RenderError::gpu_renderer)
         })?;
-        Ok(true)
+        Ok(Some(submission))
     }
 
     #[cfg(target_os = "linux")]
@@ -638,8 +750,16 @@ impl Painter {
         resolve: Resolve,
         finish: impl FnOnce(&mut GpuLane, wgpu::SubmissionIndex) -> Result<T, RenderError>,
     ) -> Result<T, RenderError> {
+        #[cfg(target_os = "macos")]
+        let _metal = if parts.iter().any(|(list, _)| has_dense_canvas(list)) {
+            self.lane.as_ref().and_then(GpuLane::lock_metal_canvas)
+        } else {
+            None
+        };
         let finished =
             self.blend_batches(parts, total, size, resolve).and_then(|submission| finish(self.lane_mut(), submission));
+        #[cfg(target_os = "macos")]
+        drop(_metal);
         self.end_lane_frame();
         if finished.is_err() {
             self.invalidate_prefix_cache();
@@ -731,29 +851,45 @@ impl Painter {
         list: &DisplayList,
         io_surface: &objc2_io_surface::IOSurfaceRef,
     ) -> Result<(), RenderError> {
+        let submission = self.paint_into_io_surface_async(list, io_surface)?;
+        let shared = self.gpu_context().ok_or_else(|| RenderError::gpu_renderer("missing GPU context"))?;
+        shared.wait_submission(submission).map_err(RenderError::gpu_renderer)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn paint_into_io_surface_async(
+        &mut self,
+        list: &DisplayList,
+        io_surface: &objc2_io_surface::IOSurfaceRef,
+    ) -> Result<wgpu::SubmissionIndex, RenderError> {
         let width = list.size().width.round().max(1.0) as i32;
         let height = list.size().height.round().max(1.0) as i32;
         let Some(lane) = self.lane.as_mut() else {
             return Err(RenderError::gpu_renderer("a CPU painter cannot draw into an IOSurface"));
         };
+        #[cfg(target_os = "macos")]
+        let _metal = if has_dense_canvas(list) { lane.lock_metal_canvas() } else { None };
         let target = lane
             .io_surface_target(io_surface, (width, height), None)
             .ok_or_else(|| RenderError::surface(width as u32, height as u32))?;
         let finished = self.draw_list_on(list, true, Some(target.surface)).map(|surface| {
             let lane = self.lane_mut();
-            let ok = lane.finish_on_gpu();
-            if ok {
+            let submission = lane.finish_on_gpu_async();
+            if submission.is_some() {
                 lane.return_io_surface_target(surface, target.key);
             }
-            ok
+            submission
         });
         drop(target._texture);
+        drop(_metal);
         self.end_lane_frame();
-        if !finished? {
-            self.invalidate_prefix_cache();
-            return Err(RenderError::readback(width as u32, height as u32));
+        match finished? {
+            Some(submission) => Ok(submission),
+            None => {
+                self.invalidate_prefix_cache();
+                Err(RenderError::readback(width as u32, height as u32))
+            }
         }
-        Ok(())
     }
 
     #[cfg(target_os = "macos")]
@@ -763,13 +899,30 @@ impl Painter {
         y_surface: &objc2_io_surface::IOSurfaceRef,
         uv_surface: &objc2_io_surface::IOSurfaceRef,
     ) -> Result<bool, RenderError> {
+        let Some(submission) = self.paint_into_420v_io_surface_async(list, y_surface, uv_surface)? else {
+            return Ok(false);
+        };
+        let shared = self.gpu_context().ok_or_else(|| RenderError::gpu_renderer("missing GPU context"))?;
+        shared.wait_submission(submission).map_err(RenderError::gpu_renderer)?;
+        Ok(true)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn paint_into_420v_io_surface_async(
+        &mut self,
+        list: &DisplayList,
+        y_surface: &objc2_io_surface::IOSurfaceRef,
+        uv_surface: &objc2_io_surface::IOSurfaceRef,
+    ) -> Result<Option<wgpu::SubmissionIndex>, RenderError> {
         let width = list.size().width.round().max(1.0) as u32;
         let height = list.size().height.round().max(1.0) as u32;
         let Some(lane) =
             self.lane.as_mut().filter(|lane| lane.biplanar_supported() && gpu_yuv::fits_biplanar(width, height))
         else {
-            return Ok(false);
+            return Ok(None);
         };
+        #[cfg(target_os = "macos")]
+        let _metal = if has_dense_canvas(list) { lane.lock_metal_canvas() } else { None };
         let texture = lane.shared_texture((width, height));
         let target = lane.texture_surface(&texture).ok_or_else(|| RenderError::surface(width, height))?;
         let written = self.draw_list_on(list, true, Some(target)).and_then(|mut surface| {
@@ -778,13 +931,14 @@ impl Painter {
                 return Err(RenderError::readback(width, height));
             }
             drop(surface);
-            lane.write_biplanar_io_surface(&texture, y_surface, uv_surface).map_err(RenderError::gpu_renderer)
+            lane.write_biplanar_io_surface_async(&texture, y_surface, uv_surface).map_err(RenderError::gpu_renderer)
         });
+        drop(_metal);
         self.end_lane_frame();
         if written.is_err() {
             self.invalidate_prefix_cache();
         }
-        written.map(|()| true)
+        written.map(Some)
     }
 
     pub fn paint_yuv(&mut self, list: &DisplayList, planar: bool, out: &mut [u8]) -> Result<bool, RenderError> {
@@ -802,11 +956,16 @@ impl Painter {
             self.invalidate_prefix_cache();
             return Err(error);
         }
+        #[cfg(target_os = "macos")]
+        let _metal =
+            if has_dense_canvas(list) { self.lane.as_ref().and_then(GpuLane::lock_metal_canvas) } else { None };
         let texture = {
             let _queue = self.lane_mut().lock_ganesh_queue();
             let texture = self.lane_mut().shared_texture((width, height));
             let Some(target) = self.lane_mut().texture_surface(&texture) else {
                 drop(_queue);
+                #[cfg(target_os = "macos")]
+                drop(_metal);
                 self.end_lane_frame();
                 self.invalidate_prefix_cache();
                 return Err(RenderError::surface(width, height));
@@ -821,6 +980,8 @@ impl Painter {
             });
             drop(_queue);
             if let Err(error) = drawn {
+                #[cfg(target_os = "macos")]
+                drop(_metal);
                 self.end_lane_frame();
                 self.invalidate_prefix_cache();
                 return Err(error);
@@ -828,6 +989,8 @@ impl Painter {
             texture
         };
         let converted = self.lane_mut().read_yuv(&texture, planar, out).map_err(RenderError::gpu_renderer);
+        #[cfg(target_os = "macos")]
+        drop(_metal);
         self.end_lane_frame();
         if converted.is_err() {
             self.invalidate_prefix_cache();
@@ -1000,6 +1163,9 @@ impl Painter {
             return Err(error);
         }
         let _queue = self.lane.as_ref().map(GpuLane::lock_ganesh_queue);
+        #[cfg(target_os = "macos")]
+        let _metal =
+            if has_dense_canvas(list) { self.lane.as_ref().and_then(GpuLane::lock_metal_canvas) } else { None };
         let read = self.draw_list_prepared(list, alpha == AlphaType::Premul, None).map(|mut surface| {
             if let Some(lane) = &mut self.lane {
                 lane.prepare_for_read_pixels(&mut surface);
@@ -1011,6 +1177,8 @@ impl Painter {
             self.surface = Some(surface);
             read
         });
+        #[cfg(target_os = "macos")]
+        drop(_metal);
         drop(_queue);
         self.end_lane_frame();
         if !read? {
@@ -2498,9 +2666,6 @@ impl Painter {
         paragraph.paint(rec, (0.0, 0.0));
         let picture = recorder.finish_recording_as_picture(None)?;
         let entry = TextPictureEntry { color_hash, ink, height, max_intrinsic_width, picture };
-        if self.text_pictures.entries.len() >= PARAGRAPH_CACHE_LIMIT && !self.text_pictures.entries.contains_key(&key) {
-            self.text_pictures.clear();
-        }
         self.text_pictures.entries.insert(key, entry.clone());
         Some(entry)
     }
@@ -2517,16 +2682,13 @@ impl Painter {
             None => hash.u8(0),
         }
         let key = hash.finish();
-        if self.paragraphs.contains_key(&key) {
-            return self.paragraphs.get(&key).expect("checked above");
+        if self.paragraphs.touch(&key) {
+            return self.paragraphs.peek(&key).expect("checked above");
         }
         let mut paragraph = paragraph_from_spec(&self.fonts, spec);
         paragraph.layout(wrap);
-        if self.paragraphs.len() >= PARAGRAPH_CACHE_LIMIT {
-            self.paragraphs.clear();
-        }
         self.paragraphs.insert(key, paragraph);
-        self.paragraphs.get(&key).expect("just inserted")
+        self.paragraphs.peek(&key).expect("just inserted")
     }
 
     fn draw_image(&mut self, canvas: &Canvas, item: &ImageItem) {
@@ -2927,6 +3089,19 @@ fn frame_bytes(list: &DisplayList, out: &[u8]) -> Result<(i32, i32), RenderError
         return Err(RenderError::frame_size(expected, out.len()));
     }
     Ok((width, height))
+}
+
+#[cfg(target_os = "macos")]
+fn has_dense_canvas(list: &DisplayList) -> bool {
+    // why: concurrent Skia Ganesh Metal DirectContext path-drawing on dense canvases exhibits 1-LSB driver non-determinism across workers.
+    const DENSE_CANVAS_OPS: usize = 1024;
+    let mut ops = 0usize;
+    list.visit(&mut |item| {
+        if let DisplayItem::Canvas(canvas) = item {
+            ops = ops.saturating_add(canvas.drawing.ops.len());
+        }
+    });
+    ops >= DENSE_CANVAS_OPS
 }
 
 fn read_surface_rgba(
@@ -6732,6 +6907,49 @@ mod tests {
         assert_eq!(painter.text_pictures.misses, 2);
         assert_eq!(painter.text_pictures.hits, 2);
         assert_eq!(buf, blue_expected);
+    }
+
+    #[test]
+    fn lru_cache_evicts_cold_entries_and_preserves_hot_entries() {
+        let mut cache: LruCache<u64, u64> = LruCache::new(3);
+        cache.insert(1, 10);
+        cache.insert(2, 20);
+        cache.insert(3, 30);
+        assert_eq!(cache.get(&1), Some(&10));
+        cache.insert(4, 40);
+        assert_eq!(cache.peek(&1), Some(&10));
+        assert_eq!(cache.peek(&2), None);
+        assert_eq!(cache.peek(&3), Some(&30));
+        assert_eq!(cache.peek(&4), Some(&40));
+    }
+
+    #[test]
+    fn text_picture_cache_preserves_hot_entries_past_limit() {
+        let engine = SkiaTextEngine::new();
+        let mut painter = Painter::new();
+        let mut buf = vec![0u8; 160 * 48 * 4];
+        let make = |label: &str| {
+            let mut list = DisplayList::new(SceneSize::new(160.0, 48.0), 1.0, Rgba::new(0, 0, 0, 255));
+            list.push(text_display_item(&engine, label, 10.0, 10.0, Color::rgba(255, 255, 255, 255)));
+            list
+        };
+        let hot = make("hot-entry");
+        painter.paint(&hot, &mut buf).expect("paint hot");
+        assert_eq!(painter.text_pictures.misses, 1);
+
+        for i in 0..(PARAGRAPH_CACHE_LIMIT + 16) {
+            if i % 64 == 0 {
+                painter.paint(&hot, &mut buf).expect("keep hot");
+            }
+            let cold = make(&format!("cold-{i}"));
+            painter.paint(&cold, &mut buf).expect("paint cold");
+        }
+        let hits_before = painter.text_pictures.hits;
+        let misses_before = painter.text_pictures.misses;
+        painter.paint(&hot, &mut buf).expect("hot entry survived eviction");
+        assert_eq!(painter.text_pictures.hits, hits_before + 1);
+        assert_eq!(painter.text_pictures.misses, misses_before);
+        assert_eq!(painter.text_pictures.entries.entries.len(), PARAGRAPH_CACHE_LIMIT);
     }
 
     #[test]
