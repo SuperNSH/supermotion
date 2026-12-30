@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- `supermotion`: `cut` on `Mesh`, `CustomMesh3D`, `Extrude3D`, `Text3D` and `Lathe3D` removes the inside of `planes`, `ball`, `cylinder`, `block` and `wedge` tools and fills the cut faces.
+- `supermotion`: `deform` on the same components and on `Group3D` runs `bend`, `dent`, `squash`, `smear`, `wave`, `twist` and `lattice` steps, or lets the jelly of a `physics()` bake carry the model.
+
 ## [0.2.1] - 2026-12-30
 
 - `supermotion`, `supermotion-3d`, `nsh-render`, `nsh-media`: Fix `clippy -D warnings` on Linux/Windows (`smoke.rs`, `gltf_model.rs`, `lottie/paint.rs`, `windows.rs`), TypeScript checks (`tsx/artistic.tsx`, `tsx/pixels.ts`, `tsx/stack.tsx`), and the `track_3d_lottie_physics` adjustment-layer fixture (`adjustmentLayer: 1`).

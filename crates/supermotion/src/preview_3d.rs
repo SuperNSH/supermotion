@@ -553,6 +553,11 @@ fn outline_text_object(fields: &mut Map<String, Value>, assets: &SceneAssets) ->
     out.insert("material".to_owned(), fields.remove("material").unwrap_or(Value::Null));
     out.insert("castShadow".to_owned(), fields.remove("castShadow").unwrap_or(Value::Bool(true)));
     out.insert("receiveShadow".to_owned(), fields.remove("receiveShadow").unwrap_or(Value::Bool(true)));
+    for name in ["cut", "deform"] {
+        if let Some(value) = fields.remove(name) {
+            out.insert(name.to_owned(), value);
+        }
+    }
     Ok(Some(Value::Object(out)))
 }
 

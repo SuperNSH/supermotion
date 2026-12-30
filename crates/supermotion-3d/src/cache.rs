@@ -69,6 +69,19 @@ fn size_of_mesh(mesh: &Mesh) -> usize {
         + size_of_val(laid_on.as_slice())
 }
 
+pub(crate) fn mesh_digest(mesh: &Mesh) -> [u8; 32] {
+    let Mesh { positions, normals, uvs, uvs1, colors, indices, laid_on } = mesh;
+    let counts = [positions.len(), normals.len(), uvs.len(), uvs1.len(), colors.len(), indices.len(), laid_on.len()];
+    let mut bytes = Vec::with_capacity(size_of_mesh(mesh) + size_of_val(&counts));
+    counts.iter().for_each(|count| bytes.extend((*count as u64).to_le_bytes()));
+    let floats = (positions.iter().chain(normals).chain(laid_on).flat_map(|held| held.to_array()))
+        .chain(uvs.iter().chain(uvs1).flat_map(|held| held.to_array()))
+        .chain(colors.iter().flat_map(|held| held.to_array()));
+    floats.for_each(|value| bytes.extend(value.to_le_bytes()));
+    indices.iter().for_each(|index| bytes.extend(index.to_le_bytes()));
+    *blake3::hash(&bytes).as_bytes()
+}
+
 impl MeshCache {
     pub fn new(limit: usize) -> Self {
         Self { meshes: FxHashMap::default(), clock: 0, limit: limit.max(1), bytes: 0 }
@@ -126,7 +139,7 @@ mod tests {
 
     use glam::Vec2;
 
-    use super::{MeshCache, MeshKey, contours_key};
+    use super::{MeshCache, MeshKey, contours_key, mesh_digest};
     use crate::geometry::primitive;
     use crate::scene::Mesh;
 
@@ -158,6 +171,24 @@ mod tests {
             cache.get_or_build(key, &mut || Ok(Mesh { indices: vec![0; 16 << 20], ..Mesh::default() })).unwrap();
         }
         assert!(cache.len() <= 4, "{} meshes of 64 MiB are held", cache.len());
+    }
+
+    #[test]
+    fn a_mesh_digest_follows_every_value() {
+        let mesh = primitive("box", &[1.0, 1.0, 1.0]).expect("a box");
+        assert_eq!(mesh_digest(&mesh), mesh_digest(&mesh.clone()));
+        let changes: [fn(&mut Mesh); 5] = [
+            |mesh| mesh.positions[0].x += 0.25,
+            |mesh| mesh.normals[0].y += 0.25,
+            |mesh| mesh.uvs[0].x += 0.25,
+            |mesh| mesh.uvs1 = mesh.uvs.clone(),
+            |mesh| mesh.indices.swap(0, 1),
+        ];
+        for (index, change) in changes.iter().enumerate() {
+            let mut changed = mesh.clone();
+            change(&mut changed);
+            assert_ne!(mesh_digest(&mesh), mesh_digest(&changed), "change {index}");
+        }
     }
 
     #[test]

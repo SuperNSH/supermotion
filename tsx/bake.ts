@@ -118,10 +118,15 @@ export function liveBaker(): LiveBaker | null {
   return baker;
 }
 
-export const LiveBakeContext = context<{ names: string[]; bakes: Record<string, BakedData> | null } | null>(null);
+type LiveBakes = { names: string[]; bakes: Record<string, BakedData> | null };
+
+export const LiveBakeContext = context<LiveBakes | null>(null);
 
 export function useBake(name: string): BakeHandle {
-  const live = isLive() ? LiveBakeContext() : undefined;
+  return bakeNamed(name, isLive() ? LiveBakeContext() : undefined);
+}
+
+export function bakeNamed(name: string, live: LiveBakes | null | undefined): BakeHandle {
   if (live === null) return NOT_READY;
   const names = live === undefined ? Object.keys(bakedByName()) : live.names;
   if (!names.includes(name)) {
