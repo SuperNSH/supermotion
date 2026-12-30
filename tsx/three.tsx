@@ -3430,6 +3430,24 @@ function lightGroupJson(component: string, value: string | string[] | undefined)
   return names === null ? null : JSON.stringify(names);
 }
 
+const MAX_INLINE_LIST = 64 * 1024;
+let nextStoredList = 0;
+
+function storedList(): (json: string) => string {
+  let lastJson = "";
+  let lastId = "";
+  return (json) => {
+    if (json.length <= MAX_INLINE_LIST || isPreview()) return json;
+    if (json !== lastJson) {
+      lastJson = json;
+      nextStoredList += 1;
+      lastId = `a${nextStoredList}`;
+      send("supermotion:three-list", { id: lastId, values: json });
+    }
+    return `{"stored":"${lastId}"}`;
+  };
+}
+
 function addObject(
   component: string,
   values: { objectId?: number; lightGroup?: string | string[] },
@@ -3984,8 +4002,15 @@ export function Sdf3D(props: Sdf3DProps): null {
 export function CustomMesh3D(props: CustomMesh3DProps): null {
   const component = "CustomMesh3D";
   const values = current(props);
-  const list = <T,>(name: string, items: T[] | undefined, check: (item: T) => unknown): string =>
-    `"${name}":${items === undefined ? "null" : JSON.stringify(items.map(check))}`;
+  const stores = {
+    positions: storedList(),
+    indices: storedList(),
+    normals: storedList(),
+    uvs: storedList(),
+    colors: storedList(),
+  };
+  const list = <T,>(name: keyof typeof stores, items: T[] | undefined, check: (item: T) => unknown): string =>
+    `"${name}":${items === undefined ? "null" : stores[name](JSON.stringify(items.map(check)))}`;
   return addObject(component, values, () => localMatrix(component, values), [
     () => {
       const positions = values.positions;
@@ -4003,7 +4028,7 @@ export function CustomMesh3D(props: CustomMesh3DProps): null {
     },
     () => list("normals", values.normals, (n) => vec3(component, "normals", n)),
     () => list("uvs", values.uvs, (uv) => vec2(component, "uvs", uv)),
-    () => `"colors":${JSON.stringify(colorListJson(component, "colors", values.colors))}`,
+    () => `"colors":${stores.colors(JSON.stringify(colorListJson(component, "colors", values.colors)))}`,
     ...solidParts(component, values),
   ]);
 }
@@ -4106,10 +4131,12 @@ export function Light(props: LightProps): null {
   return null;
 }
 
+const MAX_SURFACE_STEPS = 512;
+
 function surfaceSteps(component: string, given = 32): number {
   const steps = wholeNumber(given);
-  if (!Number.isInteger(steps) || steps < 1 || steps > 256) {
-    throw new Error(`${component}: steps must be a whole number from 1 to 256, got ${steps}`);
+  if (!Number.isInteger(steps) || steps < 1 || steps > MAX_SURFACE_STEPS) {
+    throw new Error(`${component}: steps must be a whole number from 1 to ${MAX_SURFACE_STEPS}, got ${steps}`);
   }
   return steps;
 }
@@ -4245,11 +4272,12 @@ export function voxelInstances(grid: ImageGrid, options: { height?: number } = {
 export function Surface3D(props: Surface3DProps): null {
   const component = "Surface3D";
   const values = current<SurfaceValues>(props);
+  const store = storedList();
   const shape: Part = () => {
     const fn = props.fn;
     const steps = surfaceSteps(component, values.steps);
     const points = surfacePoints(component, fn, values.u, values.v, steps);
-    return `"kind":"surface","component":"Surface3D","columns":${steps + 1},"rows":${steps + 1},"points":${JSON.stringify(points)}`;
+    return `"kind":"surface","component":"Surface3D","columns":${steps + 1},"rows":${steps + 1},"points":${store(JSON.stringify(points))}`;
   };
   return addObject(component, values, () => localMatrix(component, values), [
     shape,
@@ -4496,13 +4524,14 @@ function pointAttributesJson(
 export function Points3D(props: Points3DProps): null {
   const component = "Points3D";
   const values = current(props);
+  const stores = { positions: storedList(), colors: storedList(), sizes: storedList() };
   const cloud: Part = () => {
     const raw = values.positions;
     if (raw === null) return null;
     const baked = typeof raw === "object" && "baked" in raw;
     if (!baked && !Array.isArray(raw)) throw new Error(`${component}: positions must be an array`);
     const positions = Array.isArray(raw)
-      ? JSON.stringify(raw.flatMap((point) => vec3(component, "positions", point)))
+      ? stores.positions(JSON.stringify(raw.flatMap((point) => vec3(component, "positions", point))))
       : bakedPointsJson(component, raw);
     const count = Array.isArray(raw) ? raw.length : null;
     const colors = colorListJson(component, "colors", values.colors);
@@ -4529,7 +4558,7 @@ export function Points3D(props: Points3DProps): null {
     if (values.attributes !== undefined && values.attributes !== null) {
       extra += `,"attributes":${JSON.stringify(pointAttributesJson(component, values.attributes, count))}`;
     }
-    return `"kind":"points","component":"Points3D","positions":${positions},"colors":${JSON.stringify(colors)},"sizes":${JSON.stringify(sizes)}${extra}`;
+    return `"kind":"points","component":"Points3D","positions":${positions},"colors":${stores.colors(JSON.stringify(colors))},"sizes":${stores.sizes(JSON.stringify(sizes))}${extra}`;
   };
   return addObject(component, values, () => localMatrix(component, values), [
     cloud,

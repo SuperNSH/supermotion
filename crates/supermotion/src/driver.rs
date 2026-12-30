@@ -55,6 +55,7 @@ pub const CANCEL_POST: &str = "supermotion:cancel-render";
 pub const STUDIO_POST: &str = "supermotion:studio";
 pub const THREE_SCENE_POST: &str = "supermotion:three-scene";
 pub const THREE_SCENE_DROP: &str = "supermotion:three-scene-drop";
+pub const THREE_LIST_POST: &str = "supermotion:three-list";
 pub const RUNTIME_SHADER_POST: &str = "supermotion:runtime-shader";
 pub const RUNTIME_SHADER_DROP: &str = "supermotion:runtime-shader-drop";
 const WGSL_CHECK_POST: &str = "supermotion:wgsl-check";
@@ -484,6 +485,24 @@ impl<M: TextEngine + 'static> Driver<M> {
             if let Err(error) = three.store_slot(id, scene) {
                 lock(&three_state).errors.push(error.to_string());
                 three_err.store(true, Ordering::Release);
+            }
+        });
+        let list_kit = kit.clone();
+        let list_state = shared.clone();
+        let list_err = has_shared_error.clone();
+        host.handle(THREE_LIST_POST, move |call| {
+            if list_kit.is_audio_pass() {
+                return;
+            }
+            let data = call.data();
+            let field = |name: &str| data.get(name).and_then(Value::as_str);
+            let stored = match (field("id"), field("values")) {
+                (Some(id), Some(values)) => list_kit.three.store_list(id, values),
+                _ => Err(Error::invalid("Scene3D: a stored list needs an id and the JSON text of its values")),
+            };
+            if let Err(error) = stored {
+                lock(&list_state).errors.push(error.to_string());
+                list_err.store(true, Ordering::Release);
             }
         });
         let three_drop = kit.three.clone();

@@ -9,6 +9,7 @@ Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`,
 | `supermotion check ENTRY [--json] [--scale 0.25] [--frames RANGE] [--every DUR\|N] [--fail-on error\|warning] [--safe-area] [--caption-zone [PCT]] [--snapshots DIR]` | Layout, contrast, pop/glitch, clipping, font, and audio audit. `--snapshots DIR` writes full-res `finding-NN-CODE.png` crops. `--json` lists `bakes: [{name, kind, frames, tracks, events, cached, ms}]`, with `tracks` and `events` as counts. | 1 on error (or any warning with `--fail-on warning`) |
 | `supermotion still ENTRY -o out.png --frame TIMES [--crop x,y,w,h] [--ids] [--renderer gpu]` | Single PNG/JPEG/WebP still(s). `--ids` overlays numbered bounding boxes on every visible text/image and prints the list. `--scope waveform\|parade\|vectorscope\|histogram` writes a graph of the frame's brightness or colour instead (not with `--ids`); faint lines mark levels 64, 128, 192 or the vectorscope centre. | 0 / 1 |
 | `supermotion strip ENTRY -o sheet.png [--every 1s \| --count 12 \| --at TIMES] [--frames RANGE] [--crop x,y,w,h] [--cols 4] [--scale 0.25] [--onion]` | Contact sheet (`<= 50 MP`). `--onion` composites up to 3 prior sampled frames at decaying alpha to reveal motion paths. | 0 / 1 |
+| `supermotion lights ENTRY --at TIME --target NAME:LEVEL[,...] [--region NAME=x,y,w,h] [-o moods.png] [--json]` | Prints the `intensity` for each `<Light>` that gives each named part the brightness asked for (see "Light strengths"). | 0 / 1 |
 | `supermotion handout ENTRY --at TIMES -o deck.pdf [--quality 90] [--scale F]` | PDF handout: one page per time, each the still at that time as JPEG. Same input, same bytes. | 0 / 1 |
 | `supermotion timeline ENTRY [--json]` | Prints size, fps, duration, every `<Sequence name>`, and every `<Audio>`/`<Video>` track. | 0 / 1 |
 | `supermotion inspect ENTRY_OR_VIDEO [--frame TIME] [--elements] [--json]` | For TSX: frame tracks, texts, display-list tree, and `--elements` bounds. For rendered media: streams, duration, fps, size, audio. | 0 / 1 |
@@ -16,10 +17,20 @@ Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`,
 | `supermotion bench ENTRY [--concurrency 1,2,4,8] [--scale 1] [--renderer gpu]` | Throughput table (fps, elapsed, painted/held frames) after one warm-up run. | 0 / 1 |
 | `supermotion audio analyze\|at\|beats ...` | ITU-R BS.1770 loudness, `--waveform out.png`, clip states at times, and BPM/beats/onsets (see `reference/audio-captions.md`). | 0 / 1 |
 
-**Unified time grammar** (`still --frame`, `strip --at`, `handout --at`, `inspect --frame`, `audio at`, `--frames` ranges):
+**Unified time grammar** (`still --frame`, `strip --at`, `lights --at`, `handout --at`, `inspect --frame`, `audio at`, `--frames` ranges):
 - Single points: `120`, `3.2s`, `500ms`, `1:05.5`, `50%`, `start`, `end`, `Intro`, `#2`, `Intro[1]`, `Intro@1.2s`, `Intro@50%`, `Intro@end`.
 - Lists: `0s,Intro@50%,end`.
 - Inclusive ranges: `30-59`, `1s..2s`, `90..`, `..end`, `Intro`, `Intro..Outro`.
+
+### Light strengths: `lights`
+
+`supermotion lights scene.tsx --at 96 --target face:0.42,place:0.2 -o moods.png` draws every `<Light>` of the frame's largest `<Scene3D>` on its own, solves for the strengths, draws the scene once more with them and prints one `intensity={...}` per light to paste.
+
+- **Names:** a `--region face=860,240,180,220` (composition pixels), an object's `lightGroup`, `watch` name or `objectId`, or `all` for the whole 3D picture. An unknown name fails with the names the scene has.
+- **Levels:** the average brightness of that part in the drawn picture, above 0 and below 1 (sRGB, Rec.709 weights). 2D layers over the scene are not counted.
+- **Result:** `drawn` is measured on the final picture. A target more than 3% off is marked `not reached`: these lights cannot do it together. The exit code stays 0; `--json` has `reached`.
+- **Not mixed:** the environment, emissive materials, `Volume3D` fire and lights inside a model stay as they are, and so does a light with `intensity={0}`. Glass, god rays, bloom and `post` do not add up light by light, so they only enter through the final picture.
+- **Sheet:** `-o` writes tile 1 as it was, tile 2 with the new strengths, then one tile per light. `--scale` defaults to 0.5.
 
 ### `check` Finding Codes
 

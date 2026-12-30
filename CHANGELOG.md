@@ -14,6 +14,10 @@
 - `supermotion`: `Emitter3D` throws particles inside a `Scene3D`: a rate, a burst, a moving `origin` that leaves a trail, gravity, drag, turbulence, a floor to bounce on, streaks, and colours over life. Up to 5000 particles; any frame renders alone.
 - `supermotion`, `supermotion-3d`: `soft` on `Points3D`, `Sprite3D`, `Emitter3D` and materials fades a see-through surface near the opaque one behind it, in place of a hard line. In `supermotion-3d`, `Object::Points` has the new fields `tails` and `soft`, and `Object::Sprite` has `soft`.
 - `supermotion`: `supermotion find` answers "light only some objects", "portal to another room", "bend a 3d model" and "attach a prop to a hand".
+- `supermotion`: `supermotion lights scene.tsx --at 96 --target face:0.42,place:0.2 -o moods.png` prints the `intensity` for each `Light` that gives named parts of a 3D picture the brightness asked for, and draws a sheet with each light alone.
+- `supermotion`: `Surface3D` takes up to 512 `steps`, up from 256. In a render, large lists of `Surface3D`, `CustomMesh3D` and `Points3D` no longer count towards the 8 MiB scene limit. The live preview still counts them.
+- `supermotion`: a scene over the 8 MiB limit fails with the names and sizes of its largest components.
+- `supermotion-3d`: `json::Assets` has `stored`, which gives the numbers behind a `{ "stored": id }` list.
 
 ## [0.2.1] - 2026-12-30
 

@@ -25,7 +25,7 @@ use crate::{
     reading_speed::{self, DEFAULT_MAX_CPS},
     render::{
         ANIMATED_SVG, ANIMATED_SVG_FIX, FramePainter, MAX_CONCURRENCY, RenderJob, RenderSummary, Renderer, StepSetup,
-        Stepper, left_out, render as render_video, resolve_media,
+        Stepped, Stepper, left_out, render as render_video, resolve_media,
     },
     studio_edits::{self, EditDocument, Stage, StageSetup, props_over_studio},
     timespec::{Loader, TimeList, TimeRange, Timeline},
@@ -239,21 +239,16 @@ pub fn strip_with(job: &StripJob, options: &StripOptions) -> Result<StripSummary
                 Some(crop) => crop_frame(&image, crop_edges(crop), job.source.scale)?,
                 None => image,
             };
-            let size = image.size();
-            let (sheet_width, sheet_height) =
-                sheet_dimensions(frames.len() as u32, job.columns, size.width, size.height);
-            if u64::from(sheet_width) * u64::from(sheet_height) > MAX_SHEET_PIXELS {
-                return Err(Error::invalid(format!(
-                    "the contact sheet would be {sheet_width}x{sheet_height}; lower --count, --cols or --scale"
-                )));
-            }
+            check_sheet(frames.len() as u32, job.columns, image.size(), "--count, --cols or --scale")?;
             thumbnails.push((index, image));
         } else {
             session.skip(index)?;
         }
     }
     let thumbnails = if options.onion { apply_onion_skin(&thumbnails)? } else { thumbnails };
-    let sheet = contact_sheet(&thumbnails, job.columns, session.fps())?;
+    let fps = session.fps();
+    let cells: Vec<(String, Frame)> = thumbnails.into_iter().map(|(index, image)| (label(index, fps), image)).collect();
+    let sheet = contact_sheet(&cells, job.columns)?;
     write_output(&job.output, &sheet)?;
     Ok(StripSummary { frames, output: job.output.clone(), width: sheet.size().width, height: sheet.size().height })
 }
@@ -271,7 +266,7 @@ fn focus(source: &Source, frames: Option<&TimeRange>, total: u32, fps: f64) -> R
     }
 }
 
-fn at_frames(source: &Source, list: &TimeList, total: u32, fps: f64) -> Result<Vec<u32>, Error> {
+pub(crate) fn at_frames(source: &Source, list: &TimeList, total: u32, fps: f64) -> Result<Vec<u32>, Error> {
     let mut frames = if list.uses_scenes() {
         Loader::open(source, source.fps)?.resolve(|timeline| list.resolve(timeline))?
     } else {
@@ -1763,7 +1758,7 @@ impl Edges {
         self.left <= inner.left && self.top <= inner.top && self.right >= inner.right && self.bottom >= inner.bottom
     }
 
-    fn area(self) -> f32 {
+    pub(crate) fn area(self) -> f32 {
         (self.right - self.left).max(0.0) * (self.bottom - self.top).max(0.0)
     }
 }
@@ -2287,18 +2282,18 @@ struct Captured {
     places: Vec<TextPlace>,
 }
 
-struct Session {
+pub(crate) struct Session {
     stepper: Stepper,
     painter: FramePainter,
     fonts: Arc<FontRegistry>,
-    meta: CompositionMeta,
+    pub(crate) meta: CompositionMeta,
     scale: f32,
     studio: Option<Stage>,
     files: Vec<SourceFile>,
 }
 
 impl Session {
-    fn open(source: &Source) -> Result<Self, Error> {
+    pub(crate) fn open(source: &Source) -> Result<Self, Error> {
         let (bundle, files) = Self::compile(source)?;
         Self::start(source, &bundle, files)
     }
@@ -2353,11 +2348,11 @@ impl Session {
         Ok(Self { stepper, painter, fonts, meta, scale: source.scale, studio, files })
     }
 
-    fn total(&self) -> u32 {
+    pub(crate) fn total(&self) -> u32 {
         self.meta.duration_in_frames
     }
 
-    fn fps(&self) -> f64 {
+    pub(crate) fn fps(&self) -> f64 {
         self.meta.fps
     }
 
@@ -2366,7 +2361,11 @@ impl Session {
         Ok(())
     }
 
-    fn display_list(&mut self, frame: u32) -> Result<DisplayList, Error> {
+    pub(crate) fn paint(&mut self, list: DisplayList) -> Result<Frame, Error> {
+        self.painter.paint(&Stepped { key: list.hash(), parts: vec![(list, 1)], total: 1 })
+    }
+
+    pub(crate) fn display_list(&mut self, frame: u32) -> Result<DisplayList, Error> {
         if frame >= self.total() {
             return Err(Error::invalid(format!(
                 "frame {frame} is outside the {} frames of {}",
@@ -2775,7 +2774,7 @@ fn blend_over_straight(dst: &mut [u8], src: &[u8], weight: u8) {
     }
 }
 
-fn write_output(path: &Path, frame: &Frame) -> Result<(), Error> {
+pub(crate) fn write_output(path: &Path, frame: &Frame) -> Result<(), Error> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -2785,25 +2784,32 @@ fn write_output(path: &Path, frame: &Frame) -> Result<(), Error> {
     Ok(())
 }
 
-fn contact_sheet(thumbnails: &[(u32, Frame)], columns: u32, fps: f64) -> Result<Frame, Error> {
-    let Some((_, first)) = thumbnails.first() else {
+pub(crate) fn check_sheet(count: u32, columns: u32, size: FrameSize, lower: &str) -> Result<(), Error> {
+    let (width, height) = sheet_dimensions(count, columns, size.width, size.height);
+    if u64::from(width) * u64::from(height) > MAX_SHEET_PIXELS {
+        return Err(Error::invalid(format!("the contact sheet would be {width}x{height}; lower {lower}")));
+    }
+    Ok(())
+}
+
+pub(crate) fn contact_sheet(cells: &[(String, Frame)], columns: u32) -> Result<Frame, Error> {
+    let Some((_, first)) = cells.first() else {
         return Err(Error::engine("a contact sheet has no frames"));
     };
     let FrameSize { width, height } = first.size();
-    let columns = columns.min(thumbnails.len() as u32).max(1);
-    let (sheet_width, sheet_height) = sheet_dimensions(thumbnails.len() as u32, columns, width, height);
+    let columns = columns.min(cells.len() as u32).max(1);
+    let (sheet_width, sheet_height) = sheet_dimensions(cells.len() as u32, columns, width, height);
     let cell_height = height + LABEL_HEIGHT;
     let mut canvas = Canvas::new(sheet_width, sheet_height, SHEET_BACKGROUND);
-    for (slot, (index, image)) in thumbnails.iter().enumerate() {
+    for (slot, (text, image)) in cells.iter().enumerate() {
         let slot = slot as u32;
         let x = SHEET_MARGIN + (slot % columns) * (width + SHEET_GAP);
         let y = SHEET_MARGIN + (slot / columns) * (cell_height + SHEET_GAP);
         let size = image.size();
         canvas.blit(x, y, size.width, size.height, image.data());
         canvas.fill(x, y + height, width, LABEL_HEIGHT, LABEL_BACKGROUND);
-        let text = label(*index, fps);
-        let scale = if label_width(&text, LABEL_SCALE) + 2 * LABEL_PAD <= width { LABEL_SCALE } else { 1 };
-        canvas.text(x + LABEL_PAD, y + height + LABEL_PAD, &text, scale, x + width, LABEL_COLOR);
+        let scale = if label_width(text, LABEL_SCALE) + 2 * LABEL_PAD <= width { LABEL_SCALE } else { 1 };
+        canvas.text(x + LABEL_PAD, y + height + LABEL_PAD, text, scale, x + width, LABEL_COLOR);
     }
     canvas.into_frame()
 }

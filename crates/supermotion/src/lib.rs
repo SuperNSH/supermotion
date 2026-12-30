@@ -23,6 +23,7 @@ pub mod init;
 mod inspect;
 mod kit;
 mod leftovers;
+mod light_mix;
 mod lottie;
 mod materialized;
 mod mcp;

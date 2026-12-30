@@ -22,7 +22,7 @@ use crate::{
     exact::{ExactOptions, Server},
     find::{self, Finder},
     init::{Aspect, Style, Template, listing, scaffold_styled},
-    mcp, pdf,
+    light_mix, mcp, pdf,
     prep::{self, Filter, SlowMode, Strength},
     registry, render, render_audio, render_frames, render_still, report, review, runner, scale_to, show, skill,
     timespec::{self, TimeList, TimePoint, TimeRange},
@@ -111,6 +111,10 @@ enum Cmd {
     Frames(FramesArgs),
     /// Write a contact sheet of a composition's frames, each labelled with its frame number and time.
     Strip(StripArgs),
+    #[command(
+        about = "Find light strengths for a 3D scene: say how bright each part of the picture should be and get the intensity of every <Light> to paste."
+    )]
+    Lights(LightsArgs),
     /// Render at reduced scale and report what looks wrong: clipped or tiny text, low contrast, blank or frozen
     /// spans, pops, a black first frame, missing glyphs and audio that ends off the video. Exits 1 on an error.
     Check(CheckArgs),
@@ -539,6 +543,57 @@ struct StripArgs {
     /// Painter: auto paints heavy frames (4K, motion blur, filters, shaders) on the GPU when there is one; cpu or gpu
     /// forces one, and gpu fails without a GPU.
     #[arg(long, value_enum, default_value = "auto")]
+    renderer: RendererArg,
+}
+
+#[derive(Args)]
+struct LightsArgs {
+    #[arg(help = "The TSX entry: a file, or an app directory whose nsh.json names one.")]
+    entry: PathBuf,
+    #[command(flatten)]
+    remote: RemoteArgs,
+    #[arg(
+        long,
+        default_value = "0",
+        help = "The time to light, as still --frame takes it: 96, 3.2s, 50% or Intro@end."
+    )]
+    at: TimePoint,
+    #[arg(
+        long = "target",
+        value_name = "NAME:LEVEL",
+        required = true,
+        value_delimiter = ',',
+        value_parser = parse_light_target,
+        help = "How bright a part should be in the drawn picture, above 0 and below 1: face:0.42,place:0.2. A name is a --region, an object's lightGroup, watch name or objectId, or all for the whole 3D picture."
+    )]
+    targets: Vec<(String, f32)>,
+    #[arg(
+        long = "region",
+        value_name = "NAME=X,Y,W,H",
+        value_parser = parse_light_region,
+        help = "Name a box in composition pixels, such as face=860,240,180,220. Repeat it for more boxes."
+    )]
+    regions: Vec<(String, Crop)>,
+    #[arg(
+        short = 'o',
+        long = "out",
+        help = "Write a .png sheet: 1 is the picture as it was, 2 with the new strengths, and the rest are one light each."
+    )]
+    output: Option<PathBuf>,
+    #[arg(long, default_value_t = light_mix::DEFAULT_SCALE, help = "Device pixels per point of each picture.")]
+    scale: f32,
+    #[arg(long, help = "The composition id; defaults to the first registered one.")]
+    composition: Option<String>,
+    #[arg(long, help = "A JSON object, or @file.json, merged over the composition's defaultProps.")]
+    props: Option<String>,
+    #[arg(long, help = "Print one JSON object.")]
+    json: bool,
+    #[arg(
+        long,
+        value_enum,
+        default_value = "auto",
+        help = "Painter: auto draws the 3D pictures on the GPU when there is one; cpu or gpu forces one."
+    )]
     renderer: RendererArg,
 }
 
@@ -1669,6 +1724,7 @@ fn command_json(command: &Cmd) -> bool {
         Cmd::Render(args) => args.json,
         Cmd::Still(args) => args.json,
         Cmd::Handout(args) => args.json,
+        Cmd::Lights(args) => args.json,
         Cmd::Frames(args) => args.json,
         Cmd::Compositions(args) => args.json,
         Cmd::Inspect(args) => args.json,
@@ -1716,6 +1772,7 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         Cmd::Handout(args) => Some(&args.entry),
         Cmd::Frames(args) => Some(&args.entry),
         Cmd::Strip(args) => Some(&args.entry),
+        Cmd::Lights(args) => Some(&args.entry),
         Cmd::Check(args) => Some(&args.entry),
         Cmd::Bench(args) => Some(&args.entry),
         Cmd::Compositions(args) => Some(&args.entry),
@@ -1852,6 +1909,7 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         Cmd::Cache { command } => run_cache(command).map(|()| ExitCode::SUCCESS),
         Cmd::Mcp => run_mcp(extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Strip(args) => run_strip(args, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Lights(args) => run_lights(args, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Check(args) => run_check(args, extensions),
         Cmd::Diff(args) => run_diff(args),
         Cmd::Bench(args) => run_bench(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
@@ -2509,6 +2567,46 @@ fn run_strip(args: StripArgs, extensions: &Extensions) -> Result<(), Error> {
     let frames: Vec<String> = summary.frames.iter().map(u32::to_string).collect();
     out!("{} - {} thumbnails, {}x{}", summary.output.display(), summary.frames.len(), summary.width, summary.height);
     out!("frames {}", frames.join(", "));
+    Ok(())
+}
+
+fn run_lights(args: LightsArgs, extensions: &Extensions) -> Result<(), Error> {
+    let mut source = review_source(args.entry, args.composition, args.props.as_deref(), args.scale, None, extensions)?;
+    source.renderer = args.renderer.into();
+    let job =
+        light_mix::LightsJob { source, at: args.at, targets: args.targets, regions: args.regions, output: args.output };
+    let mixed = light_mix::run(&job)?;
+    if args.json {
+        report::emit(&report::lights(&mixed, job.output.as_deref()));
+        return Ok(());
+    }
+    out!("{}: frame {} ({:.2}s)", mixed.composition, mixed.frame, mixed.seconds);
+    if mixed.scenes > 1 {
+        out!("the frame draws {} Scene3D; these are the lights of the largest", mixed.scenes);
+    }
+    out!("lights, in the order the scene adds them:");
+    for (index, light) in mixed.lights.iter().enumerate() {
+        let at = if light.position.is_null() { String::new() } else { format!(" at {}", light.position) };
+        out!(
+            "  {:>3}  intensity={{{}}}  was {}  {} {}{at}",
+            index + 1,
+            light.intensity,
+            light.before,
+            light.kind,
+            light.color
+        );
+    }
+    out!("brightness, 0 to 1:");
+    for target in &mixed.targets {
+        let short = if target.reached() { "" } else { "  not reached: these lights cannot do it together" };
+        out!("  {}: asked {}, drawn {:.3}, was {:.3}{short}", target.name, target.asked, target.after, target.before);
+    }
+    if !mixed.drawn_once.is_empty() {
+        out!("{} do not add up light by light; the drawn numbers include them", mixed.drawn_once.join(", "));
+    }
+    if let Some(output) = &job.output {
+        out!("{} - 1 as it was, 2 with these strengths, then one picture per light", output.display());
+    }
     Ok(())
 }
 
@@ -3215,6 +3313,7 @@ fn remote_access(command: &Cmd, cancel: &Cancel) -> Option<RemoteAccess> {
         Cmd::Handout(args) => args.remote.access(),
         Cmd::Frames(args) => args.remote.access(),
         Cmd::Strip(args) => args.remote.access(),
+        Cmd::Lights(args) => args.remote.access(),
         Cmd::Check(args) => args.remote.access(),
         Cmd::Bench(args) => args.remote.access(),
         Cmd::Batch(args) => args.remote.access(),
@@ -3802,6 +3901,24 @@ fn parse_size(text: &str) -> Result<(u32, u32), String> {
     Ok((dimension(width)?, dimension(height)?))
 }
 
+fn parse_light_target(text: &str) -> Result<(String, f32), String> {
+    text.rsplit_once(':')
+        .and_then(|(name, level)| Some((name.trim(), level.trim().parse::<f32>().ok()?)))
+        .filter(|(name, level)| !name.is_empty() && *level > 0.0 && *level < 1.0)
+        .map(|(name, level)| (name.to_owned(), level))
+        .ok_or_else(|| {
+            format!("{text:?} is not a target: use name:level with a level above 0 and below 1, as face:0.42")
+        })
+}
+
+fn parse_light_region(text: &str) -> Result<(String, Crop), String> {
+    let (name, area) = text
+        .split_once('=')
+        .filter(|(name, _)| !name.trim().is_empty())
+        .ok_or_else(|| format!("{text:?} is not a region: use name=x,y,w,h, as face=860,240,180,220"))?;
+    Ok((name.trim().to_owned(), parse_crop(area)?))
+}
+
 fn parse_crop(text: &str) -> Result<Crop, String> {
     let invalid =
         || format!("{text:?} is not a crop: use x,y,w,h in pixels with w and h above 0, such as 0,0,1280,720");
@@ -4244,6 +4361,29 @@ mod review_cli_tests {
         assert_eq!((args.url.as_str(), args.width, args.height), ("example.com", 800, capture::DEFAULT_HEIGHT));
         let render = parse(&["render", "app.tsx", "-o", "a.mp4", "--frames", "Intro..Outro"]);
         assert!(matches!(render, Cmd::Render(args) if args.frames.as_ref().is_some_and(TimeRange::uses_scenes)));
+    }
+
+    #[test]
+    fn lights_takes_several_targets_and_named_boxes() {
+        let Cmd::Lights(args) = parse(&[
+            "lights",
+            "app.tsx",
+            "--at",
+            "96",
+            "--target",
+            "face:0.42,place:0.2",
+            "--region",
+            "face=860,240,180,220",
+        ]) else {
+            panic!("expected lights");
+        };
+        assert_eq!(args.targets, [("face".to_owned(), 0.42), ("place".to_owned(), 0.2)]);
+        assert_eq!(args.regions, [("face".to_owned(), Crop::new(860, 240, 180, 220))]);
+        for bad in ["face", "face:0", "face:1", ":0.4", "face:bright"] {
+            assert!(parse_light_target(bad).is_err(), "{bad}");
+        }
+        assert!(parse_light_region("860,240,180,220").is_err());
+        assert!(Cli::try_parse_from(["supermotion", "lights", "app.tsx"]).is_err(), "a target is needed");
     }
 
     #[test]

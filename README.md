@@ -295,6 +295,10 @@ writes JPEG (composited over black) or WebP instead; `--every N` samples every N
 
 Writes a PNG contact sheet labelled with each frame number and timestamp (up to 256 frames, 1–16 columns, default `--count 12 --cols 4 --scale 0.25`). `--onion` (`review::strip_with` and MCP `strip` `onion: true`) composites up to 3 prior sampled frames at decaying alpha onto each tile to show motion across frames. `--frames Intro` samples one scene; `--at 0s,Intro@50%,end` shows exact times; `--crop` keeps one part of each thumbnail.
 
+### `supermotion lights <entry> --at TIME --target NAME:LEVEL[,NAME:LEVEL] [--region NAME=x,y,w,h] [-o moods.png]`
+
+Finds light strengths for a 3D scene. Say how bright each part should be, from 0 to 1, and it prints the `intensity` to paste into each `<Light>`. A name is a `--region` box in composition pixels, an object's `lightGroup`, `watch` name or `objectId`, or `all`. It draws each light alone, solves for the targets, then draws the scene once more and prints the brightness it measured there; a target more than 3% off is marked. `-o` writes a sheet with the picture before, after, and one tile per light. `--scale` (default 0.5), `--composition`, `--props`, `--renderer` and `--json` are supported.
+
 ### `supermotion handout <entry> --at TIMES -o deck.pdf`
 
 Writes a PDF with one page per time, in the order given: each page is the still at that time, stored as JPEG, one page point per composition pixel. `--at 2s,5s,Outro` takes the same times as `still --frame`; a frame named twice gets one page. `--quality N` (default 90), `--scale F` (sharper pages of the same size), `--composition`, `--props`, `--system-fonts` and `--json` are supported. The file holds no date or random id, so the same input writes the same bytes. It was opened with PDFKit on macOS; no other reader was tried.
