@@ -346,9 +346,9 @@ Synthesises a `.txt`, `.md` or `.json` script into one 48 kHz mono 16-bit WAV an
 
 Lists the voices of each speech engine found on this machine.
 
-### `supermotion lipsync AUDIO -o cues.json`
+### `supermotion lipsync AUDIO -o cues.json [--language LANG] [--script FILE]`
 
-Writes the mouth shapes heard in a voice file, for `mouthWeights`. It runs Rhubarb Lip Sync, which you install yourself (on `PATH`, or named in `RHUBARB`), after ffmpeg turns the file into a WAV. It suits English recordings only: Rhubarb's default recognizer understands English, and `lipsync` has no option for its `-r phonetic` recognizer. It was tested with a stand-in script, not with Rhubarb itself.
+Writes the mouth shapes heard in a voice file, for `mouthWeights`. It runs Rhubarb Lip Sync, which you install yourself (on `PATH`, or named in `RHUBARB`), after ffmpeg turns the file into a WAV. `--language de`, or any language but English, runs Rhubarb with `-r phonetic`; its default recognizer understands only English. `--script FILE` passes the words spoken as `-d FILE`. It was tested with a stand-in script, not with Rhubarb itself.
 
 ### `supermotion transcribe AUDIO -o captions.json|.srt|.vtt`
 

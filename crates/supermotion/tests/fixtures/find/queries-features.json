@@ -55,6 +55,15 @@
   ["lip sync from a recording",["cli:lipsync"]],
   ["round off a blocky model",["Mesh.subdivide"]],
   ["light only some objects",["Light.only"]],
-  ["portal to another room",["Scene3D.output"]],
-  ["bend a 3d model",["shaderMaterial"]]
+  ["bend a 3d model",["shaderMaterial"]],
+  ["portal to another room",["Portal3D"]],
+  ["one person in colour, everything else grey",["GroupLook3D"]],
+  ["freeze circle around a character",["RegionLook3D"]],
+  ["comic book outlines on a 3d character",["Ink3D"]],
+  ["talking face on a 3d character",["faceRig"]],
+  ["walk through the portal",["carry"]],
+  ["sword trail",["Trail3D"]],
+  ["pause for a moment on impact",["hitStop"]],
+  ["shake the camera when it lands",["shake3","Shake3D"]],
+  ["fly the camera along a path",["cameraPath3D"]]
 ]

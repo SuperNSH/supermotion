@@ -8,6 +8,9 @@
 - `supermotion-3d`: `material.stencil` together with `Reflector3D`, `dof`, `ssao`, `ssr` or `Volume3D` no longer stops the GPU renderer.
 - `supermotion-3d`: `post.outline` on the CPU uses the GPU's kernel, so the two renderers draw the same line. **Pixels change** on the CPU.
 - `supermotion`: `supermotion find` answers "light only some objects", "portal to another room", "bend a 3d model" and "attach a prop to a hand".
+- `supermotion`: `GroupLook3D` and `RegionLook3D` give some objects, or a disc or ball in the world, their own effect look; `Ink3D` draws ink lines with a width per object, wobble and boil; `Portal3D` and `carry` draw linked doors and what walks through them.
+- `supermotion`: `faceRig` draws a talking, blinking face with moods for one part of a model. `shake3`, `Shake3D`, `cameraPath3D`, `Trail3D` and `hitStop` cover camera shake, camera flights, sword trails and held hits.
+- `supermotion`: `supermotion lipsync` takes `--language` (Rhubarb's `-r phonetic` for any but English) and `--script` (its `-d`).
 
 ## [0.2.1] - 2026-12-30
 

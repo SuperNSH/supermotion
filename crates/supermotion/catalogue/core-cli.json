@@ -1262,7 +1262,7 @@
   {
     "name": "cli:lipsync",
     "kind": "cli",
-    "one_line": "Writes the mouth shapes heard in an English voice file, using Rhubarb Lip Sync.",
+    "one_line": "Writes the mouth shapes heard in a voice file, in English or another language, using Rhubarb Lip Sync.",
     "plain": ["lip sync from a recording", "match mouth to my voice", "mouth shapes from audio", "make the mouth follow the sound"],
     "technical": ["forced lip sync", "viseme", "rhubarb lip sync"],
     "related": ["mouthWeights", "visemes", "cli:transcribe"],

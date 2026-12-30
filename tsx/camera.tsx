@@ -1,5 +1,6 @@
 import { context, View, type JSX, type ViewStyle } from "nsh";
 
+import { type CopiedContent, ownContent } from "./copies";
 import { ConfigContext, FrameContext, type FrameInfo } from "./host";
 import { noise, rejectAccessor, shownNumber } from "./math";
 
@@ -47,8 +48,6 @@ export type KenBurnsProps = {
   easing?: (progress: number) => number;
   children?: JSX.Element;
 };
-
-type CopiedContent = JSX.Element | (() => JSX.Element);
 
 export type TrailProps = {
   layers?: number;
@@ -246,31 +245,6 @@ function shiftedFrame(parent: FrameInfo, shift: number): FrameInfo {
 }
 
 const FULL: ViewStyle = { position: "absolute", left: 0, top: 0, width: "100%", height: "100%" };
-
-function ownContent(component: string, children: () => CopiedContent | undefined): (copy: number) => CopiedContent {
-  const copyOf = new WeakMap<object, number>();
-  const checkElement = (copy: number, element: unknown): void => {
-    if (typeof element !== "object" || element === null) return;
-    if ((copyOf.get(element) ?? copy) !== copy) {
-      throw new Error(`${component}: one element cannot be drawn in every copy: write it between the tags, or pass a function that returns it`);
-    }
-    copyOf.set(element, copy);
-  };
-  const checked = <T,>(copy: number, content: T): T => {
-    if (!Array.isArray(content)) {
-      checkElement(copy, content);
-      return content;
-    }
-    for (const element of content.flat(Infinity)) {
-      checkElement(copy, element);
-    }
-    return content;
-  };
-  return (copy) => {
-    const content = children();
-    return typeof content === "function" ? () => checked(copy, content()) : checked(copy, content);
-  };
-}
 
 export function Trail(props: TrailProps) {
   const parent = FrameContext();

@@ -63,6 +63,24 @@
     "example": "<Group3D position={[0, 1, 0]} rotation={() => [0, frame() * 2, 0]}><Mesh geometry=\"box\" /></Group3D>"
   },
   {
+    "name": "GroupLook3D",
+    "kind": "component",
+    "one_line": "Draws a 3D scene with one effect look on the objects you number and another on everything else.",
+    "plain": ["one object in color, rest grey", "everything grey except one thing", "keep one character in color", "blur everything but one object", "different look per object"],
+    "technical": ["selective color", "per object grading"],
+    "related": ["RegionLook3D", "Mesh.objectId", "Scene3D.output", "Effects"],
+    "example": "<GroupLook3D scene={{ width: 1920, height: 1080, camera }} ids={[1]} rest={[Fx.saturate(0)]}><Mesh geometry=\"box\" objectId={1} /><Mesh geometry=\"sphere\" position={[2, 0, 0]} /></GroupLook3D>"
+  },
+  {
+    "name": "Ink3D",
+    "kind": "component",
+    "one_line": "Draws ink lines over a 3D scene along outlines, creases and overlaps, with a width per object, wobble and redraw.",
+    "plain": ["ink outline on 3d", "comic book lines", "cartoon outlines around 3d shapes", "hand drawn wobbly lines", "make 3d look like a drawing", "thicker outline on one character"],
+    "technical": ["outline shader", "npr line art", "boiling lines", "ink lines"],
+    "related": ["Scene3D.output", "GroupLook3D", "material.toonSteps", "Fx.posterize"],
+    "example": "<Ink3D scene={{ width: 1920, height: 1080, camera }} width={2.2} color=\"#14101a\" wobble={0.4} boil={8}><Mesh geometry=\"box\" /></Ink3D>"
+  },
+  {
     "name": "Lathe3D",
     "kind": "component",
     "one_line": "Spins a 2D profile of (radius, height) points around the upright axis to make a vase, bottle or bowl.",
@@ -126,6 +144,15 @@
     "example": "<Polygon3D points={[[0,0],[1,0],[0.5,1]]} material={{ color: \"#e11d48\" }} />"
   },
   {
+    "name": "Portal3D",
+    "kind": "component",
+    "one_line": "Draws pairs of doors in a 3D scene, each showing what is on the other side of its partner, up to four deep.",
+    "plain": ["portal to another room", "door that leads somewhere else", "see another place through a door", "magic doorway", "two linked doors"],
+    "technical": ["portal rendering", "linked portals", "recursive portal"],
+    "related": ["carry", "Scene3D.clipPlanes", "Layer"],
+    "example": "<Portal3D scene={{ width: 1920, height: 1080, camera }} doors={[{ a: { at: [-3, 0, 0], yaw: 20 }, b: { at: [3, 0, 0], yaw: -20 }, size: [2.6, 4.6] }]} depth={2}><Mesh geometry=\"box\" /></Portal3D>"
+  },
+  {
     "name": "Reflector3D",
     "kind": "component",
     "one_line": "A flat mirror floor that reflects the scene above it, with reflectivity, fresnel and roughness controls.",
@@ -133,6 +160,15 @@
     "technical": ["planar reflection", "fresnel", "mirror plane"],
     "related": ["ContactShadows3D", "Scene3D", "GridHelper3D"],
     "example": "<Reflector3D width={10} depth={10} reflectivity={0.5} roughness={0.1} />"
+  },
+  {
+    "name": "RegionLook3D",
+    "kind": "component",
+    "one_line": "Draws a 3D scene with one effect look inside a disc or ball placed in the world and another outside it.",
+    "plain": ["freeze circle around a character", "frozen circle", "black and white inside a bubble", "growing circle that changes the look", "ring that turns things grey"],
+    "technical": ["world space mask", "area of effect look"],
+    "related": ["GroupLook3D", "Scene3D.output", "Effects"],
+    "example": "<RegionLook3D scene={{ width: 1920, height: 1080, camera }} region={{ kind: \"ball\", position: [0, 1, 0], radius: 2 }} look={[Fx.saturate(0)]}><Mesh geometry=\"box\" /></RegionLook3D>"
   },
   {
     "name": "Ring3D",
@@ -333,6 +369,15 @@
     "example": "<Sdf3D node={sdf.union([sdf.sphere(1), sdf.sphere(0.7)], { smooth: 0.4 })} resolution={96} material={materials.chrome} />"
   },
   {
+    "name": "Shake3D",
+    "kind": "component",
+    "one_line": "A 3D scene whose camera shakes, all the time or after each hit.",
+    "plain": ["shake a 3d scene", "scene jolts on a hit", "shaky 3d camera", "rumble the 3d view"],
+    "technical": ["camera shake component", "trauma shake"],
+    "related": ["shake3", "hitStop", "Scene3D"],
+    "example": "<Shake3D scene={{ width: 1920, height: 1080, camera }} seed={7} amp={0.4} hits={[{ frame: 30, strength: 1 }]}><Mesh geometry=\"box\" /></Shake3D>"
+  },
+  {
     "name": "Sprite3D",
     "kind": "component",
     "one_line": "A flat unlit picture card placed in 3D that always faces the camera.",
@@ -360,6 +405,15 @@
     "example": "<Text3D size={1} depth={0.2} bevelSize={0.02} fontWeight={800}>Hello</Text3D>"
   },
   {
+    "name": "Trail3D",
+    "kind": "component",
+    "one_line": "A fading ribbon behind a moving edge, drawn from where its two ends were in the last frames.",
+    "plain": ["sword trail", "swoosh behind a blade", "streak behind a moving object", "fading ribbon in 3d"],
+    "technical": ["ribbon trail", "weapon trail"],
+    "related": ["CustomMesh3D", "hitStop", "Line3D"],
+    "example": "<Trail3D base={(at) => [Math.sin(at / 8), 1, 0]} tip={(at) => [3 * Math.sin(at / 8), 2, 0]} frames={8} color=\"#7dd3fc\" />"
+  },
+  {
     "name": "Tube3D",
     "kind": "component",
     "one_line": "Sweeps a round tube along a list of 3D points, optionally closing the loop.",
@@ -367,6 +421,24 @@
     "technical": ["tube geometry", "sweep along path"],
     "related": ["catmullRom3", "Line3D", "cubicBezier3"],
     "example": "<Tube3D path={catmullRom3([[0,0,0],[1,1,0],[2,0,0]])} radius={0.05} />"
+  },
+  {
+    "name": "cameraPath3D",
+    "kind": "function",
+    "one_line": "Moves a 3D camera smoothly through positions, targets and lens angles at set frames.",
+    "plain": ["fly the camera through points", "camera follows a curved path", "camera path with keyframes", "smooth camera flight"],
+    "technical": ["camera spline", "camera keyframes"],
+    "related": ["Camera3D.position", "catmullRom3", "orbit", "shake3"],
+    "example": "const fly = cameraPath3D([{ frame: 0, position: [0, 2, 9], target: [0, 1, 0] }, { frame: 60, position: [6, 3, 5], target: [0, 1, 0] }]); const camera = () => fly(frame());"
+  },
+  {
+    "name": "carry",
+    "kind": "function",
+    "one_line": "Gives the two poses and cuts of something halfway through a Portal3D door: one here, one on the other side.",
+    "plain": ["walk through a portal", "step out of the other door", "half in and half out", "move someone between two doors"],
+    "technical": ["portal transform", "portal traversal"],
+    "related": ["Portal3D", "material.clipPlane"],
+    "example": "const { here, there } = carry({ position: [0, 0, 1], rotation: [0, 180, 0] }, door);"
   },
   {
     "name": "catmullRom3",
@@ -405,6 +477,15 @@
     "example": "const arc = cubicBezier3([0,0,0],[0,2,0],[2,2,0],[2,0,0], 32);"
   },
   {
+    "name": "faceRig",
+    "kind": "function",
+    "one_line": "Draws a cartoon face as a texture for one part of a model: mouth shapes, moods, blinks and eyes that look at a point.",
+    "plain": ["talking face", "blinking eyes", "eyes that follow something", "character looks at something", "change a character's mood", "cartoon face on a model"],
+    "technical": ["facial animation", "face texture", "eye darts"],
+    "related": ["visemes", "mouthWeights", "Mesh.materialOverrides", "svgTexture"],
+    "example": "<Mesh src=\"hero.glb\" materialOverrides={faceRig({ part: \"face smile\", frame: frame(), fps, cues, look: [0.4, 0], mood: \"happy\", seed: 3 })} />"
+  },
+  {
     "name": "fitCamera",
     "kind": "function",
     "one_line": "Returns a camera that fits a box of min and max bounds in the frame with padding.",
@@ -421,6 +502,15 @@
     "technical": ["instancing", "instance matrices"],
     "related": ["ringInstances", "Mesh", "composeMatrix"],
     "example": "<Mesh geometry=\"box\" instances={gridInstances(10, 10, 0.5)} material={materials.matte} />"
+  },
+  {
+    "name": "hitStop",
+    "kind": "function",
+    "one_line": "Holds time for a few frames at every hit, for Freeze.",
+    "plain": ["hit stop", "pause for a moment on impact", "freeze when the sword lands", "make a hit feel heavy"],
+    "technical": ["hit pause", "impact freeze"],
+    "related": ["Freeze", "shake3", "Trail3D", "useBake"],
+    "example": "<Freeze frame={hitStop(frame(), [30, 62], 4)}><Fight /></Freeze>"
   },
   {
     "name": "lookAtAngles",
@@ -736,6 +826,15 @@
     "technical": ["wgsl", "fragment shader", "uniforms", "vertex shader"],
     "related": ["materials", "sceneTexture", "Mesh"],
     "example": "<Mesh geometry=\"sphere\" material={shaderMaterial(\"fn shade_custom(input: CustomInput) -> vec4f { return vec4f(input.uv, 1.0, 1.0); }\", { time: frame() / 30 })} />"
+  },
+  {
+    "name": "shake3",
+    "kind": "function",
+    "one_line": "Shakes a 3D camera with seeded noise on its position, target and roll, all the time or after each hit.",
+    "plain": ["impact shake", "handheld 3d camera", "camera shake when something hits", "shake from bake events", "earthquake camera"],
+    "technical": ["camera trauma", "screen shake"],
+    "related": ["Shake3D", "cameraPath3D", "hitStop", "useBake"],
+    "example": "const rush = shake3({ seed: 7, amp: 0.4, hits: [{ frame: 30, strength: 1 }] }); const camera = () => rush(frame(), { position: [0, 2, 8], target: [0, 1, 0] });"
   },
   {
     "name": "svgTexture",

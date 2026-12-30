@@ -1076,6 +1076,10 @@ struct LipsyncArgs {
     audio: PathBuf,
     #[arg(short = 'o', long, help = "The mouth cues to write, as JSON.")]
     output: PathBuf,
+    #[arg(long, help = "The language spoken, such as de. Any but English is heard by its sounds alone.")]
+    language: Option<String>,
+    #[arg(long, help = "A text file with the words spoken, which makes English cues more exact.")]
+    script: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -1846,7 +1850,7 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         Cmd::Voice(args) => run_voice(args).map(|()| ExitCode::SUCCESS),
         Cmd::Voices => run_voices().map(|()| ExitCode::SUCCESS),
         Cmd::Transcribe(args) => run_transcribe(args).map(|()| ExitCode::SUCCESS),
-        Cmd::Lipsync(args) => run_lipsync(&args).map(|()| ExitCode::SUCCESS),
+        Cmd::Lipsync(args) => run_lipsync(args).map(|()| ExitCode::SUCCESS),
         Cmd::Prep { command } => run_prep(command).map(|()| ExitCode::SUCCESS),
         Cmd::Fonts { command } => run_fonts(command).map(|()| ExitCode::SUCCESS),
         Cmd::Cache { command } => run_cache(command).map(|()| ExitCode::SUCCESS),
@@ -3184,9 +3188,10 @@ fn run_transcribe(args: TranscribeArgs) -> Result<(), Error> {
     Ok(())
 }
 
-fn run_lipsync(args: &LipsyncArgs) -> Result<(), Error> {
-    let count = voice::lipsync(&args.audio, &args.output)?;
-    out!("wrote {count} mouth cue(s) to {}", args.output.display());
+fn run_lipsync(args: LipsyncArgs) -> Result<(), Error> {
+    let job = voice::Lipsync { audio: args.audio, output: args.output, language: args.language, script: args.script };
+    let count = voice::lipsync(&job)?;
+    out!("wrote {count} mouth cue(s) to {}", job.output.display());
     Ok(())
 }
 

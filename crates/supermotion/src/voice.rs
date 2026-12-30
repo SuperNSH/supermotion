@@ -1197,10 +1197,28 @@ fn mono_wav(audio: &Path, rate: u32, wav: &Path) -> Result<(), Error> {
     })
 }
 
-/// Writes the mouth cues Rhubarb Lip Sync hears in `audio`, and returns how many there are.
-pub(crate) fn lipsync(audio: &Path, output: &Path) -> Result<usize, Error> {
+pub(crate) struct Lipsync {
+    pub audio: PathBuf,
+    pub output: PathBuf,
+    pub language: Option<String>,
+    pub script: Option<PathBuf>,
+}
+
+fn is_english(language: &str) -> bool {
+    let name = language.split(['-', '_']).next().unwrap_or_default();
+    ["en", "eng", "english"].iter().any(|english| name.eq_ignore_ascii_case(english))
+}
+
+pub(crate) fn lipsync(job: &Lipsync) -> Result<usize, Error> {
+    let Lipsync { audio, output, language, script } = job;
     if !audio.is_file() {
         return Err(Error::invalid(format!("no audio file at {}", audio.display())));
+    }
+    if let Some(script) = script.as_ref().filter(|script| !script.is_file()) {
+        return Err(Error::invalid(format!("no script at {}", script.display())));
+    }
+    if language.as_ref().is_some_and(|language| language.trim().is_empty()) {
+        return Err(Error::invalid("--language is empty; give a language such as en or de"));
     }
     if is_same_file(output, audio) {
         return Err(Error::invalid(format!("-o {} is the recording; choose another output", output.display())));
@@ -1219,6 +1237,12 @@ pub(crate) fn lipsync(audio: &Path, output: &Path) -> Result<usize, Error> {
     let heard = work.path().join("cues.json");
     let mut args: Vec<String> = ["-f", "json", "-q", "-o"].map(str::to_owned).to_vec();
     args.extend([text_of(&heard), text_of(&wav)]);
+    if language.as_ref().is_some_and(|language| !is_english(language)) {
+        args.extend(["-r", "phonetic"].map(str::to_owned));
+    }
+    if let Some(script) = script {
+        args.extend(["-d".to_owned(), text_of(script)]);
+    }
     run(&Invocation { program, args, stdin: None, env: Vec::new() })?;
     let text = std::fs::read_to_string(&heard).map_err(|error| Error::io("reading what rhubarb wrote", error))?;
     let cues = mouth_cues(&text)?;
