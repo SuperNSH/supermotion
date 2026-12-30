@@ -12,7 +12,7 @@ pub struct ImageGrid {
 }
 
 pub fn image_grid(bytes: &[u8], columns: u32, rows: u32) -> Result<ImageGrid> {
-    let Decoded { width, height, rgba, icc, orientation } = decode_encoded(bytes, "an image")?;
+    let Decoded { width, height, rgba, icc, orientation, .. } = decode_encoded(bytes, "an image")?;
     let rgba = icc.and_then(|icc| to_srgb(&rgba, &icc)).unwrap_or(rgba);
     let stored = RgbaImage::from_raw(width, height, rgba).ok_or_else(|| Error::new("an image has too few pixels"))?;
     let mut upright = DynamicImage::ImageRgba8(stored);

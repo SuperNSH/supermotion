@@ -536,6 +536,7 @@ pub fn read_ffmpeg(
     killer: &DecoderKill,
     keep_reading: impl FnMut(&[u8]) -> bool,
 ) -> Result<(), MediaError> {
+    crate::ffmpeg::require_ffmpeg()?;
     let mut command = Command::new(ffmpeg_binary());
     command.args(["-nostdin", "-v", "error"]).args(args);
     read_child(Tool::Ffmpeg, command, killer, killer.generation(), keep_reading)
@@ -1720,7 +1721,15 @@ fn read_ahead_with(
                                     frame_pool.give(buffer);
                                     Ok((
                                         index,
-                                        Decoded::new(source, sw_buf, demand, index, &ctx.raw_pool, &ctx.rgba_pool, None),
+                                        Decoded::new(
+                                            source,
+                                            sw_buf,
+                                            demand,
+                                            index,
+                                            &ctx.raw_pool,
+                                            &ctx.rgba_pool,
+                                            None,
+                                        ),
                                     ))
                                 }
                                 Ok(false) => {

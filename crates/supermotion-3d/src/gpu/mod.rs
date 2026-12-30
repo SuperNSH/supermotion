@@ -156,7 +156,7 @@ const CONTACT_BLUR_BYTES: u64 = 16;
 
 const MATERIAL_SURFACE_COUNT: usize = SurfaceMap::COUNT + 3;
 
-type SamplerKey = (TextureWrap, TextureWrap, TextureFilter, u16);
+type SamplerKey = (TextureWrap, TextureWrap, TextureFilter, bool, u16);
 type DrawGroupKey = ([usize; 5], [SamplerKey; 5], u64);
 type GoboTextures = [Option<Arc<Texture>>; SurfaceMap::COUNT];
 type GoboKey = [usize; SurfaceMap::COUNT];
@@ -463,7 +463,7 @@ type HeldGobos = [Option<Weak<Texture>>; SurfaceMap::COUNT];
 struct Cache {
     meshes: FxHashMap<(usize, Shape), (Weak<Mesh>, Arc<Geometry>)>,
     bounds: FxHashMap<usize, (Weak<Mesh>, Option<[Vec3; 2]>)>,
-    textures: FxHashMap<usize, (Weak<Texture>, wgpu::TextureView)>,
+    textures: FxHashMap<(usize, bool), (Weak<Texture>, wgpu::TextureView)>,
     surfaces: FxHashMap<SurfaceKey, (HeldTextures, GpuSurface)>,
     gobos: FxHashMap<GoboKey, (HeldGobos, GpuSurface)>,
     surfaces_made: u64,
@@ -479,8 +479,6 @@ struct Cache {
     custom_pipeline_compiles: usize,
     prune_meshes_at: usize,
     prune_bounds_at: usize,
-    prune_textures_at: usize,
-    prune_surfaces_at: usize,
     prune_gobos_at: usize,
     prune_env_maps_at: usize,
     prune_luts_at: usize,
@@ -2238,6 +2236,7 @@ impl GpuRenderer {
         // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
         let _encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
         let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_back().unwrap_or_default();
+        lane.forget_gone_textures();
         lane.bypass_staging_belt = self.bypass_staging_belt;
         lane.staging_chunk_bytes = self.staging_chunk_bytes;
         let (image, commands) = self.encode_prepared(&prepared, output, (width, height), samples, factor, &mut lane);
@@ -2304,6 +2303,7 @@ impl GpuRenderer {
         // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
         let _encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
         let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_back().unwrap_or_default();
+        lane.forget_gone_textures();
         lane.bypass_staging_belt = self.bypass_staging_belt;
         lane.staging_chunk_bytes = self.staging_chunk_bytes;
         let mut encoder =
@@ -2440,6 +2440,7 @@ impl GpuRenderer {
         // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
         let _encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
         let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_back().unwrap_or_default();
+        lane.forget_gone_textures();
         lane.bypass_staging_belt = self.bypass_staging_belt;
         lane.staging_chunk_bytes = self.staging_chunk_bytes;
         let accum_view = lane.accum_view(&self.device, (width, height));
@@ -2705,6 +2706,7 @@ impl GpuRenderer {
         // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
         let encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
         let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_back().unwrap_or_default();
+        lane.forget_gone_textures();
         lane.bypass_staging_belt = self.bypass_staging_belt;
         lane.staging_chunk_bytes = self.staging_chunk_bytes;
         let mut encoder =
@@ -2766,6 +2768,7 @@ impl GpuRenderer {
         // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
         let _encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
         let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_back().unwrap_or_default();
+        lane.forget_gone_textures();
         lane.bypass_staging_belt = self.bypass_staging_belt;
         lane.staging_chunk_bytes = self.staging_chunk_bytes;
         let accum_view = lane.accum_view(&self.device, (width, height));
@@ -2833,6 +2836,7 @@ impl GpuRenderer {
         // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
         let _encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
         let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_back().unwrap_or_default();
+        lane.forget_gone_textures();
         lane.bypass_staging_belt = self.bypass_staging_belt;
         lane.staging_chunk_bytes = self.staging_chunk_bytes;
         let accum_view = lane.accum_view(&self.device, (width, height));
@@ -3647,10 +3651,10 @@ impl GpuRenderer {
                         world.mesh(mesh, &combined, material, inst.color);
                     }
                 }
-                Object::Line { color, .. } | Object::LineSegments { color, .. } => {
+                Object::Line { color, colors, .. } | Object::LineSegments { color, colors, .. } => {
                     let material = line_material(*color);
                     let index = world.material(&material, Mat4::IDENTITY);
-                    let transparent = material.is_transparent();
+                    let transparent = material.is_transparent() || colors.iter().any(|c| c.w < 1.0);
                     line_quads(object, camera.position, |corners| {
                         let centroid = (corners[0].world + corners[1].world + corners[2].world) / 3.0;
                         world.triangle(corners, index, centroid.distance_squared(camera.position), transparent);
@@ -6272,7 +6276,8 @@ struct nsh_FocusOut {
 
 @fragment
 fn nsh_fs_custom(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
-    var out = shade_main(input, front_facing).out;
+    let grads = uv_grads_full(input);
+    var out = shade_main(input, front_facing, grads).out;
     if draw.extra_clip_info.y != 0u {
         out = vec4f(max(out.xyz + vec3f(nsh_dither_noise(input.clip.xy) / 255.0), vec3f(0.0)), out.w);
     }
@@ -6281,7 +6286,8 @@ fn nsh_fs_custom(input: VertexOut, @builtin(front_facing) front_facing: bool) ->
 
 @fragment
 fn nsh_fs_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> nsh_FocusOut {
-    var out = shade_main(input, front_facing).out;
+    let grads = uv_grads_full(input);
+    var out = shade_main(input, front_facing, grads).out;
     if draw.extra_clip_info.y != 0u {
         out = vec4f(max(out.xyz + vec3f(nsh_dither_noise(input.clip.xy) / 255.0), vec3f(0.0)), out.w);
     }
@@ -7036,6 +7042,15 @@ impl ContactSlot {
 }
 
 impl Lane {
+    // why: wgpu bind groups retain uploaded GPU textures until dropped, so per-frame texture churn fills VRAM.
+    fn forget_gone_textures(&mut self) {
+        fn all_live(held: &[Option<Weak<Texture>>]) -> bool {
+            held.iter().flatten().all(|texture| texture.strong_count() > 0)
+        }
+        self.draw_groups.retain(|_, (held, _, _)| all_live(held));
+        self.shader_groups.retain(|_, (held, _)| all_live(held));
+    }
+
     fn accum_view(&mut self, device: &wgpu::Device, size: (u32, u32)) -> wgpu::TextureView {
         if self.accums.len() >= MAX_TARGETS && !self.accums.contains_key(&size) {
             self.accums.clear();
@@ -8531,14 +8546,9 @@ impl Cache {
             self.bounds.retain(|_, (mesh, _)| mesh.strong_count() > 0);
             self.prune_bounds_at = (self.bounds.len() * 2).max(FIRST_PRUNE);
         }
-        if self.textures.len() >= self.prune_textures_at.max(FIRST_PRUNE) {
-            self.textures.retain(|_, (texture, _)| texture.strong_count() > 0);
-            self.prune_textures_at = (self.textures.len() * 2).max(FIRST_PRUNE);
-        }
-        if self.surfaces.len() >= self.prune_surfaces_at.max(FIRST_PRUNE) {
-            self.surfaces.retain(|_, (held, _)| held.iter().flatten().all(|texture| texture.strong_count() > 0));
-            self.prune_surfaces_at = (self.surfaces.len() * 2).max(FIRST_PRUNE);
-        }
+        // why: these hold uploaded pictures, megabytes each, so a texture that changes every frame must not pile up.
+        self.textures.retain(|_, (texture, _)| texture.strong_count() > 0);
+        self.surfaces.retain(|_, (held, _)| held.iter().flatten().all(|texture| texture.strong_count() > 0));
         if self.gobos.len() >= self.prune_gobos_at.max(FIRST_PRUNE) {
             self.gobos.retain(|_, (held, _)| held.iter().flatten().all(|texture| texture.strong_count() > 0));
             self.prune_gobos_at = (self.gobos.len() * 2).max(FIRST_PRUNE);
@@ -8583,18 +8593,24 @@ impl Cache {
         geometry
     }
 
-    fn get_texture(&self, texture: &Arc<Texture>) -> Option<wgpu::TextureView> {
-        let key = Arc::as_ptr(texture) as usize;
+    fn get_texture(&self, texture: &Arc<Texture>, normal_map: bool) -> Option<wgpu::TextureView> {
+        let key = (Arc::as_ptr(texture) as usize, normal_map);
         let (held, view) = self.textures.get(&key)?;
         held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, texture)).then(|| view.clone())
     }
 
-    fn texture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, texture: &Arc<Texture>) -> wgpu::TextureView {
-        if let Some(existing) = self.get_texture(texture) {
+    fn texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &Arc<Texture>,
+        normal_map: bool,
+    ) -> wgpu::TextureView {
+        if let Some(existing) = self.get_texture(texture, normal_map) {
             return existing;
         }
-        let view = upload_texture(device, queue, texture);
-        self.textures.insert(Arc::as_ptr(texture) as usize, (Arc::downgrade(texture), view.clone()));
+        let view = upload_texture(device, queue, texture, normal_map);
+        self.textures.insert((Arc::as_ptr(texture) as usize, normal_map), (Arc::downgrade(texture), view.clone()));
         view
     }
 
@@ -8643,20 +8659,23 @@ impl Cache {
                     TextureFilter::Linear => wgpu::FilterMode::Linear,
                     TextureFilter::Nearest => wgpu::FilterMode::Nearest,
                 };
-                let anisotropy = key.3.clamp(1, 16);
-                let use_aniso = anisotropy > 1 && key.2 == TextureFilter::Linear;
+                let use_mips = key.3 && key.2 == TextureFilter::Linear;
+                let anisotropy = if use_mips { key.4.clamp(1, 16) } else { 1 };
                 device.create_sampler(&wgpu::SamplerDescriptor {
                     label: Some("supermotion-3d texture"),
                     address_mode_u: address(key.0),
                     address_mode_v: address(key.1),
                     mag_filter: filter,
                     min_filter: filter,
-                    mipmap_filter: if use_aniso {
+                    mipmap_filter: if use_mips {
                         wgpu::MipmapFilterMode::Linear
                     } else {
                         wgpu::MipmapFilterMode::Nearest
                     },
-                    anisotropy_clamp: if use_aniso { anisotropy } else { 1 },
+                    lod_min_clamp: 0.0,
+                    lod_max_clamp: if use_mips { 32.0 } else { 0.0 },
+                    // why: wgpu requires linear mag, min, and mipmap filters whenever anisotropy_clamp exceeds 1
+                    anisotropy_clamp: anisotropy,
                     ..Default::default()
                 })
             })
@@ -8676,7 +8695,7 @@ impl Cache {
         let mut samplers_vec = Vec::with_capacity(5);
         for (i, slot) in slots.iter().enumerate() {
             if let Some(tex) = slot {
-                let view = self.get_texture(tex)?;
+                let view = self.get_texture(tex, i == 2)?;
                 textures[i] = Some(((*tex).clone(), view));
             }
             let key = sampler_key(slot.map(|t| t.as_ref()));
@@ -8742,7 +8761,7 @@ impl Cache {
         for i in 0..MAX_SHADER_MAPS {
             let slot = shader.maps.get(i).map(|(_, t)| t);
             if let Some(tex) = slot {
-                let view = self.get_texture(tex)?;
+                let view = self.get_texture(tex, false)?;
                 textures[i] = Some((tex.clone(), view));
             }
             let key = sampler_key(slot.map(|t| t.as_ref()));
@@ -8769,7 +8788,7 @@ impl Cache {
         for i in 0..MAX_SHADER_MAPS {
             let slot = shader.maps.get(i).map(|(_, t)| t);
             if let Some(tex) = slot {
-                let view = self.texture(device, queue, tex);
+                let view = self.texture(device, queue, tex, false);
                 textures[i] = Some((tex.clone(), view));
             }
             let key = sampler_key(slot.map(|t| t.as_ref()));
@@ -8793,7 +8812,7 @@ impl Cache {
         let mut samplers_vec = Vec::with_capacity(5);
         for (i, slot) in slots.iter().enumerate() {
             if let Some(tex) = slot {
-                let view = self.texture(device, queue, tex);
+                let view = self.texture(device, queue, tex, i == 2);
                 textures[i] = Some(((*tex).clone(), view));
             }
             let key = sampler_key(slot.map(|t| t.as_ref()));
@@ -9056,24 +9075,60 @@ fn encoded_rgba8(texture: &Texture) -> Cow<'_, [u8]> {
     }
 }
 
-fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, texture: &Texture) -> wgpu::TextureView {
-    let bytes = encoded_rgba8(texture);
+fn upload_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &Texture,
+    normal_map: bool,
+) -> wgpu::TextureView {
     let format = if texture.linear { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::Rgba8UnormSrgb };
-    let uploaded = device.create_texture_with_data(
-        queue,
-        &wgpu::TextureDescriptor {
-            label: Some("supermotion-3d texture"),
-            size: extent(texture.width, texture.height),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        },
-        wgpu::util::TextureDataOrder::LayerMajor,
-        &bytes,
-    );
+    if !texture.use_mipmaps() || (texture.width <= 1 && texture.height <= 1) {
+        let bytes = encoded_rgba8(texture);
+        let uploaded = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("supermotion-3d texture"),
+                size: extent(texture.width, texture.height),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &bytes,
+        );
+        return uploaded.create_view(&Default::default());
+    }
+    let mips = texture.mip_chain(normal_map);
+    let uploaded = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("supermotion-3d texture"),
+        size: extent(texture.width, texture.height),
+        mip_level_count: mips.len() as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (level, mip) in mips.iter().enumerate() {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &uploaded,
+                mip_level: level as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &mip.rgba8,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(mip.width * 4),
+                rows_per_image: Some(mip.height),
+            },
+            extent(mip.width, mip.height),
+        );
+    }
     uploaded.create_view(&Default::default())
 }
 
@@ -9161,8 +9216,8 @@ fn to_f16(value: f32) -> u16 {
 }
 
 fn sampler_key(texture: Option<&Texture>) -> SamplerKey {
-    texture.map_or((TextureWrap::ClampToEdge, TextureWrap::ClampToEdge, TextureFilter::Nearest, 1), |texture| {
-        (texture.wrap_u, texture.wrap_v, texture.filter, texture.anisotropy.clamp(1, 16))
+    texture.map_or((TextureWrap::ClampToEdge, TextureWrap::ClampToEdge, TextureFilter::Nearest, false, 1), |texture| {
+        (texture.wrap_u, texture.wrap_v, texture.filter, texture.use_mipmaps(), texture.effective_anisotropy())
     })
 }
 
@@ -9543,7 +9598,9 @@ fn scene_has_normal_transparent(scene: &Scene) -> bool {
                     || (material.alpha_mode == AlphaMode::Auto
                         && (mesh.colors.iter().any(|c| c.w < 1.0) || instances.iter().any(|i| i.color.w < 1.0))))
         }
-        Object::Line { color, .. } | Object::LineSegments { color, .. } => color.w < 1.0,
+        Object::Line { color, colors, .. } | Object::LineSegments { color, colors, .. } => {
+            color.w < 1.0 || colors.iter().any(|c| c.w < 1.0)
+        }
         Object::Points { positions, blending, .. } => !positions.is_empty() && *blending == Blending::Normal,
         Object::Sprite { blending, .. } => *blending == Blending::Normal,
         Object::Reflector { .. } | Object::ContactShadows { .. } | Object::Volume(_) => false,
@@ -11801,11 +11858,7 @@ fn build_path_scene(
             }
             Object::Line { color, .. } | Object::LineSegments { color, .. } => {
                 let material_index = materials.len() as u32;
-                let mut mat = line_material(*color);
-                mat.unlit = true;
-                mat.emissive = Vec3::ZERO;
-                mat.color = *color;
-                materials.push(mat);
+                materials.push(line_material(*color));
                 line_quads(object, camera.position, |vertices| {
                     world.add_triangle(vertices, material_index, None, None);
                 });
@@ -12453,7 +12506,7 @@ mod tests {
     }
 
     #[test]
-    fn opaque_line_uses_opaque_double_pipeline() {
+    fn opaque_line_uses_alpha_test_pipeline() {
         let Some((device, queue)) = open_device() else {
             return;
         };
@@ -12473,7 +12526,25 @@ mod tests {
         let renderer = GpuRenderer::new(&device, &queue).expect("renderer");
         let prepared = renderer.prepare(&scene, (64, 64), 1, 1).expect("prepare");
         assert_eq!(prepared.draws.len(), 1);
-        assert_eq!(prepared.draws[0].pipeline, super::PipelineKind::OpaqueNoCoatDouble);
+        assert_eq!(prepared.draws[0].pipeline, super::PipelineKind::AlphaTest);
+
+        let mut translucent_scene = shadowed_scene(1);
+        translucent_scene.objects = vec![Object::Line {
+            points: vec![Vec3::new(-1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)],
+            width: 0.1,
+            color: Vec4::ONE,
+            matrix: Mat4::IDENTITY,
+            closed: false,
+            dash_size: 0.0,
+            gap_size: 0.0,
+            dash_scale: 1.0,
+            dash_offset: 0.0,
+            colors: vec![Vec4::new(1.0, 0.0, 0.0, 0.5), Vec4::new(0.0, 0.0, 1.0, 1.0)],
+        }];
+        assert!(super::scene_has_normal_transparent(&translucent_scene));
+        let prepared = renderer.prepare(&translucent_scene, (64, 64), 1, 1).expect("prepare");
+        assert_eq!(prepared.draws.len(), 1);
+        assert_eq!(prepared.draws[0].pipeline, super::PipelineKind::Transparent);
     }
 
     #[test]

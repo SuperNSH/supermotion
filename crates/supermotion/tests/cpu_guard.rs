@@ -95,7 +95,7 @@ mount(() => [
 ]);
 "##;
 
-const HIGH_RES_VOLUME_APP: &str = r##"
+const VOLUME_STILL_APP: &str = r##"
 import { mount } from "nsh";
 import { AbsoluteFill, Composition, Light, Scene3D, Volume3D } from "supermotion";
 
@@ -111,6 +111,56 @@ function VolumeShot() {
 }
 
 mount(() => <Composition id="vol" width={1920} height={1080} fps={30} durationInFrames={1} component={VolumeShot} />);
+"##;
+
+const DOF_SSAO_STILL_APP: &str = r##"
+import { mount } from "nsh";
+import { AbsoluteFill, Composition, Light, Mesh, Scene3D } from "supermotion";
+
+function Shot() {
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#0f172a" }}>
+      <Scene3D
+        width={1080}
+        height={1920}
+        camera={{ position: [0, 0, 5], target: [0, 0, 0] }}
+        environment="studio"
+        ssao={{ radius: 0.5, intensity: 1.0 }}
+        dof={{ focusDistance: 4, aperture: 0.8, maxBlur: 0.04 }}
+      >
+        <Light type="directional" position={[2, 4, 3]} intensity={1.5} />
+        <Mesh geometry="sphere" args={[0.8]} material={{ color: "#38bdf8", roughness: 0.4 }} />
+      </Scene3D>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="shot" width={1080} height={1920} fps={30} durationInFrames={1} component={Shot} />);
+"##;
+
+const DOF_SSAO_VIDEO_APP: &str = r##"
+import { mount } from "nsh";
+import { AbsoluteFill, Composition, Light, Mesh, Scene3D } from "supermotion";
+
+function Shot() {
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#0f172a" }}>
+      <Scene3D
+        width={1080}
+        height={1920}
+        camera={{ position: [0, 0, 5], target: [0, 0, 0] }}
+        environment="studio"
+        ssao={{ radius: 0.5, intensity: 1.0 }}
+        dof={{ focusDistance: 4, aperture: 0.8, maxBlur: 0.04 }}
+      >
+        <Light type="directional" position={[2, 4, 3]} intensity={1.5} />
+        <Mesh geometry="sphere" args={[0.8]} material={{ color: "#38bdf8", roughness: 0.4 }} />
+      </Scene3D>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="shot" width={1080} height={1920} fps={30} durationInFrames={300} component={Shot} />);
 "##;
 
 #[test]
@@ -137,15 +187,7 @@ fn non_tty_cli_blocks_cpu_path_tracing_and_caustics_across_commands_and_allows_o
     let json_still = dir.path().join("json.png");
     let out = Command::new(binary())
         .env_remove("SUPERMOTION_ALLOW_SLOW_CPU")
-        .args([
-            "still",
-            simple.to_str().unwrap(),
-            "-o",
-            json_still.to_str().unwrap(),
-            "--renderer",
-            "cpu",
-            "--json",
-        ])
+        .args(["still", simple.to_str().unwrap(), "-o", json_still.to_str().unwrap(), "--renderer", "cpu", "--json"])
         .output()
         .expect("runs still --json");
     assert!(!out.status.success(), "must refuse --json cpu path");
@@ -278,23 +320,54 @@ fn non_tty_cli_blocks_cpu_path_tracing_and_caustics_across_commands_and_allows_o
 }
 
 #[test]
-fn non_tty_cli_blocks_high_res_cpu_volume_and_leaves_lightweight_scenes_unrestricted() {
+fn non_tty_cli_allows_heavy_3d_stills_warns_once_for_videos_and_docs_exist() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let volume = write_app(dir.path(), "volume.tsx", HIGH_RES_VOLUME_APP);
+    let volume = write_app(dir.path(), "volume.tsx", VOLUME_STILL_APP);
+    let dof_ssao_still = write_app(dir.path(), "dof_ssao_still.tsx", DOF_SSAO_STILL_APP);
+    let dof_ssao_video = write_app(dir.path(), "dof_ssao_video.tsx", DOF_SSAO_VIDEO_APP);
     let light = write_app(dir.path(), "light.tsx", LIGHTWEIGHT_2D_AND_3D_APP);
 
-    let blocked = dir.path().join("vol.png");
+    for (name, app) in [("vol", &volume), ("dof_ssao", &dof_ssao_still)] {
+        let out_png = dir.path().join(format!("{name}.png"));
+        let out = Command::new(binary())
+            .env_remove("SUPERMOTION_ALLOW_SLOW_CPU")
+            .args(["still", app.to_str().unwrap(), "-o", out_png.to_str().unwrap(), "--renderer", "cpu"])
+            .output()
+            .expect("runs heavy 3D still");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{name}: {stderr}");
+        assert!(!stderr.contains("ERR_MOTION_SLOW_CPU"), "{name}: {stderr}");
+        assert!(!stderr.contains("warning: slow CPU render"), "{name}: {stderr}");
+        assert!(!stderr.contains("error:"), "{name}: {stderr}");
+        assert!(out_png.is_file());
+    }
+
+    let null_video = dir.path().join("dof_ssao.mp4");
     let out = Command::new(binary())
         .env_remove("SUPERMOTION_ALLOW_SLOW_CPU")
-        .args(["still", volume.to_str().unwrap(), "-o", blocked.to_str().unwrap(), "--renderer", "cpu"])
+        .args([
+            "render",
+            dof_ssao_video.to_str().unwrap(),
+            "-o",
+            null_video.to_str().unwrap(),
+            "--encoder",
+            "null",
+            "--renderer",
+            "cpu",
+            "--concurrency",
+            "1",
+        ])
         .output()
-        .expect("runs volume still");
-    assert!(!out.status.success(), "1080p Volume3D on CPU must be blocked");
+        .expect("runs heavy 3D video");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("ERR_MOTION_SLOW_CPU"), "{stderr}");
-    assert!(stderr.contains("Volume3D (96 steps)"), "{stderr}");
-    assert!(stderr.contains("1920x1080"), "{stderr}");
-    assert!(!blocked.exists());
+    assert!(out.status.success(), "{stderr}");
+    assert!(!stderr.contains("ERR_MOTION_SLOW_CPU"), "{stderr}");
+    assert_eq!(stderr.matches("warning: slow CPU render").count(), 1, "{stderr}");
+    assert!(stderr.contains("1080x1920, 300 frames"), "{stderr}");
+    assert!(stderr.contains("depth of field (dof)"), "{stderr}");
+    assert!(stderr.contains("SSAO ambient occlusion"), "{stderr}");
+    assert!(stderr.contains("--renderer gpu"), "{stderr}");
+    assert!(stderr.contains("--allow-slow-cpu"), "{stderr}");
 
     for composition in ["flat2d", "raster3d"] {
         let out_png = dir.path().join(format!("{composition}.png"));
@@ -314,5 +387,12 @@ fn non_tty_cli_blocks_high_res_cpu_volume_and_leaves_lightweight_scenes_unrestri
             .expect("runs lightweight still");
         assert!(out.status.success(), "{composition}: {}", String::from_utf8_lossy(&out.stderr));
         assert!(out_png.is_file());
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for rel in ["README.md", "skills/supermotion/reference/three.md", "skills/supermotion/SKILL.md"] {
+        let doc = std::fs::read_to_string(root.join(rel)).expect("reads doc");
+        assert!(doc.contains("--allow-slow-cpu"), "{rel} missing --allow-slow-cpu");
+        assert!(doc.contains("ERR_MOTION_SLOW_CPU"), "{rel} missing ERR_MOTION_SLOW_CPU");
     }
 }

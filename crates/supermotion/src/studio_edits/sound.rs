@@ -3,7 +3,7 @@ use std::path::Path;
 use super::{eval::gain, model::*, tree::Tree};
 use crate::driver::{AudioClip, ClipMix, MixClip, TrackMeta};
 
-const ENVELOPE_POINTS: usize = 64;
+const ENVELOPE_POINTS: usize = 1024;
 const ENVELOPE_TOLERANCE: f64 = 0.002;
 
 pub(crate) fn sounds(document: &EditDocument, root: &Path, fps: f64, frames: u32) -> Vec<MixClip> {

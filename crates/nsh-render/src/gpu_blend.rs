@@ -205,12 +205,7 @@ fn base_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
             )
         })
         .collect();
-    entries.extend([
-        entry(16, storage(false)),
-        entry(17, uniform()),
-        entry(18, uniform()),
-        entry(19, uniform()),
-    ]);
+    entries.extend([entry(16, storage(false)), entry(17, uniform()), entry(18, uniform()), entry(19, uniform())]);
     entries
 }
 

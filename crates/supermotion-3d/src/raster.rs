@@ -1934,9 +1934,8 @@ fn draw_tile_with(
         let side = drawing.sides.and_then(|sides| sides[part.material as usize].as_ref());
         let material = side.map_or(&drawing.materials[part.material as usize], |side| &side.material);
         let is_transparent = side.map_or(tri.is_transparent(), |side| side.material.is_transparent());
-        let writes_depth = material
-            .depth_write()
-            .unwrap_or(!is_transparent && !matches!(part.overlay, Some(Overlay::Contact(_))));
+        let writes_depth =
+            material.depth_write().unwrap_or(!is_transparent && !matches!(part.overlay, Some(Overlay::Contact(_))));
         let writes_color = side.is_none() && material.color_write();
         let stencil = material.stencil();
         if stencil.is_some() && !has_stencil {
@@ -2237,22 +2236,39 @@ fn shade_pixel(ctx: &mut TriContext, vertices: &[WVertex; 3], weights: [f32; 3],
         let t = ((0.5 - d) / (0.5 - 0.32)).clamp(0.0, 1.0);
         alpha *= t * t * (3.0 - 2.0 * t);
     }
-    let projected = material.triplanar.map(|size| {
-        let space = &part.object_space;
-        Projected::new(space.point_from_world.transform_point3(world) / size, space.normal_from_world * normal)
-    });
-    let sample_projectable = |texture: &Texture, uv: Vec2| match &projected {
-        Some(projected) => projected.sample(texture),
-        None => sample_texture(texture, uv),
+    let grads = TriGrads::new(tri, total, if drawing.samples == 4 { 0.5 } else { 1.0 });
+    let duv0 = grads.vec2(v0.uv, v1.uv, v2.uv, uv);
+    let duv1 = grads.vec2(v0.uv1, v1.uv1, v2.uv1, uv1);
+    let (projected, dobj) = match material.triplanar {
+        Some(size) => {
+            let space = &part.object_space;
+            let (dworld_dx, dworld_dy) = grads.vec3(v0.world, v1.world, v2.world, world);
+            let inv_size = 1.0 / size;
+            (
+                Some(Projected::new(
+                    space.point_from_world.transform_point3(world) * inv_size,
+                    space.normal_from_world * normal,
+                )),
+                (
+                    space.point_from_world.transform_vector3(dworld_dx) * inv_size,
+                    space.point_from_world.transform_vector3(dworld_dy) * inv_size,
+                ),
+            )
+        }
+        None => (None, (Vec3::ZERO, Vec3::ZERO)),
+    };
+    let sample_projectable = |texture: &Texture, uv: Vec2, duv: (Vec2, Vec2)| match &projected {
+        Some(projected) => projected.sample(texture, dobj),
+        None => sample_texture_grad(texture, uv, duv.0, duv.1, false),
     };
     if let Some(texture) = &material.texture {
-        let texel = sample_projectable(texture, uv);
+        let texel = sample_projectable(texture, uv, duv0);
         albedo *= texel.truncate();
         alpha *= texel.w;
     }
     if let Some(alpha_map) = material.alpha_map() {
-        let alpha_uv = if alpha_map.uv_set == 0 { uv } else { uv1 };
-        alpha *= sample_texture(alpha_map, alpha_uv).y;
+        let (alpha_uv, alpha_duv) = if alpha_map.uv_set == 0 { (uv, duv0) } else { (uv1, duv1) };
+        alpha *= sample_texture_grad(alpha_map, alpha_uv, alpha_duv.0, alpha_duv.1, false).y;
     }
     alpha = match material.alpha_mode {
         AlphaMode::Auto | AlphaMode::Blend => alpha,
@@ -2285,7 +2301,8 @@ fn shade_pixel(ctx: &mut TriContext, vertices: &[WVertex; 3], weights: [f32; 3],
         }
         if let Some(normal_map) = material.normal_map.as_ref().filter(|_| !material.wireframe) {
             let basis = ctx.normal_basis(vertices, normal_map);
-            let sample = sample_texture(normal_map, if normal_map.uv_set == 0 { uv } else { uv1 });
+            let (n_uv, n_duv) = if normal_map.uv_set == 0 { (uv, duv0) } else { (uv1, duv1) };
+            let sample = sample_texture_grad(normal_map, n_uv, n_duv.0, n_duv.1, true);
             normal = apply_normal_map(basis, normal, sample.truncate(), material.normal_scale);
         }
         let view = drawing.screen.parallel_view.unwrap_or_else(|| (drawing.eye - world).normalize_or(Vec3::Z));
@@ -2313,18 +2330,23 @@ fn shade_pixel(ctx: &mut TriContext, vertices: &[WVertex; 3], weights: [f32; 3],
     let mut shaded = if material.wireframe {
         albedo
     } else {
-        let sample_map = |map: &Texture| sample_texture(map, if map.uv_set == 0 { uv } else { uv1 });
+        let sample_map_kind = |map: &Texture, normal_map: bool| {
+            let (map_uv, map_duv) = if map.uv_set == 0 { (uv, duv0) } else { (uv1, duv1) };
+            sample_texture_grad(map, map_uv, map_duv.0, map_duv.1, normal_map)
+        };
+        let sample_map = |map: &Texture| sample_map_kind(map, false);
         let smooth_normal = normal;
         if let Some(normal_map) = &material.normal_map {
             let basis = ctx.normal_basis(vertices, normal_map);
-            normal = apply_normal_map(basis, normal, sample_map(normal_map).truncate(), material.normal_scale);
+            normal =
+                apply_normal_map(basis, normal, sample_map_kind(normal_map, true).truncate(), material.normal_scale);
         }
         let texel = |map: SurfaceMap| material.surface_map(map).map(|texture| sample_map(texture));
         let scaled = |value: f32, map: SurfaceMap, channel: usize| texel(map).map_or(value, |t| value * t[channel]);
         let coat_normal = match material.surface_map(SurfaceMap::ClearcoatNormal) {
             Some(map) => {
                 let basis = ctx.coat_basis(vertices, map);
-                let sample = sample_map(map).truncate();
+                let sample = sample_map_kind(map, true).truncate();
                 apply_normal_map(basis, smooth_normal, sample, material.clearcoat_normal_scale)
             }
             None if material.smooth_clearcoat => smooth_normal,
@@ -2359,8 +2381,8 @@ fn shade_pixel(ctx: &mut TriContext, vertices: &[WVertex; 3], weights: [f32; 3],
         let mut metalness = material.metalness;
         let mut roughness = material.roughness;
         if let Some(roughness_map) = &material.roughness_map {
-            let uv = if roughness_map.uv_set == 0 { uv } else { uv1 };
-            let sample = sample_projectable(roughness_map, uv);
+            let (r_uv, r_duv) = if roughness_map.uv_set == 0 { (uv, duv0) } else { (uv1, duv1) };
+            let sample = sample_projectable(roughness_map, r_uv, r_duv);
             roughness *= sample.y;
             if material.metalness_from_roughness {
                 metalness *= sample.z;
@@ -2433,9 +2455,75 @@ fn shade_pixel(ctx: &mut TriContext, vertices: &[WVertex; 3], weights: [f32; 3],
     Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha].into())
 }
 
+struct TriGrads {
+    dw_dx: [f32; 3],
+    dw_dy: [f32; 3],
+    ds_dx: f32,
+    ds_dy: f32,
+    inv_w: [f32; 3],
+    inv_s: f32,
+    valid: bool,
+}
+
+impl TriGrads {
+    fn new(tri: &ScreenTri, total: f32, step: f32) -> Self {
+        let [p0, p1, p2] = tri.pixels;
+        let inv_area = tri.inv_area;
+        if !inv_area.is_finite() || total.abs() <= 1e-12 {
+            return Self {
+                dw_dx: [0.0; 3],
+                dw_dy: [0.0; 3],
+                ds_dx: 0.0,
+                ds_dy: 0.0,
+                inv_w: tri.inv_w,
+                inv_s: 0.0,
+                valid: false,
+            };
+        }
+        let inv_step = inv_area * step;
+        let dw0_dx = -(p2.y - p1.y) * inv_step;
+        let dw0_dy = (p2.x - p1.x) * inv_step;
+        let dw1_dx = -(p0.y - p2.y) * inv_step;
+        let dw1_dy = (p0.x - p2.x) * inv_step;
+        let dw_dx = [dw0_dx, dw1_dx, -(dw0_dx + dw1_dx)];
+        let dw_dy = [dw0_dy, dw1_dy, -(dw0_dy + dw1_dy)];
+        let inv_w = tri.inv_w;
+        let ds_dx = dw_dx[0] * inv_w[0] + dw_dx[1] * inv_w[1] + dw_dx[2] * inv_w[2];
+        let ds_dy = dw_dy[0] * inv_w[0] + dw_dy[1] * inv_w[1] + dw_dy[2] * inv_w[2];
+        Self { dw_dx, dw_dy, ds_dx, ds_dy, inv_w, inv_s: 1.0 / total, valid: true }
+    }
+
+    fn vec2(&self, a0: Vec2, a1: Vec2, a2: Vec2, value: Vec2) -> (Vec2, Vec2) {
+        if !self.valid {
+            return (Vec2::ZERO, Vec2::ZERO);
+        }
+        let dn_dx = a0 * (self.dw_dx[0] * self.inv_w[0])
+            + a1 * (self.dw_dx[1] * self.inv_w[1])
+            + a2 * (self.dw_dx[2] * self.inv_w[2]);
+        let dn_dy = a0 * (self.dw_dy[0] * self.inv_w[0])
+            + a1 * (self.dw_dy[1] * self.inv_w[1])
+            + a2 * (self.dw_dy[2] * self.inv_w[2]);
+        ((dn_dx - value * self.ds_dx) * self.inv_s, (dn_dy - value * self.ds_dy) * self.inv_s)
+    }
+
+    fn vec3(&self, a0: Vec3, a1: Vec3, a2: Vec3, value: Vec3) -> (Vec3, Vec3) {
+        if !self.valid {
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+        let dn_dx = a0 * (self.dw_dx[0] * self.inv_w[0])
+            + a1 * (self.dw_dx[1] * self.inv_w[1])
+            + a2 * (self.dw_dx[2] * self.inv_w[2]);
+        let dn_dy = a0 * (self.dw_dy[0] * self.inv_w[0])
+            + a1 * (self.dw_dy[1] * self.inv_w[1])
+            + a2 * (self.dw_dy[2] * self.inv_w[2]);
+        ((dn_dx - value * self.ds_dx) * self.inv_s, (dn_dy - value * self.ds_dy) * self.inv_s)
+    }
+}
+
 struct Projected {
     uvs: [Vec2; 3],
     weights: Vec3,
+    side: Vec3,
 }
 
 impl Projected {
@@ -2449,13 +2537,34 @@ impl Projected {
         ]
         .map(|uv| uv + 0.5);
         let sharp = (normal * normal) * (normal * normal);
-        Self { uvs, weights: sharp / sharp.element_sum() }
+        Self { uvs, weights: sharp / sharp.element_sum(), side }
     }
 
-    fn sample(&self, texture: &Texture) -> Vec4 {
-        sample_texture(texture, self.uvs[0]) * self.weights.x
-            + sample_texture(texture, self.uvs[1]) * self.weights.y
-            + sample_texture(texture, self.uvs[2]) * self.weights.z
+    fn sample(&self, texture: &Texture, dobj: (Vec3, Vec3)) -> Vec4 {
+        let side = self.side;
+        let (dx, dy) = dobj;
+        let x = sample_texture_grad(
+            texture,
+            self.uvs[0],
+            Vec2::new(-dx.z * side.x, -dx.y),
+            Vec2::new(-dy.z * side.x, -dy.y),
+            false,
+        );
+        let y = sample_texture_grad(
+            texture,
+            self.uvs[1],
+            Vec2::new(dx.x, dx.z * side.y),
+            Vec2::new(dy.x, dy.z * side.y),
+            false,
+        );
+        let z = sample_texture_grad(
+            texture,
+            self.uvs[2],
+            Vec2::new(dx.x * side.z, -dx.y),
+            Vec2::new(dy.x * side.z, -dy.y),
+            false,
+        );
+        x * self.weights.x + y * self.weights.y + z * self.weights.z
     }
 }
 
@@ -2585,25 +2694,106 @@ fn transform_uv(texture: &Texture, uv: Vec2) -> (f32, f32) {
     (u * c - v * s + texture.offset.x, u * s + v * c + texture.offset.y)
 }
 
+fn transform_uv_grad(texture: &Texture, duv: Vec2) -> Vec2 {
+    let du = if duv.x.is_finite() { duv.x * texture.repeat.x } else { 0.0 };
+    let dv_raw = if duv.y.is_finite() { duv.y } else { 0.0 };
+    let dv = if texture.flip_y { -dv_raw } else { dv_raw } * texture.repeat.y;
+    if texture.rotation == 0.0 {
+        return Vec2::new(du, dv);
+    }
+    let (s, c) = texture.rotation.sin_cos();
+    Vec2::new(du * c - dv * s, du * s + dv * c)
+}
+
+fn sample_bilinear(texels: &[Vec4], size: (u32, u32), wrap: (TextureWrap, TextureWrap), uv: Vec2) -> Vec4 {
+    let w = size.0 as usize;
+    let (x0, x1, fx) = wrap_linear(uv.x, size.0, wrap.0);
+    let (y0, y1, fy) = wrap_linear(uv.y, size.1, wrap.1);
+    let texel = |tx: usize, ty: usize| texels[ty * w + tx];
+    let top = texel(x0, y0).lerp(texel(x1, y0), fx);
+    let bottom = texel(x0, y1).lerp(texel(x1, y1), fx);
+    top.lerp(bottom, fy)
+}
+
 pub(crate) fn sample_texture(texture: &Texture, uv: Vec2) -> Vec4 {
     let (u, v) = transform_uv(texture, uv);
-    let width = texture.width as usize;
     let texels = texture.texels();
     match texture.filter {
         TextureFilter::Nearest => {
             let x = wrap_nearest(u, texture.width, texture.wrap_u);
             let y = wrap_nearest(v, texture.height, texture.wrap_v);
-            texels[y * width + x]
+            texels[y * texture.width as usize + x]
         }
         TextureFilter::Linear => {
-            let (x0, x1, fx) = wrap_linear(u, texture.width, texture.wrap_u);
-            let (y0, y1, fy) = wrap_linear(v, texture.height, texture.wrap_v);
-            let texel = |tx: usize, ty: usize| texels[ty * width + tx];
-            let top = texel(x0, y0).lerp(texel(x1, y0), fx);
-            let bottom = texel(x0, y1).lerp(texel(x1, y1), fx);
-            top.lerp(bottom, fy)
+            sample_bilinear(texels, (texture.width, texture.height), (texture.wrap_u, texture.wrap_v), Vec2::new(u, v))
         }
     }
+}
+
+pub(crate) fn sample_texture_grad(texture: &Texture, uv: Vec2, duv_dx: Vec2, duv_dy: Vec2, normal_map: bool) -> Vec4 {
+    if !texture.use_mipmaps() || texture.filter == TextureFilter::Nearest || (texture.width <= 1 && texture.height <= 1)
+    {
+        return sample_texture(texture, uv);
+    }
+    let d_dx = transform_uv_grad(texture, duv_dx);
+    let d_dy = transform_uv_grad(texture, duv_dy);
+    let size = Vec2::new(texture.width as f32, texture.height as f32);
+    let len_x2 = (d_dx * size).length_squared();
+    let len_y2 = (d_dy * size).length_squared();
+    if !len_x2.is_finite() || !len_y2.is_finite() || (len_x2 <= 1e-12 && len_y2 <= 1e-12) {
+        return sample_texture(texture, uv);
+    }
+    let (major_uv, major_px, minor_px) =
+        if len_x2 >= len_y2 { (d_dx, len_x2.sqrt(), len_y2.sqrt()) } else { (d_dy, len_y2.sqrt(), len_x2.sqrt()) };
+    let max_aniso = texture.effective_anisotropy().clamp(1, 16) as f32;
+    let ratio = (major_px / minor_px.max(1.0)).clamp(1.0, max_aniso);
+    let taps = (ratio.ceil() as usize).clamp(1, max_aniso as usize);
+    let raw_lod =
+        if taps == 1 { 0.5 * (major_px * major_px).log2() } else { (major_px / taps as f32).max(minor_px).log2() };
+    let (bu, bv) = transform_uv(texture, uv);
+    let base_uv = Vec2::new(bu, bv);
+    let wrap = (texture.wrap_u, texture.wrap_v);
+    if !raw_lod.is_finite() || raw_lod <= 0.0 {
+        if taps == 1 || major_px <= 1.0 {
+            return sample_texture(texture, uv);
+        }
+        let inv_taps = 1.0 / taps as f32;
+        let span = (1.0 - 1.0 / major_px).clamp(0.0, 1.0);
+        let texels0 = texture.texels();
+        let mut sum = Vec4::ZERO;
+        for i in 0..taps {
+            let offset = (i as f32 / (taps - 1) as f32 - 0.5) * span;
+            sum += sample_bilinear(texels0, (texture.width, texture.height), wrap, base_uv + major_uv * offset);
+        }
+        return sum * inv_taps;
+    }
+    let mips = texture.mip_chain(normal_map);
+    let max_lod = (mips.len() - 1) as f32;
+    let lod = raw_lod.clamp(0.0, max_lod);
+    let lo = (lod.floor() as usize).min(mips.len() - 1);
+    let hi = (lo + 1).min(mips.len() - 1);
+    let frac = lod - lo as f32;
+    let level_texels = |idx: usize| if idx == 0 { texture.texels() } else { mips[idx].texels(texture.linear) };
+    let sample_trilinear = |s: Vec2| {
+        let m0 = &mips[lo];
+        let c0 = sample_bilinear(level_texels(lo), (m0.width, m0.height), wrap, s);
+        if lo == hi || frac <= 1e-6 {
+            return c0;
+        }
+        let m1 = &mips[hi];
+        let c1 = sample_bilinear(level_texels(hi), (m1.width, m1.height), wrap, s);
+        c0.lerp(c1, frac)
+    };
+    if taps == 1 {
+        return sample_trilinear(base_uv);
+    }
+    let inv_taps = 1.0 / taps as f32;
+    let mut sum = Vec4::ZERO;
+    for i in 0..taps {
+        let offset = (i as f32 + 0.5) * inv_taps - 0.5;
+        sum += sample_trilinear(base_uv + major_uv * offset);
+    }
+    sum * inv_taps
 }
 
 #[cfg(test)]

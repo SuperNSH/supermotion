@@ -1631,7 +1631,14 @@ fn shapes(
                 Some(v) => rgba_list(v, "line colors").map_err(fail)?,
                 None => Vec::new(),
             };
-            let points = geometry::cut_polyline(&points, draw).map_err(fail)?;
+            if !colors.is_empty() && colors.len() != points.len() {
+                return Err(fail(Error::new(format!(
+                    "colors length ({}) must match points length ({})",
+                    colors.len(),
+                    points.len()
+                ))));
+            }
+            let (points, colors) = geometry::cut_polyline_with_colors(&points, &colors, draw).map_err(fail)?;
             if !points.is_empty() {
                 out.push(Object::Line {
                     points,
@@ -1682,6 +1689,13 @@ fn shapes(
                 Some(v) => rgba_list(v, "lineSegments colors").map_err(fail)?,
                 None => Vec::new(),
             };
+            if !colors.is_empty() && colors.len() != segments.len() * 2 {
+                return Err(fail(Error::new(format!(
+                    "colors length ({}) must match points length ({})",
+                    colors.len(),
+                    segments.len() * 2
+                ))));
+            }
             let color = Vec4::new(base_color.x, base_color.y, base_color.z, base_color.w * opacity);
             if !segments.is_empty() {
                 out.push(Object::LineSegments {
@@ -2444,7 +2458,8 @@ pub(crate) fn light(value: &Value) -> Result<Light> {
         None => 0,
     };
     let shadow_cascades = match fields.get("shadowCascades").filter(|v| !v.is_null()) {
-        Some(v) => u32_range(Some(v), "light shadowCascades", 1, 4)?,
+        Some(v) if v.as_u64() == Some(1) => 1,
+        Some(_) => return Err(Error::new("shadowCascades is not drawn yet; use shadowBounds and shadowMapSize")),
         None => 1,
     };
     let penumbra = match fields.get("penumbra").filter(|v| !v.is_null()) {
@@ -2959,9 +2974,9 @@ fn texture_field(
     let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    let (base, repeat, offset, rotation, wrap, filter, flip_y, anisotropy) = match value {
+    let (base, repeat, offset, rotation, wrap, filter, flip_y, anisotropy, mipmaps) = match value {
         Value::String(src) => {
-            (load_texture_src(src, linear, assets)?, Vec2::ONE, Vec2::ZERO, 0.0, None, None, None, None)
+            (load_texture_src(src, linear, assets)?, Vec2::ONE, Vec2::ZERO, 0.0, None, None, None, None, None)
         }
         Value::Object(fields) => {
             let repeat = match fields.get("repeat").filter(|v| !v.is_null()) {
@@ -3003,8 +3018,15 @@ fn texture_field(
                 Some(v) => Some(flag(Some(v), &format!("{what} flipY"), false)?),
                 None => None,
             };
-            let anisotropy = match fields.get("anisotropy").filter(|v| !v.is_null()) {
-                Some(v) => Some(u32_range(Some(v), &format!("{what} anisotropy"), 1, 16)? as u16),
+            let anisotropy = if let Some(v) = fields.get("maxAnisotropy").filter(|v| !v.is_null()) {
+                Some(u32_range(Some(v), &format!("{what} maxAnisotropy"), 1, 16)? as u16)
+            } else if let Some(v) = fields.get("anisotropy").filter(|v| !v.is_null()) {
+                Some(u32_range(Some(v), &format!("{what} anisotropy"), 1, 16)? as u16)
+            } else {
+                None
+            };
+            let mipmaps = match fields.get("mipmaps").filter(|v| !v.is_null()) {
+                Some(v) => Some(flag(Some(v), &format!("{what} mipmaps"), false)?),
                 None => None,
             };
             let tex = if let Some(kind) = fields.get("procedural").filter(|v| !v.is_null()) {
@@ -3037,7 +3059,7 @@ fn texture_field(
             } else {
                 return Err(Error::new(format!("{what} object must have src, svg, scene, canvas, or procedural")));
             };
-            (tex, repeat, offset, rotation, wrap, filter, flip_y, anisotropy)
+            (tex, repeat, offset, rotation, wrap, filter, flip_y, anisotropy, mipmaps)
         }
         _ => return Err(Error::new(format!("{what} must be a string or texture spec object"))),
     };
@@ -3049,6 +3071,7 @@ fn texture_field(
     let needs_filter = filter.is_some_and(|f| base.filter != f);
     let needs_flip_y = flip_y.is_some_and(|f| base.flip_y != f);
     let needs_anisotropy = anisotropy.is_some_and(|a| base.anisotropy != a);
+    let needs_mipmaps = mipmaps.is_some_and(|m| base.mipmaps != Some(m));
     let final_tex = if needs_linear
         || needs_repeat
         || needs_offset
@@ -3057,6 +3080,7 @@ fn texture_field(
         || needs_filter
         || needs_flip_y
         || needs_anisotropy
+        || needs_mipmaps
     {
         let mut t = if needs_linear { base.as_linear_data() } else { (*base).clone() };
         if needs_repeat {
@@ -3079,6 +3103,9 @@ fn texture_field(
         }
         if let Some(anisotropy) = anisotropy {
             t.anisotropy = anisotropy;
+        }
+        if let Some(mipmaps) = mipmaps {
+            t.mipmaps = Some(mipmaps);
         }
         Arc::new(t)
     } else {
@@ -3966,9 +3993,10 @@ fn post(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Option<PostFx>
     }
     if let Some(value) = fields.get("outline").filter(|value| !value.is_null()) {
         let outline = object(value, "post outline")?;
-        if let Some(v) = outline.get("thickness").filter(|v| !v.is_null()) {
-            post.outline_thickness = positive_or_zero(Some(v), "post outline thickness")?;
-        }
+        post.outline_thickness = match outline.get("thickness").filter(|v| !v.is_null()) {
+            Some(v) => positive_or_zero(Some(v), "post outline thickness")?,
+            None => 1.0,
+        };
         if let Some(v) = outline.get("color").filter(|v| !v.is_null()) {
             post.outline_color = color3(Some(v), "post outline color")?;
         }
@@ -6207,6 +6235,120 @@ mod tests {
         let error = grouped_scene(&[("point", r#","only":"cast""#)], &[CAST], quality).expect_err("a masked light");
         assert_eq!(error.message(), "Scene3D: caustics does not support a Light with only or except");
         grouped_scene(&[("point", "")], &[CAST], quality)?;
+        Ok(())
+    }
+
+    #[test]
+    fn post_outline_defaults_thickness_and_rejects_non_objects() -> Result<()> {
+        let default_outline = parse_scene(&format!(r#"{{{SCENE_HEAD},"post":{{"outline":{{}}}}}}"#), &mut StubAssets)?;
+        assert_eq!(default_outline.post.expect("post").outline_thickness, 1.0);
+
+        let disabled =
+            parse_scene(&format!(r#"{{{SCENE_HEAD},"post":{{"outline":{{"thickness":0}}}}}}"#), &mut StubAssets)?;
+        assert_eq!(disabled.post.expect("post").outline_thickness, 0.0);
+
+        for key in ["outline", "halftone", "glitch", "tiltShift", "anamorphicFlare", "ssr"] {
+            let err = parse_scene(&format!(r#"{{{SCENE_HEAD},"post":{{"{key}":0.8}}}}"#), &mut StubAssets)
+                .expect_err(key)
+                .to_string();
+            assert!(err.contains(&format!("post {key} must be an object")), "{key}: {err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn line_colors_render_gradient_cut_and_reject_mismatches() -> Result<()> {
+        let line_json = format!(
+            r#"{{{SCENE_HEAD},"toneMapping":"linear","objects":[{{"kind":"line","points":[-2,0,0,2,0,0],"width":0.4,"color":[1,1,1,1],"colors":[[1,0,0,1],[0,0,1,1]],"matrix":{IDENTITY_M}}}]}}"#
+        );
+        let line_scene = parse_scene(&line_json, &mut StubAssets)?;
+        let img_1 = render::render(&line_scene, 64, 32, 1)?;
+        let img_4 = render::render(&line_scene, 64, 32, 4)?;
+        assert_eq!(img_1.rgba, img_4.rgba);
+        fn px(img: &render::Image, x: usize, y: usize) -> &[u8] {
+            let off = (y * img.width as usize + x) * 4;
+            &img.rgba[off..off + 4]
+        }
+        let left = px(&img_1, 18, 16);
+        let right = px(&img_1, 45, 16);
+        assert!(left[3] == 255 && left[0] > 200 && left[1] == 0 && left[2] < 100, "left: {left:?}");
+        assert!(right[3] == 255 && right[2] > 200 && right[1] == 0 && right[0] < 100, "right: {right:?}");
+
+        let loop_json = format!(
+            r#"{{{SCENE_HEAD},"toneMapping":"linear","objects":[{{"kind":"line","component":"LineLoop3D","closed":true,"points":[-1.5,-1,0,1.5,-1,0,0,1.2,0],"width":0.4,"color":[1,1,1,1],"colors":[[1,0,0,1],[0,1,0,1],[0,0,1,1]],"matrix":{IDENTITY_M}}}]}}"#
+        );
+        let loop_scene = parse_scene(&loop_json, &mut StubAssets)?;
+        let loop_img = render::render(&loop_scene, 64, 32, 1)?;
+        let pixels = loop_img.rgba.as_chunks::<4>().0;
+        assert!(pixels.iter().any(|p| p[3] == 255 && p[0] > 200 && p[1] < 80 && p[2] < 80), "red corner");
+        assert!(pixels.iter().any(|p| p[3] == 255 && p[1] > 200 && p[0] < 80 && p[2] < 80), "green corner");
+        assert!(pixels.iter().any(|p| p[3] == 255 && p[2] > 200 && p[0] < 80 && p[1] < 80), "blue corner");
+        let closing = px(&loop_img, 26, 15);
+        assert!(
+            closing[3] == 255 && closing[0] > 140 && closing[2] > 140 && closing[1] < 40,
+            "closing edge: {closing:?}"
+        );
+
+        let seg_json = format!(
+            r#"{{{SCENE_HEAD},"toneMapping":"linear","objects":[{{"kind":"lineSegments","segments":[[[-2,0,0],[2,0,0]]],"width":0.4,"color":[1,1,1,1],"colors":[[1,0,0,1],[0,0,1,1]],"matrix":{IDENTITY_M}}}]}}"#
+        );
+        let seg_scene = parse_scene(&seg_json, &mut StubAssets)?;
+        let seg_img = render::render(&seg_scene, 64, 32, 1)?;
+        let seg_left = px(&seg_img, 18, 16);
+        let seg_right = px(&seg_img, 45, 16);
+        assert!(
+            seg_left[3] == 255 && seg_left[0] > 200 && seg_left[1] == 0 && seg_left[2] < 100,
+            "seg left: {seg_left:?}"
+        );
+        assert!(
+            seg_right[3] == 255 && seg_right[2] > 200 && seg_right[1] == 0 && seg_right[0] < 100,
+            "seg right: {seg_right:?}"
+        );
+
+        let cut_objects = objects_of(&format!(
+            r#"{{"kind":"line","points":[-2,0,0,2,0,0],"width":0.2,"color":[1,1,1,1],"draw":[0,0.5],"colors":[[1,0,0,1],[0,0,1,1]],"matrix":{IDENTITY_M}}}"#
+        ))?;
+        let [Object::Line { points, colors, .. }] = cut_objects.as_slice() else { panic!("expected Line") };
+        assert_eq!(points, &[Vec3::new(-2.0, 0.0, 0.0), Vec3::ZERO]);
+        assert_eq!(colors, &[Vec4::new(1.0, 0.0, 0.0, 1.0), Vec4::new(0.5, 0.0, 0.5, 1.0)]);
+
+        for (bad, want) in [
+            (
+                format!(
+                    r#"{{"kind":"line","points":[0,0,0,1,0,0],"width":0.1,"color":[1,1,1,1],"draw":[0,0.5],"colors":[[1,0,0,1],[0,1,0,1],[0,0,1,1]],"matrix":{IDENTITY_M}}}"#
+                ),
+                "Line3D: colors length (3) must match points length (2)",
+            ),
+            (
+                format!(
+                    r#"{{"kind":"lineSegments","segments":[[[0,0,0],[1,0,0]]],"width":0.1,"color":[1,1,1,1],"colors":[[1,0,0,1]],"matrix":{IDENTITY_M}}}"#
+                ),
+                "LineSegments3D: colors length (1) must match points length (2)",
+            ),
+        ] {
+            let err = objects_of(&bad).expect_err(want).to_string();
+            assert!(err.contains(want), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shadow_cascades_rejects_values_other_than_one() -> Result<()> {
+        const MSG: &str = "shadowCascades is not drawn yet; use shadowBounds and shadowMapSize";
+        for bad in ["0", "2", "4", "5", r#""four""#] {
+            let json = format!(
+                r#"{{"camera":{{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100}},"environment":"none","lights":[{{"type":"directional","color":[1,1,1],"intensity":1,"position":[0,5,0],"target":[0,0,0],"shadowCascades":{bad}}}],"antialias":1,"objects":[]}}"#
+            );
+            let err = parse_scene(&json, &mut StubAssets).expect_err(bad).to_string();
+            assert!(err.contains(MSG), "{bad}: {err}");
+        }
+        for extra in ["", r#","shadowCascades":1"#] {
+            let json = format!(
+                r#"{{"camera":{{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100}},"environment":"none","lights":[{{"type":"directional","color":[1,1,1],"intensity":1,"position":[0,5,0],"target":[0,0,0]{extra}}}],"antialias":1,"objects":[]}}"#
+            );
+            let scene = parse_scene(&json, &mut StubAssets)?;
+            assert_eq!(scene.lights[0].shadow_cascades, 1);
+        }
         Ok(())
     }
 }

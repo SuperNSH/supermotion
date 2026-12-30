@@ -1053,7 +1053,10 @@ mod simd_sse41 {
                 let w0 = _mm_mul_ps(_mm_sub_ps(row0_v, _mm_mul_ps(e0y_v, _mm_sub_ps(pxs, bx_v))), scale_v);
                 let w1 = _mm_mul_ps(_mm_sub_ps(row1_v, _mm_mul_ps(e1y_v, _mm_sub_ps(pxs, cx_v))), scale_v);
                 let w2 = _mm_sub_ps(_mm_sub_ps(one_v, w0), w1);
-                let inside = _mm_and_ps(_mm_and_ps(_mm_cmpge_ps(w0, zero_v), _mm_cmpge_ps(w1, zero_v)), _mm_cmpge_ps(w2, zero_v));
+                let inside = _mm_and_ps(
+                    _mm_and_ps(_mm_cmpge_ps(w0, zero_v), _mm_cmpge_ps(w1, zero_v)),
+                    _mm_cmpge_ps(w2, zero_v),
+                );
                 if _mm_movemask_ps(inside) != 0 {
                     let z = _mm_add_ps(_mm_add_ps(_mm_mul_ps(w0, az_v), _mm_mul_ps(w1, bz_v)), _mm_mul_ps(w2, cz_v));
                     // SAFETY: `chunk` is `&mut [f32; 4]`.
@@ -1161,15 +1164,14 @@ mod simd_avx2 {
                 let w1 = _mm256_mul_ps(_mm256_sub_ps(row1_v, _mm256_mul_ps(e1y_v, _mm256_sub_ps(pxs, cx_v))), scale_v);
                 let w2 = _mm256_sub_ps(_mm256_sub_ps(one_v, w0), w1);
                 let inside = _mm256_and_ps(
-                    _mm256_and_ps(
-                        _mm256_cmp_ps::<_CMP_GE_OQ>(w0, zero_v),
-                        _mm256_cmp_ps::<_CMP_GE_OQ>(w1, zero_v),
-                    ),
+                    _mm256_and_ps(_mm256_cmp_ps::<_CMP_GE_OQ>(w0, zero_v), _mm256_cmp_ps::<_CMP_GE_OQ>(w1, zero_v)),
                     _mm256_cmp_ps::<_CMP_GE_OQ>(w2, zero_v),
                 );
                 if _mm256_movemask_ps(inside) != 0 {
-                    let z =
-                        _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(w0, az_v), _mm256_mul_ps(w1, bz_v)), _mm256_mul_ps(w2, cz_v));
+                    let z = _mm256_add_ps(
+                        _mm256_add_ps(_mm256_mul_ps(w0, az_v), _mm256_mul_ps(w1, bz_v)),
+                        _mm256_mul_ps(w2, cz_v),
+                    );
                     // SAFETY: `chunk` is `&mut [f32; 8]`.
                     let cur = unsafe { _mm256_loadu_ps(chunk.as_ptr()) };
                     let mask = _mm256_and_ps(inside, _mm256_cmp_ps::<_CMP_LT_OQ>(z, cur));
@@ -1551,7 +1553,10 @@ mod tests {
                 if std::arch::is_x86_feature_detected!("sse4.1") {
                     // SAFETY: `is_x86_feature_detected!("sse4.1")` guarantees SSE4.1 support on this CPU.
                     let sse_val = unsafe { simd_sse41::pcf4x4_interior(&simd_buf, size, x, y, wx, wy, 0.48, BIAS) };
-                    assert!((sse_val - scalar_val).abs() < 1e-6, "sse4.1 pcf mismatch at ({x},{y}): {sse_val} vs {scalar_val}");
+                    assert!(
+                        (sse_val - scalar_val).abs() < 1e-6,
+                        "sse4.1 pcf mismatch at ({x},{y}): {sse_val} vs {scalar_val}"
+                    );
                 }
             }
         }

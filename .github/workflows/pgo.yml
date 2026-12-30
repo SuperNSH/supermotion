@@ -75,12 +75,56 @@ jobs:
             libfontconfig1-dev libfreetype-dev \
             libgl-dev libegl-dev libgles-dev \
             libwayland-dev libx11-dev libvulkan-dev \
-            libzstd-dev fonts-dejavu ffmpeg mesa-vulkan-drivers \
+            libzstd-dev fonts-dejavu mesa-vulkan-drivers xz-utils \
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
-      - name: Install ffmpeg and LLVM (Windows)
+      - name: Install ffmpeg 9.1 (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          ARCH: ${{ runner.arch }}
+        run: |
+          set -euo pipefail
+          case "$ARCH" in
+            X64) url="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz" ;;
+            ARM64) url="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-linuxarm64-gpl-9.1.tar.xz" ;;
+            *) echo "unsupported arch: $ARCH" >&2; exit 1 ;;
+          esac
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --retry 3 -o "$tmp/ffmpeg.tar.xz" "$url"
+          tar -xJf "$tmp/ffmpeg.tar.xz" -C "$tmp"
+          sudo install -m 0755 "$tmp"/*/bin/ffmpeg "$tmp"/*/bin/ffprobe /usr/local/bin/
+          ffmpeg -version | head -n 1
+      - name: Install LLVM (Windows)
         if: runner.os == 'Windows'
-        run: choco install -y ffmpeg llvm --no-progress
+        run: choco install -y llvm --no-progress
+      - name: Install ffmpeg 9.1 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          ARCH: ${{ runner.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $arch = switch ($env:ARCH) {
+            'X64' { 'win64' }
+            'ARM64' { 'winarm64' }
+            default { throw "unsupported arch: $env:ARCH" }
+          }
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-$arch-gpl-9.1.zip"
+          $archive = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
+          $unpacked = Join-Path $env:RUNNER_TEMP 'ffmpeg-unpacked'
+          $binDir = Join-Path $env:RUNNER_TEMP 'ffmpeg\bin'
+          Invoke-WebRequest -Uri $url -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 5
+          Expand-Archive -Path $archive -DestinationPath $unpacked -Force
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          $found = Get-ChildItem -Path $unpacked -Recurse -File | Where-Object { $_.Name -in @('ffmpeg.exe', 'ffprobe.exe') }
+          if ($found.Count -ne 2) { throw "expected ffmpeg.exe and ffprobe.exe in $url, found $($found.Count)" }
+          foreach ($file in $found) { Copy-Item -Path $file.FullName -Destination $binDir -Force }
+          Remove-Item -Recurse -Force $archive, $unpacked
+          Add-Content -Path $env:GITHUB_PATH -Value $binDir
+          & (Join-Path $binDir 'ffmpeg.exe') -version | Select-Object -First 1
       - name: Prepare PGO workspace
         id: pgo
         shell: bash

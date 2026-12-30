@@ -28,20 +28,9 @@ impl ContactManager {
     ///
     /// Note that there will be two contact for each pair of distinct particles.
     pub fn ncontacts(&self) -> usize {
-        self.fluid_fluid_contacts
-            .iter()
-            .map(|c| c.len())
-            .sum::<usize>()
-            + self
-                .fluid_boundary_contacts
-                .iter()
-                .map(|c| c.len())
-                .sum::<usize>()
-            + self
-                .boundary_boundary_contacts
-                .iter()
-                .map(|c| c.len())
-                .sum::<usize>()
+        self.fluid_fluid_contacts.iter().map(|c| c.len()).sum::<usize>()
+            + self.fluid_boundary_contacts.iter().map(|c| c.len()).sum::<usize>()
+            + self.boundary_boundary_contacts.iter().map(|c| c.len()).sum::<usize>()
     }
 
     /// Computes all the contacts between the particles inserted on the provided spacial grid.

@@ -30,7 +30,7 @@ Inside `Scene3D`, draw the liquid and the sphere from the same bake.
 <Mesh geometry="sphere" instances={() => tank.instances("ball", frame())} material={{ color: "#ef4444" }} />
 ```
 
-Read `const tank = useBake("tank")` in the component for the sphere. `Fluid3D` reads the composition frame by default. Pass `at={() => frame()}` to use a sequence's local time.
+Read `const tank = useBake("tank")` in the component for the sphere. `Fluid3D` reads the local frame, as `tank()` does, so `Sequence`, `Freeze` and a hit stop hold both together. Pass `at` to show another frame.
 
 | Field | Default | Meaning |
 |---|---|---|
@@ -428,6 +428,7 @@ const crash = () => ({
 
 | `FractureOptions` | Default | Notes |
 |---|---|---|
+| `name` | file stem | Prefix for the piece names (`name-0`, `name-1`). Give each a `name` when a bake holds more than one of the same file. Files with the same name in different folders clash too. |
 | `pieces` | 24 | 2 to 200. Fewer come back when a piece would hold no surface. |
 | `at` | the middle | Half the pieces gather round this point, so they are smaller there. Put it where the hit lands. |
 | `spread` | a quarter of `size` | How far from `at` they gather: a number, or one per axis. |

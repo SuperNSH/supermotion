@@ -59,68 +59,54 @@ impl NonPressureForce for ArtificialViscosity {
         let velocities = &fluid.velocities;
         let _0_5: Real = na::convert::<_, Real>(0.5);
 
-        par_iter_mut!(fluid.accelerations)
-            .enumerate()
-            .for_each(|(i, acceleration)| {
-                let mut fluid_acc = Vector::zeros();
-                let mut boundary_acc = Vector::zeros();
+        par_iter_mut!(fluid.accelerations).enumerate().for_each(|(i, acceleration)| {
+            let mut fluid_acc = Vector::zeros();
+            let mut boundary_acc = Vector::zeros();
 
-                if self.fluid_viscosity_coefficient != na::zero::<Real>() {
-                    for c in fluid_fluid_contacts
-                        .particle_contacts(i)
-                        .read()
-                        .unwrap()
-                        .iter()
-                    {
-                        if c.i_model == c.j_model {
-                            let r_ij = positions[c.i] - positions[c.j];
-                            let v_ij = velocities[c.i] - velocities[c.j];
-                            let vr = r_ij.dot(&v_ij);
-
-                            if vr < na::zero::<Real>() {
-                                let density_average = (densities[c.i] + densities[c.j]) * _0_5;
-                                let eta2 =
-                                    kernel_radius * kernel_radius * na::convert::<_, Real>(0.01);
-                                let mu_ij = kernel_radius * vr / (r_ij.norm_squared() + eta2);
-
-                                fluid_acc += c.gradient
-                                    * (fluid_viscosity_coefficient
-                                        * (speed_of_sound * alpha * mu_ij - beta * mu_ij * mu_ij)
-                                        * (volumes[c.j] * density0 / density_average));
-                            }
-                        }
-                    }
-                }
-
-                if self.boundary_viscosity_coefficient != na::zero::<Real>() {
-                    for c in fluid_boundaries_contacts
-                        .particle_contacts(i)
-                        .read()
-                        .unwrap()
-                        .iter()
-                    {
-                        let r_ij = positions[c.i] - boundaries[c.j_model].positions[c.j];
-                        let v_ij = velocities[c.i] - boundaries[c.j_model].velocities[c.j];
+            if self.fluid_viscosity_coefficient != na::zero::<Real>() {
+                for c in fluid_fluid_contacts.particle_contacts(i).read().unwrap().iter() {
+                    if c.i_model == c.j_model {
+                        let r_ij = positions[c.i] - positions[c.j];
+                        let v_ij = velocities[c.i] - velocities[c.j];
                         let vr = r_ij.dot(&v_ij);
 
                         if vr < na::zero::<Real>() {
-                            let density_average = densities[c.i];
+                            let density_average = (densities[c.i] + densities[c.j]) * _0_5;
                             let eta2 = kernel_radius * kernel_radius * na::convert::<_, Real>(0.01);
                             let mu_ij = kernel_radius * vr / (r_ij.norm_squared() + eta2);
 
-                            boundary_acc += c.gradient
-                                * (boundary_viscosity_coefficient
+                            fluid_acc += c.gradient
+                                * (fluid_viscosity_coefficient
                                     * (speed_of_sound * alpha * mu_ij - beta * mu_ij * mu_ij)
-                                    * (boundaries[c.j_model].volumes[c.j] * density0
-                                        / density_average));
-                            let mi = volumes[c.i] * density0;
-                            boundaries[c.j_model].apply_force(c.j, boundary_acc * -mi);
+                                    * (volumes[c.j] * density0 / density_average));
                         }
                     }
                 }
+            }
 
-                *acceleration += fluid_acc + boundary_acc;
-            })
+            if self.boundary_viscosity_coefficient != na::zero::<Real>() {
+                for c in fluid_boundaries_contacts.particle_contacts(i).read().unwrap().iter() {
+                    let r_ij = positions[c.i] - boundaries[c.j_model].positions[c.j];
+                    let v_ij = velocities[c.i] - boundaries[c.j_model].velocities[c.j];
+                    let vr = r_ij.dot(&v_ij);
+
+                    if vr < na::zero::<Real>() {
+                        let density_average = densities[c.i];
+                        let eta2 = kernel_radius * kernel_radius * na::convert::<_, Real>(0.01);
+                        let mu_ij = kernel_radius * vr / (r_ij.norm_squared() + eta2);
+
+                        boundary_acc += c.gradient
+                            * (boundary_viscosity_coefficient
+                                * (speed_of_sound * alpha * mu_ij - beta * mu_ij * mu_ij)
+                                * (boundaries[c.j_model].volumes[c.j] * density0 / density_average));
+                        let mi = volumes[c.i] * density0;
+                        boundaries[c.j_model].apply_force(c.j, boundary_acc * -mi);
+                    }
+                }
+            }
+
+            *acceleration += fluid_acc + boundary_acc;
+        })
     }
 
     fn apply_permutation(&mut self, _: &[usize]) {}

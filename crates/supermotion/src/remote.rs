@@ -1028,7 +1028,8 @@ pub(crate) fn local_fonts_matching(dir: &Path, family: &str) -> Result<Vec<Local
     for path in sorted_font_paths(dir)? {
         let found = font_family_of_file(&path)?;
         if found.eq_ignore_ascii_case(family) {
-            let bytes = std::fs::read(&path).map_err(|error| Error::io(format!("reading {}", path.display()), error))?;
+            let bytes =
+                std::fs::read(&path).map_err(|error| Error::io(format!("reading {}", path.display()), error))?;
             fonts.push(LocalFont { family: found, path, bytes });
         }
     }

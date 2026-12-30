@@ -1,3 +1,4 @@
+import { parseColor } from "./color-parse";
 import { Layer } from "./layer";
 import {
   type ClipPlane3D,
@@ -32,6 +33,8 @@ type Screen = { width: number; height: number };
 const MAX_DEPTH = 4;
 const OCCLUDER_ID = 254;
 const SILL_OVERLAP = 1e-3;
+const SILL_SHARE = 0.02;
+const BLURRED_SILL_SHARE = 0.12;
 const OFFSCREEN_MARGIN = 0.25;
 
 function turned([x, y, z]: Vec3, degrees: number): Vec3 {
@@ -61,9 +64,9 @@ function sideOf(at: Vec3, end: PortalEnd3D): 1 | -1 {
   return turned(minus(at, end.at), -end.yaw)[2] < 0 ? -1 : 1;
 }
 
-function facingPlane(end: PortalEnd3D, side: 1 | -1): ClipPlane3D {
+function facingPlane(end: PortalEnd3D, side: 1 | -1, overlap = SILL_OVERLAP): ClipPlane3D {
   const [x, y, z] = turned([0, 0, side], end.yaw);
-  return [x, y, z, SILL_OVERLAP - (x * end.at[0] + y * end.at[1] + z * end.at[2])];
+  return [x, y, z, overlap - (x * end.at[0] + y * end.at[1] + z * end.at[2])];
 }
 
 function isBehind([x, y, z, offset]: ClipPlane3D, at: Vec3): boolean {
@@ -98,10 +101,21 @@ function otherWay(link: number): number {
   return link ^ 1;
 }
 
-function throughView({ camera, clipPlanes }: ShotView3D, link: Link, ownPlanes: number): ShotView3D {
+function isClearBackground(background: unknown): boolean {
+  if (background === undefined || background === null) return true;
+  if (typeof background === "string") return background !== "environment" && parseColor(background, "Portal3D")[3] < 1;
+  if (Array.isArray(background)) return background.length === 4 && Number(background[3]) < 1;
+  return false;
+}
+
+function throughView({ camera, clipPlanes }: ShotView3D, link: Link, ownPlanes: number, blurred: boolean): ShotView3D {
   const up = turned(camera.up ?? [0, 1, 0], halfTurnBetween(link.from, link.to));
   const moved: Camera3D = { ...camera, up, position: throughPoint(camera.position, link), target: throughPoint(camera.target, link) };
-  return { camera: moved, clipPlanes: [...clipPlanes.slice(0, ownPlanes), facingPlane(link.to, sideOf(camera.position, link.from))] };
+  // why: antialiasing and blur read past the sill, so the far floor must go on a few pixels in front of it.
+  const share = blurred ? BLURRED_SILL_SHARE : SILL_SHARE;
+  const overlap = Math.max(SILL_OVERLAP, share * Math.hypot(...minus(camera.position, link.from.at)));
+  const cut = facingPlane(link.to, sideOf(camera.position, link.from), overlap);
+  return { camera: moved, clipPlanes: [...clipPlanes.slice(0, ownPlanes), cut] };
 }
 
 function corners({ from, size: [width, height] }: Link): Vec3[] {
@@ -145,6 +159,7 @@ type OpeningsProps = {
   links: () => Link[];
   count: number;
   ownPlanes: () => number;
+  blurred: () => boolean;
   screen: () => Screen;
   view: () => ShotView3D;
   exit: number | null;
@@ -152,12 +167,12 @@ type OpeningsProps = {
 };
 
 function Openings(props: OpeningsProps) {
-  const { picture, links, count, ownPlanes, screen, view, exit, depth } = props;
+  const { picture, links, count, ownPlanes, blurred, screen, view, exit, depth } = props;
   const open = Array.from({ length: count }, (_, index) => index).filter((index) => index !== exit);
   return (
     <>
       {open.map((index) => {
-        const next = () => throughView(view(), links()[index], ownPlanes());
+        const next = () => throughView(view(), links()[index], ownPlanes(), blurred());
         const Fills = () => (
           <>
             {open.map((other) => (
@@ -198,14 +213,39 @@ export function Portal3D(props: Portal3DProps) {
   };
   const view = () => viewOf(component, props.scene);
   const screen = () => ({ width: read(props.scene.width), height: read(props.scene.height) });
+  const plain = picture();
+  let base = plain;
+  if (isClearBackground(read(props.scene.background))) {
+    const allIndices = Array.from({ length: count }, (_, index) => index);
+    const AllDoors = () => (
+      <>
+        {allIndices.map((index) => (
+          <If when={mayShow(links()[index], view(), screen())}>
+            {() => <DoorFill link={links()[index]} objectId={MATTE_ONLY_ID} />}
+          </If>
+        ))}
+      </>
+    );
+    base = (
+      <Layer
+        matte={{
+          element: picture({ output: { kind: "matte", ids: [MATTE_ONLY_ID] }, view, extra: () => <AllDoors /> }),
+          invert: true,
+        }}
+      >
+        {plain}
+      </Layer>
+    );
+  }
   return (
     <ShotBox scene={props.scene}>
-      {picture()}
+      {base}
       <Openings
         picture={picture}
         links={links}
         count={count}
         ownPlanes={() => view().clipPlanes.length}
+        blurred={() => read(props.scene.dof) !== undefined}
         screen={screen}
         view={view}
         exit={null}

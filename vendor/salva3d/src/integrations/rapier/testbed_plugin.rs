@@ -14,20 +14,8 @@ use std::collections::HashMap;
 
 pub const FLUIDS_RENDERING_MAP: [(&str, FluidsRenderingMode); 3] = [
     ("Static", FluidsRenderingMode::StaticColor),
-    (
-        "Velocity Color",
-        FluidsRenderingMode::VelocityColor {
-            min: 0.0,
-            max: 50.0,
-        },
-    ),
-    (
-        "Velocity Arrows",
-        FluidsRenderingMode::VelocityArrows {
-            min: 0.0,
-            max: 50.0,
-        },
-    ),
+    ("Velocity Color", FluidsRenderingMode::VelocityColor { min: 0.0, max: 50.0 }),
+    ("Velocity Arrows", FluidsRenderingMode::VelocityArrows { min: 0.0, max: 50.0 }),
 ];
 
 const SETTINGS_RENDER_BOUNDARIES: &str = "Fluid render boundaries";
@@ -150,8 +138,7 @@ impl FluidsTestbedPlugin {
     /// Call this right after `world.step()`.
     pub fn step(&mut self, world: &mut PhysicsWorld) {
         let dt = world.integration_parameters.dt;
-        self.fluids_pipeline
-            .step(&world.gravity, dt, &world.colliders, &mut world.bodies);
+        self.fluids_pipeline.step(&world.gravity, dt, &world.colliders, &mut world.bodies);
     }
 
     /// Renders the fluid (and optionally boundary) particles as instanced
@@ -159,10 +146,7 @@ impl FluidsTestbedPlugin {
     ///
     /// Call this once per frame.
     pub fn draw(&mut self, viewer: &mut TestbedViewer) {
-        let draw_velocities = matches!(
-            self.fluids_rendering_mode,
-            FluidsRenderingMode::VelocityArrows { .. }
-        );
+        let draw_velocities = matches!(self.fluids_rendering_mode, FluidsRenderingMode::VelocityArrows { .. });
 
         // Collect one instance per particle (and the velocity arrows, drawn
         // separately in immediate mode).
@@ -186,12 +170,10 @@ impl FluidsTestbedPlugin {
 
         if self.render_boundary_particles {
             let default_color = Vector3::repeat(na::convert::<_, Real>(0.5));
-            let diameter =
-                Self::particle_diameter(self.fluids_pipeline.liquid_world.particle_radius());
+            let diameter = Self::particle_diameter(self.fluids_pipeline.liquid_world.particle_radius());
 
             for (handle, boundary) in self.fluids_pipeline.liquid_world.boundaries().iter() {
-                let color =
-                    Self::color(*self.boundary2color.get(&handle).unwrap_or(&default_color));
+                let color = Self::color(*self.boundary2color.get(&handle).unwrap_or(&default_color));
 
                 for point in &boundary.positions {
                     boundary_instances.push(Self::particle_instance(point, color, diameter));
@@ -209,11 +191,7 @@ impl FluidsTestbedPlugin {
         if self.fluids_node.is_none() {
             self.fluids_node = Some(Self::particles_node(scene));
         }
-        let _ = self
-            .fluids_node
-            .as_mut()
-            .unwrap()
-            .set_instances(&fluid_instances);
+        let _ = self.fluids_node.as_mut().unwrap().set_instances(&fluid_instances);
 
         // An empty instance list renders nothing, so this also hides the
         // boundaries when their rendering is disabled.
@@ -227,10 +205,7 @@ impl FluidsTestbedPlugin {
 
     /// A string summarizing the fluids simulation timings.
     pub fn profiling_string(&self) -> String {
-        format!(
-            "Fluids: {:.2}ms",
-            self.fluids_pipeline.liquid_world.counters.step_time.time()
-        )
+        format!("Fluids: {:.2}ms", self.fluids_pipeline.liquid_world.counters.step_time.time())
     }
 
     fn color(color: Vector3<Real>) -> Color {
@@ -238,42 +213,27 @@ impl FluidsTestbedPlugin {
     }
 
     fn fluid_color(&self, handle: FluidHandle, velocity: &Vector<Real>) -> Color {
-        let base = *self
-            .f2color
-            .get(&handle)
-            .unwrap_or(&self.default_fluid_color);
+        let base = *self.f2color.get(&handle).unwrap_or(&self.default_fluid_color);
 
         match self.fluids_rendering_mode {
             FluidsRenderingMode::StaticColor => Self::color(base),
-            FluidsRenderingMode::VelocityColor { min, max }
-            | FluidsRenderingMode::VelocityArrows { min, max } => {
+            FluidsRenderingMode::VelocityColor { min, max } | FluidsRenderingMode::VelocityArrows { min, max } => {
                 Self::color(Self::velocity_tinted_color(base, velocity, min, max))
             }
         }
     }
 
-    fn velocity_tinted_color(
-        base: Vector3<Real>,
-        velocity: &Vector<Real>,
-        min: Real,
-        max: Real,
-    ) -> Vector3<Real> {
+    fn velocity_tinted_color(base: Vector3<Real>, velocity: &Vector<Real>, min: Real, max: Real) -> Vector3<Real> {
         let range = max - min;
 
         if range <= na::zero() {
             return base;
         }
 
-        let factor = ((velocity.norm() - min) / range)
-            .max(na::zero())
-            .min(na::one());
+        let factor = ((velocity.norm() - min) / range).max(na::zero()).min(na::one());
         let inv_factor = na::one::<Real>() - factor;
 
-        Vector3::new(
-            base.x * inv_factor + factor,
-            base.y * inv_factor,
-            base.z * inv_factor,
-        )
+        Vector3::new(base.x * inv_factor + factor, base.y * inv_factor, base.z * inv_factor)
     }
 
     fn particle_diameter(radius: Real) -> f32 {
@@ -287,10 +247,7 @@ impl FluidsTestbedPlugin {
     }
 
     fn rendering_mode_index(&self) -> usize {
-        FLUIDS_RENDERING_MAP
-            .iter()
-            .position(|(_, mode)| *mode == self.fluids_rendering_mode)
-            .unwrap_or(0)
+        FLUIDS_RENDERING_MAP.iter().position(|(_, mode)| *mode == self.fluids_rendering_mode).unwrap_or(0)
     }
 
     fn get_clamped_u32_setting(
@@ -300,9 +257,7 @@ impl FluidsTestbedPlugin {
         min: u32,
         max: u32,
     ) -> u32 {
-        let value = settings
-            .get_or_set_u32(key, default.clamp(min, max), min..=max)
-            .clamp(min, max);
+        let value = settings.get_or_set_u32(key, default.clamp(min, max), min..=max).clamp(min, max);
         settings.set_u32(key, value, min..=max);
         value
     }
@@ -314,15 +269,9 @@ impl FluidsTestbedPlugin {
         self.render_boundary_particles =
             settings.get_or_set_bool(SETTINGS_RENDER_BOUNDARIES, self.render_boundary_particles);
 
-        let rendering_options = FLUIDS_RENDERING_MAP
-            .iter()
-            .map(|(name, _)| (*name).to_string())
-            .collect();
-        let rendering_mode = settings.get_or_set_string(
-            SETTINGS_RENDERING_MODE,
-            self.rendering_mode_index(),
-            rendering_options,
-        );
+        let rendering_options = FLUIDS_RENDERING_MAP.iter().map(|(name, _)| (*name).to_string()).collect();
+        let rendering_mode =
+            settings.get_or_set_string(SETTINGS_RENDERING_MODE, self.rendering_mode_index(), rendering_options);
 
         if let Some((_, mode)) = FLUIDS_RENDERING_MAP.get(rendering_mode) {
             self.fluids_rendering_mode = *mode;
@@ -358,8 +307,7 @@ impl FluidsTestbedPlugin {
             self.fluids_pipeline.liquid_world.boundary_force_coefficient as f32,
             0.0..=1.0,
         );
-        self.fluids_pipeline.liquid_world.boundary_force_coefficient =
-            na::convert::<_, Real>(boundary_force);
+        self.fluids_pipeline.liquid_world.boundary_force_coefficient = na::convert::<_, Real>(boundary_force);
 
         let dfsph_parameters = DfsphParameters {
             min_pressure_iter: self.dfsph_parameters.min_pressure_iter,
@@ -383,23 +331,18 @@ impl FluidsTestbedPlugin {
     /// a dedicated window over the testbed's settings panel.
     pub fn update_ui(&mut self, ui_context: &egui::Context) {
         let _ = egui::Window::new("Fluids").show(ui_context, |ui| {
-            let _ = ui.checkbox(
-                &mut self.render_boundary_particles,
-                "Render boundary particles",
-            );
+            let _ = ui.checkbox(&mut self.render_boundary_particles, "Render boundary particles");
 
             let selected = FLUIDS_RENDERING_MAP
                 .iter()
                 .find_map(|(name, mode)| (*mode == self.fluids_rendering_mode).then_some(*name))
                 .unwrap_or("Custom");
 
-            let _ = egui::ComboBox::from_label("Rendering mode")
-                .selected_text(selected)
-                .show_ui(ui, |ui| {
-                    for (name, mode) in FLUIDS_RENDERING_MAP {
-                        let _ = ui.selectable_value(&mut self.fluids_rendering_mode, mode, name);
-                    }
-                });
+            let _ = egui::ComboBox::from_label("Rendering mode").selected_text(selected).show_ui(ui, |ui| {
+                for (name, mode) in FLUIDS_RENDERING_MAP {
+                    let _ = ui.selectable_value(&mut self.fluids_rendering_mode, mode, name);
+                }
+            });
         });
     }
 
@@ -450,23 +393,13 @@ impl FluidsTestbedPlugin {
     }
 
     #[cfg(feature = "dim2")]
-    fn draw_velocity(
-        window: &mut Window,
-        point: &Vector<Real>,
-        velocity: &Vector<Real>,
-        color: Color,
-    ) {
+    fn draw_velocity(window: &mut Window, point: &Vector<Real>, velocity: &Vector<Real>, color: Color) {
         let end = *point + *velocity * na::convert::<_, Real>(0.02);
         window.draw_line_2d(Self::point(point), Self::point(&end), color, 1.5);
     }
 
     #[cfg(feature = "dim3")]
-    fn draw_velocity(
-        window: &mut Window,
-        point: &Vector<Real>,
-        velocity: &Vector<Real>,
-        color: Color,
-    ) {
+    fn draw_velocity(window: &mut Window, point: &Vector<Real>, velocity: &Vector<Real>, color: Color) {
         let end = *point + *velocity * na::convert::<_, Real>(0.02);
         window.draw_line(Self::point(point), Self::point(&end), color, 1.5, false);
     }

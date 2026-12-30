@@ -558,9 +558,7 @@ fn raw(text: &str) -> Vec<String> {
     let mut current = String::new();
     let mut previous = ' ';
     for c in text.chars() {
-        if c.is_ascii_uppercase()
-            && (previous.is_ascii_lowercase() || previous.is_ascii_digit())
-            && !current.is_empty()
+        if c.is_ascii_uppercase() && (previous.is_ascii_lowercase() || previous.is_ascii_digit()) && !current.is_empty()
         {
             tokens.push(std::mem::take(&mut current));
         }
@@ -609,11 +607,7 @@ fn token(word: &str, stemmed: &str, within: &WordSet, weight: f64) -> f64 {
     if second == Match::Exact {
         return weight;
     }
-    if word.len() >= 3 && (first == Match::Prefix || second == Match::Prefix) {
-        weight / 2.0
-    } else {
-        0.0
-    }
+    if word.len() >= 3 && (first == Match::Prefix || second == Match::Prefix) { weight / 2.0 } else { 0.0 }
 }
 
 fn score_text(query: &Query, target: &TextIndex, weight: f64) -> f64 {
@@ -662,11 +656,7 @@ fn score_keywords(query: &Query, phrases: &[KeywordPhrase]) -> f64 {
 }
 
 fn score_doc(query: &Query, doc: &DocIndex) -> i64 {
-    let cover: f64 = query
-        .terms
-        .iter()
-        .map(|term| token(&term.word, &term.stemmed, &doc.words, 1.0) * term.idf)
-        .sum();
+    let cover: f64 = query.terms.iter().map(|term| token(&term.word, &term.stemmed, &doc.words, 1.0) * term.idf).sum();
     let total = cover * 3.0
         + score_keywords(query, &doc.phrases)
         + score_text(query, &doc.name, 10.0)

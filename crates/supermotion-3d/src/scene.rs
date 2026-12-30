@@ -164,8 +164,8 @@ pub(crate) fn check_lights(lights: &[Light]) -> Result<()> {
                 light.shadow_normal_bias
             )));
         }
-        if !(1..=4).contains(&light.shadow_cascades) {
-            return Err(Error::new(format!("Light: shadowCascades must be 1 to 4, not {}", light.shadow_cascades)));
+        if light.shadow_cascades != 1 {
+            return Err(Error::new("Light: shadowCascades is not drawn yet; use shadowBounds and shadowMapSize"));
         }
         if matches!(light.kind, LightKind::RectArea { .. }) {
             rect_area_basis(light)?;
@@ -450,6 +450,7 @@ impl PartialEq for ShaderMaterial {
                     && ta.rotation.to_bits() == tb.rotation.to_bits()
                     && ta.flip_y == tb.flip_y
                     && ta.anisotropy == tb.anisotropy
+                    && ta.mipmaps == tb.mipmaps
                     && (Arc::ptr_eq(ta, tb) || ta.pixel_digest() == tb.pixel_digest())
             })
     }
@@ -808,6 +809,30 @@ fn check_wgsl_names(names: &[(String, bool)], what: &str, reserved: &[&str]) -> 
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct MipLevel {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba8: Arc<[u8]>,
+    texels: OnceLock<Box<[Vec4]>>,
+}
+
+impl MipLevel {
+    fn new(width: u32, height: u32, rgba8: Arc<[u8]>) -> Self {
+        Self { width, height, rgba8, texels: OnceLock::new() }
+    }
+
+    pub(crate) fn texels(&self, linear: bool) -> &[Vec4] {
+        self.texels.get_or_init(
+            || {
+                if linear { decode_linear_rgba8(&self.rgba8) } else { decode_srgb_rgba8(&self.rgba8) }
+            },
+        )
+    }
+}
+
+type Ktx2Mips = Arc<[(u32, u32, Arc<[u8]>)]>;
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Texture {
@@ -824,10 +849,95 @@ pub struct Texture {
     pub uv_set: u8,
     pub flip_y: bool,
     pub anisotropy: u16,
+    pub mipmaps: Option<bool>,
     pub(crate) raw_rgba8: Option<Arc<[u8]>>,
     unconverted_rgba8: Option<Arc<[u8]>>,
+    ktx2_mips: Option<Ktx2Mips>,
     texels: Arc<OnceLock<Box<[Vec4]>>>,
+    color_mips: Arc<OnceLock<Arc<[MipLevel]>>>,
+    normal_mips: Arc<OnceLock<Arc<[MipLevel]>>>,
     pixel_digest: Arc<OnceLock<[u8; 32]>>,
+}
+
+fn encode_rgba8(texels: &[Vec4], linear: bool) -> Arc<[u8]> {
+    let encoded: Vec<u8> = texels
+        .iter()
+        .flat_map(|texel| {
+            let encode = |channel: f32| {
+                let v = if linear { channel.clamp(0.0, 1.0) } else { linear_to_srgb(channel.clamp(0.0, 1.0)) };
+                (v * 255.0).round() as u8
+            };
+            [encode(texel.x), encode(texel.y), encode(texel.z), (texel.w.clamp(0.0, 1.0) * 255.0).round() as u8]
+        })
+        .collect();
+    Arc::from(encoded)
+}
+
+fn downsample_mip_rgba8(src: &[u8], src_w: u32, src_h: u32, linear: bool, normal_map: bool) -> (u32, u32, Arc<[u8]>) {
+    let dst_w = (src_w / 2).max(1);
+    let dst_h = (src_h / 2).max(1);
+    let lut = srgb_u8_to_linear_lut();
+    let mut dst = Vec::with_capacity((dst_w * dst_h * 4) as usize);
+    let read_chan = |byte: u8| if linear { f32::from(byte) / 255.0 } else { lut[usize::from(byte)] };
+    let write_chan = |value: f32| {
+        let clamped = value.clamp(0.0, 1.0);
+        let encoded = if linear { clamped } else { linear_to_srgb(clamped) };
+        (encoded * 255.0).round() as u8
+    };
+    for oy in 0..dst_h {
+        let sy0 = oy * 2;
+        let sy1 = (sy0 + 1).min(src_h - 1);
+        for ox in 0..dst_w {
+            let sx0 = ox * 2;
+            let sx1 = (sx0 + 1).min(src_w - 1);
+            let coords = [(sx0, sy0), (sx1, sy0), (sx0, sy1), (sx1, sy1)];
+            if normal_map {
+                let mut sum_n = Vec3::ZERO;
+                let mut sum_a = 0.0f32;
+                for (sx, sy) in coords {
+                    let i = ((sy * src_w + sx) * 4) as usize;
+                    sum_n += Vec3::new(
+                        f32::from(src[i]) / 255.0 * 2.0 - 1.0,
+                        f32::from(src[i + 1]) / 255.0 * 2.0 - 1.0,
+                        f32::from(src[i + 2]) / 255.0 * 2.0 - 1.0,
+                    );
+                    sum_a += f32::from(src[i + 3]) / 255.0;
+                }
+                let n = sum_n.normalize_or(Vec3::Z);
+                dst.extend([
+                    ((n.x * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+                    ((n.y * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+                    ((n.z * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+                    ((sum_a * 0.25).clamp(0.0, 1.0) * 255.0).round() as u8,
+                ]);
+            } else {
+                let mut sum_rgb = Vec3::ZERO;
+                let mut sum_a = 0.0f32;
+                for (sx, sy) in coords {
+                    let i = ((sy * src_w + sx) * 4) as usize;
+                    let a = f32::from(src[i + 3]) / 255.0;
+                    sum_rgb += Vec3::new(read_chan(src[i]), read_chan(src[i + 1]), read_chan(src[i + 2])) * a;
+                    sum_a += a;
+                }
+                let avg_a = sum_a * 0.25;
+                let rgb = if sum_a > 1e-6 { sum_rgb / sum_a } else { Vec3::ZERO };
+                dst.extend([
+                    write_chan(rgb.x),
+                    write_chan(rgb.y),
+                    write_chan(rgb.z),
+                    (avg_a.clamp(0.0, 1.0) * 255.0).round() as u8,
+                ]);
+            }
+        }
+    }
+    (dst_w, dst_h, Arc::from(dst))
+}
+
+fn ktx2_mips_from_vec(mips: Vec<(u32, u32, Vec<u8>)>) -> Option<Ktx2Mips> {
+    if mips.is_empty() {
+        return None;
+    }
+    Some(Arc::from(mips.into_iter().map(|(w, h, bytes)| (w, h, Arc::from(bytes))).collect::<Vec<_>>()))
 }
 
 pub(crate) fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
@@ -867,6 +977,48 @@ fn decode_linear_rgba8(rgba: &[u8]) -> Box<[Vec4]> {
 }
 
 impl Texture {
+    pub fn use_mipmaps(&self) -> bool {
+        self.mipmaps.unwrap_or(self.filter == TextureFilter::Linear)
+    }
+
+    pub fn effective_anisotropy(&self) -> u16 {
+        if self.use_mipmaps() && self.filter == TextureFilter::Linear { self.anisotropy.clamp(1, 16) } else { 1 }
+    }
+
+    pub(crate) fn mip_chain(&self, normal_map: bool) -> Arc<[MipLevel]> {
+        let level0 = || self.raw_rgba8.as_ref().map_or_else(|| encode_rgba8(self.texels(), self.linear), Arc::clone);
+        if !self.use_mipmaps() || (self.width <= 1 && self.height <= 1) {
+            return Arc::from([MipLevel::new(self.width, self.height, level0())]);
+        }
+        let cache = if normal_map { &self.normal_mips } else { &self.color_mips };
+        Arc::clone(cache.get_or_init(|| {
+            let mut levels = vec![MipLevel::new(self.width, self.height, level0())];
+            let (mut w, mut h) = (self.width, self.height);
+            if let Some(authored) = &self.ktx2_mips {
+                for (mw, mh, bytes) in authored.iter() {
+                    let expected_w = (w / 2).max(1);
+                    let expected_h = (h / 2).max(1);
+                    if *mw != expected_w || *mh != expected_h {
+                        break;
+                    }
+                    levels.push(MipLevel::new(*mw, *mh, Arc::clone(bytes)));
+                    w = *mw;
+                    h = *mh;
+                }
+            }
+            while w > 1 || h > 1 {
+                let (next_w, next_h, next_rgba) = {
+                    let prev = levels.last().expect("mip chain starts with level 0");
+                    downsample_mip_rgba8(&prev.rgba8, prev.width, prev.height, self.linear, normal_map)
+                };
+                levels.push(MipLevel::new(next_w, next_h, next_rgba));
+                w = next_w;
+                h = next_h;
+            }
+            Arc::from(levels)
+        }))
+    }
+
     pub fn texels(&self) -> &[Vec4] {
         self.texels.get_or_init(|| {
             let Some(raw) = &self.raw_rgba8 else {
@@ -903,10 +1055,14 @@ impl Texture {
             linear: false,
             uv_set: 0,
             flip_y: false,
-            anisotropy: 1,
+            anisotropy: 8,
+            mipmaps: None,
             raw_rgba8: Some(Arc::from(rgba)),
             unconverted_rgba8: None,
+            ktx2_mips: None,
             texels: Arc::default(),
+            color_mips: Arc::default(),
+            normal_mips: Arc::default(),
             pixel_digest: Arc::default(),
         })
     }
@@ -938,27 +1094,37 @@ impl Texture {
             linear: true,
             uv_set: 0,
             flip_y: false,
-            anisotropy: 1,
+            anisotropy: 8,
+            mipmaps: None,
             raw_rgba8: Some(Arc::from(rgba)),
             unconverted_rgba8: None,
+            ktx2_mips: None,
             texels: Arc::default(),
+            color_mips: Arc::default(),
+            normal_mips: Arc::default(),
             pixel_digest: Arc::default(),
         })
     }
 
     pub fn from_encoded(bytes: &[u8]) -> Result<Self> {
-        let Decoded { width, height, rgba, icc, .. } = decode_encoded(bytes, "a texture")?;
+        let Decoded { width, height, rgba, icc, ktx2_mips, .. } = decode_encoded(bytes, "a texture")?;
+        let mips = ktx2_mips_from_vec(ktx2_mips);
         let Some(srgb) = icc.and_then(|icc| to_srgb(&rgba, &icc)) else {
-            return Self::from_srgb_rgba8_owned(width, height, rgba);
+            let mut texture = Self::from_srgb_rgba8_owned(width, height, rgba)?;
+            texture.ktx2_mips = mips;
+            return Ok(texture);
         };
         let mut texture = Self::from_srgb_rgba8_owned(width, height, srgb)?;
         texture.unconverted_rgba8 = Some(Arc::from(rgba));
+        texture.ktx2_mips = mips;
         Ok(texture)
     }
 
     pub fn from_encoded_linear(bytes: &[u8]) -> Result<Self> {
-        let Decoded { width, height, rgba, .. } = decode_encoded(bytes, "a texture")?;
-        Self::from_linear_rgba8_owned(width, height, rgba)
+        let Decoded { width, height, rgba, ktx2_mips, .. } = decode_encoded(bytes, "a texture")?;
+        let mut texture = Self::from_linear_rgba8_owned(width, height, rgba)?;
+        texture.ktx2_mips = ktx2_mips_from_vec(ktx2_mips);
+        Ok(texture)
     }
 
     pub fn as_linear_data(&self) -> Self {
@@ -981,9 +1147,13 @@ impl Texture {
                 uv_set: self.uv_set,
                 flip_y: self.flip_y,
                 anisotropy: self.anisotropy,
+                mipmaps: self.mipmaps,
                 raw_rgba8: Some(Arc::clone(raw)),
                 unconverted_rgba8: None,
+                ktx2_mips: self.ktx2_mips.clone(),
                 texels: Arc::default(),
+                color_mips: Arc::default(),
+                normal_mips: Arc::default(),
                 pixel_digest: Arc::default(),
             };
         }
@@ -1013,9 +1183,13 @@ impl Texture {
             uv_set: self.uv_set,
             flip_y: self.flip_y,
             anisotropy: self.anisotropy,
+            mipmaps: self.mipmaps,
             raw_rgba8: None,
             unconverted_rgba8: None,
+            ktx2_mips: self.ktx2_mips.clone(),
             texels: Arc::new(OnceLock::from(texels)),
+            color_mips: Arc::default(),
+            normal_mips: Arc::default(),
             pixel_digest: Arc::default(),
         }
     }
@@ -1043,6 +1217,16 @@ impl Texture {
 
     pub fn with_rotation(mut self, rotation: f32) -> Self {
         self.rotation = rotation;
+        self
+    }
+
+    pub fn with_mipmaps(mut self, mipmaps: bool) -> Self {
+        self.mipmaps = Some(mipmaps);
+        self
+    }
+
+    pub fn with_anisotropy(mut self, anisotropy: u16) -> Self {
+        self.anisotropy = anisotropy;
         self
     }
 
@@ -1096,6 +1280,7 @@ pub(crate) struct Decoded {
     pub(crate) rgba: Vec<u8>,
     pub(crate) icc: Option<Vec<u8>>,
     pub(crate) orientation: Orientation,
+    pub(crate) ktx2_mips: Vec<(u32, u32, Vec<u8>)>,
 }
 
 fn check_texture_size(width: u32, height: u32, what: &str) -> Result<()> {
@@ -1125,7 +1310,14 @@ pub(crate) fn decode_encoded(bytes: &[u8], what: &str) -> Result<Decoded> {
     let icc = decoder.icc_profile().ok().flatten();
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let rgba = DynamicImage::from_decoder(decoder).map_err(unreadable)?.into_rgba8();
-    Ok(Decoded { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw(), icc, orientation })
+    Ok(Decoded {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: rgba.into_raw(),
+        icc,
+        orientation,
+        ktx2_mips: Vec::new(),
+    })
 }
 
 fn decode_webp(bytes: &[u8], what: &str) -> Result<Decoded> {
@@ -1148,7 +1340,7 @@ fn decode_webp(bytes: &[u8], what: &str) -> Result<Decoded> {
     let icc = decoder.icc_profile().ok().flatten();
     let exif = decoder.exif_metadata().ok().flatten();
     let orientation = exif.and_then(|exif| Orientation::from_exif_chunk(&exif)).unwrap_or(Orientation::NoTransforms);
-    Ok(Decoded { width, height, rgba, icc, orientation })
+    Ok(Decoded { width, height, rgba, icc, orientation, ktx2_mips: Vec::new() })
 }
 
 fn decode_ktx2(bytes: &[u8], what: &str) -> Result<Decoded> {
@@ -1164,7 +1356,28 @@ fn decode_ktx2(bytes: &[u8], what: &str) -> Result<Decoded> {
         return Err(Error::new(format!("{what} is a KTX2 of {width}x{height} pixels, past the {MAX_KTX2_SIDE} limit")));
     }
     let rgba = texture.transcode(0, TargetFormat::Rgba32, DecodeFlags::NONE).map_err(unreadable)?;
-    Ok(Decoded { width, height, rgba, icc: None, orientation: Orientation::NoTransforms })
+    let mut ktx2_mips = Vec::new();
+    let (mut prev_w, mut prev_h) = (width, height);
+    for level in 1..texture.level_count() {
+        let expected_w = (prev_w / 2).max(1);
+        let expected_h = (prev_h / 2).max(1);
+        let Ok(info) = texture.image_level_info(level) else {
+            break;
+        };
+        if info.width != expected_w || info.height != expected_h {
+            break;
+        }
+        let Ok(bytes) = texture.transcode(level, TargetFormat::Rgba32, DecodeFlags::NONE) else {
+            break;
+        };
+        if bytes.len() != (info.width as usize) * (info.height as usize) * 4 {
+            break;
+        }
+        ktx2_mips.push((info.width, info.height, bytes));
+        prev_w = info.width;
+        prev_h = info.height;
+    }
+    Ok(Decoded { width, height, rgba, icc: None, orientation: Orientation::NoTransforms, ktx2_mips })
 }
 
 #[derive(Clone, Debug)]
@@ -3018,5 +3231,94 @@ mod tests {
         let persp = Camera { fov_y_degrees: 60.0, aspect_ratio: Some(2.0), near: 0.1, far: 50.0, ..Camera::default() };
         let expected_persp = glam::camera::rh::proj::directx::perspective(60.0f32.to_radians(), 2.0, 0.1, 50.0);
         assert_eq!(persp.projection(1.0), expected_persp);
+    }
+
+    #[test]
+    fn check_lights_rejects_shadow_cascades_other_than_one() {
+        assert!(check_lights(&[Light { shadow_cascades: 1, ..Light::default() }]).is_ok());
+        for cascades in [0, 2, 4] {
+            let err = check_lights(&[Light { shadow_cascades: cascades, ..Light::default() }])
+                .expect_err("non-1 shadow_cascades")
+                .to_string();
+            assert!(
+                err.contains("shadowCascades is not drawn yet; use shadowBounds and shadowMapSize"),
+                "{cascades}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn mipmap_generation_alpha_weights_srgb_and_renormalizes_normals() {
+        let cutout =
+            Texture::from_srgb_rgba8(2, 2, &[0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).expect("cutout");
+        let color_mips = cutout.mip_chain(false);
+        assert_eq!(color_mips.len(), 2);
+        assert_eq!((color_mips[1].width, color_mips[1].height), (1, 1));
+        assert_eq!(&*color_mips[1].rgba8, &[0, 255, 0, 64]);
+
+        let bw = Texture::from_srgb_rgba8(2, 2, &[255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255])
+            .expect("bw");
+        let bw_mips = bw.mip_chain(false);
+        let expected_srgb = (linear_to_srgb(0.5) * 255.0).round() as u8;
+        assert!((bw_mips[1].rgba8[0] as i32 - expected_srgb as i32).abs() <= 1);
+        assert_eq!(bw_mips[1].rgba8[3], 255);
+
+        let n1 = Vec3::new(0.6, 0.0, 0.8);
+        let n2 = Vec3::new(0.0, 0.6, 0.8);
+        let enc = |n: Vec3| -> [u8; 4] {
+            [
+                ((n.x * 0.5 + 0.5) * 255.0).round() as u8,
+                ((n.y * 0.5 + 0.5) * 255.0).round() as u8,
+                ((n.z * 0.5 + 0.5) * 255.0).round() as u8,
+                255,
+            ]
+        };
+        let mut normal_bytes = Vec::new();
+        for n in [n1, n2, n1, n2] {
+            normal_bytes.extend_from_slice(&enc(n));
+        }
+        let normal_tex = Texture::from_linear_rgba8(2, 2, &normal_bytes).expect("normal");
+        let color_first = normal_tex.mip_chain(false);
+        let normal_mips = normal_tex.mip_chain(true);
+        let dec = |bytes: &[u8]| {
+            Vec3::new(
+                f32::from(bytes[0]) / 255.0 * 2.0 - 1.0,
+                f32::from(bytes[1]) / 255.0 * 2.0 - 1.0,
+                f32::from(bytes[2]) / 255.0 * 2.0 - 1.0,
+            )
+        };
+        let avg_n = dec(&normal_mips[1].rgba8);
+        assert!((avg_n.length() - 1.0).abs() < 0.02, "normal mip must be renormalized: {avg_n:?}");
+        let unnorm_n = dec(&color_first[1].rgba8);
+        assert!(unnorm_n.length() < avg_n.length() - 0.02, "color and normal mip caches must stay isolated");
+
+        let npot = Texture::from_linear_rgba8(5, 3, &[128u8; 5 * 3 * 4]).expect("npot");
+        let dims: Vec<(u32, u32)> = npot.mip_chain(false).iter().map(|m| (m.width, m.height)).collect();
+        assert_eq!(dims, vec![(5, 3), (2, 1), (1, 1)]);
+
+        let linear_copy = cutout.clone().with_mipmaps(false).with_anisotropy(4).as_linear_data();
+        assert_eq!(linear_copy.mipmaps, Some(false));
+        assert_eq!(linear_copy.anisotropy, 4);
+        assert!(!linear_copy.use_mipmaps());
+        assert_eq!(linear_copy.effective_anisotropy(), 1);
+    }
+
+    #[test]
+    fn ktx2_mips_are_preserved_verbatim_and_completed_to_1x1() {
+        let mut tex = Texture::from_srgb_rgba8(4, 4, &[0u8, 0, 0, 255].repeat(16)).expect("ktx2 base");
+        let authored_l1: Arc<[u8]> = Arc::from([200u8, 10, 20, 255].repeat(4));
+        tex.ktx2_mips = Some(Arc::from([(2, 2, Arc::clone(&authored_l1))]));
+        let chain = tex.mip_chain(false);
+        assert_eq!(chain.len(), 3);
+        assert_eq!((chain[0].width, chain[0].height), (4, 4));
+        assert_eq!((chain[1].width, chain[1].height), (2, 2));
+        assert_eq!(&*chain[1].rgba8, &*authored_l1);
+        assert_eq!((chain[2].width, chain[2].height), (1, 1));
+        assert_eq!(&*chain[2].rgba8, &[200, 10, 20, 255]);
+
+        let linear = tex.as_linear_data();
+        let linear_chain = linear.mip_chain(false);
+        assert_eq!(linear_chain.len(), 3);
+        assert_eq!(&*linear_chain[1].rgba8, &*authored_l1);
     }
 }

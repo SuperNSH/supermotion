@@ -486,7 +486,8 @@ pub(super) fn filter(pixels: &[Pixel], size: (u32, u32), samples: u32, threads: 
                                 let step = (other.depth - surface.depth).abs()
                                     / (surface.slope * dist_row[dx_abs] + depth_base);
                                 let value = current[near];
-                                let shade = if has_alpha { (value.luma - center_luma).abs() * inv_light_tol } else { 0.0 };
+                                let shade =
+                                    if has_alpha { (value.luma - center_luma).abs() * inv_light_tol } else { 0.0 };
                                 let fade = (value.alpha - center.alpha).abs() * inv_alpha_tol;
                                 let light_weight = nearness * (-step - shade).exp() * value.alpha;
                                 light += value.light * light_weight;

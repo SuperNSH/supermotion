@@ -347,10 +347,7 @@ struct RenderArgs {
         help = "Allow --renderer gpu and --renderer auto to use a CPU software GPU adapter (such as SwiftShader or llvmpipe)."
     )]
     allow_software_gpu: bool,
-    #[arg(
-        long,
-        help = "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without prompting."
-    )]
+    #[arg(long, help = "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without prompting.")]
     allow_slow_cpu: bool,
     /// Device pixels per point: 0.5 renders half resolution.
     #[arg(long, default_value_t = 1.0)]
@@ -552,10 +549,7 @@ struct StripArgs {
     /// forces one, and gpu fails without a GPU.
     #[arg(long, value_enum, default_value = "auto")]
     renderer: RendererArg,
-    #[arg(
-        long,
-        help = "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without prompting."
-    )]
+    #[arg(long, help = "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without prompting.")]
     allow_slow_cpu: bool,
 }
 
@@ -659,10 +653,7 @@ struct CheckArgs {
     /// forces one, and gpu fails without a GPU.
     #[arg(long, value_enum, default_value = "auto")]
     renderer: RendererArg,
-    #[arg(
-        long,
-        help = "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without prompting."
-    )]
+    #[arg(long, help = "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without prompting.")]
     allow_slow_cpu: bool,
     /// Fall back to the system's installed fonts after the registered and bundled ones.
     #[arg(long)]
@@ -835,10 +826,7 @@ struct StillArgs {
         help = "Allow --renderer gpu and --renderer auto to use a CPU software GPU adapter (such as SwiftShader or llvmpipe)."
     )]
     allow_software_gpu: bool,
-    #[arg(
-        long,
-        help = "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without prompting."
-    )]
+    #[arg(long, help = "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without prompting.")]
     allow_slow_cpu: bool,
     /// A Studio sidecar (<entry>.studio.json) whose layers for the still's composition paint over it.
     #[arg(long, value_name = "FILE")]
@@ -873,10 +861,7 @@ struct HandoutArgs {
     /// Fall back to the system's installed fonts after the registered and bundled ones.
     #[arg(long)]
     system_fonts: bool,
-    #[arg(
-        long,
-        help = "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without prompting."
-    )]
+    #[arg(long, help = "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without prompting.")]
     allow_slow_cpu: bool,
     #[arg(long, help = "Print one JSON object: the result or an error.")]
     json: bool,
@@ -913,10 +898,7 @@ struct FramesArgs {
         help = "Allow --renderer gpu and --renderer auto to use a CPU software GPU adapter (such as SwiftShader or llvmpipe)."
     )]
     allow_software_gpu: bool,
-    #[arg(
-        long,
-        help = "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without prompting."
-    )]
+    #[arg(long, help = "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without prompting.")]
     allow_slow_cpu: bool,
     /// Device pixels per point.
     #[arg(long, default_value_t = 1.0)]
@@ -2514,12 +2496,7 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
         args.studio.as_deref(),
     )?;
     let frames = still_frames(&args.frame, &source, args.fps)?;
-    let mut scale = compiled.scale_of(
-        args.composition.as_deref(),
-        args.size,
-        args.scale.unwrap_or(1.0),
-        args.draft,
-    )?;
+    let mut scale = compiled.scale_of(args.composition.as_deref(), args.size, args.scale.unwrap_or(1.0), args.draft)?;
     let mut crop = args.crop;
     if let Some(area) = args.crop
         && args.scale.is_none()
@@ -2860,7 +2837,8 @@ fn run_strip(args: StripArgs, extensions: &Extensions) -> Result<(), Error> {
         None => sampling,
     };
     let mut compiled = CompiledEntry::new(&args.entry, extensions, None, true);
-    let mut source = compiled.review_source(args.composition, args.props.as_deref(), args.scale, args.studio.as_deref())?;
+    let mut source =
+        compiled.review_source(args.composition, args.props.as_deref(), args.scale, args.studio.as_deref())?;
     source.renderer = args.renderer.into();
     source.allow_slow_cpu = args.allow_slow_cpu;
     source.interactive_cpu_prompt = true;
@@ -2922,7 +2900,8 @@ fn run_lights(args: LightsArgs, extensions: &Extensions) -> Result<(), Error> {
 
 fn run_check(args: CheckArgs, extensions: &Extensions) -> Result<ExitCode, Error> {
     let mut compiled = CompiledEntry::new(&args.entry, extensions, None, true);
-    let mut source = compiled.review_source(args.composition, args.props.as_deref(), args.scale, args.studio.as_deref())?;
+    let mut source =
+        compiled.review_source(args.composition, args.props.as_deref(), args.scale, args.studio.as_deref())?;
     source.renderer = args.renderer.into();
     source.allow_slow_cpu = args.allow_slow_cpu;
     source.interactive_cpu_prompt = !args.json;
@@ -3270,7 +3249,8 @@ fn run_inspect(args: InspectArgs, extensions: &mut MaybeExtensions) -> Result<()
 
 fn run_inspect_composition(args: InspectArgs, extensions: &Extensions) -> Result<(), Error> {
     let mut compiled = CompiledEntry::new(&args.video, extensions, None, true);
-    let source = compiled.review_source(args.composition.clone(), args.props.as_deref(), args.scale, args.studio.as_deref())?;
+    let source =
+        compiled.review_source(args.composition.clone(), args.props.as_deref(), args.scale, args.studio.as_deref())?;
     let report = mcp::inspect_composition(&source, &args.frame, args.elements)?;
     if args.json {
         out!("{report}");
@@ -4974,7 +4954,8 @@ mod fast_exit_tests {
         let super::Cmd::Batch(args) = batch.command else { panic!("expected batch") };
         assert!(args.allow_slow_cpu);
 
-        let check = Cli::try_parse_from(["supermotion", "check", "video.tsx", "--allow-slow-cpu"]).expect("check parses");
+        let check =
+            Cli::try_parse_from(["supermotion", "check", "video.tsx", "--allow-slow-cpu"]).expect("check parses");
         let super::Cmd::Check(args) = check.command else { panic!("expected check") };
         assert!(args.allow_slow_cpu);
 

@@ -499,10 +499,10 @@ fn a_constant_volume_function_posts_a_plain_number() {
 }
 
 #[test]
-fn a_wild_volume_function_posts_between_30_and_64_points_and_a_loop() {
+fn a_wild_volume_function_posts_as_many_points_as_it_needs_and_a_loop() {
     let clip = volume_clip("wild", true);
     assert!(clip.looped);
-    assert!((31..=64).contains(&clip.envelope.len()), "{}", clip.envelope.len());
+    assert!((65..=1024).contains(&clip.envelope.len()), "{}", clip.envelope.len());
     assert_eq!(clip.envelope[0].0, 0.0);
     assert!(clip.envelope.windows(2).all(|pair| pair[0].0 < pair[1].0), "{:?}", clip.envelope);
 }
@@ -510,7 +510,7 @@ fn a_wild_volume_function_posts_between_30_and_64_points_and_a_loop() {
 #[test]
 fn a_sine_ducking_curve_is_followed_within_0_05_at_every_frame() {
     let clip = volume_clip("sine", false);
-    assert!(clip.envelope.len() <= 64, "{}", clip.envelope.len());
+    assert!(clip.envelope.len() <= 1024, "{}", clip.envelope.len());
     for frame in 0..900 {
         let time = frame as f64 / 30.0;
         let index = clip.envelope.iter().rposition(|&(point, _)| point <= time).expect("a point at or before");

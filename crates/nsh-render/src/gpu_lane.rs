@@ -15,10 +15,10 @@ use skia_safe::{
 
 #[cfg(target_os = "linux")]
 use crate::gpu_context::VulkanExternalBuffer;
-#[cfg(target_os = "linux")]
-use crate::gpu_yuv::ExternalYuv;
 #[cfg(target_os = "macos")]
 use crate::gpu_yuv::BiplanarYuv;
+#[cfg(target_os = "linux")]
+use crate::gpu_yuv::ExternalYuv;
 use crate::{
     RenderError,
     gpu::{SHARED_TEXTURE_USAGES, ShaderScratch},
@@ -576,11 +576,8 @@ impl GpuLane {
             self.shared.device().create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh 420v") });
         gpu_yuv::encode_biplanar_cached(self.shared, &mut self.biplanar_yuv, &mut encoder, src, &plane_y, &plane_uv)?;
         let done = Arc::new(AtomicBool::new(false));
-        let submission = self.shared.submit_wgpu_tracked(
-            encoder.finish(),
-            &mut self.pending_wgpu_waits,
-            Arc::clone(&done),
-        );
+        let submission =
+            self.shared.submit_wgpu_tracked(encoder.finish(), &mut self.pending_wgpu_waits, Arc::clone(&done));
         self.track_async_submission(submission.clone(), done, vec![src.clone(), plane_y, plane_uv]);
         Ok(submission)
     }
@@ -615,11 +612,8 @@ impl GpuLane {
             wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         );
         let done = Arc::new(AtomicBool::new(false));
-        let submission = self.shared.submit_wgpu_tracked(
-            encoder.finish(),
-            &mut self.pending_wgpu_waits,
-            Arc::clone(&done),
-        );
+        let submission =
+            self.shared.submit_wgpu_tracked(encoder.finish(), &mut self.pending_wgpu_waits, Arc::clone(&done));
         self.track_async_submission(submission.clone(), done, vec![fence_tex]);
         Some(submission)
     }

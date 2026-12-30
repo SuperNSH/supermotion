@@ -84,18 +84,13 @@ pub struct ParticlesContacts {
 impl ParticlesContacts {
     fn sort_contacts(&mut self) {
         for contacts in &mut self.contacts {
-            contacts
-                .get_mut()
-                .unwrap()
-                .sort_unstable_by_key(|c| (c.i_model, c.i, c.j_model, c.j));
+            contacts.get_mut().unwrap().sort_unstable_by_key(|c| (c.i_model, c.i, c.j_model, c.j));
         }
     }
 
     /// Creates an empty set of contacts.
     pub fn new() -> Self {
-        Self {
-            contacts: Vec::new(),
-        }
+        Self { contacts: Vec::new() }
     }
 
     /// The set of contacts affecting the particle `i`.
@@ -146,10 +141,7 @@ pub fn insert_fluids_to_grid(fluids: &[Fluid], grid: &mut HGrid<HGridEntry>) {
 pub fn insert_boundaries_to_grid(boundaries: &[Boundary], grid: &mut HGrid<HGridEntry>) {
     for (boundary_id, boundary) in boundaries.iter().enumerate() {
         for (particle_id, point) in boundary.positions.iter().enumerate() {
-            grid.insert(
-                &point,
-                HGridEntry::BoundaryParticle(boundary_id, particle_id),
-            );
+            grid.insert(&point, HGridEntry::BoundaryParticle(boundary_id, particle_id));
         }
     }
 }
@@ -173,33 +165,18 @@ pub fn compute_contacts(
     boundary_boundary_contacts.resize_with(boundaries.len(), || ParticlesContacts::new());
 
     for (fluid, contacts) in fluids.iter().zip(fluid_fluid_contacts.iter_mut()) {
-        contacts
-            .contacts
-            .iter_mut()
-            .for_each(|c| c.write().unwrap().clear());
-        contacts
-            .contacts
-            .resize_with(fluid.num_particles(), || RwLock::new(Vec::new()))
+        contacts.contacts.iter_mut().for_each(|c| c.write().unwrap().clear());
+        contacts.contacts.resize_with(fluid.num_particles(), || RwLock::new(Vec::new()))
     }
 
     for (fluid, contacts) in fluids.iter().zip(fluid_boundary_contacts.iter_mut()) {
-        contacts
-            .contacts
-            .iter_mut()
-            .for_each(|c| c.write().unwrap().clear());
-        contacts
-            .contacts
-            .resize_with(fluid.num_particles(), || RwLock::new(Vec::new()))
+        contacts.contacts.iter_mut().for_each(|c| c.write().unwrap().clear());
+        contacts.contacts.resize_with(fluid.num_particles(), || RwLock::new(Vec::new()))
     }
 
     for (boundary, contacts) in boundaries.iter().zip(boundary_boundary_contacts.iter_mut()) {
-        contacts
-            .contacts
-            .iter_mut()
-            .for_each(|c| c.write().unwrap().clear());
-        contacts
-            .contacts
-            .resize_with(boundary.num_particles(), || RwLock::new(Vec::new()))
+        contacts.contacts.iter_mut().for_each(|c| c.write().unwrap().clear());
+        contacts.contacts.resize_with(boundary.num_particles(), || RwLock::new(Vec::new()))
     }
 
     #[cfg(feature = "dim2")]
@@ -251,11 +228,7 @@ pub fn compute_contacts(
         }
     }
 
-    for contacts in fluid_fluid_contacts
-        .iter_mut()
-        .chain(fluid_boundary_contacts)
-        .chain(boundary_boundary_contacts)
-    {
+    for contacts in fluid_fluid_contacts.iter_mut().chain(fluid_boundary_contacts).chain(boundary_boundary_contacts) {
         contacts.sort_contacts();
     }
     counters.cd.neighborhood_search_time.pause();
@@ -281,9 +254,7 @@ fn compute_contacts_for_pair_of_cells(
                         HGridEntry::BoundaryParticle(boundary_j, particle_j) => {
                             let bi = &boundaries[*boundary_i];
                             let bj = &boundaries[*boundary_j];
-                            if *boundary_i != *boundary_j
-                                && !bi.interaction_groups.test(bj.interaction_groups)
-                            {
+                            if *boundary_i != *boundary_j && !bi.interaction_groups.test(bj.interaction_groups) {
                                 continue;
                             }
 
@@ -335,10 +306,7 @@ fn compute_contacts_for_pair_of_cells(
                                     gradient: Vector::zeros(),
                                 };
 
-                                fluid_boundary_contacts[*fluid_j].contacts[*particle_j]
-                                    .write()
-                                    .unwrap()
-                                    .push(contact);
+                                fluid_boundary_contacts[*fluid_j].contacts[*particle_j].write().unwrap().push(contact);
                             }
                         }
                     }
@@ -350,10 +318,7 @@ fn compute_contacts_for_pair_of_cells(
                     let pi = fluids[*fluid_i].positions[*particle_i];
                     let pj = if is_boundary_j {
                         let bj = &boundaries[fluid_j];
-                        if !fluids[*fluid_i]
-                            .interaction_groups
-                            .test(bj.interaction_groups)
-                        {
+                        if !fluids[*fluid_i].interaction_groups.test(bj.interaction_groups) {
                             continue;
                         }
                         boundaries[fluid_j].positions[particle_j]
@@ -381,15 +346,9 @@ fn compute_contacts_for_pair_of_cells(
                         };
 
                         if is_boundary_j {
-                            fluid_boundary_contacts[*fluid_i].contacts[*particle_i]
-                                .write()
-                                .unwrap()
-                                .push(contact);
+                            fluid_boundary_contacts[*fluid_i].contacts[*particle_i].write().unwrap().push(contact);
                         } else {
-                            fluid_fluid_contacts[*fluid_i].contacts[*particle_i]
-                                .write()
-                                .unwrap()
-                                .push(contact);
+                            fluid_fluid_contacts[*fluid_i].contacts[*particle_i].write().unwrap().push(contact);
 
                             if *curr_cell != *neighbor_cell {
                                 fluid_fluid_contacts[fluid_j].contacts[particle_j]
@@ -407,14 +366,9 @@ fn compute_contacts_for_pair_of_cells(
 
 /// Compute all the contacts between the particles of a single fluid object.
 pub fn compute_self_contacts(h: Real, fluid: &Fluid, contacts: &mut ParticlesContacts) {
-    contacts
-        .contacts
-        .iter_mut()
-        .for_each(|c| c.write().unwrap().clear());
+    contacts.contacts.iter_mut().for_each(|c| c.write().unwrap().clear());
 
-    contacts
-        .contacts
-        .resize_with(fluid.num_particles(), || RwLock::new(Vec::new()));
+    contacts.contacts.resize_with(fluid.num_particles(), || RwLock::new(Vec::new()));
 
     let mut grid = HGrid::new(h);
     for (i, particle) in fluid.positions.iter().enumerate() {
@@ -440,10 +394,7 @@ pub fn compute_self_contacts(h: Real, fluid: &Fluid, contacts: &mut ParticlesCon
                             gradient: Vector::zeros(),
                         };
 
-                        contacts.contacts[*particle_i]
-                            .write()
-                            .unwrap()
-                            .push(contact);
+                        contacts.contacts[*particle_i].write().unwrap().push(contact);
                     }
                 }
             }

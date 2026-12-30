@@ -81,11 +81,7 @@ impl CachedStillSession {
     }
 }
 
-fn collect_watched_files(
-    entry: &Path,
-    bundle: &Bundle,
-    studio_path: Option<&Path>,
-) -> Vec<(PathBuf, Option<Stamp>)> {
+fn collect_watched_files(entry: &Path, bundle: &Bundle, studio_path: Option<&Path>) -> Vec<(PathBuf, Option<Stamp>)> {
     let mut paths = Vec::new();
     paths.push(entry.to_path_buf());
     paths.push(bundle.entry().to_path_buf());
@@ -618,12 +614,7 @@ fn renderer_argument(arguments: &Value) -> Result<crate::Renderer, String> {
     }
 }
 
-fn still_tool(
-    arguments: &Value,
-    cwd: &Path,
-    extensions: &Extensions,
-    state: &mut McpState,
-) -> Result<String, String> {
+fn still_tool(arguments: &Value, cwd: &Path, extensions: &Extensions, state: &mut McpState) -> Result<String, String> {
     let entry = confined(cwd, required_text(arguments, "entry")?, true)?;
     let output = confined(cwd, required_text(arguments, "output")?, false)?;
     let studio_path = optional_text(arguments, "studio")?.map(|raw| confined(cwd, raw, true)).transpose()?;

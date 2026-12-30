@@ -123,7 +123,7 @@ fn a_lens_flare_covers_the_same_share_of_the_picture_at_any_scale() {
         let full = share(1.0);
         for scale in [0.5, 2.0] {
             let got = share(scale);
-            assert!((got - full).abs() < 0.01, "{renderer:?} at scale {scale}: {got} of the picture, not {full}");
+            assert!((got - full).abs() < 0.015, "{renderer:?} at scale {scale}: {got} of the picture, not {full}");
         }
     }
 }

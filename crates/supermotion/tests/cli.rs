@@ -79,7 +79,7 @@ fn recording_ffmpeg(dir: &Path) -> PathBuf {
     let fake = dir.join("recording-ffmpeg");
     std::fs::write(
         &fake,
-        "#!/bin/sh\ntrap 'echo got-int >> \"$NSH_FAKE_LOG\"' INT\necho $$ > \"$NSH_FAKE_PIDFILE\"\nfor last; do :; done\n: > \"$last\"\ncat > /dev/null\n",
+        "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo \"ffmpeg version 9.1\"; exit 0; fi\ntrap 'echo got-int >> \"$NSH_FAKE_LOG\"' INT\necho $$ > \"$NSH_FAKE_PIDFILE\"\nfor last; do :; done\n: > \"$last\"\ncat > /dev/null\n",
     )
     .unwrap();
     make_executable(&fake);
@@ -92,7 +92,7 @@ fn stalled_ffmpeg(dir: &Path) -> PathBuf {
     let fake = dir.join("stalled-ffmpeg");
     std::fs::write(
         &fake,
-        "#!/bin/sh\necho $$ > \"$NSH_FAKE_PIDFILE\"\nfor last; do :; done\n: > \"$last\"\nexec sleep 100\n",
+        "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo \"ffmpeg version 9.1\"; exit 0; fi\necho $$ > \"$NSH_FAKE_PIDFILE\"\nfor last; do :; done\n: > \"$last\"\nexec sleep 100\n",
     )
     .unwrap();
     make_executable(&fake);
@@ -256,7 +256,11 @@ fn a_failing_encoder_leaves_no_partial_video() {
     let dir = scratch("failing-encoder");
     let entry = write_composition(dir.path(), 320, 180);
     let fake = dir.path().join("failing-ffmpeg");
-    std::fs::write(&fake, "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\nexit 1\n").unwrap();
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo \"ffmpeg version 9.1\"; exit 0; fi\nfor last; do :; done\n: > \"$last\"\nexit 1\n",
+    )
+    .unwrap();
     make_executable(&fake);
     let output_path = dir.path().join("out.mp4");
 

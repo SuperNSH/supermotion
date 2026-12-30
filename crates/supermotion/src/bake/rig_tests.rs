@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use supermotion_3d::{ModelAsset, bake::Bake};
 
 use super::springs_tests::{bake, place, posed, puppet};
-use crate::{FrameRange, RenderJob, Renderer, render};
+use super::{Bakes, Request};
+use crate::{FrameRange, RenderJob, Renderer, assets::AssetResolver, render};
 
 const BONES: [(&str, &str, &str); 10] = [
     ("mia.Spine", "Spine", "Spine2"),
@@ -151,6 +152,99 @@ fn a_fallen_rig_gets_up_into_the_clip() {
         (49..66).map(|frame| body(&bake, "mia.Spine2", frame + 1).0.distance(body(&bake, "mia.Spine2", frame).0));
     let fastest = steps.fold(0.0, f32::max);
     assert!(fastest < 0.25, "it moves {fastest} in one frame");
+}
+
+#[test]
+fn a_ragdoll_comes_to_rest() {
+    for (around, high, speed, pull) in
+        [(1.8, 1.4, 18.0, -9.81), (11.7, 1.0, 13.0, -26.0), (20.7, 1.8, 18.0, -26.0), (25.2, 0.6, 13.0, -9.81)]
+    {
+        let (x, z) = f32::sin_cos(around);
+        let ball = json!({
+            "shape": "sphere",
+            "radius": 0.25,
+            "density": 60,
+            "positions": [x * 3.0 + 0.05, high, z * 3.0],
+            "velocity": [-x * speed, 1, -z * speed],
+        });
+        let mut hit = scene(json!({ "release": { "hit": "ball" } }), json!({ "ball": ball }));
+        hit["gravity"] = json!([0, pull, 0]);
+        let (bake, _) = bake(&hit, 420).expect("bakes");
+        assert!(body(&bake, "mia.Spine2", 419).0.y < 0.8, "it lies down");
+        for (name, ..) in BONES {
+            for frame in 300..419 {
+                let [(from, turn), (to, turned)] = [frame, frame + 1].map(|frame| body(&bake, name, frame));
+                let (way, angle) = (from.distance(to), turn.angle_between(turned).to_degrees());
+                assert!(
+                    way < 0.015 && angle < 1.5,
+                    "{name} still moves {way} and turns {angle} at {frame}, hit from {around}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_ball_hits_an_unskinned_mesh_hanging_past_a_bone_end() {
+    let mut gltf: Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/bake/puppet.gltf")).expect("parses puppet");
+    gltf["nodes"][0]["children"] = json!([1, 30]);
+    gltf["nodes"][28]["children"] = json!([29]);
+    let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::write(dir.path().join("puppet.gltf"), serde_json::to_vec(&gltf).expect("serializes"))
+        .expect("writes model");
+    let assets = AssetResolver::from_files(dir.path(), []).expect("a resolver");
+    let spec = scene(
+        json!({
+            "clips": [{ "clip": "Still" }],
+            "bones": [
+                "mixamorig:Hips",
+                "mixamorig:Spine",
+                "mixamorig:Spine2",
+                "mixamorig:Head",
+                "mixamorig:LeftUpLeg",
+                "mixamorig:LeftLeg",
+            ],
+            "release": { "hit": "ball" },
+        }),
+        json!({
+            "ball": {
+                "shape": "sphere",
+                "radius": 0.05,
+                "density": 60,
+                "positions": [0.09, 0.20, 0.6],
+                "velocity": [0, 0, -12],
+            },
+        }),
+    );
+    let request = Request { name: "mia", spec: &spec, fps: 30.0, frames: 90 };
+    let baked = Bakes::new(1 << 30).get(&request, &assets, dir.path(), &|| false).expect("bakes").bake;
+    let leg_y = body(&baked, "mia.LeftLeg", 0).0.y;
+    assert!((leg_y - 0.32).abs() < 0.01, "capsule covers the full leg mesh, got centre y={leg_y}");
+    assert!(body(&baked, "mia.Spine2", 0).0.y > 1.2);
+    assert!(body(&baked, "mia.Spine2", 89).0.y < 0.8, "ball hitting the lower half drops the rig");
+}
+
+#[test]
+fn two_balls_hitting_two_limbs_on_the_same_step_both_pass_through() {
+    let spec = scene(
+        json!({ "clips": [{ "clip": "Still" }], "release": { "hit": "balls" } }),
+        json!({
+            "balls": {
+                "shape": "sphere",
+                "radius": 0.05,
+                "density": 60,
+                "positions": [[0.09, 0.32, 1.0], [-0.09, 0.32, 1.0]],
+                "velocity": [0, 0, -12],
+            },
+        }),
+    );
+    let (baked, _) = bake(&spec, 60).expect("bakes");
+    let track = baked.track("balls").expect("a track of balls");
+    let z = [0, 1].map(|item| baked.pose(track, item, 20.0).expect("a pose").position[2]);
+    assert!(z[0] < -2.0 && z[1] < -2.0, "both balls pass through, got {z:?}");
+    assert!((z[0] - z[1]).abs() < 0.2, "both balls move alike, got {z:?}");
+    assert!(body(&baked, "mia.Spine2", 59).0.y < 0.8, "the rig falls");
 }
 
 #[test]

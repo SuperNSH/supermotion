@@ -1646,6 +1646,30 @@ fn edge_distance(weight: f32) -> f32 {
     return weight / max(gradient, 1e-8);
 }
 
+struct UvGrads {
+    duv_dx: vec2f,
+    duv_dy: vec2f,
+    duv1_dx: vec2f,
+    duv1_dy: vec2f,
+    dloc_dx: vec3f,
+    dloc_dy: vec3f,
+}
+
+fn safe_uv_coord(uv: vec2f) -> vec2f {
+    return select(vec2f(0.0), uv, uv == uv & abs(uv) < vec2f(3.0e38));
+}
+
+fn uv_grads_basic(uv: vec2f) -> UvGrads {
+    let s = safe_uv_coord(uv);
+    return UvGrads(dpdx(s), dpdy(s), vec2f(0.0), vec2f(0.0), vec3f(0.0), vec3f(0.0));
+}
+
+fn uv_grads_full(input: VertexOut) -> UvGrads {
+    let s0 = safe_uv_coord(input.uv);
+    let s1 = safe_uv_coord(input.uv1);
+    return UvGrads(dpdx(s0), dpdy(s0), dpdx(s1), dpdy(s1), dpdx(input.local), dpdy(input.local));
+}
+
 fn transform_uv(safe_uv: vec2f, repeat: vec2f, xform: vec4f) -> vec2f {
     let scaled = safe_uv * repeat;
     if xform.x == 0.0 && xform.y == 0.0 && xform.z == 1.0 && xform.w == 0.0 {
@@ -1657,36 +1681,102 @@ fn transform_uv(safe_uv: vec2f, repeat: vec2f, xform: vec4f) -> vec2f {
     );
 }
 
+fn transform_uv_grad(duv: vec2f, repeat: vec2f, xform: vec4f) -> vec2f {
+    let scaled = duv * repeat;
+    return vec2f(
+        scaled.x * xform.z - scaled.y * xform.w,
+        scaled.x * xform.w + scaled.y * xform.z,
+    );
+}
+
+fn sample_map_grad(
+    image: texture_2d<f32>,
+    image_sampler: sampler,
+    uv: vec2f,
+    duv_dx: vec2f,
+    duv_dy: vec2f,
+    repeat: vec2f,
+    xform: vec4f,
+) -> vec4f {
+    return textureSampleGrad(
+        image,
+        image_sampler,
+        transform_uv(uv, repeat, xform),
+        transform_uv_grad(duv_dx, repeat, xform),
+        transform_uv_grad(duv_dy, repeat, xform),
+    );
+}
+
 fn projected_texel(
     image: texture_2d<f32>,
     image_sampler: sampler,
     input: VertexOut,
     uv: vec2f,
+    duv_dx: vec2f,
+    duv_dy: vec2f,
+    dloc_dx: vec3f,
+    dloc_dy: vec3f,
     repeat: vec2f,
     xform: vec4f,
 ) -> vec4f {
     if (draw.flags.w & 0x2000000u) == 0u {
-        return textureSampleLevel(image, image_sampler, transform_uv(uv, repeat, xform), 0.0);
+        return sample_map_grad(image, image_sampler, uv, duv_dx, duv_dy, repeat, xform);
     }
-    let point = input.local / draw.triplanar.x;
+    let inv_size = 1.0 / draw.triplanar.x;
+    let point = input.local * inv_size;
     let normal = normalize_or(input.local_normal, vec3f(0.0, 1.0, 0.0));
     let side = select(vec3f(1.0), vec3f(-1.0), normal < vec3f(0.0));
     let half = vec2f(0.5);
-    let along_x = transform_uv(vec2f(-point.z * side.x, -point.y) + half, repeat, xform);
-    let along_y = transform_uv(vec2f(point.x, point.z * side.y) + half, repeat, xform);
-    let along_z = transform_uv(vec2f(point.x * side.z, -point.y) + half, repeat, xform);
     let sharp = (normal * normal) * (normal * normal);
     let weights = sharp / (sharp.x + sharp.y + sharp.z);
-    return textureSampleLevel(image, image_sampler, along_x, 0.0) * weights.x
-        + textureSampleLevel(image, image_sampler, along_y, 0.0) * weights.y
-        + textureSampleLevel(image, image_sampler, along_z, 0.0) * weights.z;
+    let dx = dloc_dx * inv_size;
+    let dy = dloc_dy * inv_size;
+    let cx = sample_map_grad(
+        image,
+        image_sampler,
+        vec2f(-point.z * side.x, -point.y) + half,
+        vec2f(-dx.z * side.x, -dx.y),
+        vec2f(-dy.z * side.x, -dy.y),
+        repeat,
+        xform,
+    );
+    let cy = sample_map_grad(
+        image,
+        image_sampler,
+        vec2f(point.x, point.z * side.y) + half,
+        vec2f(dx.x, dx.z * side.y),
+        vec2f(dy.x, dy.z * side.y),
+        repeat,
+        xform,
+    );
+    let cz = sample_map_grad(
+        image,
+        image_sampler,
+        vec2f(point.x * side.z, -point.y) + half,
+        vec2f(dx.x * side.z, -dx.y),
+        vec2f(dy.x * side.z, -dy.y),
+        repeat,
+        xform,
+    );
+    return cx * weights.x + cy * weights.y + cz * weights.z;
 }
 
-fn shade_opaque(input: VertexOut, normal: vec3f) -> vec4f {
+fn shade_opaque(input: VertexOut, normal: vec3f, grads: UvGrads) -> vec4f {
     var albedo = draw.color.xyz * input.color.xyz;
     if (draw.flags.w & 1u) != 0u {
-        let safe_uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
-        let texel = projected_texel(albedo_map, albedo_sampler, input, safe_uv, draw.uv_repeat_0.xy, draw.uv_xform_albedo);
+        let safe_uv = safe_uv_coord(input.uv);
+        let texel = projected_texel(
+            albedo_map,
+            albedo_sampler,
+            input,
+            safe_uv,
+            grads.duv_dx,
+            grads.duv_dy,
+            grads.dloc_dx,
+            grads.dloc_dy,
+            draw.uv_repeat_0.xy,
+            draw.uv_xform_albedo,
+        );
         albedo *= texel.xyz;
     }
     let receive = (draw.flags.w & 4u) == 0u;
@@ -2001,15 +2091,18 @@ fn fs_plain_double_unclipped(input: VertexOutPlain, @builtin(front_facing) front
     return shade_plain(input.world, normal);
 }
 
-fn shade_opaque_no_coat(input: VertexOutOpaqueNoCoat, normal: vec3f) -> vec4f {
+fn shade_opaque_no_coat(input: VertexOutOpaqueNoCoat, normal: vec3f, grads: UvGrads) -> vec4f {
     var albedo = draw.color.xyz * input.color.xyz;
     if (draw.flags.w & 1u) != 0u {
-        let safe_uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
-        let texel = textureSampleLevel(
+        let safe_uv = safe_uv_coord(input.uv);
+        let texel = sample_map_grad(
             albedo_map,
             albedo_sampler,
-            transform_uv(safe_uv, draw.uv_repeat_0.xy, draw.uv_xform_albedo),
-            0.0,
+            safe_uv,
+            grads.duv_dx,
+            grads.duv_dy,
+            draw.uv_repeat_0.xy,
+            draw.uv_xform_albedo,
         );
         albedo *= texel.xyz;
     }
@@ -2031,21 +2124,24 @@ fn shade_opaque_no_coat(input: VertexOutOpaqueNoCoat, normal: vec3f) -> vec4f {
 
 @fragment
 fn fs_opaque_no_coat(input: VertexOutOpaqueNoCoat) -> @location(0) vec4f {
+    let grads = uv_grads_basic(input.uv);
     if clipped_by_scene(input.world) {
         discard;
     }
     let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
-    return shade_opaque_no_coat(input, normal);
+    return shade_opaque_no_coat(input, normal, grads);
 }
 
 @fragment
 fn fs_opaque_no_coat_unclipped(input: VertexOutOpaqueNoCoat) -> @location(0) vec4f {
+    let grads = uv_grads_basic(input.uv);
     let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
-    return shade_opaque_no_coat(input, normal);
+    return shade_opaque_no_coat(input, normal, grads);
 }
 
 @fragment
 fn fs_opaque_no_coat_double(input: VertexOutOpaqueNoCoat, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    let grads = uv_grads_basic(input.uv);
     if clipped_by_scene(input.world) {
         discard;
     }
@@ -2054,36 +2150,40 @@ fn fs_opaque_no_coat_double(input: VertexOutOpaqueNoCoat, @builtin(front_facing)
     if front_facing == mirrored {
         normal = -normal;
     }
-    return shade_opaque_no_coat(input, normal);
+    return shade_opaque_no_coat(input, normal, grads);
 }
 
 @fragment
 fn fs_opaque_no_coat_double_unclipped(input: VertexOutOpaqueNoCoat, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    let grads = uv_grads_basic(input.uv);
     let mirrored = (draw.flags.w & 2u) != 0u;
     var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
     if front_facing == mirrored {
         normal = -normal;
     }
-    return shade_opaque_no_coat(input, normal);
+    return shade_opaque_no_coat(input, normal, grads);
 }
 
 @fragment
 fn fs_opaque(input: VertexOut) -> @location(0) vec4f {
+    let grads = uv_grads_full(input);
     if clipped_by_scene(input.world) {
         discard;
     }
     let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
-    return shade_opaque(input, normal);
+    return shade_opaque(input, normal, grads);
 }
 
 @fragment
 fn fs_opaque_unclipped(input: VertexOut) -> @location(0) vec4f {
+    let grads = uv_grads_full(input);
     let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
-    return shade_opaque(input, normal);
+    return shade_opaque(input, normal, grads);
 }
 
 @fragment
 fn fs_opaque_double(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    let grads = uv_grads_full(input);
     if clipped_by_scene(input.world) {
         discard;
     }
@@ -2092,25 +2192,37 @@ fn fs_opaque_double(input: VertexOut, @builtin(front_facing) front_facing: bool)
     if front_facing == mirrored {
         normal = -normal;
     }
-    return shade_opaque(input, normal);
+    return shade_opaque(input, normal, grads);
 }
 
 @fragment
 fn fs_opaque_double_unclipped(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    let grads = uv_grads_full(input);
     let mirrored = (draw.flags.w & 2u) != 0u;
     var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
     if front_facing == mirrored {
         normal = -normal;
     }
-    return shade_opaque(input, normal);
+    return shade_opaque(input, normal, grads);
 }
 
-fn shade_transparent(input: VertexOut, normal: vec3f) -> vec4f {
+fn shade_transparent(input: VertexOut, normal: vec3f, grads: UvGrads) -> vec4f {
     var albedo = draw.color.xyz * input.color.xyz;
     var alpha = draw.color.w * input.color.w;
     if (draw.flags.w & 1u) != 0u {
-        let safe_uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
-        let texel = projected_texel(albedo_map, albedo_sampler, input, safe_uv, draw.uv_repeat_0.xy, draw.uv_xform_albedo);
+        let safe_uv = safe_uv_coord(input.uv);
+        let texel = projected_texel(
+            albedo_map,
+            albedo_sampler,
+            input,
+            safe_uv,
+            grads.duv_dx,
+            grads.duv_dy,
+            grads.dloc_dx,
+            grads.dloc_dy,
+            draw.uv_repeat_0.xy,
+            draw.uv_xform_albedo,
+        );
         albedo *= texel.xyz;
         alpha *= texel.w;
     }
@@ -2153,21 +2265,24 @@ fn shade_transparent(input: VertexOut, normal: vec3f) -> vec4f {
 
 @fragment
 fn fs_transparent(input: VertexOut) -> @location(0) vec4f {
+    let grads = uv_grads_full(input);
     if clipped_by_scene(input.world) {
         discard;
     }
     let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
-    return shade_transparent(input, normal);
+    return shade_transparent(input, normal, grads);
 }
 
 @fragment
 fn fs_transparent_unclipped(input: VertexOut) -> @location(0) vec4f {
+    let grads = uv_grads_full(input);
     let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
-    return shade_transparent(input, normal);
+    return shade_transparent(input, normal, grads);
 }
 
 @fragment
 fn fs_transparent_double(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    let grads = uv_grads_full(input);
     if clipped_by_scene(input.world) {
         discard;
     }
@@ -2176,17 +2291,18 @@ fn fs_transparent_double(input: VertexOut, @builtin(front_facing) front_facing: 
     if front_facing == mirrored {
         normal = -normal;
     }
-    return shade_transparent(input, normal);
+    return shade_transparent(input, normal, grads);
 }
 
 @fragment
 fn fs_transparent_double_unclipped(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    let grads = uv_grads_full(input);
     let mirrored = (draw.flags.w & 2u) != 0u;
     var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
     if front_facing == mirrored {
         normal = -normal;
     }
-    return shade_transparent(input, normal);
+    return shade_transparent(input, normal, grads);
 }
 
 struct SceneFocusOut {
@@ -2415,15 +2531,27 @@ struct ShadedMain {
     thickness: f32,
 }
 
-fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
+fn shade_main(input: VertexOut, front_facing: bool, grads: UvGrads) -> ShadedMain {
     let wireframe = draw.flags.y != 0u;
     let mapped = (draw.flags.w & 0x200000u) != 0u;
-    let safe_uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
-    let safe_uv1 = select(vec2f(0.0), input.uv1, input.uv1 == input.uv1 & abs(input.uv1) < vec2f(3.0e38));
-    let emissive_uv = select(safe_uv, safe_uv1, (draw.flags.w & 0x20000u) != 0u);
-    let normal_uv = select(safe_uv, safe_uv1, (draw.flags.w & 0x40000u) != 0u);
-    let roughness_uv = select(safe_uv, safe_uv1, (draw.flags.w & 0x80000u) != 0u);
-    let ao_uv = select(safe_uv, safe_uv1, (draw.flags.w & 0x100000u) != 0u);
+    let safe_uv = safe_uv_coord(input.uv);
+    let safe_uv1 = safe_uv_coord(input.uv1);
+    let emissive_second = (draw.flags.w & 0x20000u) != 0u;
+    let normal_second = (draw.flags.w & 0x40000u) != 0u;
+    let roughness_second = (draw.flags.w & 0x80000u) != 0u;
+    let ao_second = (draw.flags.w & 0x100000u) != 0u;
+    let emissive_uv = select(safe_uv, safe_uv1, emissive_second);
+    let emissive_duv_dx = select(grads.duv_dx, grads.duv1_dx, emissive_second);
+    let emissive_duv_dy = select(grads.duv_dy, grads.duv1_dy, emissive_second);
+    let normal_uv = select(safe_uv, safe_uv1, normal_second);
+    let normal_duv_dx = select(grads.duv_dx, grads.duv1_dx, normal_second);
+    let normal_duv_dy = select(grads.duv_dy, grads.duv1_dy, normal_second);
+    let roughness_uv = select(safe_uv, safe_uv1, roughness_second);
+    let roughness_duv_dx = select(grads.duv_dx, grads.duv1_dx, roughness_second);
+    let roughness_duv_dy = select(grads.duv_dy, grads.duv1_dy, roughness_second);
+    let ao_uv = select(safe_uv, safe_uv1, ao_second);
+    let ao_duv_dx = select(grads.duv_dx, grads.duv1_dx, ao_second);
+    let ao_duv_dy = select(grads.duv_dy, grads.duv1_dy, ao_second);
     let no_pbr_deriv = wireframe || (draw.flags.w & 8u) != 0u;
     let need_normal_deriv = !no_pbr_deriv
         && (draw.flags.w & 64u) != 0u
@@ -2434,30 +2562,16 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
     let aniso_bits = select(0u, surface_maps[ANISOTROPY_MAP].place.w, mapped);
     let need_aniso_deriv = is_pbr_path && draw.aniso.x > 0.0 && (aniso_bits != 0u || (draw.flags.w & 0x800000u) != 0u);
     let need_dp = need_normal_deriv || need_coat_deriv || need_aniso_deriv;
-    let need_uv0_deriv = (need_normal_deriv && (draw.flags.w & 0x40000u) == 0u)
-        || (need_coat_deriv && (coat_normal_bits & MAP_SECOND_UV) == 0u)
-        || (need_aniso_deriv && (aniso_bits & MAP_SECOND_UV) == 0u);
-    let need_uv1_deriv = (need_normal_deriv && (draw.flags.w & 0x40000u) != 0u)
-        || (need_coat_deriv && (coat_normal_bits & MAP_SECOND_UV) != 0u)
-        || (need_aniso_deriv && (aniso_bits & MAP_SECOND_UV) != 0u);
     var dp1 = vec3f(0.0);
     var dp2 = vec3f(0.0);
     if need_dp {
         dp1 = dpdx(input.world);
         dp2 = dpdy(input.world);
     }
-    var duv1 = vec2f(0.0);
-    var duv2 = vec2f(0.0);
-    if need_uv0_deriv {
-        duv1 = dpdx(safe_uv);
-        duv2 = dpdy(safe_uv);
-    }
-    var second_duv1 = vec2f(0.0);
-    var second_duv2 = vec2f(0.0);
-    if need_uv1_deriv {
-        second_duv1 = dpdx(safe_uv1);
-        second_duv2 = dpdy(safe_uv1);
-    }
+    let duv1 = grads.duv_dx;
+    let duv2 = grads.duv_dy;
+    let second_duv1 = grads.duv1_dx;
+    let second_duv2 = grads.duv1_dy;
     let double_sided = draw.flags.z != 0u;
     let mirrored = (draw.flags.w & 2u) != 0u;
     let back = front_facing == mirrored;
@@ -2481,7 +2595,18 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
         alpha *= t * t * (3.0 - 2.0 * t);
     }
     if (draw.flags.w & 1u) != 0u {
-        let texel = projected_texel(albedo_map, albedo_sampler, input, safe_uv, draw.uv_repeat_0.xy, draw.uv_xform_albedo);
+        let texel = projected_texel(
+            albedo_map,
+            albedo_sampler,
+            input,
+            safe_uv,
+            grads.duv_dx,
+            grads.duv_dy,
+            grads.dloc_dx,
+            grads.dloc_dy,
+            draw.uv_repeat_0.xy,
+            draw.uv_xform_albedo,
+        );
         albedo *= texel.xyz;
         alpha *= texel.w;
     }
@@ -2513,8 +2638,15 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
     if (draw.flags.w & 0x1000000u) != 0u {
         var facing = normal;
         if !wireframe && (draw.flags.w & 64u) != 0u {
-            let uv = transform_uv(normal_uv, draw.uv_repeat_1.xy, draw.uv_xform_normal);
-            let n_sample = textureSampleLevel(normal_map, normal_sampler, uv, 0.0).xyz;
+            let n_sample = sample_map_grad(
+                normal_map,
+                normal_sampler,
+                normal_uv,
+                normal_duv_dx,
+                normal_duv_dy,
+                draw.uv_repeat_1.xy,
+                draw.uv_xform_normal,
+            ).xyz;
             let second = (draw.flags.w & 0x40000u) != 0u;
             let tangents = uv_tangents(dp1, dp2, select(duv1, second_duv1, second), select(duv2, second_duv2, second), normal);
             facing = perturb_normal(tangents, normal, n_sample, draw.iridescence.w);
@@ -2536,8 +2668,15 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
     if !wireframe {
         let smooth_normal = normal;
         if (draw.flags.w & 64u) != 0u {
-            let uv = transform_uv(normal_uv, draw.uv_repeat_1.xy, draw.uv_xform_normal);
-            let n_sample = textureSampleLevel(normal_map, normal_sampler, uv, 0.0).xyz;
+            let n_sample = sample_map_grad(
+                normal_map,
+                normal_sampler,
+                normal_uv,
+                normal_duv_dx,
+                normal_duv_dy,
+                draw.uv_repeat_1.xy,
+                draw.uv_xform_normal,
+            ).xyz;
             let second = (draw.flags.w & 0x40000u) != 0u;
             let tangents = uv_tangents(dp1, dp2, select(duv1, second_duv1, second), select(duv2, second_duv2, second), normal);
             normal = perturb_normal(tangents, normal, n_sample, draw.iridescence.w);
@@ -2550,6 +2689,10 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
                 roughness_sampler,
                 input,
                 roughness_uv,
+                roughness_duv_dx,
+                roughness_duv_dy,
+                grads.dloc_dx,
+                grads.dloc_dy,
                 draw.uv_repeat_1.zw,
                 draw.uv_xform_roughness,
             );
@@ -2560,15 +2703,29 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
         }
         var emissive = draw.emissive.xyz;
         if (draw.flags.w & 32u) != 0u {
-            let uv = transform_uv(emissive_uv, draw.uv_repeat_0.zw, draw.uv_xform_emissive);
-            emissive *= textureSampleLevel(emissive_map, emissive_sampler, uv, 0.0).xyz;
+            emissive *= sample_map_grad(
+                emissive_map,
+                emissive_sampler,
+                emissive_uv,
+                emissive_duv_dx,
+                emissive_duv_dy,
+                draw.uv_repeat_0.zw,
+                draw.uv_xform_emissive,
+            ).xyz;
         }
         emissive += albedo * draw.extra.w;
         var ao = 1.0;
         if (draw.flags.w & 512u) != 0u {
-            let uv = transform_uv(ao_uv, draw.coat.zw, draw.uv_xform_ao);
             let strength = draw.attenuation.w;
-            ao = textureSampleLevel(ao_map, ao_sampler, uv, 0.0).x * strength + (1.0 - strength);
+            ao = sample_map_grad(
+                ao_map,
+                ao_sampler,
+                ao_uv,
+                ao_duv_dx,
+                ao_duv_dy,
+                draw.coat.zw,
+                draw.uv_xform_ao,
+            ).x * strength + (1.0 - strength);
         }
         let receive = (draw.flags.w & 4u) == 0u;
         var coat = draw.coat.x;
@@ -2807,12 +2964,14 @@ fn apply_dither(color: vec4f, frag_pos: vec4f) -> vec4f {
 
 @fragment
 fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
-    return apply_dither(shade_main(input, front_facing).out, input.clip);
+    let grads = uv_grads_full(input);
+    return apply_dither(shade_main(input, front_facing, grads).out, input.clip);
 }
 
 @fragment
 fn fs_main_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> SceneFocusOut {
-    let out = apply_dither(shade_main(input, front_facing).out, input.clip);
+    let grads = uv_grads_full(input);
+    let out = apply_dither(shade_main(input, front_facing, grads).out, input.clip);
     // why: DirectX hands the fragment position's w over as it is, where Metal and Vulkan give its reciprocal.
     let seen = frame.view_projection * vec4f(input.world, 1.0);
     return SceneFocusOut(out, focus_layer(out.w, seen, frame.lens));
@@ -2820,11 +2979,12 @@ fn fs_main_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) ->
 
 @fragment
 fn fs_transparent_focus(input: VertexOut) -> SceneFocusOut {
+    let grads = uv_grads_full(input);
     if clipped_by_scene(input.world) {
         discard;
     }
     let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
-    let out = shade_transparent(input, normal);
+    let out = shade_transparent(input, normal, grads);
     // why: DirectX hands the fragment position's w over as it is, where Metal and Vulkan give its reciprocal.
     let seen = frame.view_projection * vec4f(input.world, 1.0);
     return SceneFocusOut(out, focus_layer(out.w, seen, frame.lens));
@@ -2832,8 +2992,9 @@ fn fs_transparent_focus(input: VertexOut) -> SceneFocusOut {
 
 @fragment
 fn fs_transparent_focus_unclipped(input: VertexOut) -> SceneFocusOut {
+    let grads = uv_grads_full(input);
     let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
-    let out = shade_transparent(input, normal);
+    let out = shade_transparent(input, normal, grads);
     // why: DirectX hands the fragment position's w over as it is, where Metal and Vulkan give its reciprocal.
     let seen = frame.view_projection * vec4f(input.world, 1.0);
     return SceneFocusOut(out, focus_layer(out.w, seen, frame.lens));
@@ -2841,6 +3002,7 @@ fn fs_transparent_focus_unclipped(input: VertexOut) -> SceneFocusOut {
 
 @fragment
 fn fs_transparent_double_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> SceneFocusOut {
+    let grads = uv_grads_full(input);
     if clipped_by_scene(input.world) {
         discard;
     }
@@ -2849,7 +3011,7 @@ fn fs_transparent_double_focus(input: VertexOut, @builtin(front_facing) front_fa
     if front_facing == mirrored {
         normal = -normal;
     }
-    let out = shade_transparent(input, normal);
+    let out = shade_transparent(input, normal, grads);
     // why: DirectX hands the fragment position's w over as it is, where Metal and Vulkan give its reciprocal.
     let seen = frame.view_projection * vec4f(input.world, 1.0);
     return SceneFocusOut(out, focus_layer(out.w, seen, frame.lens));
@@ -2857,12 +3019,13 @@ fn fs_transparent_double_focus(input: VertexOut, @builtin(front_facing) front_fa
 
 @fragment
 fn fs_transparent_double_focus_unclipped(input: VertexOut, @builtin(front_facing) front_facing: bool) -> SceneFocusOut {
+    let grads = uv_grads_full(input);
     let mirrored = (draw.flags.w & 2u) != 0u;
     var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
     if front_facing == mirrored {
         normal = -normal;
     }
-    let out = shade_transparent(input, normal);
+    let out = shade_transparent(input, normal, grads);
     // why: DirectX hands the fragment position's w over as it is, where Metal and Vulkan give its reciprocal.
     let seen = frame.view_projection * vec4f(input.world, 1.0);
     return SceneFocusOut(out, focus_layer(out.w, seen, frame.lens));
@@ -2870,7 +3033,8 @@ fn fs_transparent_double_focus_unclipped(input: VertexOut, @builtin(front_facing
 
 @fragment
 fn fs_refractive(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
-    let m = shade_main(input, front_facing);
+    let grads = uv_grads_full(input);
+    let m = shade_main(input, front_facing, grads);
     if m.refractive {
         return refractive_fragment(m);
     }
@@ -2879,7 +3043,8 @@ fn fs_refractive(input: VertexOut, @builtin(front_facing) front_facing: bool) ->
 
 @fragment
 fn fs_refractive_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> SceneFocusOut {
-    let m = shade_main(input, front_facing);
+    let grads = uv_grads_full(input);
+    let m = shade_main(input, front_facing, grads);
     let color = select(m.out, refractive_fragment(m), m.refractive);
     // why: DirectX hands the fragment position's w over as it is, where Metal and Vulkan give its reciprocal.
     let seen = frame.view_projection * vec4f(input.world, 1.0);
@@ -2961,7 +3126,8 @@ fn soft_focus(out: vec4f, world: vec3f) -> SceneFocusOut {
 
 @fragment
 fn fs_soft(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
-    return apply_dither(shade_main(input, front_facing).out, input.clip) * soft_fade(input.clip);
+    let grads = uv_grads_full(input);
+    return apply_dither(shade_main(input, front_facing, grads).out, input.clip) * soft_fade(input.clip);
 }
 
 @fragment
@@ -2970,12 +3136,14 @@ fn fs_soft_ms(
     @builtin(front_facing) front_facing: bool,
     @builtin(sample_mask) mask: u32,
 ) -> @location(0) vec4f {
-    return apply_dither(shade_main(input, front_facing).out, input.clip) * soft_fade_ms(input.clip, mask);
+    let grads = uv_grads_full(input);
+    return apply_dither(shade_main(input, front_facing, grads).out, input.clip) * soft_fade_ms(input.clip, mask);
 }
 
 @fragment
 fn fs_soft_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> SceneFocusOut {
-    let color = apply_dither(shade_main(input, front_facing).out, input.clip);
+    let grads = uv_grads_full(input);
+    let color = apply_dither(shade_main(input, front_facing, grads).out, input.clip);
     return soft_focus(color * soft_fade(input.clip), input.world);
 }
 
@@ -2985,6 +3153,7 @@ fn fs_soft_focus_ms(
     @builtin(front_facing) front_facing: bool,
     @builtin(sample_mask) mask: u32,
 ) -> SceneFocusOut {
-    let color = apply_dither(shade_main(input, front_facing).out, input.clip);
+    let grads = uv_grads_full(input);
+    let color = apply_dither(shade_main(input, front_facing, grads).out, input.clip);
     return soft_focus(color * soft_fade_ms(input.clip, mask), input.world);
 }

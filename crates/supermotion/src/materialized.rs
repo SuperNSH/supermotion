@@ -240,8 +240,7 @@ fn still_bytes_memo() -> &'static Mutex<FxHashMap<StillBytesKey, PathBuf>> {
 
 fn has_png_signature(path: &Path) -> bool {
     let mut signature = [0u8; 8];
-    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut signature)).is_ok()
-        && signature == PNG_SIGNATURE
+    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut signature)).is_ok() && signature == PNG_SIGNATURE
 }
 
 fn still_from_bytes(bytes: &[u8]) -> Result<PathBuf, String> {

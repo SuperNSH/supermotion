@@ -28,10 +28,7 @@ struct StrainRates {
 
 impl StrainRates {
     pub fn new() -> Self {
-        Self {
-            target: StrainRate::zeros(),
-            error: StrainRate::zeros(),
-        }
+        Self { target: StrainRate::zeros(), error: StrainRate::zeros() }
     }
 }
 
@@ -103,8 +100,7 @@ impl DFSPHViscosity {
     /// Initialize a new DFSPH visocisity solver.
     pub fn new(viscosity_coefficient: Real) -> Self {
         assert!(
-            viscosity_coefficient >= na::zero::<Real>()
-                && viscosity_coefficient <= na::one::<Real>(),
+            viscosity_coefficient >= na::zero::<Real>() && viscosity_coefficient <= na::one::<Real>(),
             "The viscosity coefficient must be between 0.0 and 1.0."
         );
 
@@ -120,80 +116,63 @@ impl DFSPHViscosity {
 
     fn init(&mut self, fluid: &Fluid) {
         if self.betas.len() != fluid.num_particles() {
-            self.betas
-                .resize(fluid.num_particles(), BetaMatrix::zeros());
-            self.strain_rates
-                .resize(fluid.num_particles(), StrainRates::new());
+            self.betas.resize(fluid.num_particles(), BetaMatrix::zeros());
+            self.strain_rates.resize(fluid.num_particles(), StrainRates::new());
         }
     }
 
-    fn compute_betas(
-        &mut self,
-        fluid_fluid_contacts: &ParticlesContacts,
-        fluid: &Fluid,
-        densities: &[Real],
-    ) {
+    fn compute_betas(&mut self, fluid_fluid_contacts: &ParticlesContacts, fluid: &Fluid, densities: &[Real]) {
         let _2: Real = na::convert::<_, Real>(2.0f64);
 
-        par_iter_mut!(self.betas)
-            .enumerate()
-            .for_each(|(i, beta_i)| {
-                let mut grad_sum = BetaGradientMatrix::zeros();
-                let mut squared_grad_sum = BetaMatrix::zeros();
+        par_iter_mut!(self.betas).enumerate().for_each(|(i, beta_i)| {
+            let mut grad_sum = BetaGradientMatrix::zeros();
+            let mut squared_grad_sum = BetaMatrix::zeros();
 
-                for c in fluid_fluid_contacts
-                    .particle_contacts(i)
-                    .read()
-                    .unwrap()
-                    .iter()
-                {
-                    if c.i_model == c.j_model {
-                        let mat = compute_gradient_matrix(&c.gradient);
-                        let grad_i = mat * (fluid.particle_mass(c.j) / (_2 * densities[c.i]));
-                        squared_grad_sum += grad_i * grad_i.transpose() / densities[c.i];
-                        grad_sum += grad_i;
-                    }
+            for c in fluid_fluid_contacts.particle_contacts(i).read().unwrap().iter() {
+                if c.i_model == c.j_model {
+                    let mat = compute_gradient_matrix(&c.gradient);
+                    let grad_i = mat * (fluid.particle_mass(c.j) / (_2 * densities[c.i]));
+                    squared_grad_sum += grad_i * grad_i.transpose() / densities[c.i];
+                    grad_sum += grad_i;
                 }
+            }
 
-                let mut denominator =
-                    squared_grad_sum + grad_sum * grad_sum.transpose() / densities[i];
+            let mut denominator = squared_grad_sum + grad_sum * grad_sum.transpose() / densities[i];
 
-                // Preconditionner.
-                let mut inv_diag = denominator.diagonal();
-                inv_diag.apply(|n| {
-                    if n.abs() < na::convert::<_, Real>(1.0e-6) {
-                        *n = na::one::<Real>();
-                    } else {
-                        *n = na::one::<Real>() / *n
-                    }
-                });
-
-                for i in 0..SPATIAL_DIM {
-                    denominator.column_mut(i).component_mul_assign(&inv_diag);
-                }
-
-                if SPATIAL_DIM == 3 {
-                    if denominator.determinant().abs() < na::convert::<_, Real>(1.0e-6) {
-                        *beta_i = BetaMatrix::zeros()
-                    } else {
-                        *beta_i = denominator
-                            .try_inverse()
-                            .unwrap_or_else(|| BetaMatrix::zeros())
-                    }
-                }
-                let lu = denominator.lu();
-
-                if lu.determinant().abs() < na::convert::<_, Real>(1.0e-6) {
-                    *beta_i = BetaMatrix::zeros();
+            // Preconditionner.
+            let mut inv_diag = denominator.diagonal();
+            inv_diag.apply(|n| {
+                if n.abs() < na::convert::<_, Real>(1.0e-6) {
+                    *n = na::one::<Real>();
                 } else {
-                    *beta_i = lu.try_inverse().unwrap_or_else(|| BetaMatrix::zeros());
+                    *n = na::one::<Real>() / *n
                 }
+            });
 
-                for i in 0..SPATIAL_DIM {
-                    let mut col = beta_i.column_mut(i);
-                    col *= inv_diag[i];
+            for i in 0..SPATIAL_DIM {
+                denominator.column_mut(i).component_mul_assign(&inv_diag);
+            }
+
+            if SPATIAL_DIM == 3 {
+                if denominator.determinant().abs() < na::convert::<_, Real>(1.0e-6) {
+                    *beta_i = BetaMatrix::zeros()
+                } else {
+                    *beta_i = denominator.try_inverse().unwrap_or_else(|| BetaMatrix::zeros())
                 }
-            })
+            }
+            let lu = denominator.lu();
+
+            if lu.determinant().abs() < na::convert::<_, Real>(1.0e-6) {
+                *beta_i = BetaMatrix::zeros();
+            } else {
+                *beta_i = lu.try_inverse().unwrap_or_else(|| BetaMatrix::zeros());
+            }
+
+            for i in 0..SPATIAL_DIM {
+                let mut col = beta_i.column_mut(i);
+                col *= inv_diag[i];
+            }
+        })
     }
 
     fn compute_strain_rates(
@@ -208,36 +187,28 @@ impl DFSPHViscosity {
         let viscosity_coefficient = self.viscosity_coefficient;
         let _2: Real = na::convert::<_, Real>(2.0f64);
 
-        let it = par_iter_mut!(self.strain_rates)
-            .enumerate()
-            .map(|(i, strain_rates_i)| {
-                let mut fluid_rate = StrainRate::zeros();
+        let it = par_iter_mut!(self.strain_rates).enumerate().map(|(i, strain_rates_i)| {
+            let mut fluid_rate = StrainRate::zeros();
 
-                for c in fluid_fluid_contacts
-                    .particle_contacts(i)
-                    .read()
-                    .unwrap()
-                    .iter()
-                {
-                    if c.i_model == c.j_model {
-                        let v_i = fluid.velocities[c.i] + fluid.accelerations[c.i] * timestep.dt();
-                        let v_j = fluid.velocities[c.j] + fluid.accelerations[c.j] * timestep.dt();
-                        let v_ji = v_j - v_i;
-                        let rate = compute_strain_rate(&c.gradient, &v_ji);
+            for c in fluid_fluid_contacts.particle_contacts(i).read().unwrap().iter() {
+                if c.i_model == c.j_model {
+                    let v_i = fluid.velocities[c.i] + fluid.accelerations[c.i] * timestep.dt();
+                    let v_j = fluid.velocities[c.j] + fluid.accelerations[c.j] * timestep.dt();
+                    let v_ji = v_j - v_i;
+                    let rate = compute_strain_rate(&c.gradient, &v_ji);
 
-                        fluid_rate += rate * (fluid.particle_mass(c.j) / (_2 * densities[c.i]));
-                    }
+                    fluid_rate += rate * (fluid.particle_mass(c.j) / (_2 * densities[c.i]));
                 }
+            }
 
-                if compute_error {
-                    strain_rates_i.error = fluid_rate - strain_rates_i.target;
-                    strain_rates_i.error.lp_norm(1) / na::convert::<_, Real>(6.0f64)
-                } else {
-                    strain_rates_i.target =
-                        fluid_rate * (na::one::<Real>() - viscosity_coefficient);
-                    na::zero::<Real>()
-                }
-            });
+            if compute_error {
+                strain_rates_i.error = fluid_rate - strain_rates_i.target;
+                strain_rates_i.error.lp_norm(1) / na::convert::<_, Real>(6.0f64)
+            } else {
+                strain_rates_i.target = fluid_rate * (na::one::<Real>() - viscosity_coefficient);
+                na::zero::<Real>()
+            }
+        });
 
         let err = par_reduce_sum!(na::zero::<Real>(), it);
 
@@ -262,29 +233,20 @@ impl DFSPHViscosity {
         let density0 = fluid.density0;
         let _2: Real = na::convert::<_, Real>(2.0);
 
-        par_iter_mut!(fluid.accelerations)
-            .enumerate()
-            .for_each(|(i, acceleration)| {
-                let ui = betas[i] * strain_rates[i].error / (densities[i] * densities[i]);
+        par_iter_mut!(fluid.accelerations).enumerate().for_each(|(i, acceleration)| {
+            let ui = betas[i] * strain_rates[i].error / (densities[i] * densities[i]);
 
-                for c in fluid_fluid_contacts
-                    .particle_contacts(i)
-                    .read()
-                    .unwrap()
-                    .iter()
-                {
-                    if c.i_model == c.j_model {
-                        let uj = betas[c.j] * strain_rates[c.j].error
-                            / (densities[c.j] * densities[c.j]);
-                        let gradient = compute_gradient_matrix(&c.gradient);
+            for c in fluid_fluid_contacts.particle_contacts(i).read().unwrap().iter() {
+                if c.i_model == c.j_model {
+                    let uj = betas[c.j] * strain_rates[c.j].error / (densities[c.j] * densities[c.j]);
+                    let gradient = compute_gradient_matrix(&c.gradient);
 
-                        // Compute velocity change.
-                        let coeff = (ui + uj) * (volumes[c.j] * density0 / _2);
-                        *acceleration +=
-                            gradient.tr_mul(&coeff) * (volumes[c.i] * density0 * timestep.inv_dt());
-                    }
+                    // Compute velocity change.
+                    let coeff = (ui + uj) * (volumes[c.j] * density0 / _2);
+                    *acceleration += gradient.tr_mul(&coeff) * (volumes[c.i] * density0 * timestep.inv_dt());
                 }
-            })
+            }
+        })
     }
 }
 
@@ -306,8 +268,7 @@ impl NonPressureForce for DFSPHViscosity {
         let _ = self.compute_strain_rates(timestep, fluid_fluid_contacts, fluid, densities, false);
 
         for i in 0..self.max_viscosity_iter {
-            let avg_err =
-                self.compute_strain_rates(timestep, fluid_fluid_contacts, fluid, densities, true);
+            let avg_err = self.compute_strain_rates(timestep, fluid_fluid_contacts, fluid, densities, true);
 
             if avg_err <= self.max_viscosity_error && i >= self.min_viscosity_iter {
                 //                println!(

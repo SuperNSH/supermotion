@@ -106,7 +106,7 @@ function Invoke-Install {
     if ($env:FFMPEG -or (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
         Write-Output 'ffmpeg: found'
     } else {
-        Write-Output 'ffmpeg: not found. Install it for inspect, <Video> clips and --encoder ffmpeg. <Video> needs ffmpeg 5.1 or newer: winget install Gyan.FFmpeg, or choco install ffmpeg'
+        Write-Output 'ffmpeg: not found. Install it for inspect, <Video> clips and --encoder ffmpeg. It must be 9.1 or newer: winget install Gyan.FFmpeg, or choco install ffmpeg'
     }
     if ($env:NSH -or (Get-Command nsh -ErrorAction SilentlyContinue)) {
         Write-Output 'nsh: found'

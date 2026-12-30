@@ -2,7 +2,9 @@ use std::{collections::BTreeSet, ops::Range};
 
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use rapier3d::{
-    dynamics::{GenericJoint, ImpulseJointHandle, JointAxesMask, JointAxis, RigidBodyHandle, RigidBodyType},
+    dynamics::{
+        GenericJoint, ImpulseJointHandle, JointAxesMask, JointAxis, RigidBodyActivation, RigidBodyHandle, RigidBodyType,
+    },
     geometry::{ColliderBuilder, SolverFlags},
     math::{Pose, Rotation, Vector},
     parry::query,
@@ -23,6 +25,12 @@ const FIELDS: [&str; 10] =
     ["rig", "bones", "thickness", "release", "rise", "density", "friction", "restitution", "drag", "ccd"];
 const PASSED_ON: [&str; 5] = ["density", "friction", "restitution", "drag", "ccd"];
 const ANGULAR_DAMPING: f32 = 1.0;
+const LYING: f32 = 0.3;
+const LOOSENED: f32 = 1.2;
+const SETTLES_AFTER: f32 = 0.5;
+const SETTLES_FOR: f32 = 1.5;
+const STIFFNESS: f32 = 0.5;
+const SLEEPS_AFTER: f32 = 0.1;
 const SLACK: f32 = 2.0;
 const RISE_FRAMES: f32 = 15.0;
 
@@ -61,6 +69,7 @@ pub(super) struct Fall {
     held: Vec<Mat4>,
     joints: Vec<ImpulseJointHandle>,
     risen: Option<(u64, Vec<Mat4>)>,
+    quiet: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -406,20 +415,73 @@ impl Rig {
         joint
     }
 
-    fn strike(&self, world: &PhysicsWorld, handles: &[Option<RigidBodyHandle>]) -> Option<Strike> {
-        let Some(Release::Hit { bodies, min_strength, .. }) = &self.release else { return None };
-        let mut hardest: Option<Strike> = None;
+    fn strikes(&self, world: &PhysicsWorld, handles: &[Option<RigidBodyHandle>]) -> Vec<Strike> {
+        let Some(Release::Hit { bodies, min_strength, .. }) = &self.release else { return Vec::new() };
+        let mut strikes = Vec::new();
         for (bone, own) in handles[self.bodies()].iter().enumerate() {
             for by in bodies {
                 let (Some(own), Some(by)) = (*own, handles[*by]) else { continue };
                 let Some(found) = touch(world, bone, own, by) else { continue };
-                let harder = hardest.as_ref().is_none_or(|hardest| found.strength > hardest.strength);
-                if found.strength > 0.0 && found.strength >= *min_strength && harder {
-                    hardest = Some(found);
+                if found.strength > 0.0 {
+                    strikes.push(found);
                 }
             }
         }
-        hardest
+        if !strikes.iter().any(|strike| strike.strength >= *min_strength) {
+            strikes.clear();
+        }
+        strikes
+    }
+}
+
+fn settle(quiet: &mut f32, world: &mut PhysicsWorld, own: &[Option<RigidBodyHandle>]) {
+    let limbs = || own.iter().flatten().copied();
+    if limbs().any(|limb| world.bodies[limb].is_sleeping()) {
+        return;
+    }
+    let (mut mass, mut middle, mut push) = (0.0, Vector::ZERO, Vector::ZERO);
+    for body in limbs().map(|limb| &world.bodies[limb]) {
+        mass += body.mass();
+        middle += body.center_of_mass() * body.mass();
+        push += body.linvel() * body.mass();
+    }
+    if mass <= 1e-12 {
+        return;
+    }
+    let (middle, drift) = (middle / mass, push / mass);
+    // why: a kick from its own joints must not loosen a body that has settled; a blow or a fall does.
+    let still = if *quiet > SETTLES_AFTER { LOOSENED } else { LYING };
+    *quiet = if drift.length() < still { *quiet + world.integration_parameters.dt } else { 0.0 };
+    let share = ((*quiet - SETTLES_AFTER) / SETTLES_FOR).clamp(0.0, 1.0);
+    // why: the last small kicks come too often for rapier to see a calm half second, so a settled body needs less to sleep.
+    let (speed, seconds) = if share == 1.0 {
+        (LYING, SLEEPS_AFTER)
+    } else {
+        (RigidBodyActivation::default_normalized_linear_threshold(), RigidBodyActivation::default_time_until_sleep())
+    };
+    for limb in limbs() {
+        let sleep = world.bodies[limb].activation_mut();
+        (sleep.normalized_linear_threshold, sleep.time_until_sleep) = (speed, seconds);
+    }
+    if share == 0.0 {
+        return;
+    }
+    let (mut spin, mut inertia) = (Vector::ZERO, Mat3::ZERO);
+    for body in limbs().map(|limb| &world.bodies[limb]) {
+        let arm = body.center_of_mass() - middle;
+        let own = body.mass_properties().local_mprops.principal_inertia().max_element();
+        spin += arm.cross(body.linvel()) * body.mass() + body.angvel() * own;
+        let across = Mat3::from_cols(arm * arm.x, arm * arm.y, arm * arm.z);
+        inertia += Mat3::IDENTITY * (arm.length_squared() * body.mass() + own) - across * body.mass();
+    }
+    let turn = if inertia.determinant().abs() > 1e-12 { inertia.inverse() * spin } else { Vector::ZERO };
+    let hold = STIFFNESS * share * share;
+    for limb in limbs() {
+        let body = &mut world.bodies[limb];
+        let whole = drift + turn.cross(body.center_of_mass() - middle);
+        let (moves, turns) = (body.linvel(), body.angvel());
+        body.set_linvel(moves + (whole - moves) * hold, false);
+        body.set_angvel(turns + (turn - turns) * hold, false);
     }
 }
 
@@ -525,15 +587,23 @@ impl<'a> Cast<'a> {
     ) -> Result<(), Error> {
         let rigs = self.rigs;
         for (index, rig) in rigs.iter().enumerate() {
-            if self.falls[index].is_some() {
+            if let Some(fall) = &mut self.falls[index] {
+                if fall.risen.is_none() {
+                    settle(&mut fall.quiet, world, &handles[rig.bodies()]);
+                }
                 continue;
             }
-            let Some(strike) = rig.strike(world, handles) else { continue };
-            self.fall(index, world, handles, step + 1)?;
-            if let Some(struck) = handles[rig.first + strike.bone] {
-                world.bodies[struck].apply_impulse_at_point(strike.push, strike.point, true);
+            let strikes = rig.strikes(world, handles);
+            if strikes.is_empty() {
+                continue;
             }
-            world.bodies[strike.by].apply_impulse(strike.spare, true);
+            self.fall(index, world, handles, step + 1)?;
+            for strike in strikes {
+                if let Some(struck) = handles[rig.first + strike.bone] {
+                    world.bodies[struck].apply_impulse_at_point(strike.push, strike.point, true);
+                }
+                world.bodies[strike.by].apply_impulse(strike.spare, true);
+            }
         }
         Ok(())
     }
@@ -580,7 +650,7 @@ impl<'a> Cast<'a> {
                 }
             }
         }
-        self.falls[index] = Some(Fall { step, held, joints, risen: None });
+        self.falls[index] = Some(Fall { step, held, joints, risen: None, quiet: 0.0 });
         Ok(())
     }
 }

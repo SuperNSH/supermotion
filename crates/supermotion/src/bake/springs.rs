@@ -17,7 +17,7 @@ use crate::Error;
 
 pub(super) const KIND: Kind = Kind {
     name: "springs",
-    version: 1,
+    version: 2,
     inputs: |spec| spec["model"].as_str().map(str::to_owned).into_iter().collect(),
     run,
 };
@@ -403,7 +403,15 @@ impl Chain {
                 continue;
             }
             let rest = (goal - joint) / length;
-            let held = link.state.unwrap_or(State { point: goal, velocity: Vec3::ZERO, goal });
+            let kept_out = |mut way: Vec3| {
+                for _ in 0..PASSES {
+                    for (solid, keep) in tick.solids.iter().zip(&link.keep) {
+                        way = clear(way, joint, length, solid, *keep);
+                    }
+                }
+                joint + way * length
+            };
+            let held = link.state.unwrap_or_else(|| State { point: kept_out(rest), velocity: Vec3::ZERO, goal });
             let carried = (goal - held.goal) / tick.step;
             let hang = turn * (link.upright.inverse() * Vec3::NEG_Y);
             let pull = (Vec3::NEG_Y - hang) * *gravity;
@@ -423,18 +431,78 @@ impl Chain {
             if let Some(limit) = *limit {
                 way = within(way, -rest, -limit);
             }
-            for _ in 0..PASSES {
-                for (solid, keep) in tick.solids.iter().zip(&link.keep) {
-                    way = clear(way, joint, length, solid, *keep);
-                }
-            }
-            let point = joint + way * length;
-            link.state = Some(State { point, velocity: (point - held.point) / tick.step, goal });
+            let free = joint + way * length;
+            let point = kept_out(way);
+            // why: a collider only takes speed away; the way it moved a joint out is not a speed.
+            let out = (point - free).normalize_or_zero();
+            let velocity = (free - held.point) / tick.step;
+            link.state = Some(State { point, velocity: velocity - out * velocity.dot(out).min(0.0), goal });
+            way = (point - joint) / length;
             let (_, outer, _) = parent.to_scale_rotation_translation();
             let (scale, _, at) = local[link.node].to_scale_rotation_translation();
             let own = (outer.inverse() * Quat::from_rotation_arc(rest, way) * turn).normalize();
             local[link.node] = Mat4::from_scale_rotation_translation(scale, own, at);
             parent *= local[link.node];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn rest_pose_below_a_floor_clears_without_folding_above_the_root() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let model = dir.path().join("puppet.gltf");
+        std::fs::write(&model, include_str!("../../tests/fixtures/bake/puppet.gltf")).expect("writes the model");
+        let floor = 1.68_f32;
+        let radius = 0.02_f32;
+        let keep = floor + radius;
+        let spec = json!({
+            "kind": "springs",
+            "model": "puppet.gltf",
+            "colliders": [{ "normal": [0, 1, 0], "distance": floor }],
+            "chains": {
+                "tail": {
+                    "from": "Hair_01",
+                    "to": "Hair_04",
+                    "stiffness": 0.35,
+                    "damping": 0.5,
+                    "gravity": 0.3,
+                    "radius": radius,
+                }
+            },
+        });
+        let files = [model];
+        let job = Job { spec: &spec, fps: 30.0, frames: 1, files: &files, cancelled: &|| false, progress: &|_| {} };
+        let mut springs = read(&job).expect("reads springs");
+        let rest = springs.puppet.rest().expect("rest poses");
+        let root_node = springs.puppet.node("Hair_01").expect("Hair_01");
+        let root_y = rest.world[root_node].w_axis.y;
+        let hair = ["Hair_02", "Hair_03", "Hair_04"].map(|name| springs.puppet.node(name).expect(name));
+        assert!(hair.iter().all(|&node| rest.world[node].w_axis.y < keep));
+        let step = (1.0 / TICKS_PER_SECOND) as f32;
+        for tick in 0..240 {
+            let local = springs.advance(Moment::START, step).expect("advances");
+            let world_y = |node: usize| {
+                let chain: Vec<usize> =
+                    std::iter::successors(Some(node), |&node| springs.puppet.asset.node_parent(node)).collect();
+                chain.iter().rev().fold(Mat4::IDENTITY, |world, &node| world * local[node]).w_axis.y
+            };
+            for &node in &hair {
+                let y = world_y(node);
+                assert!(y >= keep - 1e-4, "tick {tick}: node {node} dropped below floor to {y}");
+                assert!(y <= root_y + 1e-4, "tick {tick}: node {node} folded above root {root_y} to {y}");
+            }
+            if tick == 0 {
+                for link in &springs.chains[0].links {
+                    let velocity = link.state.expect("link state").velocity;
+                    assert!(velocity.y <= 1e-3, "initial clearance gave upward velocity {velocity:?}");
+                }
+            }
         }
     }
 }

@@ -664,11 +664,7 @@ fn make_tex_slot(
     }
 }
 
-fn pack_material(
-    material: &Material,
-    opaque_blocker: bool,
-    atlas_rects: &HashMap<TexKey, [u32; 4]>,
-) -> GpuMaterial {
+fn pack_material(material: &Material, opaque_blocker: bool, atlas_rects: &HashMap<TexKey, [u32; 4]>) -> GpuMaterial {
     let mut flags = 0u32;
     if material.double_sided {
         flags |= MAT_FLAG_DOUBLE_SIDED;
@@ -1616,14 +1612,8 @@ impl GpuPathTracer {
                         binding: 1,
                         resource: wgpu::BindingResource::TextureView(&pool.env.as_ref().expect("env").view),
                     },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.atlas_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(&self.env_sampler),
-                    },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.atlas_sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.env_sampler) },
                 ],
             }));
         }

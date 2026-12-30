@@ -749,7 +749,11 @@ mod processes {
     fn slow_tool(root: &Path) -> (PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let (tool, note) = (root.join("slow-ffmpeg"), root.join("pid.txt"));
-        std::fs::write(&tool, format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 600\n", note.display())).unwrap();
+        std::fs::write(
+            &tool,
+            format!("#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo \"ffmpeg version 9.1\"; exit 0; fi\necho $$ > '{}'\nexec sleep 600\n", note.display()),
+        )
+        .unwrap();
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
         (tool, note)
     }

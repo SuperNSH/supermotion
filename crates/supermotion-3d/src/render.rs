@@ -764,9 +764,11 @@ pub(crate) fn check_material(object: &Object) -> Result<()> {
         Object::Reflector { width, depth, matrix, color, reflectivity, fresnel, roughness } => {
             check_reflector(*width, *depth, *color, *reflectivity, *fresnel, *roughness, matrix)
         }
-        Object::Line { points, width, color, matrix, .. } => check_line("Line3D", points, *width, *color, matrix),
-        Object::LineSegments { segments, width, color, matrix, .. } => {
-            check_line("LineSegments3D", segments.as_flattened(), *width, *color, matrix)
+        Object::Line { points, width, color, matrix, colors, .. } => {
+            check_line("Line3D", points, colors, *width, *color, matrix)
+        }
+        Object::LineSegments { segments, width, color, matrix, colors, .. } => {
+            check_line("LineSegments3D", segments.as_flattened(), colors, *width, *color, matrix)
         }
         Object::ContactShadows { width, depth, matrix, height, blur, opacity, color } => {
             check_contact_shadows(*width, *depth, *height, *blur, *opacity, *color, matrix)
@@ -1095,18 +1097,22 @@ fn line_vertex(position: Vec3, eye: Vec3, uv: Vec2, color: Vec4) -> WVertex {
 }
 
 pub(crate) fn line_material(color: Vec4) -> Material {
-    Material {
-        color: Vec4::new(0.0, 0.0, 0.0, color.w),
-        roughness: 1.0,
-        emissive: color.truncate(),
-        double_sided: true,
-        ..Material::default()
-    }
+    Material { color, roughness: 1.0, unlit: true, double_sided: true, ..Material::default() }
 }
 
-fn check_line(name: &str, points: &[Vec3], width: f32, color: Vec4, matrix: &Mat4) -> Result<()> {
+fn check_line(name: &str, points: &[Vec3], colors: &[Vec4], width: f32, color: Vec4, matrix: &Mat4) -> Result<()> {
     if !matrix.is_finite() || points.iter().any(|point| !point.is_finite()) {
         return Err(Error::new(format!("{name}: a point or the transform is not finite")));
+    }
+    if !colors.is_empty() && colors.len() != points.len() {
+        return Err(Error::new(format!(
+            "{name}: colors length ({}) must match points length ({})",
+            colors.len(),
+            points.len()
+        )));
+    }
+    if colors.iter().any(|c| !c.is_finite()) {
+        return Err(Error::new(format!("{name}: colors must be finite numbers")));
     }
     if !(width.is_finite() && width > 0.0) {
         return Err(Error::new(format!("{name}: width must be a finite number above 0, not {width}")));
@@ -1965,6 +1971,8 @@ fn sample_dof_tap(
 }
 
 const HALF_EFFECT_MIN_RADIUS_PX: f32 = 4.0;
+const HALF_DOF_RELATIVE: f32 = 0.05;
+const HALF_DOF_ABSOLUTE: f32 = 0.01;
 
 pub(crate) fn coarse_side(side: u32) -> u32 {
     side / 2 + 1
@@ -1986,6 +1994,12 @@ pub(crate) fn ssao_use_half(ssao: Ssao, projection: Mat4, camera: &Camera, size:
         ssao.radius * p11 * size.1 as f32 * 0.5 / ref_z
     };
     radius_px > HALF_EFFECT_MIN_RADIUS_PX
+}
+
+fn dof_needs_full(corners: [[f32; 4]; 4]) -> bool {
+    let [a, b, c, d] = corners.map(Vec4::from_array);
+    let (low, high) = (a.min(b).min(c).min(d), a.max(b).max(c).max(d));
+    (high - low).cmpgt(low * HALF_DOF_RELATIVE + Vec4::splat(HALF_DOF_ABSOLUTE)).any()
 }
 
 fn bilateral_dof_weight(center_z: f32, center_coc: f32, sample_z: f32, sample_coc: f32, wb: f32) -> f32 {
@@ -2137,13 +2151,13 @@ fn apply_dof_half(
                     let w01 = bilateral_dof_weight(center_z, center_coc, z01, c01, (1.0 - tx) * ty);
                     let w11 = bilateral_dof_weight(center_z, center_coc, z11, c11, tx * ty);
                     let wsum = w00 + w10 + w01 + w11;
-                    if wsum < 0.05 {
+                    let corners =
+                        [g0y * gw + g0x, g0y * gw + g1x, g1y * gw + g0x, g1y * gw + g1x].map(|at| coarse_ref[at]);
+                    if wsum < 0.05 || dof_needs_full(corners) {
                         *cell = gather_dof_pixel(radiance, focus, kernel, width, height, x, y);
                     } else {
-                        let acc = Vec4::from_array(coarse_ref[g0y * gw + g0x]) * w00
-                            + Vec4::from_array(coarse_ref[g0y * gw + g1x]) * w10
-                            + Vec4::from_array(coarse_ref[g1y * gw + g0x]) * w01
-                            + Vec4::from_array(coarse_ref[g1y * gw + g1x]) * w11;
+                        let [c00, c10, c01, c11] = corners.map(Vec4::from_array);
+                        let acc = c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11;
                         *cell = (acc / wsum).to_array();
                     }
                 }
@@ -3060,6 +3074,7 @@ fn apply_ssao(
                     let dy_hi = if py & 1 != 0 { 2isize } else { 1 };
                     let mut sum = 0.0f32;
                     let mut wsum = 0.0f32;
+                    let mut nearest = (f32::INFINITY, 0.0f32);
                     for dy in -1..=dy_hi {
                         let gy = gy0 + dy;
                         if gy < 0 || gy >= gh as isize {
@@ -3083,10 +3098,14 @@ fn apply_ssao(
                                     (-2.0 * diff * diff).exp() * wy * SSAO_SPATIAL_WEIGHTS[sx.abs_diff(px).min(3)];
                                 sum += occ_val * weight;
                                 wsum += weight;
+                                if diff < nearest.0 {
+                                    nearest = (diff, occ_val);
+                                }
                             }
                         }
                     }
-                    let blurred = sum / wsum.max(1e-4);
+                    // why: on far ground one row to the next is further than the radius, and no weight is left.
+                    let blurred = if wsum < 1e-4 { nearest.1 } else { sum / wsum };
                     let ao = (1.0 - blurred * ssao.intensity).clamp(0.0, 1.0);
                     pixel[0] *= ao;
                     pixel[1] *= ao;
@@ -3464,6 +3483,25 @@ mod tests {
         assert!(many > few + 8.0, "32 samples {few} dB, 128 samples {many} dB");
     }
 
+    #[test]
+    fn half_size_dof_keeps_the_dots_of_small_lights() {
+        let size = (200u32, 160u32);
+        let mut radiance = vec![[0.0, 0.0, 0.0, 1.0]; (size.0 * size.1) as usize];
+        for (left, top) in [(50, 80), (125, 81)] {
+            for (x, y) in (0..4).map(|at| (left + at % 2, top + at / 2)) {
+                radiance[y * size.0 as usize + x] = [8.0, 8.0, 8.0, 1.0];
+            }
+        }
+        let focus = vec![(10.0, 12.0); radiance.len()];
+        let dof = Dof { max_blur: 0.075, ..Dof::default() };
+        assert!(dof_use_half(dof, size));
+        let full = apply_dof_full(&radiance, &focus, dof, size, 1);
+        let half = apply_dof(&radiance, &focus, dof, size, 4);
+        assert_eq!(half, apply_dof(&radiance, &focus, dof, size, 1), "1 and 4 threads agree");
+        let db = psnr_linear(&full, &half);
+        assert!(db >= 50.0, "{db:.2} dB");
+    }
+
     fn psnr_linear(a: &[[f32; 4]], b: &[[f32; 4]]) -> f64 {
         let mut mse = 0.0f64;
         for (pa, pb) in a.iter().zip(b) {
@@ -3643,5 +3681,68 @@ mod tests {
             let db = psnr_linear(&full, &half_1t);
             assert!(db >= 49.0, "half-size ssao(gtao={gtao}) PSNR {db:.2} dB < 49 dB");
         }
+    }
+
+    #[test]
+    fn half_size_occlusion_does_not_stripe_a_distant_floor() {
+        let size = (120u32, 160u32);
+        let camera =
+            Camera { position: Vec3::new(0.0, 1.6, 0.0), target: Vec3::new(0.0, 1.6, -1.0), ..Camera::default() };
+        let proj = camera.projection(size.0 as f32 / size.1 as f32);
+        let ray = proj.inverse();
+        let depth: Vec<f32> = (0..size.0 * size.1)
+            .map(|index| {
+                let up = 1.0 - ((index / size.0) as f32 + 0.5) / size.1 as f32 * 2.0;
+                let toward = ray.project_point3(Vec3::new(0.0, up, 0.5)).normalize();
+                if toward.y >= -1e-3 {
+                    return 1.0;
+                }
+                proj.project_point3(toward * (-1.6 / toward.y)).z
+            })
+            .collect();
+        let look = Ssao { radius: 0.6, intensity: 1.0, bias: 0.025 };
+        assert!(ssao_use_half(look, proj, &camera, size));
+        for gtao in [false, true] {
+            let mut lit = vec![[0.6, 0.6, 0.6, 1.0]; depth.len()];
+            apply_ssao(&mut lit, &depth, size, proj, look, gtao, false, true, 1);
+            let row = |y: usize| lit[y * size.0 as usize + size.0 as usize / 2][0];
+            let off: Vec<_> = (86..158)
+                .map(|y| (y, row(y) - (row(y - 1) + row(y + 1)) / 2.0))
+                .filter(|(_, step)| step.abs() > 0.03)
+                .collect();
+            assert!(off.is_empty(), "gtao={gtao} rows that differ from the ones above and below: {off:?}");
+        }
+    }
+
+    #[test]
+    fn check_material_rejects_mismatched_and_non_finite_line_colors() {
+        let line = Object::Line {
+            points: vec![Vec3::ZERO, Vec3::X],
+            width: 0.1,
+            color: Vec4::ONE,
+            matrix: Mat4::IDENTITY,
+            closed: false,
+            dash_size: 0.0,
+            gap_size: 0.0,
+            dash_scale: 1.0,
+            dash_offset: 0.0,
+            colors: vec![Vec4::ONE],
+        };
+        let err = check_material(&line).expect_err("line mismatch").to_string();
+        assert!(err.contains("Line3D: colors length (1) must match points length (2)"), "{err}");
+
+        let segments = Object::LineSegments {
+            segments: vec![[Vec3::ZERO, Vec3::X]],
+            width: 0.1,
+            color: Vec4::ONE,
+            matrix: Mat4::IDENTITY,
+            dash_size: 0.0,
+            gap_size: 0.0,
+            dash_scale: 1.0,
+            dash_offset: 0.0,
+            colors: vec![Vec4::new(f32::NAN, 0.0, 0.0, 1.0), Vec4::ONE],
+        };
+        let err = check_material(&segments).expect_err("non-finite color").to_string();
+        assert!(err.contains("LineSegments3D: colors must be finite numbers"), "{err}");
     }
 }

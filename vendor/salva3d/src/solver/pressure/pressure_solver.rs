@@ -44,12 +44,7 @@ pub trait PressureSolver {
     );
 
     /// Compute the densities of all the boundary and fluid particles.
-    fn compute_densities(
-        &mut self,
-        contact_manager: &ContactManager,
-        fluids: &[Fluid],
-        boundaries: &mut [Boundary],
-    );
+    fn compute_densities(&mut self, contact_manager: &ContactManager, fluids: &[Fluid], boundaries: &mut [Boundary]);
 
     /// Solves pressure and non-pressure force for the given fluids and boundaries.
     ///

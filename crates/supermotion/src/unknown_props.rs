@@ -1,3 +1,4 @@
+use nsh_media::USER_LOG_TARGET;
 use oxc::{
     ast::ast::{
         BindingIdentifier, Expression, ImportDeclarationSpecifier, JSXAttributeItem, JSXAttributeValue, JSXElementName,
@@ -9,10 +10,11 @@ use oxc::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
+    bundle::{Bundle, app_root},
     props::{Keys, Shape, components},
     review::{Finding, Severity},
     suggest::nearest,
-    tsx_scan::{SourceFile, attribute_name, export_name},
+    tsx_scan::{SourceFile, attribute_name, export_name, read_all},
 };
 
 const E_PROP: &str = "MOTION_E008";
@@ -28,6 +30,38 @@ pub(crate) fn findings(files: &[SourceFile]) -> Vec<Finding> {
         findings.extend(found.into_iter().flatten().map(|unknown| unknown.finding(file)));
     }
     findings
+}
+
+pub(crate) fn warnings_for_bundle(bundle: &Bundle) -> Vec<String> {
+    let Ok(root) = app_root(bundle.entry()) else {
+        return Vec::new();
+    };
+    let files = read_all(&bundle.user_files, &root);
+    findings(&files).into_iter().map(format_warning).collect()
+}
+
+pub(crate) fn warn_bundle(bundle: &Bundle) {
+    for warning in warnings_for_bundle(bundle) {
+        log::warn!(target: USER_LOG_TARGET, "{warning}");
+    }
+}
+
+fn format_warning(finding: Finding) -> String {
+    let mut out = finding.code.to_owned();
+    if let Some(location) = finding.location.as_deref().filter(|at| !at.is_empty()) {
+        out.push(' ');
+        out.push_str(location);
+        out.push_str(": ");
+    } else {
+        out.push_str(": ");
+    }
+    out.push_str(&finding.message);
+    if let Some(fix) = finding.fix.as_deref().filter(|fix| !fix.is_empty()) {
+        out.push_str(" (");
+        out.push_str(fix);
+        out.push(')');
+    }
+    out
 }
 
 struct Unknown {
