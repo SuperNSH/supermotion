@@ -274,7 +274,7 @@ fn lottie_adjustment_layer_and_remote_image_policy() {
         "v": "5.7.4", "fr": 30, "ip": 0, "op": 30, "w": 32, "h": 32, "ddd": 0, "assets": [],
         "layers": [
             {
-                "ty": 5, "nm": "Adj", "ip": 0, "op": 30,
+                "ty": 1, "adjustmentLayer": 1, "sw": 32, "sh": 32, "nm": "Adj", "ip": 0, "op": 30,
                 "ks": {"o": {"k": 100}},
                 "masksProperties": [{
                     "mode": "a", "inv": false,

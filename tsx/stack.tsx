@@ -78,7 +78,7 @@ export function Tiled(props: {
       <ShaderEffect source={props.source} uniforms={props.uniforms} progress={props.progress} style={GRID}>
         <View style={TILE_SLOTS[0]}>{props.content}</View>
         {props.pictures.map((picture, index) => (
-          <View key={index} style={TILE_SLOTS[index + 1]}>
+          <View style={TILE_SLOTS[index + 1]}>
             {picture}
           </View>
         ))}

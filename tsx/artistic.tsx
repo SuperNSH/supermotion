@@ -1715,8 +1715,8 @@ const PLUME_CORE_PROFILE: Vec2[] = [
 ];
 
 function mirrorContour(contours: readonly (readonly Vec2[])[], flipX: number): Vec2[][] {
-  if (flipX >= 0) return contours.map((ring) => ring.map(([x, y]) => [x, y]));
-  return contours.map((ring) => ring.map(([x, y]) => [-x, y]).reverse());
+  if (flipX >= 0) return contours.map((ring) => ring.map(([x, y]): Vec2 => [x, y]));
+  return contours.map((ring) => ring.map(([x, y]): Vec2 => [-x, y]).reverse());
 }
 
 export function MechaRig(props: MechaRigProps): JSX.Element {

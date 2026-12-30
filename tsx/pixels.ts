@@ -32,6 +32,10 @@ type DecodePixelsAnswer = {
   data: string;
 };
 
+type EncodePixelImageAnswer = {
+  uri: string;
+};
+
 const MIN_DIMENSION = 1;
 const MAX_DIMENSION = 8192;
 const BASE64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

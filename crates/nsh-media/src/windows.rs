@@ -503,12 +503,24 @@ impl DxgiDevice {
         };
         let raw_ctx = self.context.as_raw();
         // SAFETY: ID3D11DeviceContext vtable slots 14 and 15 are Map and Unmap.
-        let (map_fn, unmap_fn): (
-            unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3d11MappedSubresource) -> HRESULT,
-            unsafe extern "system" fn(*mut c_void, *mut c_void, u32),
-        ) = unsafe {
+        let (map_fn, unmap_fn) = unsafe {
             let vtable = *(raw_ctx as *const *const *const c_void);
-            (std::mem::transmute(*vtable.add(14)), std::mem::transmute(*vtable.add(15)))
+            (
+                std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "system" fn(
+                        *mut c_void,
+                        *mut c_void,
+                        u32,
+                        u32,
+                        u32,
+                        *mut D3d11MappedSubresource,
+                    ) -> HRESULT,
+                >(*vtable.add(14)),
+                std::mem::transmute::<*const c_void, unsafe extern "system" fn(*mut c_void, *mut c_void, u32)>(
+                    *vtable.add(15),
+                ),
+            )
         };
         let mut mapped = D3d11MappedSubresource { data: ptr::null_mut(), row_pitch: 0, _depth_pitch: 0 };
         // SAFETY: `staging_raw` is a live D3D11_USAGE_STAGING texture with D3D11_CPU_ACCESS_WRITE.

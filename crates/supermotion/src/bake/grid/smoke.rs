@@ -553,10 +553,10 @@ fn advect_density_band(
         let row_f = row as f32;
         let row_off = row * width;
         let dst = &mut out[local_row * width..(local_row + 1) * width];
-        for col in 0..width {
+        for (col, slot) in dst.iter_mut().enumerate() {
             let at = row_off + col;
             if solid[at] {
-                dst[col] = old_density[at];
+                *slot = old_density[at];
                 continue;
             }
             let x = (col as f32 - u[at]).clamp(0.0, max_x);
@@ -564,7 +564,7 @@ fn advect_density_band(
             let (c0, r0) = (x as usize, y as usize);
             let (c1, r1) = ((c0 + 1).min(max_col), (r0 + 1).min(max_row));
             let (across, down) = (x - c0 as f32, y - r0 as f32);
-            dst[col] = sample_bilinear(old_density, r0 * width, r1 * width, c0, c1, across, down) * keep;
+            *slot = sample_bilinear(old_density, r0 * width, r1 * width, c0, c1, across, down) * keep;
         }
     }
 }

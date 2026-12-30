@@ -193,7 +193,9 @@ fn typed_document(root: Value) -> Result<gltf::Document> {
     gltf::Document::from_json(root).map_err(unreadable)
 }
 
-fn parse_root(bytes: &[u8]) -> Result<(Value, Option<Cow<'_, [u8]>>, HashMap<usize, Vec<usize>>)> {
+type ParsedRoot<'a> = (Value, Option<Cow<'a, [u8]>>, HashMap<usize, Vec<usize>>);
+
+fn parse_root(bytes: &[u8]) -> Result<ParsedRoot<'_>> {
     let (json, blob) = if bytes.starts_with(b"glTF") {
         // why: the gltf crate subtracts the 12 bytes of the header from the length in it without a check
         let length = bytes.as_chunks::<4>().0.get(2).map_or(0, |length| u32::from_le_bytes(*length));

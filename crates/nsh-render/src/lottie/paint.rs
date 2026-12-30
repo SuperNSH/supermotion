@@ -94,7 +94,7 @@ impl Blend {
 pub(super) fn color_filter_from(effect: &RuntimeEffect, uniforms: &[f32]) -> ColorFilter {
     let mut stack = [0u8; 64];
     let data = if uniforms.len() <= 16 {
-        for (chunk, value) in stack.chunks_exact_mut(4).zip(uniforms) {
+        for (chunk, value) in stack.as_chunks_mut::<4>().0.iter_mut().zip(uniforms) {
             chunk.copy_from_slice(&value.to_ne_bytes());
         }
         Data::new_copy(&stack[..uniforms.len() * 4])
