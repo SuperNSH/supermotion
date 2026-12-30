@@ -1,11 +1,14 @@
 #[path = "support/graphics_card.rs"]
 mod graphics_card;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use glam::{DVec3, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use supermotion_3d::gpu::render_gpu;
-use supermotion_3d::{Assets, Error, Mesh, MeshKey, ModelPart, Object, Result, Scene, Texture, parse_scene, render};
+use supermotion_3d::{
+    Assets, Error, Mesh, MeshKey, ModelPart, Object, Result, Scene, Texture, parse_scene, primitive, render,
+};
 
 const HEAD: &str = r#""camera":{"position":[3,3,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"studio","antialias":1,"lights":[{"type":"directional","position":[2,4,3],"intensity":2}]"#;
 const TOP_HALF: &str = r#"{"kind":"planes","planes":[[0,1,0,0]]}"#;
@@ -17,7 +20,22 @@ struct Files {
 
 impl Assets for Files {
     fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>> {
-        Err(Error::new(format!("no model {src}")))
+        if src != "split" {
+            return Err(Error::new(format!("no model {src}")));
+        }
+        let cube = primitive("box", &[2.0; 3])?;
+        let mut parts = Vec::new();
+        for (index, color) in [Vec4::X, Vec4::Y].into_iter().enumerate() {
+            let mut mesh = cube.clone();
+            let offset = Vec3::X * (index as f32 * 3.0);
+            mesh.positions.iter_mut().for_each(|p| *p -= offset);
+            mesh.indices = cube.indices.as_chunks::<3>().0.iter().skip(index).step_by(2).flatten().copied().collect();
+            let mut part =
+                ModelPart { mesh: Arc::new(mesh), matrix: Mat4::from_translation(offset), ..ModelPart::default() };
+            part.material.color = color + Vec4::W;
+            parts.push(part);
+        }
+        Ok(Arc::new(parts))
     }
 
     fn texture(&mut self, _src: &str) -> Result<Arc<Texture>> {
@@ -44,17 +62,46 @@ fn error_of(object: &str) -> String {
 }
 
 fn volume(scene: &Scene) -> f64 {
-    let (mut leak, mut total) = (DVec3::ZERO, 0.0);
+    let mut edges = HashSet::new();
+    let mut total = 0.0;
     for object in &scene.objects {
         let Object::Mesh { mesh, .. } = object else { continue };
         for face in mesh.indices.as_chunks::<3>().0 {
             let [a, b, c] = face.map(|index| mesh.positions[index as usize].as_dvec3());
-            leak += (b - a).cross(c - a);
+            for (from, to) in [(a, b), (b, c), (c, a)] {
+                let [from, to] = [from, to].map(|v| (v.as_vec3() + 0.0).to_array().map(f32::to_bits));
+                assert_ne!(from, to);
+                assert!(edges.insert((from, to)), "duplicate directed edge in {face:?}");
+            }
             total += a.dot(b.cross(c)) / 6.0;
         }
     }
-    assert!(leak.length() < 1e-4, "the cut shell is open: {leak}");
+    for &(a, b) in &edges {
+        assert!(edges.contains(&(b, a)), "unpaired {:?} -> {:?}", a.map(f32::from_bits), b.map(f32::from_bits));
+    }
     total
+}
+
+#[test]
+fn material_seams_share_one_closed_section() -> Result<()> {
+    for operation in [format!(r#""keep":{TOP_HALF}"#), format!(r#""away":[{TOP_HALF}]"#)] {
+        let cut = scene(&format!(
+            r#""kind":"model","src":"split","objectId":5,"cut":{{{operation},"inside":{{"color":[0,0,1,1]}}}}"#
+        ))?;
+        assert_eq!(cut.object_ids, [5, 5, 5]);
+        assert!((volume(&cut) - 4.0).abs() < 1e-5);
+        for (index, object) in cut.objects.iter().enumerate() {
+            let Object::Mesh { mesh, matrix, material } = object else { panic!("mesh expected") };
+            mesh.check()?;
+            assert_eq!(*matrix, Mat4::IDENTITY);
+            assert_eq!(material.color, [Vec4::X, Vec4::Y, Vec4::Z][index] + Vec4::W);
+            assert_eq!(mesh.positions.len(), mesh.uvs.len());
+            if index == 2 {
+                assert!(mesh.positions.iter().all(|p| p.y == 0.0));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

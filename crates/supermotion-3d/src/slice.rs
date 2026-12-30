@@ -2,7 +2,7 @@ use glam::{DVec3, Mat4, Vec2, Vec3, Vec4};
 use i_triangle::float::triangulator::Triangulator;
 use i_triangle::i_overlay::core::{fill_rule::FillRule, solver::Solver};
 use i_triangle::int::validation::Validation;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cache::mesh_digest;
 use crate::scene::Mesh;
@@ -92,7 +92,7 @@ pub(crate) struct Fill {
 }
 
 pub(crate) struct Cut {
-    pub(crate) skin: Mesh,
+    pub(crate) skins: Vec<Mesh>,
     pub(crate) caps: Mesh,
 }
 
@@ -104,8 +104,8 @@ pub(crate) fn ball(center: Vec3, radius: f32) -> Vec<Vec4> {
     (0..BALL_FACES)
         .map(|index| {
             let up = 1.0 - (2 * index + 1) as f64 / BALL_FACES as f64;
-            let around = (1.0 - up * up).sqrt();
-            let (sin, cos) = (index as f64 * GOLDEN_ANGLE).sin_cos();
+            let around = libm::sqrt(1.0 - up * up);
+            let (sin, cos) = libm::sincos(index as f64 * GOLDEN_ANGLE);
             let normal = DVec3::new(around * cos, up, around * sin).as_vec3().normalize();
             facing(normal, center + normal * radius)
         })
@@ -116,7 +116,7 @@ pub(crate) fn cylinder(from: Vec3, to: Vec3, radius: f32) -> Option<Vec<Vec4>> {
     let axis = (to - from).try_normalize()?;
     let (right, up) = axis.any_orthonormal_pair();
     let sides = (0..CYLINDER_SIDES).map(|index| {
-        let (sin, cos) = (index as f64 * std::f64::consts::TAU / CYLINDER_SIDES as f64).sin_cos();
+        let (sin, cos) = libm::sincos(index as f64 * std::f64::consts::TAU / CYLINDER_SIDES as f64);
         let normal = (right * cos as f32 + up * sin as f32).normalize();
         facing(normal, from + normal * radius)
     });
@@ -133,7 +133,7 @@ pub(crate) fn block(size: Vec3, matrix: &Mat4) -> Vec<Vec4> {
 
 pub(crate) fn wedge(from_degrees: f64, to_degrees: f64, axis: usize, at: Vec3) -> Vec<Vec4> {
     let across = |degrees: f64| {
-        let (sin, cos) = degrees.to_radians().sin_cos();
+        let (sin, cos) = libm::sincos(degrees.to_radians());
         let mut normal = Vec3::ZERO;
         normal[(axis + 1) % 3] = sin as f32;
         normal[(axis + 2) % 3] = -cos as f32;
@@ -244,9 +244,13 @@ pub(crate) fn stretch(matrix: &Mat4) -> Vec3 {
     }))
 }
 
-pub(crate) fn digest(mesh: &Mesh, tools: &[Tool], fill: Option<&Fill>) -> [u8; 32] {
+pub(crate) fn digest(meshes: &[&Mesh], tools: &[Tool], fill: Option<&Fill>) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(&mesh_digest(mesh));
+    hasher.update(&(meshes.len() as u64).to_le_bytes());
+    for mesh in meshes {
+        hasher.update(&mesh_digest(mesh));
+    }
+    hasher.update(&(tools.len() as u64).to_le_bytes());
     for tool in tools {
         hasher.update(&[u8::from(tool.keep)]);
         hasher.update(&(tool.planes.len() as u64).to_le_bytes());
@@ -263,30 +267,36 @@ pub(crate) fn digest(mesh: &Mesh, tools: &[Tool], fill: Option<&Fill>) -> [u8; 3
     *hasher.finalize().as_bytes()
 }
 
-fn height(plane: &Vec4, at: Vec3) -> f32 {
-    plane.truncate().dot(at) + plane.w
+fn height(plane: &Vec4, at: Vec3) -> f64 {
+    let normal = plane.truncate().as_dvec3();
+    let distance = normal.dot(at.as_dvec3()) + f64::from(plane.w);
+    let error = normal.abs().dot(at.as_dvec3().abs()) + f64::from(plane.w.abs());
+    if distance.abs() <= error * f64::from(f32::EPSILON) { 0.0 } else { distance }
 }
 
-fn meeting(from: Vec3, to: Vec3, plane: &Vec4) -> (bool, f32) {
+fn meeting(from: Vec3, to: Vec3, plane: &Vec4) -> (bool, f32, Vec3) {
     let swapped = from.to_array() > to.to_array();
     let (from, to) = if swapped { (to, from) } else { (from, to) };
     let (start, end) = (height(plane, from), height(plane, to));
-    (swapped, start / (start - end))
+    let share = start / (start - end);
+    (swapped, share as f32, from.as_dvec3().lerp(to.as_dvec3(), share).as_vec3())
 }
 
 fn split(polygon: &[Corner], plane: &Vec4) -> (Vec<Corner>, Vec<Corner>) {
     let (mut below, mut above) = (Vec::with_capacity(polygon.len() + 1), Vec::new());
     for (index, corner) in polygon.iter().enumerate() {
         let next = &polygon[(index + 1) % polygon.len()];
-        let (here, there) = (height(plane, corner.at) <= 0.0, height(plane, next.at) <= 0.0);
-        if here {
+        let (here, there) = (height(plane, corner.at), height(plane, next.at));
+        if here <= 0.0 {
             below.push(*corner);
-        } else {
+        }
+        if here >= 0.0 {
             above.push(*corner);
         }
-        if here != there {
-            let (swapped, share) = meeting(corner.at, next.at, plane);
-            let point = if swapped { next.mix(corner, share) } else { corner.mix(next, share) };
+        if (here < 0.0 && there > 0.0) || (here > 0.0 && there < 0.0) {
+            let (swapped, share, at) = meeting(corner.at, next.at, plane);
+            let mut point = if swapped { next.mix(corner, share) } else { corner.mix(next, share) };
+            point.at = at;
             below.push(point);
             above.push(point);
         }
@@ -364,11 +374,23 @@ impl Blade {
         }
         let mut side = Side::Within;
         for plane in &self.planes {
-            let past = polygon.iter().filter(|corner| height(plane, corner.at) > 0.0).count();
-            if past == polygon.len() {
-                return Side::Beyond;
+            let mut below = false;
+            let mut above = false;
+            for corner in polygon {
+                let d = height(plane, corner.at);
+                below |= d < 0.0;
+                above |= d > 0.0;
             }
-            if past > 0 {
+            if !below {
+                if above {
+                    return Side::Beyond;
+                }
+                let a = polygon[0].at;
+                let facing = polygon[1..].windows(2).map(|edge| (edge[0].at - a).cross(edge[1].at - a)).sum::<Vec3>();
+                if facing.dot(plane.truncate()) <= 0.0 {
+                    return Side::Beyond;
+                }
+            } else if above {
                 side = Side::Across;
             }
         }
@@ -403,6 +425,17 @@ struct Builder {
 }
 
 impl Builder {
+    fn corner(&self, id: u32) -> Corner {
+        let i = id as usize;
+        Corner {
+            at: self.mesh.positions[i],
+            normal: self.mesh.normals[i],
+            uv: self.mesh.uvs[i],
+            uv1: self.mesh.uvs1[i],
+            color: self.mesh.colors[i],
+        }
+    }
+
     fn push(&mut self, corner: &Corner) -> u32 {
         self.mesh.positions.push(corner.at);
         self.mesh.normals.push(corner.normal);
@@ -468,6 +501,128 @@ impl Builder {
     }
 }
 
+fn reconcile(parts: &mut [Builder]) {
+    let positions: Vec<_> = parts.iter().flat_map(|part| part.mesh.positions.iter().copied()).collect();
+    if positions.is_empty() {
+        return;
+    }
+    let span = Span::of(positions.iter().copied());
+    let slack = f64::from(((span.high - span.low).max_element() * 12.0 * f32::EPSILON).clamp(1e-12, WELD));
+    let (ids, points) = weld_at(&positions, slack);
+    drop(positions);
+    let mut open = FxHashSet::default();
+    let mut offset = 0;
+    for part in parts.iter_mut() {
+        let mesh = &mut part.mesh;
+        for (i, at) in mesh.positions.iter_mut().enumerate() {
+            *at = points[ids[offset + i] as usize];
+        }
+        for face in mesh.indices.as_chunks::<3>().0 {
+            let welded = face.map(|i| ids[offset + i as usize]);
+            if !is_line(&welded) {
+                let [a, b, c] = welded;
+                for (i, j) in [(a, b), (b, c), (c, a)] {
+                    if !open.remove(&(j, i)) {
+                        open.insert((i, j));
+                    }
+                }
+            }
+        }
+        offset += mesh.positions.len();
+    }
+    let mut ends: Vec<u32> = open.iter().flat_map(|&(i, j)| [i, j]).collect();
+    ends.sort_unstable();
+    ends.dedup();
+    let sorted: [Vec<u32>; 3] = std::array::from_fn(|axis| {
+        let mut order = ends.clone();
+        order.sort_by(|&i, &j| points[i as usize][axis].total_cmp(&points[j as usize][axis]));
+        order
+    });
+    let mut splits = FxHashMap::default();
+    for &(i, j) in &open {
+        let [a, b] = [i, j].map(|id| points[id as usize].as_dvec3());
+        let edge = b - a;
+        let axis = edge.abs().max_position();
+        let low = a[axis].min(b[axis]);
+        let high = a[axis].max(b[axis]);
+        let coordinate = |id: &u32| f64::from(points[*id as usize][axis]);
+        let order = &sorted[axis];
+        let first = order.partition_point(|id| coordinate(id) < low);
+        let last = order.partition_point(|id| coordinate(id) <= high);
+        let mut cuts = Vec::new();
+        for &id in &order[first..last] {
+            if id == i || id == j {
+                continue;
+            }
+            let at = points[id as usize].as_dvec3();
+            let t = (at - a).dot(edge) / edge.length_squared();
+            if t > 0.0 && t < 1.0 && at.distance(a + edge * t) <= slack {
+                cuts.push((t, at.as_vec3()));
+            }
+        }
+        if !cuts.is_empty() {
+            cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+            splits.insert((i, j), cuts);
+        }
+    }
+    let mut offset = 0;
+    for part in parts {
+        let count = part.mesh.positions.len();
+        let faces = std::mem::take(&mut part.mesh.indices);
+        let anchors = std::mem::take(&mut part.mesh.laid_on);
+        for (index, face) in faces.as_chunks::<3>().0.iter().enumerate() {
+            let welded = face.map(|i| ids[offset + i as usize]);
+            if is_line(&welded) {
+                continue;
+            }
+            let [a, b, c] = welded;
+            let cuts = [(a, b), (b, c), (c, a)].map(|edge| splits.get(&edge).map_or(&[][..], Vec::as_slice));
+            let start = part.mesh.indices.len();
+            if cuts.iter().all(|points| points.is_empty()) {
+                part.mesh.indices.extend(face);
+            } else {
+                part.split_face(*face, cuts);
+            }
+            if let Some(&anchor) = anchors.get(index) {
+                let added = (part.mesh.indices.len() - start) / 3;
+                part.mesh.laid_on.extend(std::iter::repeat_n(anchor, added));
+            }
+        }
+        offset += count;
+    }
+}
+
+impl Builder {
+    fn split_face(&mut self, face: [u32; 3], cuts: [&[(f64, Vec3)]; 3]) {
+        let pivot = if cuts.iter().filter(|points| !points.is_empty()).count() == 1 {
+            let side = cuts.iter().position(|points| !points.is_empty()).unwrap();
+            face[(side + 2) % 3]
+        } else {
+            let [a, b, c] = face.map(|id| self.corner(id));
+            let mut center = a.mix(&b, 0.5).mix(&c, 1.0 / 3.0);
+            center.normal = center.normal.normalize_or(a.normal);
+            self.push(&center)
+        };
+        for (side, splits) in cuts.into_iter().enumerate() {
+            let (from, to) = (face[side], face[(side + 1) % 3]);
+            if from == pivot || to == pivot {
+                continue;
+            }
+            let (a, b) = (self.corner(from), self.corner(to));
+            let mut last = from;
+            for &(t, at) in splits {
+                let mut middle = a.mix(&b, t as f32);
+                middle.at = at;
+                middle.normal = middle.normal.normalize_or(a.normal);
+                let next = self.push(&middle);
+                self.mesh.indices.extend([last, next, pivot]);
+                last = next;
+            }
+            self.mesh.indices.extend([last, to, pivot]);
+        }
+    }
+}
+
 fn root_of(roots: &mut [u32], mut at: u32) -> u32 {
     while roots[at as usize] != at {
         let above = roots[roots[at as usize] as usize];
@@ -484,10 +639,19 @@ struct Shells {
 }
 
 impl Shells {
-    fn of(mesh: &Mesh) -> Self {
-        let (welded, places) = weld(&mesh.positions);
-        let faces: Vec<[u32; 3]> =
-            mesh.indices.as_chunks::<3>().0.iter().map(|face| face.map(|index| welded[index as usize])).collect();
+    fn of(meshes: &[&Mesh]) -> Self {
+        let (welded, places) = match meshes {
+            [mesh] => weld(&mesh.positions),
+            _ => weld(&meshes.iter().flat_map(|mesh| mesh.positions.iter().copied()).collect::<Vec<_>>()),
+        };
+        let mut offset = 0;
+        let mut faces = Vec::new();
+        for mesh in meshes {
+            faces.extend(
+                mesh.indices.as_chunks::<3>().0.iter().map(|face| face.map(|index| welded[offset + index as usize])),
+            );
+            offset += mesh.positions.len();
+        }
         let mut roots: Vec<u32> = (0..places.len() as u32).collect();
         let mut edges: FxHashMap<(u32, u32), i32> = FxHashMap::default();
         for &[a, b, c] in faces.iter().filter(|face| !is_line(face)) {
@@ -519,6 +683,10 @@ fn is_line(face: &[u32; 3]) -> bool {
 fn weld(positions: &[Vec3]) -> (Vec<u32>, Vec<Vec3>) {
     let span = Span::of(positions.iter().copied());
     let near = f64::from((span.high - span.low).length() * WELD).clamp(1e-12, f64::from(WELD));
+    weld_at(positions, near)
+}
+
+fn weld_at(positions: &[Vec3], near: f64) -> (Vec<u32>, Vec<Vec3>) {
     let mut places: Vec<Vec3> = Vec::new();
     let mut earlier: Vec<Option<u32>> = Vec::new();
     let mut cells: FxHashMap<[i64; 3], u32> = FxHashMap::default();
@@ -617,40 +785,69 @@ fn key_of(at: Vec3) -> PointKey {
     (at + 0.0).to_array().map(f32::to_bits)
 }
 
-fn section(solid: &[[Vec3; 3]], plane: &Vec4, [right, up]: [Vec3; 2], close: bool) -> Vec<Vec<[f32; 2]>> {
+fn section(solid: &[[Vec3; 3]], plane: &Vec4, close: bool) -> Vec<Vec<Vec3>> {
     let mut next: FxHashMap<PointKey, Vec<Vec3>> = FxHashMap::default();
     let mut surplus: FxHashMap<PointKey, i32> = FxHashMap::default();
     let mut starts = Vec::new();
+    let mut add = |from: Vec3, to: Vec3| {
+        let (a, b) = (key_of(from), key_of(to));
+        if a == b {
+            return;
+        }
+        *surplus.entry(a).or_default() += 1;
+        *surplus.entry(b).or_default() -= 1;
+        next.entry(a).or_default().push(to);
+        starts.push(from);
+    };
+    let mut along = FxHashMap::default();
     for triangle in solid {
-        let below = triangle.map(|at| height(plane, at) <= 0.0);
-        if below == [true; 3] || below == [false; 3] {
-            continue;
-        }
-        let (mut leave, mut enter) = (None, None);
-        for index in 0..3 {
-            let other = (index + 1) % 3;
-            if below[index] == below[other] {
-                continue;
+        let distances = triangle.map(|at| height(plane, at));
+        let below = distances.iter().any(|&d| d < 0.0);
+        let above = distances.iter().any(|&d| d > 0.0);
+        if below && above {
+            let (mut leave, mut enter) = (None, None);
+            for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                let (start, end) = (distances[i], distances[j]);
+                if (start > 0.0) == (end > 0.0) {
+                    continue;
+                }
+                let point = if start == 0.0 {
+                    triangle[i]
+                } else if end == 0.0 {
+                    triangle[j]
+                } else {
+                    meeting(triangle[i], triangle[j], plane).2
+                };
+                if start <= 0.0 {
+                    leave = Some(point);
+                } else {
+                    enter = Some(point);
+                }
             }
-            let (from, to) = (triangle[index], triangle[other]);
-            let (swapped, share) = meeting(from, to, plane);
-            let point = if swapped { to.lerp(from, share) } else { from.lerp(to, share) };
-            if below[index] {
-                leave = Some(point);
-            } else {
-                enter = Some(point);
+            if let (Some(from), Some(to)) = (leave, enter) {
+                add(from, to);
             }
-        }
-        if let (Some(from), Some(to)) = (leave, enter)
-            && key_of(from) != key_of(to)
-        {
-            next.entry(key_of(from)).or_default().push(to);
-            *surplus.entry(key_of(from)).or_default() += 1;
-            *surplus.entry(key_of(to)).or_default() -= 1;
-            starts.push(from);
+        } else if distances.contains(&0.0) {
+            let [a, b, c] = *triangle;
+            let retained = below || (!above && (b - a).cross(c - a).dot(plane.truncate()) > 0.0);
+            for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                if distances[i] != 0.0 || distances[j] != 0.0 {
+                    continue;
+                }
+                let (from, to) = (triangle[i], triangle[j]);
+                let edge = (key_of(from), key_of(to));
+                if let Some(other) = along.remove(&(edge.1, edge.0)) {
+                    match (retained, other) {
+                        (true, false) => add(from, to),
+                        (false, true) => add(to, from),
+                        _ => {}
+                    }
+                } else {
+                    along.insert(edge, retained);
+                }
+            }
         }
     }
-    let on_plane = |at: Vec3| Vec2::new(at.dot(right), at.dot(up));
     let (loose_starts, inner_starts): (Vec<Vec3>, Vec<Vec3>) =
         starts.into_iter().partition(|start| surplus[&key_of(*start)] > 0);
     let (mut out, mut loose) = (Vec::new(), Vec::new());
@@ -658,7 +855,7 @@ fn section(solid: &[[Vec3; 3]], plane: &Vec4, [right, up]: [Vec3; 2], close: boo
         let mut contour = Vec::new();
         let mut at = start;
         while let Some(to) = next.get_mut(&key_of(at)).and_then(Vec::pop) {
-            contour.push(on_plane(at));
+            contour.push(at);
             at = to;
         }
         if contour.is_empty() {
@@ -667,7 +864,7 @@ fn section(solid: &[[Vec3; 3]], plane: &Vec4, [right, up]: [Vec3; 2], close: boo
         if key_of(at) == key_of(start) {
             out.push(contour);
         } else if close {
-            contour.push(on_plane(at));
+            contour.push(at);
             loose.push(contour);
         }
     }
@@ -675,10 +872,10 @@ fn section(solid: &[[Vec3; 3]], plane: &Vec4, [right, up]: [Vec3; 2], close: boo
         out.push(joined(contour, &mut loose));
     }
     out.retain(|contour| contour.len() > 2);
-    out.into_iter().map(|contour| contour.into_iter().map(|at| at.to_array()).collect()).collect()
+    out
 }
 
-fn joined(mut contour: Vec<Vec2>, loose: &mut Vec<Vec<Vec2>>) -> Vec<Vec2> {
+fn joined(mut contour: Vec<Vec3>, loose: &mut Vec<Vec<Vec3>>) -> Vec<Vec3> {
     loop {
         let end = contour[contour.len() - 1];
         let gap = |index: usize| loose[index][0].distance_squared(end);
@@ -690,11 +887,26 @@ fn joined(mut contour: Vec<Vec2>, loose: &mut Vec<Vec<Vec2>>) -> Vec<Vec2> {
     }
 }
 
-pub(crate) fn cut(mesh: &Mesh, tools: &[Tool], fill: Option<&Fill>) -> Cut {
-    let shells = Shells::of(mesh);
+pub(crate) fn cut(meshes: &[&Mesh], tools: &[Tool], fill: Option<&Fill>) -> Cut {
+    let shells = Shells::of(meshes);
     let blades: Vec<Blade> = tools.iter().map(Blade::of).collect();
+    let mut parts = Vec::with_capacity(meshes.len() + 1);
+    let mut offset = 0;
+    for mesh in meshes {
+        parts.push(trim_skin(mesh, &shells, offset, &blades));
+        offset += mesh.triangle_count();
+    }
+    parts.push(fill.map(|fill| caps(&shells, &blades, fill)).unwrap_or_default());
+    reconcile(&mut parts);
+    let caps = parts.pop().unwrap();
+    let skins = parts.into_iter().zip(meshes).map(|(part, mesh)| part.done(mesh)).collect();
+    let like = Mesh { uvs: vec![Vec2::ZERO], ..Mesh::default() };
+    Cut { skins, caps: caps.done(&like) }
+}
+
+fn trim_skin(mesh: &Mesh, shells: &Shells, offset: usize, blades: &[Blade]) -> Builder {
     let mut skin = Builder::default();
-    for (index, (face, places)) in mesh.indices.as_chunks::<3>().0.iter().zip(&shells.faces).enumerate() {
+    for (index, (face, places)) in mesh.indices.as_chunks::<3>().0.iter().zip(&shells.faces[offset..]).enumerate() {
         if is_line(places) {
             continue;
         }
@@ -714,15 +926,14 @@ pub(crate) fn cut(mesh: &Mesh, tools: &[Tool], fill: Option<&Fill>) -> Cut {
             skin.keep(*face, &corners, anchor);
             continue;
         }
-        for polygon in trimmed(corners.to_vec(), &blades) {
+        for polygon in trimmed(corners.to_vec(), blades) {
             skin.add(&polygon, anchor);
         }
     }
-    let caps = fill.map(|fill| caps(&shells, &blades, fill)).unwrap_or_default();
-    Cut { skin: skin.done(mesh), caps }
+    skin
 }
 
-fn caps(shells: &Shells, blades: &[Blade], fill: &Fill) -> Mesh {
+fn caps(shells: &Shells, blades: &[Blade], fill: &Fill) -> Builder {
     let mut out = Builder::default();
     let thick = fill.thickness > 0.0;
     let mut solid: Vec<[Vec3; 3]> = (shells.faces.iter().zip(&shells.open))
@@ -749,8 +960,8 @@ fn caps(shells: &Shells, blades: &[Blade], fill: &Fill) -> Mesh {
             let Some(face) = face.filter(|face| !face.misses(&body)) else { continue };
             let outward = plane.truncate();
             let (right, up) = outward.any_orthonormal_pair();
-            let contours = section(&solid, plane, [right, up], fill.close);
-            if contours.is_empty() {
+            let boundary = section(&solid, &if blade.keep { *plane } else { -*plane }, fill.close);
+            if boundary.is_empty() {
                 continue;
             }
             let others: Vec<Blade> = (blades.iter().enumerate())
@@ -758,20 +969,59 @@ fn caps(shells: &Shells, blades: &[Blade], fill: &Fill) -> Mesh {
                 .map(|(other, blade)| blade.settled(plane, other > index, reach))
                 .collect();
             let normal = if blade.keep { outward } else { -outward };
-            let origin = outward * -plane.w;
+            let origin = boundary[0][0];
+            let base_uv = Vec2::new(origin.dot(right), origin.dot(up));
             let repeats = Vec2::new((right * fill.repeats).length(), (up * fill.repeats).length());
+            let mut originals = Vec::new();
+            let contours: Vec<Vec<[f32; 2]>> = boundary
+                .iter()
+                .map(|path| {
+                    path.iter()
+                        .map(|&p| {
+                            let offset = p - origin;
+                            let uv = Vec2::new(offset.dot(right), offset.dot(up));
+                            originals.push((uv, p));
+                            uv.to_array()
+                        })
+                        .collect()
+                })
+                .collect();
+            originals.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+            let slack = (body.high - body.low).max_element() * 4.0 * f32::EPSILON;
             let flat = triangulator.triangulate(&contours);
+            let points: Vec<Vec3> = flat
+                .points
+                .iter()
+                .map(|&[x, y]| {
+                    let uv = Vec2::new(x, y);
+                    let first = originals.partition_point(|(p, _)| p.x < x - slack);
+                    originals[first..]
+                        .iter()
+                        .take_while(|(p, _)| p.x <= x + slack)
+                        .filter_map(|(p, at)| {
+                            let d = p.distance_squared(uv);
+                            (d <= slack * slack).then_some((d, *at))
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .map_or_else(|| origin + right * x + up * y, |(_, p)| p)
+                })
+                .collect();
             for triangle in flat.indices.as_chunks::<3>().0 {
                 let mut corners = triangle.map(|id| {
                     let [x, y] = flat.points[id as usize];
-                    let (uv, at) = (Vec2::new(x, y) * repeats, origin + right * x + up * y);
+                    let (uv, at) = ((base_uv + Vec2::new(x, y)) * repeats, points[id as usize]);
                     Corner { at, normal, uv, uv1: Vec2::ZERO, color: Vec4::ONE }
                 });
                 if face.misses(&Span::of(corners.iter().map(|corner| corner.at))) {
                     continue;
                 }
                 let [a, b, c] = corners.map(|corner| corner.at);
-                if (b - a).cross(c - a).dot(normal) < 0.0 {
+                let area = (b - a).cross(c - a).dot(normal);
+                let longest = a.distance(b).max(b.distance(c)).max(c.distance(a));
+                if area.abs() <= slack * longest {
+                    continue;
+                }
+                if area < 0.0 {
                     corners.reverse();
                 }
                 let sides = blade.planes.iter().enumerate().filter(|(side, _)| *side != at);
@@ -785,8 +1035,7 @@ fn caps(shells: &Shells, blades: &[Blade], fill: &Fill) -> Mesh {
             }
         }
     }
-    let like = Mesh { uvs: vec![Vec2::ZERO], ..Mesh::default() };
-    out.done(&like)
+    out
 }
 
 #[cfg(test)]
@@ -794,6 +1043,10 @@ mod tests {
     use super::*;
     use crate::geometry::primitive;
     use crate::parallel;
+
+    fn cut(mesh: &Mesh, tools: &[Tool], fill: Option<&Fill>) -> Cut {
+        super::cut(&[mesh], tools, fill)
+    }
 
     const PLAIN: Fill = Fill { thickness: 0.0, close: false, repeats: Vec3::ONE };
 
@@ -835,9 +1088,18 @@ mod tests {
     }
 
     fn closed_volume(cut: &Cut) -> f64 {
-        let all = || triangles(&cut.skin).chain(triangles(&cut.caps));
-        let leak: DVec3 = all().map(|[a, b, c]| (b - a).cross(c - a)).sum();
-        assert!(leak.length() < 1e-4, "the shell is open: {leak}");
+        let all = || triangles(&cut.skins[0]).chain(triangles(&cut.caps));
+        let mut edges = FxHashSet::default();
+        for face in all() {
+            let [a, b, c] = face.map(|v| key_of(v.as_vec3()));
+            for (from, to) in [(a, b), (b, c), (c, a)] {
+                assert_ne!(from, to, "collapsed edge in {face:?}");
+                assert!(edges.insert((from, to)), "duplicate directed edge in {face:?}");
+            }
+        }
+        for &(a, b) in &edges {
+            assert!(edges.contains(&(b, a)), "unpaired {:?} -> {:?}", a.map(f32::from_bits), b.map(f32::from_bits));
+        }
         all().map(|[a, b, c]| a.dot(b.cross(c)) / 6.0).sum()
     }
 
@@ -858,6 +1120,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tangent_planes_keep_the_whole_solid_or_nothing() {
+        let mesh = cube(2.0, Vec3::ZERO);
+        for normal in [Vec3::X, Vec3::NEG_Y, Vec3::Z] {
+            for offset in [-1.0, 1.0] {
+                for keep in [false, true] {
+                    let tool = Tool { planes: vec![normal.extend(offset)], keep };
+                    let result = cut(&mesh, &[tool], Some(&PLAIN));
+                    let full = keep == (offset < 0.0);
+                    assert_eq!(result.caps.triangle_count(), 0);
+                    assert_eq!(result.skins[0].triangle_count(), if full { 12 } else { 0 });
+                    assert!((closed_volume(&result) - if full { 8.0 } else { 0.0 }).abs() < 1e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_existing_edge_counts_only_when_the_plane_crosses_the_solid() {
+        let mesh = cube(2.0, Vec3::ZERO);
+        let normal = (Vec3::X + Vec3::Y).normalize();
+        for keep in [true, false] {
+            let sliced = cut(&mesh, &[half(normal, keep)], Some(&PLAIN));
+            assert!((closed_volume(&sliced) - 4.0).abs() < 1e-5);
+            let tangent = Tool { planes: vec![facing(normal, Vec3::ONE)], keep };
+            let touched = cut(&mesh, &[tangent], Some(&PLAIN));
+            assert_eq!(touched.caps.triangle_count(), 0);
+            assert_eq!(touched.skins[0].triangle_count(), if keep { 12 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn oblique_subtraction_splits_both_sides_of_every_edge() {
+        let turn = Mat4::from_rotation_y(0.31) * Mat4::from_rotation_x(-0.27);
+        let tool = Tool { planes: block(Vec3::new(1.1, 0.8, 5.0), &turn), keep: false };
+        let result = cut(&cube(2.0, Vec3::ZERO), &[tool], Some(&PLAIN));
+        let expected = 8.0 - 2.0 * 1.1 * 0.8 / f64::from(turn.z_axis.z);
+        assert!((closed_volume(&result) - expected).abs() < 1e-4);
     }
 
     #[test]
@@ -909,7 +1211,7 @@ mod tests {
             positions,
         };
         let tool = Tool { planes: block(Vec3::splat(1.0), &Mat4::from_rotation_z(0.4)), keep: false };
-        let skin = cut(&mesh, &[tool], None).skin;
+        let skin = cut(&mesh, &[tool], None).skins.remove(0);
         skin.check().expect("a sound mesh");
         assert!(skin.triangle_count() > 2);
         assert_eq!(skin.laid_on, vec![Vec3::Y; skin.triangle_count()]);
@@ -961,7 +1263,7 @@ mod tests {
         let mesh = primitive("sphere", &[1.0]).expect("a sphere");
         let cut = cut(&mesh, &[ball], Some(&PLAIN));
         assert_eq!(cut.caps.triangle_count(), 0);
-        assert_eq!(cut.skin.triangle_count(), mesh.triangle_count());
+        assert_eq!(cut.skins[0].triangle_count(), mesh.triangle_count());
     }
 
     #[test]
@@ -988,7 +1290,7 @@ mod tests {
     fn a_wedge_opens_between_its_angles() {
         let planes = wedge(35.0, 95.0, 1, Vec3::ZERO);
         for (degrees, held) in [(20.0f32, false), (40.0, true), (90.0, true), (110.0, false), (245.0, false)] {
-            let (sin, cos) = degrees.to_radians().sin_cos();
+            let (sin, cos) = libm::sincosf(degrees.to_radians());
             let at = Vec3::new(sin, 7.0, cos);
             assert_eq!(planes.iter().all(|plane| height(plane, at) <= 0.0), held, "{degrees}");
         }
@@ -1028,9 +1330,9 @@ mod tests {
             let fill = Fill { thickness: if seed.is_multiple_of(2) { 0.1 } else { 0.0 }, ..PLAIN };
             let mesh = if seed.is_multiple_of(5) { &cup } else { &sphere };
             let cut = cut(mesh, &[Tool { planes, keep: seed.is_multiple_of(4) }], Some(&fill));
-            cut.skin.check().expect("a sound skin");
+            cut.skins[0].check().expect("a sound skin");
             cut.caps.check().expect("sound caps");
-            [mesh_digest(&cut.skin), mesh_digest(&cut.caps)]
+            [mesh_digest(&cut.skins[0]), mesh_digest(&cut.caps)]
         };
         assert_eq!(parallel::map(500, 1, one), parallel::map(500, 8, one));
     }

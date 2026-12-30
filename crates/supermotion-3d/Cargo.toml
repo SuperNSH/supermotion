@@ -27,6 +27,7 @@ i_triangle = "=0.54.0"
 gltf = { version = "1", default-features = false, features = ["utils", "extensions", "names", "extras"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 image-webp = "0.2"
+libm = { workspace = true }
 memmap2 = { workspace = true }
 meshopt-pure = { version = "1.3", default-features = false }
 moxcms = "0.8"

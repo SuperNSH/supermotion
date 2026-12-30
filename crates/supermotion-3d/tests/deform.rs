@@ -135,9 +135,21 @@ fn squash_volume() -> Result<()> {
 }
 
 #[test]
+fn an_interior_dent_survives_a_large_face() -> Result<()> {
+    let sheet = r#""kind":"mesh","geometry":"plane","args":[100,100]"#;
+    let dent = r#"{"kind":"dent","at":[17,-11,0],"radius":0.1,"push":[0,0,2]}"#;
+    let bent = mesh_of(&format!("{sheet},{}", deform(dent)))?;
+    assert!(bent.positions.iter().any(|at| at.z > 1.9));
+    assert!(bent.uvs.iter().zip(&bent.positions).all(|(uv, at)| uv.distance(at.truncate() / 100.0 + 0.5) < 1e-5));
+    Ok(())
+}
+
+#[test]
 fn split_no_gaps() -> Result<()> {
     let slab = r#""kind":"mesh","geometry":"box","args":[4,0.1,4]"#;
     let steps = [
+        r#"{"kind":"dent","at":[1,0.05,0.4],"radius":0.03,"push":[0,0.1,0]}"#,
+        r#"{"kind":"wave","at":[1,0,0.4],"radius":0.08,"width":0.01,"height":0.3}"#,
         r#"{"kind":"bend","at":[-1,0,0],"along":[1,0,0.3],"toward":[0,1,0],"angle":70,"length":2}"#,
         r#"{"kind":"dent","at":[1,0,0],"radius":1,"push":[0,-0.3,0]}"#,
         r#"{"kind":"wave","at":[0,0,0],"radius":1,"width":0.4,"height":0.3}"#,
@@ -148,14 +160,16 @@ fn split_no_gaps() -> Result<()> {
         let split = mesh_of(&format!("{slab},{}", deform(&steps)))?;
         assert!(split.triangle_count() > 12, "{steps} splits nothing");
         let place = |index: u32| (split.positions[index as usize] + 0.0).to_array().map(f32::to_bits);
-        let mut edges: HashMap<_, i32> = HashMap::new();
+        let mut edges: HashMap<_, usize> = HashMap::new();
         for &[a, b, c] in split.indices.as_chunks::<3>().0 {
             for (from, to) in [(a, b), (b, c), (c, a)] {
                 *edges.entry((place(from), place(to))).or_default() += 1;
-                *edges.entry((place(to), place(from))).or_default() -= 1;
             }
         }
-        assert!(edges.values().all(|sum| *sum == 0), "{steps} opens a gap");
+        assert!(
+            edges.iter().all(|(&(a, b), &count)| a != b && count == 1 && edges.get(&(b, a)) == Some(&1)),
+            "{steps} opens a gap"
+        );
     }
     Ok(())
 }
