@@ -1,0 +1,56 @@
+{
+  "seconds": 8,
+  "sounds": [
+    {
+      "file": "step1.wav",
+      "frame": 6
+    },
+    {
+      "file": "step2.wav",
+      "frame": 16
+    },
+    {
+      "file": "step1.wav",
+      "frame": 26
+    },
+    {
+      "file": "step2.wav",
+      "frame": 36
+    },
+    {
+      "file": "rack.wav",
+      "frame": 97,
+      "gain": 0.6
+    },
+    {
+      "file": "boom.wav",
+      "frame": 105,
+      "gain": 1.2
+    },
+    {
+      "file": "smack.wav",
+      "frame": 106,
+      "gain": 0.5
+    },
+    {
+      "file": "ring.wav",
+      "frame": 122,
+      "gain": 0.7
+    },
+    {
+      "file": "thud.wav",
+      "frame": 150,
+      "gain": 0.7
+    }
+  ],
+  "voices": [
+    {
+      "file": "v1.wav",
+      "frame": 52
+    },
+    {
+      "file": "v2.wav",
+      "frame": 166
+    }
+  ]
+}
