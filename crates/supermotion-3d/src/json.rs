@@ -37,7 +37,7 @@ use crate::sdf::{
 };
 use crate::skeleton::NodeLocal;
 use crate::sky::Sky;
-use crate::slice::{self, Cut, Fill, Tool};
+use crate::slice::{self, Fill, Tool};
 use crate::surface_maps::{SurfaceMap, normal_from_height, texture_digest};
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 use crate::volume::{MAX_STEPS, Ramp, Volume, VolumeKind};
@@ -894,7 +894,7 @@ fn cut_objects(
         });
         let meshes: Vec<_> = parts.iter().map(|(mesh, _, _)| mesh.as_ref()).collect();
         let digest = slice::digest(&meshes, &tools, fill.as_ref());
-        let mut made: Option<Cut> = None;
+        let mut made: Option<slice::Cut> = None;
         let mut build = || slice::cut(&meshes, &tools, fill.as_ref());
         let mut skins = Vec::with_capacity(parts.len());
         for index in 0..parts.len() {
