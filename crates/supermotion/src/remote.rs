@@ -1062,20 +1062,54 @@ pub fn installed_fonts(family: &str) -> Vec<LocalFont> {
 }
 
 pub(crate) fn system_font_dirs() -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    if cfg!(target_os = "macos") {
-        let mut dirs = vec![PathBuf::from("/System/Library/Fonts"), PathBuf::from("/Library/Fonts")];
-        dirs.extend(home.map(|home| home.join("Library/Fonts")));
-        dirs
-    } else if cfg!(windows) {
-        std::env::var_os("WINDIR").map(|root| PathBuf::from(root).join("Fonts")).into_iter().collect()
-    } else {
-        let mut dirs = vec![PathBuf::from("/usr/share/fonts"), PathBuf::from("/usr/local/share/fonts")];
-        if let Some(home) = home {
-            dirs.push(home.join(".local/share/fonts"));
-            dirs.push(home.join(".fonts"));
+    system_font_dirs_for(
+        std::env::consts::OS,
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("WINDIR").as_deref(),
+        std::env::var_os("PREFIX").as_deref(),
+    )
+}
+
+fn system_font_dirs_for(
+    target_os: &str,
+    home: Option<&std::ffi::OsStr>,
+    windir: Option<&std::ffi::OsStr>,
+    prefix: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    let home = home.filter(|value| !value.is_empty()).map(PathBuf::from);
+    match target_os {
+        "macos" => {
+            let mut dirs = vec![PathBuf::from("/System/Library/Fonts"), PathBuf::from("/Library/Fonts")];
+            dirs.extend(home.map(|home| home.join("Library/Fonts")));
+            dirs
         }
-        dirs
+        "windows" => {
+            windir.filter(|value| !value.is_empty()).map(|root| PathBuf::from(root).join("Fonts")).into_iter().collect()
+        }
+        "android" => {
+            let mut dirs = vec![
+                PathBuf::from("/system/fonts"),
+                PathBuf::from("/product/fonts"),
+                PathBuf::from("/system_ext/fonts"),
+                PathBuf::from("/data/fonts/files"),
+            ];
+            if let Some(prefix) = prefix.filter(|value| !value.is_empty()) {
+                dirs.push(PathBuf::from(prefix).join("share/fonts"));
+            }
+            if let Some(home) = home {
+                dirs.push(home.join(".local/share/fonts"));
+                dirs.push(home.join(".fonts"));
+            }
+            dirs
+        }
+        _ => {
+            let mut dirs = vec![PathBuf::from("/usr/share/fonts"), PathBuf::from("/usr/local/share/fonts")];
+            if let Some(home) = home {
+                dirs.push(home.join(".local/share/fonts"));
+                dirs.push(home.join(".fonts"));
+            }
+            dirs
+        }
     }
 }
 
@@ -1329,5 +1363,29 @@ mod tests {
         assert_eq!(prealloc_cap(Some(1024), MAX_BYTES), 1024);
         assert_eq!(prealloc_cap(Some(500 << 20), MAX_BYTES), MAX_PREALLOC);
         assert_eq!(prealloc_cap(Some(4096), 2048), 2048);
+    }
+
+    #[test]
+    fn system_font_dirs_covers_android_system_and_termux_paths() {
+        use std::ffi::OsStr;
+
+        let dirs = system_font_dirs_for(
+            "android",
+            Some(OsStr::new("/data/data/com.termux/files/home")),
+            None,
+            Some(OsStr::new("/data/data/com.termux/files/usr")),
+        );
+        assert_eq!(
+            dirs,
+            [
+                PathBuf::from("/system/fonts"),
+                PathBuf::from("/product/fonts"),
+                PathBuf::from("/system_ext/fonts"),
+                PathBuf::from("/data/fonts/files"),
+                PathBuf::from("/data/data/com.termux/files/usr/share/fonts"),
+                PathBuf::from("/data/data/com.termux/files/home/.local/share/fonts"),
+                PathBuf::from("/data/data/com.termux/files/home/.fonts"),
+            ]
+        );
     }
 }

@@ -119,11 +119,13 @@ pub struct Source {
     pub scale: f32,
     pub extensions: Extensions,
     pub renderer: Renderer,
+    pub allow_slow_cpu: bool,
     pub system_fonts: bool,
     pub delay_timeout: Duration,
     pub fps: Option<f64>,
     pub studio: Option<(String, EditDocument)>,
     pub(crate) bundle: Option<Arc<Bundle>>,
+    pub(crate) interactive_cpu_prompt: bool,
 }
 
 impl Source {
@@ -135,11 +137,13 @@ impl Source {
             scale: DEFAULT_SCALE,
             extensions: Extensions::default(),
             renderer: Renderer::Auto,
+            allow_slow_cpu: false,
             system_fonts: false,
             delay_timeout: DriverOptions::default().delay_timeout,
             fps: None,
             studio: None,
             bundle: None,
+            interactive_cpu_prompt: false,
         }
     }
 
@@ -238,6 +242,7 @@ pub fn strip_with(job: &StripJob, options: &StripOptions) -> Result<StripSummary
     let Some(&last) = frames.last() else {
         return Err(Error::engine("strip has no frame to show"));
     };
+    session.painter.set_expected_frames(frames.len() as u32);
     let mut thumbnails = Vec::with_capacity(frames.len());
     for index in 0..=last {
         if frames.binary_search(&index).is_ok() {
@@ -533,6 +538,7 @@ fn check_frames(
     if sampled.last() != Some(&checked.end) {
         sampled.push(checked.end);
     }
+    session.painter.set_expected_frames(sampled.len() as u32);
     let zones = Zones { safe_area: options.safe_area, caption_zone: options.caption_zone };
     let mut ledger = Ledger::new(step, checked.end);
     let mut text = TextChecker::new(session.fonts.clone());
@@ -2369,7 +2375,8 @@ impl Session {
         )?;
         let meta = stepper.meta().clone();
         let fonts = stepper.fonts();
-        let painter = FramePainter::new(&stepper.assets(), fonts.clone(), gpu, images, source.renderer);
+        let painter = FramePainter::new(&stepper.assets(), fonts.clone(), gpu, images, source.renderer)
+            .with_cpu_guard(source.allow_slow_cpu, source.interactive_cpu_prompt);
         let studio = Stage::open(
             source.studio.as_ref(),
             StageSetup {

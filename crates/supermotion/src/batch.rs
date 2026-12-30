@@ -33,6 +33,8 @@ pub(crate) struct BatchJob {
     pub null_encoder: bool,
     pub renderer: Renderer,
     pub allow_software_gpu: bool,
+    pub allow_slow_cpu: bool,
+    pub interactive_cpu_prompt: bool,
     pub concurrency: Option<usize>,
     pub spherical: Option<SphericalProjection>,
     pub system_fonts: bool,
@@ -58,6 +60,8 @@ impl BatchJob {
             null_encoder: false,
             renderer: Renderer::Auto,
             allow_software_gpu: false,
+            allow_slow_cpu: false,
+            interactive_cpu_prompt: false,
             concurrency: None,
             spherical: None,
             system_fonts: false,
@@ -186,12 +190,13 @@ fn render_row(
     render_job.null_encoder = job.null_encoder;
     render_job.renderer = job.renderer;
     render_job.allow_software_gpu = job.allow_software_gpu;
+    render_job.allow_slow_cpu = job.allow_slow_cpu;
     render_job.concurrency = job.concurrency;
     render_job.spherical = job.spherical;
     render_job.system_fonts = job.system_fonts;
     render_job.scale = job.scale;
     render_job.props = Some(row.props.clone());
-    render_with_setup(&render_job, bundle, setup, |_| {})
+    render_with_setup(&render_job, bundle, setup, job.interactive_cpu_prompt, |_| {})
 }
 
 fn plan(template: &Path, rows: Vec<Row>) -> Result<Vec<(Row, PathBuf)>, Error> {

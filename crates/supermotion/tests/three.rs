@@ -401,6 +401,7 @@ fn path_quality_traces_the_same_frames_under_every_renderer_worker_count_and_sta
     let draw = |id: &str, renderer, workers, span: Option<&str>| {
         let frames = stage.render("path.tsx", id, |job| {
             job.renderer = renderer;
+            job.allow_slow_cpu = true;
             job.concurrency = Some(workers);
             job.frames = span.map(|span| span.parse().expect("a span"));
         });
@@ -451,6 +452,7 @@ fn blurred(
     stage.render("blur_edges.tsx", id, |job| {
         let mut props = props.clone();
         props["blur"] = (!option).into();
+        job.allow_slow_cpu = props.get("path").and_then(serde_json::Value::as_bool).unwrap_or(false);
         job.props = Some(props);
         job.motion_blur = option.then(|| MotionBlur::new(4, 360.0).expect("a blur"));
         job.frames = frames.map(|(start, end)| FrameRange { start, end }.into());
@@ -601,7 +603,9 @@ fn a_model_camera_refuses_the_equirect_projection() {
 #[test]
 fn a_path_traced_scene_takes_a_nested_shader_scene_from_the_gpu() {
     let stage = Stage::new();
-    let error = stage.render("path.tsx", "nested", |_| {}).expect_err("the CPU cannot run WGSL");
+    let error = stage
+        .render("path.tsx", "nested", |job| job.allow_slow_cpu = true)
+        .expect_err("the CPU cannot run WGSL");
     assert!(error.contains("shader material requires the GPU renderer (--renderer gpu)"), "{error}");
     if !have_gpu() {
         return;
@@ -627,7 +631,10 @@ fn path_mode_names_the_component_it_cannot_draw() {
     let stage = Stage::new();
     for name in ["Edges3D", "GridHelper3D", "AxesHelper3D", "LensFlare3D", "Line3D", "LineSegments3D", "Sprite3D"] {
         let error = stage
-            .render("path.tsx", "undrawn", |job| job.props = Some(serde_json::json!({ "name": name })))
+            .render("path.tsx", "undrawn", |job| {
+                job.allow_slow_cpu = true;
+                job.props = Some(serde_json::json!({ "name": name }));
+            })
             .expect_err(name);
         assert!(error.contains(&format!("path mode does not draw {name}")), "{name}: {error}");
     }

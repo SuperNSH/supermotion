@@ -186,7 +186,343 @@ struct GpuPicture {
     scene: Arc<LazyScene>,
     width: u32,
     height: u32,
+    window: Option<Window>,
     texture: OnceLock<Result<wgpu::Texture, String>>,
+}
+
+impl GpuPicture {
+    fn render_size(&self) -> (u32, u32) {
+        self.window.map_or((self.width, self.height), |window| (window.width, window.height))
+    }
+}
+
+const HIGH_RES_3D_PIXELS: u64 = 1280 * 720;
+const FULL_HD_3D_PIXELS: u64 = 1920 * 1080;
+const UHD_3D_PIXELS: u64 = 3840 * 2160;
+const MULTI_FRAME_3D_THRESHOLD: u32 = 10;
+const HEAVY_VOLUME_STEPS: u32 = 64;
+const HEAVY_3D_MOTION_BLUR_SAMPLES: u32 = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SlowCpuWorkload {
+    pub(crate) features: Vec<String>,
+    pub(crate) max_width: u32,
+    pub(crate) max_height: u32,
+    pub(crate) frames: u32,
+    pub(crate) has_path_tracing: bool,
+}
+
+#[derive(Default)]
+struct WorkloadCollector {
+    features: Vec<String>,
+    max_width: u32,
+    max_height: u32,
+    has_path_tracing: bool,
+}
+
+impl WorkloadCollector {
+    fn record(&mut self, feature: String, (width, height): (u32, u32)) {
+        if !self.features.contains(&feature) {
+            self.features.push(feature);
+        }
+        if u64::from(width) * u64::from(height) >= u64::from(self.max_width) * u64::from(self.max_height) {
+            self.max_width = width;
+            self.max_height = height;
+        }
+    }
+}
+
+fn might_have_heavy_3d(json: &str) -> bool {
+    [
+        "\"quality\"",
+        "\"volume\"",
+        "\"dof\"",
+        "\"ssao\"",
+        "\"ssr\"",
+        "\"gtao\"",
+        "\"godRays\"",
+        "\"motionBlur\"",
+        "\"scene\"",
+    ]
+    .iter()
+    .any(|needle| json.contains(needle))
+}
+
+fn analyze_stored_scene(
+    stored: &StoredScene,
+    size: (u32, u32),
+    frame_count: u32,
+    motion_blur_samples: u32,
+    collector: &mut WorkloadCollector,
+) {
+    match stored {
+        StoredScene::Single(description) => {
+            analyze_scene_json(description, size, frame_count, motion_blur_samples.max(1), 0, collector);
+        }
+        StoredScene::Blurred { whole, subframes } => {
+            let effective = motion_blur_samples.max(1).saturating_mul(subframes.len().max(1) as u32);
+            let mut seen: Vec<&str> = Vec::with_capacity(subframes.len() + 1);
+            seen.push(whole.as_ref());
+            analyze_scene_json(whole, size, frame_count, effective, 0, collector);
+            for subframe in subframes.iter() {
+                if !seen.contains(&subframe.as_ref()) {
+                    seen.push(subframe.as_ref());
+                    analyze_scene_json(subframe, size, frame_count, effective, 0, collector);
+                }
+            }
+        }
+    }
+}
+
+fn analyze_scene_json(
+    json: &str,
+    size: (u32, u32),
+    frame_count: u32,
+    effective_subframes: u32,
+    depth: u8,
+    collector: &mut WorkloadCollector,
+) {
+    if depth > MAX_NESTING_DEPTH || !might_have_heavy_3d(json) {
+        return;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(json) else {
+        return;
+    };
+    analyze_scene_value(&value, size, frame_count, effective_subframes, depth, collector);
+}
+
+fn analyze_scene_value(
+    root: &Value,
+    size: (u32, u32),
+    frame_count: u32,
+    effective_subframes: u32,
+    depth: u8,
+    collector: &mut WorkloadCollector,
+) {
+    if depth > MAX_NESTING_DEPTH {
+        return;
+    }
+    let Some(fields) = root.as_object() else {
+        return;
+    };
+    let is_color = match fields.get("output") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(name)) => name == "color",
+        _ => false,
+    };
+    if is_color
+        && let Some(quality) = fields.get("quality").and_then(Value::as_object)
+        && quality.get("mode").and_then(Value::as_str) == Some("path")
+    {
+        let samples = quality.get("samples").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(64);
+        let bounces = quality.get("bounces").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(4);
+        let denoise = quality.get("denoise").and_then(Value::as_bool).unwrap_or(false);
+        let caustics = quality.get("caustics").and_then(Value::as_bool).unwrap_or(false);
+        let label = if denoise {
+            format!("path tracing ({samples} samples, {bounces} bounces, denoise)")
+        } else {
+            format!("path tracing ({samples} samples, {bounces} bounces)")
+        };
+        collector.has_path_tracing = true;
+        collector.record(label, size);
+        if caustics {
+            collector.record("caustics (photon mapping)".to_owned(), size);
+        }
+    }
+
+    let pixels = u64::from(size.0) * u64::from(size.1);
+    let scene_mb_samples = fields
+        .get("motionBlur")
+        .and_then(Value::as_object)
+        .map_or(1, |mb| {
+            let samples = mb.get("samples").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(4);
+            let shutter = mb.get("shutterAngle").and_then(Value::as_f64).unwrap_or(180.0);
+            if samples > 1 && shutter > 0.0 { samples } else { 1 }
+        });
+    let subframes = effective_subframes.max(scene_mb_samples);
+    let frames = frame_count.max(1);
+    let total_passes = frames.saturating_mul(subframes);
+
+    let mut has_volume = false;
+    let mut max_volume_steps = 0u32;
+    if let Some(objects) = fields.get("objects").and_then(Value::as_array) {
+        for object in objects {
+            if object.get("kind").and_then(Value::as_str) == Some("volume") {
+                has_volume = true;
+                let steps =
+                    object.get("steps").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(64);
+                max_volume_steps = max_volume_steps.max(steps);
+            }
+        }
+    }
+
+    let has_dof = is_color
+        && fields.get("dof").and_then(Value::as_object).is_some_and(|dof| {
+            let aperture = dof.get("aperture").and_then(Value::as_f64).unwrap_or(1.0);
+            let max_blur = dof.get("maxBlur").and_then(Value::as_f64).unwrap_or(0.02);
+            aperture > 0.0 && max_blur > 0.0
+        });
+    let has_ssao = is_color
+        && match fields.get("ssao") {
+            Some(Value::Bool(true)) => true,
+            Some(Value::Object(ssao)) => ssao.get("intensity").and_then(Value::as_f64).unwrap_or(1.0) > 0.0,
+            _ => false,
+        };
+    let post = is_color.then(|| fields.get("post").and_then(Value::as_object)).flatten();
+    let has_gtao = post.is_some_and(|post| post.get("gtao").and_then(Value::as_bool).unwrap_or(false));
+    let has_ssr = post.is_some_and(|post| {
+        post.get("ssr")
+            .and_then(Value::as_object)
+            .is_some_and(|ssr| ssr.get("strength").and_then(Value::as_f64).unwrap_or(0.0) > 0.0)
+    });
+    let has_god_rays = is_color
+        && fields.get("godRays").and_then(Value::as_object).is_some_and(|rays| {
+            let intensity = rays.get("intensity").and_then(Value::as_f64).unwrap_or(1.0);
+            let samples = rays.get("samples").and_then(Value::as_u64).unwrap_or(64);
+            intensity > 0.0 && samples > 0
+        });
+
+    if has_volume
+        && pixels >= HIGH_RES_3D_PIXELS
+        && (pixels >= FULL_HD_3D_PIXELS || total_passes >= 2 || max_volume_steps >= HEAVY_VOLUME_STEPS)
+    {
+        collector.record(format!("Volume3D ({max_volume_steps} steps)"), size);
+    }
+
+    let heavy_pass_count = usize::from(has_dof)
+        + usize::from(has_ssao || has_gtao)
+        + usize::from(has_ssr)
+        + usize::from(has_god_rays);
+    if heavy_pass_count > 0
+        && pixels >= HIGH_RES_3D_PIXELS
+        && (pixels >= UHD_3D_PIXELS
+            || total_passes >= MULTI_FRAME_3D_THRESHOLD
+            || (pixels >= FULL_HD_3D_PIXELS && heavy_pass_count >= 2))
+    {
+        if has_dof {
+            collector.record("depth of field (dof)".to_owned(), size);
+        }
+        if has_gtao {
+            collector.record("GTAO ambient occlusion".to_owned(), size);
+        } else if has_ssao {
+            collector.record("SSAO ambient occlusion".to_owned(), size);
+        }
+        if has_ssr {
+            collector.record("screen-space reflections (ssr)".to_owned(), size);
+        }
+        if has_god_rays {
+            collector.record("god rays".to_owned(), size);
+        }
+    }
+
+    if pixels >= FULL_HD_3D_PIXELS
+        && subframes >= HEAVY_3D_MOTION_BLUR_SAMPLES
+        && frames >= MULTI_FRAME_3D_THRESHOLD
+    {
+        collector.record(format!("3D motion blur ({subframes}x subframes)"), size);
+    }
+
+    for (key, child) in fields {
+        if key != "scene" {
+            walk_nested_scenes(child, frames, subframes, depth + 1, collector);
+        }
+    }
+}
+
+fn walk_nested_scenes(
+    value: &Value,
+    frame_count: u32,
+    effective_subframes: u32,
+    depth: u8,
+    collector: &mut WorkloadCollector,
+) {
+    if depth > MAX_NESTING_DEPTH {
+        return;
+    }
+    match value {
+        Value::Object(fields) => {
+            if let Some(nested) = fields.get("scene") {
+                let width = fields.get("width").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+                let height =
+                    fields.get("height").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+                match nested {
+                    Value::Object(_) => {
+                        analyze_scene_value(nested, (width, height), frame_count, effective_subframes, depth, collector);
+                    }
+                    Value::String(text) if text.starts_with('{') => {
+                        analyze_scene_json(text, (width, height), frame_count, effective_subframes, depth, collector);
+                    }
+                    _ => {}
+                }
+            }
+            for (key, child) in fields {
+                if key != "scene" {
+                    walk_nested_scenes(child, frame_count, effective_subframes, depth, collector);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                walk_nested_scenes(item, frame_count, effective_subframes, depth, collector);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn slow_cpu_workload(
+    parts: &[(DisplayList, u32)],
+    frame_count: u32,
+    motion_blur_samples: u32,
+) -> Option<SlowCpuWorkload> {
+    let mut seen: Vec<usize> = Vec::new();
+    let mut pictures: Vec<Arc<GpuPicture>> = Vec::new();
+    for (list, _) in parts {
+        list.visit(&mut |item| {
+            let DisplayItem::Image(image) = item else {
+                return;
+            };
+            if !image.key.starts_with(RESOLVED) {
+                return;
+            }
+            let Some(pixels) = &image.pixels else {
+                return;
+            };
+            let ptr = Arc::as_ptr(pixels) as usize;
+            if seen.contains(&ptr) {
+                return;
+            }
+            seen.push(ptr);
+            let picture = GPU_PICTURES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .held
+                .get(&ptr)
+                .filter(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
+                .map(|(_, picture)| picture.clone());
+            if let Some(picture) = picture {
+                pictures.push(picture);
+            }
+        });
+    }
+    if pictures.is_empty() {
+        return None;
+    }
+    let frames = frame_count.max(1);
+    let mut collector = WorkloadCollector::default();
+    for picture in &pictures {
+        analyze_stored_scene(&picture.scene.stored, picture.render_size(), frames, motion_blur_samples, &mut collector);
+    }
+    if collector.features.is_empty() {
+        return None;
+    }
+    Some(SlowCpuWorkload {
+        features: collector.features,
+        max_width: collector.max_width,
+        max_height: collector.max_height,
+        frames,
+        has_path_tracing: collector.has_path_tracing,
+    })
 }
 
 impl Drop for GpuPicture {
@@ -284,13 +620,13 @@ fn render_on_gpu(picture: &GpuPicture, shared: &SharedGpuContext) -> Result<wgpu
     Ok(image.texture)
 }
 
-fn hold_for_gpu(pixels: &Arc<Pixels>, scene: Arc<LazyScene>) {
+fn hold_for_gpu(pixels: &Arc<Pixels>, scene: Arc<LazyScene>, window: Option<Window>) {
     let mut pictures = GPU_PICTURES.lock().unwrap_or_else(PoisonError::into_inner);
     if pictures.held.len() >= pictures.prune_at {
         pictures.held.retain(|_, (held, _)| held.strong_count() > 0);
         pictures.prune_at = (pictures.held.len() * 2).max(FIRST_PRUNE);
     }
-    let picture = GpuPicture { scene, width: pixels.width, height: pixels.height, texture: OnceLock::new() };
+    let picture = GpuPicture { scene, width: pixels.width, height: pixels.height, window, texture: OnceLock::new() };
     pictures.held.insert(Arc::as_ptr(pixels) as usize, (Arc::downgrade(pixels), Arc::new(picture)));
 }
 
@@ -898,7 +1234,7 @@ impl ThreeScenes {
             image.map(|image| image.rgba).map_err(|error| error.message().to_owned())
         });
         let pixels = Arc::new(Pixels { width, height, rgba, premultiplied: false });
-        hold_for_gpu(&pixels, scene);
+        hold_for_gpu(&pixels, scene, window);
         state.rendered.insert(key, pixels.clone());
         while state.rendered.len() > MAX_RENDERED {
             state.rendered.pop_oldest();
@@ -1487,7 +1823,7 @@ mod tests {
         for (scene, early) in [(traced.as_str(), true), (EMPTY_SCENE, false)] {
             let stored = super::StoredScene::Single(scene.into());
             let scene = Arc::new(super::LazyScene::new(stored, assets.clone(), None));
-            let picture = super::GpuPicture { scene, width: 4, height: 4, texture: Default::default() };
+            let picture = super::GpuPicture { scene, width: 4, height: 4, window: None, texture: Default::default() };
             let made = Arc::new(AtomicBool::new(false));
             let flag = made.clone();
             let rgba = PixelBytes::lazy(move || {
@@ -2504,5 +2840,103 @@ mod tests {
         diff.push_named_canvas(Arc::from("dup"), make(0, 255));
         let error = super::snapshot_named_canvases(&diff).expect_err("must reject conflicting duplicate").to_string();
         assert!(error.contains("dup") && error.contains("duplicate"), "unexpected error: {error}");
+    }
+
+    fn resolve_single_3d(scenes: &ThreeScenes, json: &str, width: u32, height: u32) -> DisplayList {
+        let hash = stored(scenes, json);
+        let mut list = DisplayList::new(Size::new(width as f32, height as f32), 1.0, Rgba::BLACK);
+        list.push(carrier(&hash, width, height, true));
+        scenes.resolve(&mut list, None).expect("resolves 3D scene");
+        list
+    }
+
+    #[test]
+    fn slow_cpu_workload_detects_path_tracing_caustics_and_nested_traced_scenes() {
+        let (_dir, scenes) = scenes();
+        let path_caustics = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"none","quality":{"mode":"path","samples":32,"bounces":6,"denoise":true,"caustics":true},"objects":[]}"#;
+        let list = resolve_single_3d(&scenes, path_caustics, 64, 48);
+        let workload = super::slow_cpu_workload(&[(list, 1)], 1, 1).expect("path tracing detected");
+        assert!(workload.has_path_tracing);
+        assert_eq!((workload.max_width, workload.max_height, workload.frames), (64, 48, 1));
+        assert!(
+            workload.features.iter().any(|f| f == "path tracing (32 samples, 6 bounces, denoise)"),
+            "{:?}",
+            workload.features
+        );
+        assert!(
+            workload.features.iter().any(|f| f == "caustics (photon mapping)"),
+            "{:?}",
+            workload.features
+        );
+
+        let normal_pass = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"none","output":"normal","quality":{"mode":"path","samples":64},"objects":[]}"#;
+        let list = resolve_single_3d(&scenes, normal_pass, 1920, 1080);
+        assert!(super::slow_cpu_workload(&[(list, 1)], 60, 1).is_none());
+
+        let nested = serde_json::json!({
+            "camera": { "position": [0, 0, 4], "target": [0, 0, 0], "up": [0, 1, 0], "fov": 45, "near": 0.1, "far": 100 },
+            "environment": "none",
+            "objects": [{
+                "kind": "mesh",
+                "component": "Mesh",
+                "geometry": "plane",
+                "args": [2, 2],
+                "material": {
+                    "map": {
+                        "width": 512,
+                        "height": 512,
+                        "scene": {
+                            "camera": { "position": [0, 0, 4], "target": [0, 0, 0], "up": [0, 1, 0], "fov": 45, "near": 0.1, "far": 100 },
+                            "environment": "none",
+                            "quality": { "mode": "path", "samples": 16, "bounces": 3 },
+                            "objects": []
+                        }
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let list = resolve_single_3d(&scenes, &nested, 320, 180);
+        let workload = super::slow_cpu_workload(&[(list, 1)], 1, 1).expect("nested path tracing detected");
+        assert!(workload.has_path_tracing);
+        assert!(workload.features.iter().any(|f| f.contains("path tracing (16 samples, 3 bounces)")));
+    }
+
+    #[test]
+    fn slow_cpu_workload_leaves_normal_2d_and_lightweight_3d_unrestricted() {
+        let (_dir, scenes) = scenes();
+        let plain_2d = DisplayList::new(Size::new(3840.0, 2160.0), 1.0, Rgba::BLACK);
+        assert!(super::slow_cpu_workload(&[(plain_2d, 1)], 1800, 1).is_none());
+
+        let pbr = resolve_single_3d(&scenes, PBR_SCENE, 1920, 1080);
+        assert!(super::slow_cpu_workload(&[(pbr, 1)], 1800, 1).is_none());
+
+        let small_heavy = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"studio","ssao":true,"dof":{"focusDistance":4,"aperture":1},"godRays":{"position":[0,3,-20],"intensity":4},"post":{"ssr":{"strength":0.6}},"objects":[{"kind":"volume","type":"smoke","steps":64}]}"#;
+        let small = resolve_single_3d(&scenes, small_heavy, 240, 180);
+        assert!(super::slow_cpu_workload(&[(small, 1)], 30, 1).is_none());
+    }
+
+    #[test]
+    fn slow_cpu_workload_detects_high_res_volumes_and_screen_space_passes() {
+        let (_dir, scenes) = scenes();
+        let volume_scene = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"studio","objects":[{"kind":"volume","type":"cloud","steps":96}]}"#;
+        let vol_list = resolve_single_3d(&scenes, volume_scene, 1920, 1080);
+        let vol = super::slow_cpu_workload(&[(vol_list, 1)], 1, 1).expect("1080p volume detected");
+        assert!(!vol.has_path_tracing);
+        assert!(vol.features.iter().any(|f| f == "Volume3D (96 steps)"), "{:?}", vol.features);
+
+        let multi_pass = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"studio","ssao":{"radius":0.5,"intensity":1.0},"dof":{"focusDistance":4,"aperture":0.8,"maxBlur":0.04},"post":{"ssr":{"strength":0.5}},"godRays":{"position":[0,3,-20],"intensity":3},"objects":[]}"#;
+        let hd_list = resolve_single_3d(&scenes, multi_pass, 1920, 1080);
+        let hd = super::slow_cpu_workload(&[(hd_list, 1)], 1, 1).expect("1080p combined passes detected");
+        for expected in ["depth of field (dof)", "SSAO ambient occlusion", "screen-space reflections (ssr)", "god rays"]
+        {
+            assert!(hd.features.iter().any(|f| f == expected), "missing {expected} in {:?}", hd.features);
+        }
+
+        let single_ssr = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"studio","post":{"ssr":{"strength":0.6}},"objects":[]}"#;
+        let ssr_720p_still = resolve_single_3d(&scenes, single_ssr, 1280, 720);
+        assert!(super::slow_cpu_workload(&[(ssr_720p_still.clone(), 1)], 1, 1).is_none());
+        let ssr_720p_video = super::slow_cpu_workload(&[(ssr_720p_still, 1)], 30, 1).expect("720p multi-frame ssr");
+        assert!(ssr_720p_video.features.iter().any(|f| f == "screen-space reflections (ssr)"));
     }
 }

@@ -243,19 +243,47 @@ fn fonts_check() -> Check {
 }
 
 fn font_directories() -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let system_root = std::env::var_os("SYSTEMROOT");
+    let prefix = std::env::var_os("PREFIX");
+    font_directories_for(std::env::consts::OS, home.as_deref(), system_root.as_deref(), prefix.as_deref())
+}
+
+fn font_directories_for(
+    target_os: &str,
+    home: Option<&std::ffi::OsStr>,
+    system_root: Option<&std::ffi::OsStr>,
+    prefix: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    let home = home.filter(|value| !value.is_empty()).map(PathBuf::from);
     let mut dirs = Vec::new();
-    if cfg!(target_os = "macos") {
-        dirs.push(PathBuf::from("/System/Library/Fonts"));
-        dirs.push(PathBuf::from("/Library/Fonts"));
-        dirs.extend(home.map(|home| home.join("Library/Fonts")));
-    } else if cfg!(target_os = "windows") {
-        let root = std::env::var_os("SYSTEMROOT").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
-        dirs.push(root.join("Fonts"));
-    } else {
-        dirs.push(PathBuf::from("/usr/share/fonts"));
-        dirs.push(PathBuf::from("/usr/local/share/fonts"));
-        dirs.extend(home.map(|home| home.join(".local/share/fonts")));
+    match target_os {
+        "macos" => {
+            dirs.push(PathBuf::from("/System/Library/Fonts"));
+            dirs.push(PathBuf::from("/Library/Fonts"));
+            dirs.extend(home.map(|home| home.join("Library/Fonts")));
+        }
+        "windows" => {
+            let root = system_root
+                .filter(|value| !value.is_empty())
+                .map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
+            dirs.push(root.join("Fonts"));
+        }
+        "android" => {
+            dirs.push(PathBuf::from("/system/fonts"));
+            dirs.push(PathBuf::from("/product/fonts"));
+            dirs.push(PathBuf::from("/system_ext/fonts"));
+            dirs.push(PathBuf::from("/data/fonts/files"));
+            if let Some(prefix) = prefix.filter(|value| !value.is_empty()) {
+                dirs.push(PathBuf::from(prefix).join("share/fonts"));
+            }
+            dirs.extend(home.map(|home| home.join(".local/share/fonts")));
+        }
+        _ => {
+            dirs.push(PathBuf::from("/usr/share/fonts"));
+            dirs.push(PathBuf::from("/usr/local/share/fonts"));
+            dirs.extend(home.map(|home| home.join(".local/share/fonts")));
+        }
     }
     dirs
 }
@@ -285,14 +313,15 @@ fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 fn gpu_backend_order() -> Vec<wgpu::Backends> {
-    if cfg!(target_os = "linux") {
-        vec![wgpu::Backends::VULKAN, wgpu::Backends::GL, wgpu::Backends::PRIMARY]
-    } else if cfg!(windows) {
-        vec![wgpu::Backends::VULKAN, wgpu::Backends::DX12, wgpu::Backends::PRIMARY | wgpu::Backends::GL]
-    } else if cfg!(target_os = "macos") {
-        vec![wgpu::Backends::METAL, wgpu::Backends::PRIMARY | wgpu::Backends::GL]
-    } else {
-        vec![wgpu::Backends::PRIMARY | wgpu::Backends::GL]
+    gpu_backend_order_for(std::env::consts::OS)
+}
+
+fn gpu_backend_order_for(target_os: &str) -> Vec<wgpu::Backends> {
+    match target_os {
+        "linux" | "android" => vec![wgpu::Backends::VULKAN, wgpu::Backends::GL, wgpu::Backends::PRIMARY],
+        "windows" => vec![wgpu::Backends::VULKAN, wgpu::Backends::DX12, wgpu::Backends::PRIMARY | wgpu::Backends::GL],
+        "macos" => vec![wgpu::Backends::METAL, wgpu::Backends::PRIMARY | wgpu::Backends::GL],
+        _ => vec![wgpu::Backends::PRIMARY | wgpu::Backends::GL],
     }
 }
 
@@ -467,5 +496,16 @@ mod tests {
                 "transcribe"
             ]
         );
+    }
+
+    #[test]
+    fn android_doctor_checks_system_fonts_and_prefers_vulkan() {
+        use std::ffi::OsStr;
+
+        let dirs = font_directories_for("android", None, None, Some(OsStr::new("/data/data/com.termux/files/usr")));
+        assert!(dirs.contains(&PathBuf::from("/system/fonts")));
+        assert!(dirs.contains(&PathBuf::from("/product/fonts")));
+        assert!(dirs.contains(&PathBuf::from("/data/data/com.termux/files/usr/share/fonts")));
+        assert_eq!(gpu_backend_order_for("android").first(), Some(&wgpu::Backends::VULKAN));
     }
 }

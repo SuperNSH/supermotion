@@ -659,7 +659,16 @@ fn every_3d_scene_example_renders() {
                 .current_dir(directory)
                 .arg("still")
                 .arg(&entry)
-                .args(["--frame", &frame.to_string(), "--size", "160x90", "--renderer", "cpu", "--out"])
+                .args([
+                    "--frame",
+                    &frame.to_string(),
+                    "--size",
+                    "160x90",
+                    "--renderer",
+                    "cpu",
+                    "--allow-slow-cpu",
+                    "--out",
+                ])
                 .arg(directory.join("example.png"))
                 .output()
                 .expect("supermotion runs");
