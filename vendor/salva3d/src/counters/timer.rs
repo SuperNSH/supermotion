@@ -11,11 +11,7 @@ pub struct Timer {
 impl Timer {
     /// Creates a new timer initialized to zero and not started.
     pub fn new() -> Self {
-        Timer {
-            enabled: false,
-            time: 0.0,
-            start: None,
-        }
+        Timer { enabled: false, time: 0.0, start: None }
     }
 
     /// Enables this timer.

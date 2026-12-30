@@ -610,11 +610,8 @@ impl Marched {
             if s_leave <= from || s_enter >= to {
                 return [0.0; 4];
             }
-            let first_step = if s_enter > from {
-                (((s_enter - from) / stride).floor() as u32).saturating_sub(1)
-            } else {
-                0
-            };
+            let first_step =
+                if s_enter > from { (((s_enter - from) / stride).floor() as u32).saturating_sub(1) } else { 0 };
             (first_step, s_leave)
         } else {
             (0, to)

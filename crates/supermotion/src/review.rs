@@ -2220,10 +2220,8 @@ pub(crate) fn overlay_ids_with_list(
         return Err(Error::invalid(format!("--ids draws on a .png still; got {}", image.display())));
     }
     let unit = meta_width as f32 / list.size().width;
-    let view = crop.map_or(
-        Edges { left: 0.0, top: 0.0, right: meta_width as f32, bottom: meta_height as f32 },
-        crop_edges,
-    );
+    let view =
+        crop.map_or(Edges { left: 0.0, top: 0.0, right: meta_width as f32, bottom: meta_height as f32 }, crop_edges);
     let bitmap = read_png(image)?;
     let mut canvas = Canvas { width: bitmap.width, height: bitmap.height, data: bitmap.rgba.to_vec() };
     let mut ids = Vec::new();

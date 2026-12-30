@@ -676,7 +676,8 @@ impl Lighting {
                     let specular = spec_base * (cel_spec * gloss);
                     let mut contrib = diffuse + specular;
                     if has_sheen {
-                        let sheen_direct = sheen_tint * (charlie_d(nh, sheen_inv_alpha) * sheen_vis(nl, nv) + rim_over_4pi);
+                        let sheen_direct =
+                            sheen_tint * (charlie_d(nh, sheen_inv_alpha) * sheen_vis(nl, nv) + rim_over_4pi);
                         contrib = contrib * sheen_atten + sheen_direct * nl;
                     }
                     if coat > 0.0 {
@@ -907,7 +908,8 @@ fn shade_rect_area(rect: RectArea, s: &ShadePoint) -> Vec3 {
         return Vec3::ZERO;
     }
     let c_rel = -from_light;
-    let corners = [c_rel - rect.eu - rect.ev, c_rel + rect.eu - rect.ev, c_rel + rect.eu + rect.ev, c_rel - rect.eu + rect.ev];
+    let corners =
+        [c_rel - rect.eu - rect.ev, c_rel + rect.eu - rect.ev, c_rel + rect.eu + rect.ev, c_rel - rect.eu + rect.ev];
     let heights =
         [corners[0].dot(s.normal), corners[1].dot(s.normal), corners[2].dot(s.normal), corners[3].dot(s.normal)];
     let max_h = heights[0].max(heights[1]).max(heights[2]).max(heights[3]);

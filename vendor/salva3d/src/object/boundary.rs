@@ -25,25 +25,12 @@ pub struct Boundary {
 
 impl Boundary {
     /// Initialize a boundary object with the given particles.
-    pub fn new(
-        particle_positions: Vec<Vector<Real>>,
-        interaction_groups: InteractionGroups,
-    ) -> Self {
+    pub fn new(particle_positions: Vec<Vector<Real>>, interaction_groups: InteractionGroups) -> Self {
         let num_particles = particle_positions.len();
-        let velocities = std::iter::repeat(Vector::zeros())
-            .take(num_particles)
-            .collect();
-        let volumes = std::iter::repeat(na::zero::<Real>())
-            .take(num_particles)
-            .collect();
+        let velocities = std::iter::repeat(Vector::zeros()).take(num_particles).collect();
+        let volumes = std::iter::repeat(na::zero::<Real>()).take(num_particles).collect();
 
-        Self {
-            positions: particle_positions,
-            velocities,
-            volumes,
-            forces: None,
-            interaction_groups,
-        }
+        Self { positions: particle_positions, velocities, volumes, forces: None, interaction_groups }
     }
 
     /// The number of particles of this boundary object.
@@ -53,9 +40,7 @@ impl Boundary {
 
     /// Transforms all the particle positions of this boundary by the given isometry.
     pub fn transform_by(&mut self, pose: &Isometry<Real>) {
-        self.positions
-            .iter_mut()
-            .for_each(|p| *p = pose.translation.vector + pose.rotation * *p);
+        self.positions.iter_mut().for_each(|p| *p = pose.translation.vector + pose.rotation * *p);
     }
 
     /// Apply a force `f` to the `i`-th particle of this boundary object.

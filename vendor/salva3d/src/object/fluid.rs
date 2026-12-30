@@ -44,9 +44,7 @@ impl Fluid {
         interaction_groups: InteractionGroups,
     ) -> Self {
         let num_particles = particle_positions.len();
-        let velocities: Vec<_> = std::iter::repeat(Vector::zeros())
-            .take(num_particles)
-            .collect();
+        let velocities: Vec<_> = std::iter::repeat(Vector::zeros()).take(num_particles).collect();
         let accelerations: Vec<_> = velocities.clone();
 
         let particle_volume = Self::particle_volume(particle_radius);
@@ -56,9 +54,7 @@ impl Fluid {
             positions: particle_positions,
             velocities,
             accelerations,
-            volumes: std::iter::repeat(particle_volume)
-                .take(num_particles)
-                .collect(),
+            volumes: std::iter::repeat(particle_volume).take(num_particles).collect(),
             interaction_groups,
             deleted_particles: std::iter::repeat(false).take(num_particles).collect(),
             num_deleted_particles: 0,
@@ -114,8 +110,7 @@ impl Fluid {
         #[cfg(feature = "dim2")]
         let particle_volume = particle_radius * particle_radius * na::convert::<_, Real>(4.0 * 0.8);
         #[cfg(feature = "dim3")]
-        let particle_volume =
-            particle_radius * particle_radius * particle_radius * na::convert::<_, Real>(8.0 * 0.8);
+        let particle_volume = particle_radius * particle_radius * particle_radius * na::convert::<_, Real>(8.0 * 0.8);
         particle_volume
     }
 
@@ -123,11 +118,7 @@ impl Fluid {
     ///
     /// If `velocities` is `None` the velocity of each particle will be initialized at zero.
     /// If it is not `None`, then it must be a slice with the same length than `positions`.
-    pub fn add_particles(
-        &mut self,
-        positions: &[Vector<Real>],
-        velocities: Option<&[Vector<Real>]>,
-    ) {
+    pub fn add_particles(&mut self, positions: &[Vector<Real>], velocities: Option<&[Vector<Real>]>) {
         let nparticles = self.positions.len() + positions.len();
         let particle_volume = self.default_particle_volume();
 
@@ -164,9 +155,7 @@ impl Fluid {
 
     /// Apply the given transformation to each particle of this fluid.
     pub fn transform_by(&mut self, t: &Isometry<Real>) {
-        self.positions
-            .iter_mut()
-            .for_each(|p| *p = t.translation.vector + t.rotation * *p)
+        self.positions.iter_mut().for_each(|p| *p = t.translation.vector + t.rotation * *p)
     }
 
     /// The number of particles on this fluid.
@@ -178,8 +167,7 @@ impl Fluid {
     #[cfg(feature = "parry")]
     pub fn compute_aabb(&self, particle_radius: Real) -> parry::bounding_volume::Aabb {
         use parry::bounding_volume::{details::local_point_cloud_aabb, BoundingVolume};
-        local_point_cloud_aabb(self.positions.iter().copied().map(Into::into))
-            .loosened(particle_radius)
+        local_point_cloud_aabb(self.positions.iter().copied().map(Into::into)).loosened(particle_radius)
     }
 
     /// The mass of the `i`-th particle of this fluid.

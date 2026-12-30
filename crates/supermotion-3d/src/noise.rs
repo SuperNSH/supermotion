@@ -214,11 +214,7 @@ fn with_perm<R>(seed: u32, f: impl FnOnce(&[u8; 512]) -> R) -> R {
 
 #[inline(always)]
 fn lattice(cell: f64) -> usize {
-    if cell.abs() < EXACT_INT_LIMIT {
-        ((cell as i64) & 255) as usize
-    } else {
-        cell.rem_euclid(256.0) as usize
-    }
+    if cell.abs() < EXACT_INT_LIMIT { ((cell as i64) & 255) as usize } else { cell.rem_euclid(256.0) as usize }
 }
 
 #[inline(always)]
@@ -433,7 +429,9 @@ mod tests {
                 );
             }
         }
-        for seed in [Seed::Number(0), Seed::Number(7), Seed::Number(u32::MAX), Seed::from("a"), Seed::from("s\u{1f30a}e")] {
+        for seed in
+            [Seed::Number(0), Seed::Number(7), Seed::Number(u32::MAX), Seed::from("a"), Seed::from("s\u{1f30a}e")]
+        {
             let (a, b, c) = curl3d_seeds(&seed);
             assert_eq!(a, seed_of(&seed));
             assert_eq!(b, hash_text(&format!("{seed}:1")));

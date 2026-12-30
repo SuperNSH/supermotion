@@ -418,12 +418,7 @@ fn node4_entry_scalar(node: &Node4, ray: &PreparedRay, near: f32, far: f32) -> (
 
 #[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
 #[inline(always)]
-fn intersect_tri4_scalar(
-    tri: &Tri4,
-    ray: &PreparedRay,
-    near: f32,
-    best_t: f32,
-) -> (u8, [f32; 4], [f32; 4], [f32; 4]) {
+fn intersect_tri4_scalar(tri: &Tri4, ray: &PreparedRay, near: f32, best_t: f32) -> (u8, [f32; 4], [f32; 4], [f32; 4]) {
     let mut ts = [0.0f32; 4];
     let mut us = [0.0f32; 4];
     let mut vs = [0.0f32; 4];
@@ -650,8 +645,9 @@ macro_rules! define_x86_wide_bvh {
                 let abs_det = _mm_andnot_ps(sign_mask, det);
                 let det_ok = _mm_cmpge_ps(abs_det, _mm_set1_ps(DET_EPS));
                 // SAFETY: each field of `Tri4` is a contiguous `[f32; 4]` array.
-                let (ax, ay, az) =
-                    unsafe { (_mm_loadu_ps(tri.ax.as_ptr()), _mm_loadu_ps(tri.ay.as_ptr()), _mm_loadu_ps(tri.az.as_ptr())) };
+                let (ax, ay, az) = unsafe {
+                    (_mm_loadu_ps(tri.ax.as_ptr()), _mm_loadu_ps(tri.ay.as_ptr()), _mm_loadu_ps(tri.az.as_ptr()))
+                };
                 let ox = _mm_sub_ps(_mm_set1_ps(ray.ox), ax);
                 let oy = _mm_sub_ps(_mm_set1_ps(ray.oy), ay);
                 let oz = _mm_sub_ps(_mm_set1_ps(ray.oz), az);
@@ -667,7 +663,8 @@ macro_rules! define_x86_wide_bvh {
                 }
                 let inv = _mm_div_ps(_mm_set1_ps(1.0), det);
                 let u = _mm_mul_ps(u_det, inv);
-                let u_bounds = _mm_and_ps(_mm_cmpge_ps(u, _mm_set1_ps(-EDGE)), _mm_cmple_ps(u, _mm_set1_ps(1.0 + 2.0 * EDGE)));
+                let u_bounds =
+                    _mm_and_ps(_mm_cmpge_ps(u, _mm_set1_ps(-EDGE)), _mm_cmple_ps(u, _mm_set1_ps(1.0 + 2.0 * EDGE)));
                 mask &= _mm_movemask_ps(u_bounds) as u8;
                 if mask == 0 {
                     return (0, [0.0; 4], [0.0; 4], [0.0; 4]);
@@ -675,14 +672,19 @@ macro_rules! define_x86_wide_bvh {
                 let qx = _mm_sub_ps(_mm_mul_ps(oy, abz), _mm_mul_ps(oz, aby));
                 let qy = _mm_sub_ps(_mm_mul_ps(oz, abx), _mm_mul_ps(ox, abz));
                 let qz = _mm_sub_ps(_mm_mul_ps(ox, aby), _mm_mul_ps(oy, abx));
-                let v = _mm_mul_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(dx, qx), _mm_mul_ps(dy, qy)), _mm_mul_ps(dz, qz)), inv);
+                let v =
+                    _mm_mul_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(dx, qx), _mm_mul_ps(dy, qy)), _mm_mul_ps(dz, qz)), inv);
                 let uv = _mm_add_ps(u, v);
-                let v_bounds = _mm_and_ps(_mm_cmpge_ps(v, _mm_set1_ps(-EDGE)), _mm_cmple_ps(uv, _mm_set1_ps(1.0 + EDGE)));
+                let v_bounds =
+                    _mm_and_ps(_mm_cmpge_ps(v, _mm_set1_ps(-EDGE)), _mm_cmple_ps(uv, _mm_set1_ps(1.0 + EDGE)));
                 mask &= _mm_movemask_ps(v_bounds) as u8;
                 if mask == 0 {
                     return (0, [0.0; 4], [0.0; 4], [0.0; 4]);
                 }
-                let t = _mm_mul_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(acx, qx), _mm_mul_ps(acy, qy)), _mm_mul_ps(acz, qz)), inv);
+                let t = _mm_mul_ps(
+                    _mm_add_ps(_mm_add_ps(_mm_mul_ps(acx, qx), _mm_mul_ps(acy, qy)), _mm_mul_ps(acz, qz)),
+                    inv,
+                );
                 let t_bounds = _mm_and_ps(_mm_cmpgt_ps(t, _mm_set1_ps(near)), _mm_cmple_ps(t, _mm_set1_ps(best_t)));
                 mask &= _mm_movemask_ps(t_bounds) as u8;
                 if mask == 0 {
@@ -710,7 +712,8 @@ macro_rules! define_x86_wide_bvh {
                 loop {
                     let node = &wide.nodes[cur];
                     let (hit_mask, tmins) = node4_entry(node, ray, near, best_t);
-                    if let Some((first, count)) = push_ordered_children(node, hit_mask, tmins, &mut stack, &mut waiting) {
+                    if let Some((first, count)) = push_ordered_children(node, hit_mask, tmins, &mut stack, &mut waiting)
+                    {
                         if count == 0 {
                             cur = first as usize;
                             continue;
@@ -865,12 +868,7 @@ mod simd_neon {
 
     #[target_feature(enable = "neon")]
     #[inline]
-    fn intersect_tri4(
-        tri: &Tri4,
-        ray: &PreparedRay,
-        near: f32,
-        best_t: f32,
-    ) -> (u8, [f32; 4], [f32; 4], [f32; 4]) {
+    fn intersect_tri4(tri: &Tri4, ray: &PreparedRay, near: f32, best_t: f32) -> (u8, [f32; 4], [f32; 4], [f32; 4]) {
         let dx = vdupq_n_f32(ray.dx);
         let dy = vdupq_n_f32(ray.dy);
         let dz = vdupq_n_f32(ray.dz);
@@ -1118,13 +1116,7 @@ impl Bvh {
         self.any_hit_matching(ray, near, far, |_| true)
     }
 
-    pub(super) fn any_hit_matching(
-        &self,
-        ray: &Ray,
-        near: f32,
-        far: f32,
-        predicate: impl FnMut(u32) -> bool,
-    ) -> bool {
+    pub(super) fn any_hit_matching(&self, ray: &Ray, near: f32, far: f32, predicate: impl FnMut(u32) -> bool) -> bool {
         self.wide().any_hit_matching(ray, near, far, predicate)
     }
 }
@@ -1329,7 +1321,10 @@ mod tests {
         let tiny_wide = tiny.wide();
         let tiny_ray = Ray { origin: Vec3::new(0.0, 0.0, 1.0), direction: Vec3::NEG_Z };
         let tiny_prep = PreparedRay::new(&tiny_ray);
-        assert_eq!(hit_bits(tiny_wide.closest(&tiny_ray, 0.0, 10.0)), hit_bits(closest_scalar(tiny_wide, &tiny_prep, 0.0, 10.0)));
+        assert_eq!(
+            hit_bits(tiny_wide.closest(&tiny_ray, 0.0, 10.0)),
+            hit_bits(closest_scalar(tiny_wide, &tiny_prep, 0.0, 10.0))
+        );
 
         let mut triangles: Vec<[Vec3; 3]> = (0..600)
             .map(|_| {
@@ -1363,9 +1358,8 @@ mod tests {
                 let sse_hit = unsafe { simd_sse41::closest(wide, &prepared, 0.0, 5.0) };
                 assert_eq!(hit_bits(sse_hit), hit_bits(scalar_hit), "sse4.1 closest ray {index}");
                 // SAFETY: `is_x86_feature_detected!("sse4.1")` guarantees SSE4.1 support on this CPU.
-                let sse_any = unsafe {
-                    simd_sse41::any_hit_matching(wide, &prepared, 0.0, 2.5, |id| id.is_multiple_of(3))
-                };
+                let sse_any =
+                    unsafe { simd_sse41::any_hit_matching(wide, &prepared, 0.0, 2.5, |id| id.is_multiple_of(3)) };
                 assert_eq!(sse_any, scalar_any, "sse4.1 any_hit_matching ray {index}");
             }
         }

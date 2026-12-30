@@ -6,37 +6,26 @@ use rapier::geometry::Shape;
 use std::collections::HashSet;
 
 /// Samples the surface of `shape` with a method based on ray-casting.
-pub fn shape_surface_ray_sample<S: ?Sized + Shape>(
-    shape: &S,
-    particle_rad: Real,
-) -> Option<Vec<Vector<Real>>> {
+pub fn shape_surface_ray_sample<S: ?Sized + Shape>(shape: &S, particle_rad: Real) -> Option<Vec<Vector<Real>>> {
     let aabb = shape.compute_aabb(&parry::math::Pose::IDENTITY);
     Some(surface_ray_sample(shape, &aabb, particle_rad))
 }
 
 /// Samples the volume of `shape` with a method based on ray-casting.
-pub fn shape_volume_ray_sample<S: ?Sized + Shape>(
-    shape: &S,
-    particle_rad: Real,
-) -> Option<Vec<Vector<Real>>> {
+pub fn shape_volume_ray_sample<S: ?Sized + Shape>(shape: &S, particle_rad: Real) -> Option<Vec<Vector<Real>>> {
     let aabb = shape.compute_aabb(&parry::math::Pose::IDENTITY);
     Some(volume_ray_sample(shape, &aabb, particle_rad))
 }
 
 /// Samples the surface of `shape` with a method based on ray-casting.
-pub fn surface_ray_sample<S: ?Sized + RayCast>(
-    shape: &S,
-    volume: &Aabb,
-    particle_rad: Real,
-) -> Vec<Vector<Real>> {
+pub fn surface_ray_sample<S: ?Sized + RayCast>(shape: &S, volume: &Aabb, particle_rad: Real) -> Vec<Vector<Real>> {
     let mut quantized_points = HashSet::new();
     let subdivision_size = particle_rad * na::convert::<_, Real>(2.0);
 
     let volume = volume.loosened(subdivision_size);
     let maxs: Vector<Real> = volume.maxs.into();
-    let origin: Vector<Real> = (volume.mins
-        + parry::math::Vector::splat(subdivision_size / na::convert::<_, Real>(2.0)))
-    .into();
+    let origin: Vector<Real> =
+        (volume.mins + parry::math::Vector::splat(subdivision_size / na::convert::<_, Real>(2.0))).into();
     let mut curr = origin;
 
     let mut perform_cast = |i, curr: Vector<Real>| {
@@ -90,19 +79,14 @@ pub fn surface_ray_sample<S: ?Sized + RayCast>(
 }
 
 /// Samples the volume of `shape` with a method based on ray-casting.
-pub fn volume_ray_sample<S: ?Sized + RayCast>(
-    shape: &S,
-    volume: &Aabb,
-    particle_rad: Real,
-) -> Vec<Vector<Real>> {
+pub fn volume_ray_sample<S: ?Sized + RayCast>(shape: &S, volume: &Aabb, particle_rad: Real) -> Vec<Vector<Real>> {
     let mut quantized_points = HashSet::new();
     let subdivision_size = particle_rad * na::convert::<_, Real>(2.0);
 
     let volume = volume.loosened(subdivision_size);
     let maxs: Vector<Real> = volume.maxs.into();
-    let origin: Vector<Real> = (volume.mins
-        + parry::math::Vector::splat(subdivision_size / na::convert::<_, Real>(2.0)))
-    .into();
+    let origin: Vector<Real> =
+        (volume.mins + parry::math::Vector::splat(subdivision_size / na::convert::<_, Real>(2.0))).into();
 
     let mut perform_cast = |i, curr: Vector<Real>| {
         let mut dir = Vector::zeros();
@@ -112,15 +96,7 @@ pub fn volume_ray_sample<S: ?Sized + RayCast>(
 
         while let Some(toi) = shape.cast_local_ray(&ray, Real::MAX, false) {
             if let Some(prev) = prev_impact {
-                sample_segment(
-                    &origin,
-                    &curr,
-                    prev,
-                    ray.origin[i] + toi,
-                    subdivision_size,
-                    i,
-                    &mut quantized_points,
-                );
+                sample_segment(&origin, &curr, prev, ray.origin[i] + toi, subdivision_size, i, &mut quantized_points);
                 prev_impact = None;
             } else {
                 prev_impact = Some(ray.origin[i] + toi);
@@ -176,17 +152,10 @@ fn sample_segment(
     dimension: usize,
     out: &mut HashSet<Vector<u32>>,
 ) {
-    let mut quantized_pt = (start - origin).map(|e| {
-        na::try_convert::<_, f64>(e / subdivision_size)
-            .unwrap()
-            .round() as u32
-    });
-    let start_index = na::try_convert::<_, f64>((a - origin[dimension]) / subdivision_size)
-        .unwrap()
-        .round() as u32;
-    let end_index = na::try_convert::<_, f64>((b - origin[dimension]) / subdivision_size)
-        .unwrap()
-        .round() as u32;
+    let mut quantized_pt =
+        (start - origin).map(|e| na::try_convert::<_, f64>(e / subdivision_size).unwrap().round() as u32);
+    let start_index = na::try_convert::<_, f64>((a - origin[dimension]) / subdivision_size).unwrap().round() as u32;
+    let end_index = na::try_convert::<_, f64>((b - origin[dimension]) / subdivision_size).unwrap().round() as u32;
 
     for i in start_index..=end_index {
         quantized_pt[dimension] = i;
@@ -225,6 +194,5 @@ fn quantize_point(
         }
     }
 
-    dpt.map(|e| na::try_convert::<_, f64>(e).unwrap() as u32)
-        .into()
+    dpt.map(|e| na::try_convert::<_, f64>(e).unwrap() as u32).into()
 }

@@ -82,12 +82,7 @@ impl LiquidWorld {
     }
 
     /// Advances the simulation by `dt` seconds, taking into account coupling with an external rigid-body engine.
-    pub fn step_with_coupling(
-        &mut self,
-        dt: Real,
-        gravity: &Vector<Real>,
-        coupling: &mut impl CouplingManager,
-    ) {
+    pub fn step_with_coupling(&mut self, dt: Real, gravity: &Vector<Real>, coupling: &mut impl CouplingManager) {
         self.counters.reset();
         self.counters.step_time.start();
         self.timestep_manager.reset(dt);
@@ -161,11 +156,7 @@ impl LiquidWorld {
                 self.boundaries.as_slice(),
             );
 
-            coupling.transmit_forces(
-                &self.timestep_manager,
-                &self.boundaries,
-                self.boundary_force_coefficient,
-            );
+            coupling.transmit_forces(&self.timestep_manager, &self.boundaries, self.boundary_force_coefficient);
             self.counters.stages.solver_time.pause();
         }
 
@@ -231,48 +222,42 @@ impl LiquidWorld {
 
     /// The set of particles potentially intersecting the given AABB.
     #[cfg(feature = "parry")]
-    pub fn particles_intersecting_aabb<'a>(
-        &'a self,
-        aabb: Aabb,
-    ) -> impl Iterator<Item = ParticleId> + 'a {
+    pub fn particles_intersecting_aabb<'a>(&'a self, aabb: Aabb) -> impl Iterator<Item = ParticleId> + 'a {
         let mins = aabb.mins.into();
         let maxs = aabb.maxs.into();
-        self.hgrid
-            .cells_intersecting_aabb(&mins, &maxs)
-            .flat_map(|e| e.1)
-            .filter_map(move |entry| match entry {
-                HGridEntry::FluidParticle(fid, pid) => {
-                    let (fluid, handle) = self.fluids.get_from_contiguous_index(*fid)?;
+        self.hgrid.cells_intersecting_aabb(&mins, &maxs).flat_map(|e| e.1).filter_map(move |entry| match entry {
+            HGridEntry::FluidParticle(fid, pid) => {
+                let (fluid, handle) = self.fluids.get_from_contiguous_index(*fid)?;
 
-                    // Defensive bounds check for fluids
-                    if *pid >= fluid.positions.len() {
-                        return None;
-                    }
-
-                    let pt = fluid.positions[*pid];
-
-                    if aabb.distance_to_local_point(pt.into(), true) < self.particle_radius {
-                        Some(ParticleId::FluidParticle(handle, *pid))
-                    } else {
-                        None
-                    }
+                // Defensive bounds check for fluids
+                if *pid >= fluid.positions.len() {
+                    return None;
                 }
-                HGridEntry::BoundaryParticle(bid, pid) => {
-                    let (boundary, handle) = self.boundaries.get_from_contiguous_index(*bid)?;
 
-                    // Defensive bounds check for fluids
-                    if *pid >= boundary.positions.len() {
-                        return None;
-                    }
+                let pt = fluid.positions[*pid];
 
-                    let pt = boundary.positions[*pid];
-                    if aabb.distance_to_local_point(pt.into(), true) < self.particle_radius {
-                        Some(ParticleId::BoundaryParticle(handle, *pid))
-                    } else {
-                        None
-                    }
+                if aabb.distance_to_local_point(pt.into(), true) < self.particle_radius {
+                    Some(ParticleId::FluidParticle(handle, *pid))
+                } else {
+                    None
                 }
-            })
+            }
+            HGridEntry::BoundaryParticle(bid, pid) => {
+                let (boundary, handle) = self.boundaries.get_from_contiguous_index(*bid)?;
+
+                // Defensive bounds check for fluids
+                if *pid >= boundary.positions.len() {
+                    return None;
+                }
+
+                let pt = boundary.positions[*pid];
+                if aabb.distance_to_local_point(pt.into(), true) < self.particle_radius {
+                    Some(ParticleId::BoundaryParticle(handle, *pid))
+                } else {
+                    None
+                }
+            }
+        })
     }
 
     /// The set of particles potentially intersecting the given shape.
@@ -289,42 +274,39 @@ impl LiquidWorld {
         let aabb = shape.compute_aabb(&pos);
         let mins = aabb.mins.into();
         let maxs = aabb.maxs.into();
-        self.hgrid
-            .cells_intersecting_aabb(&mins, &maxs)
-            .flat_map(|e| e.1)
-            .filter_map(move |entry| match entry {
-                HGridEntry::FluidParticle(fid, pid) => {
-                    let (fluid, handle) = self.fluids.get_from_contiguous_index(*fid)?;
+        self.hgrid.cells_intersecting_aabb(&mins, &maxs).flat_map(|e| e.1).filter_map(move |entry| match entry {
+            HGridEntry::FluidParticle(fid, pid) => {
+                let (fluid, handle) = self.fluids.get_from_contiguous_index(*fid)?;
 
-                    // Defensive bounds check for fluids
-                    if *pid >= fluid.positions.len() {
-                        return None;
-                    }
-
-                    let pt = fluid.positions[*pid];
-
-                    if shape.distance_to_point(&pos, pt.into(), true) <= self.particle_radius {
-                        Some(ParticleId::FluidParticle(handle, *pid))
-                    } else {
-                        None
-                    }
+                // Defensive bounds check for fluids
+                if *pid >= fluid.positions.len() {
+                    return None;
                 }
-                HGridEntry::BoundaryParticle(bid, pid) => {
-                    let (boundary, handle) = self.boundaries.get_from_contiguous_index(*bid)?;
 
-                    // Defensive bounds check for fluids
-                    if *pid >= boundary.positions.len() {
-                        return None;
-                    }
+                let pt = fluid.positions[*pid];
 
-                    let pt = boundary.positions[*pid];
-                    if shape.distance_to_point(&pos, pt.into(), true) <= self.particle_radius {
-                        Some(ParticleId::BoundaryParticle(handle, *pid))
-                    } else {
-                        None
-                    }
+                if shape.distance_to_point(&pos, pt.into(), true) <= self.particle_radius {
+                    Some(ParticleId::FluidParticle(handle, *pid))
+                } else {
+                    None
                 }
-            })
+            }
+            HGridEntry::BoundaryParticle(bid, pid) => {
+                let (boundary, handle) = self.boundaries.get_from_contiguous_index(*bid)?;
+
+                // Defensive bounds check for fluids
+                if *pid >= boundary.positions.len() {
+                    return None;
+                }
+
+                let pt = boundary.positions[*pid];
+                if shape.distance_to_point(&pos, pt.into(), true) <= self.particle_radius {
+                    Some(ParticleId::BoundaryParticle(handle, *pid))
+                } else {
+                    None
+                }
+            }
+        })
     }
 }
 

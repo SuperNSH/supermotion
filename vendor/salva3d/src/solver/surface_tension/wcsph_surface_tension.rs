@@ -21,10 +21,7 @@ pub struct WCSPHSurfaceTension {
 impl WCSPHSurfaceTension {
     /// Initializes a surface tension with the given surface tension coefficient and boundary adhesion coefficients.
     pub fn new(fluid_tension_coefficient: Real, boundary_tension_coefficient: Real) -> Self {
-        Self {
-            fluid_tension_coefficient,
-            boundary_tension_coefficient,
-        }
+        Self { fluid_tension_coefficient, boundary_tension_coefficient }
     }
 }
 
@@ -45,45 +42,30 @@ impl NonPressureForce for WCSPHSurfaceTension {
         let volumes = &fluid.volumes;
         let density0 = fluid.density0;
 
-        par_iter_mut!(fluid.accelerations)
-            .enumerate()
-            .for_each(|(i, acceleration_i)| {
-                if fluid_tension_coefficient != na::zero::<Real>() {
-                    for c in fluid_fluid_contacts
-                        .particle_contacts(i)
-                        .read()
-                        .unwrap()
-                        .iter()
-                    {
-                        if c.i_model == c.j_model {
-                            let dpos = positions[c.i] - positions[c.j];
-                            let cohesion_acc = dpos
-                                * (-fluid_tension_coefficient * c.weight * volumes[c.j] * density0
-                                    / (volumes[c.i] * density0));
-                            *acceleration_i += cohesion_acc;
-                        }
+        par_iter_mut!(fluid.accelerations).enumerate().for_each(|(i, acceleration_i)| {
+            if fluid_tension_coefficient != na::zero::<Real>() {
+                for c in fluid_fluid_contacts.particle_contacts(i).read().unwrap().iter() {
+                    if c.i_model == c.j_model {
+                        let dpos = positions[c.i] - positions[c.j];
+                        let cohesion_acc = dpos
+                            * (-fluid_tension_coefficient * c.weight * volumes[c.j] * density0
+                                / (volumes[c.i] * density0));
+                        *acceleration_i += cohesion_acc;
                     }
                 }
+            }
 
-                if boundary_tension_coefficient != na::zero::<Real>() {
-                    for c in fluid_fluid_contacts
-                        .particle_contacts(i)
-                        .read()
-                        .unwrap()
-                        .iter()
-                    {
-                        let dpos = positions[c.i] - boundaries[c.j_model].positions[c.j];
-                        let mi = volumes[c.i] * density0;
-                        let cohesion_force = dpos
-                            * (boundary_tension_coefficient
-                                * c.weight
-                                * boundaries[c.j_model].volumes[c.j]
-                                * density0);
-                        *acceleration_i -= cohesion_force / mi;
-                        boundaries[c.j_model].apply_force(c.j, cohesion_force);
-                    }
+            if boundary_tension_coefficient != na::zero::<Real>() {
+                for c in fluid_fluid_contacts.particle_contacts(i).read().unwrap().iter() {
+                    let dpos = positions[c.i] - boundaries[c.j_model].positions[c.j];
+                    let mi = volumes[c.i] * density0;
+                    let cohesion_force = dpos
+                        * (boundary_tension_coefficient * c.weight * boundaries[c.j_model].volumes[c.j] * density0);
+                    *acceleration_i -= cohesion_force / mi;
+                    boundaries[c.j_model].apply_force(c.j, cohesion_force);
                 }
-            })
+            }
+        })
     }
 
     fn apply_permutation(&mut self, _: &[usize]) {}

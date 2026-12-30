@@ -660,8 +660,7 @@ impl DebouncedCacheWriter {
                         break;
                     }
                     let wait_for = debounce.min(remaining);
-                    let (next, result) =
-                        condvar.wait_timeout(state, wait_for).unwrap_or_else(PoisonError::into_inner);
+                    let (next, result) = condvar.wait_timeout(state, wait_for).unwrap_or_else(PoisonError::into_inner);
                     state = next;
                     if state.generation == observed && result.timed_out() {
                         break;
@@ -735,16 +734,13 @@ impl WgpuPipelineCache {
             })
         };
         let worker_cache = cache.clone();
-        let target = match DebouncedCacheWriter::spawn(
-            store,
-            initial_hash,
-            WGPU_SAVE_DEBOUNCE,
-            WGPU_SAVE_MAX_DELAY,
-            move || worker_cache.get_data(),
-        ) {
-            Ok(writer) => SaveTarget::Async(writer),
-            Err(store) => SaveTarget::Sync { store, saved_hash: Mutex::new(initial_hash) },
-        };
+        let target =
+            match DebouncedCacheWriter::spawn(store, initial_hash, WGPU_SAVE_DEBOUNCE, WGPU_SAVE_MAX_DELAY, move || {
+                worker_cache.get_data()
+            }) {
+                Ok(writer) => SaveTarget::Async(writer),
+                Err(store) => SaveTarget::Sync { store, saved_hash: Mutex::new(initial_hash) },
+            };
         Some(Self { cache, target })
     }
 
@@ -1018,16 +1014,12 @@ mod tests {
         let payload = Arc::new(Mutex::new(b"v1-pipeline-blob".to_vec()));
         let worker_fetches = Arc::clone(&fetches);
         let worker_payload = Arc::clone(&payload);
-        let Ok(writer) = DebouncedCacheWriter::spawn(
-            store,
-            0,
-            Duration::from_millis(40),
-            Duration::from_millis(200),
-            move || {
+        let Ok(writer) =
+            DebouncedCacheWriter::spawn(store, 0, Duration::from_millis(40), Duration::from_millis(200), move || {
                 worker_fetches.fetch_add(1, Ordering::Relaxed);
                 Some(worker_payload.lock().unwrap_or_else(PoisonError::into_inner).clone())
-            },
-        ) else {
+            })
+        else {
             panic!("spawn debounced writer");
         };
 

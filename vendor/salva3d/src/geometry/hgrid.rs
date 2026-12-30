@@ -26,10 +26,7 @@ pub struct HGrid<T> {
 impl<T> HGrid<T> {
     /// Initialize a grid where each cell has the width `cell_width`.
     pub fn new(cell_width: Real) -> Self {
-        Self {
-            cells: HashMap::with_hasher(DeterministicState),
-            cell_width,
-        }
+        Self { cells: HashMap::with_hasher(DeterministicState), cell_width }
     }
 
     /// The width of a cell of this spacial grid.
@@ -91,11 +88,7 @@ impl<T> HGrid<T> {
     /// An iterator through all the neighbors of the given cell.
     ///
     /// The given cell itself will be yielded by this iterator too.
-    pub fn neighbor_cells(
-        &self,
-        cell: &Vector<i64>,
-        radius: Real,
-    ) -> impl Iterator<Item = (Vector<i64>, &Vec<T>)> {
+    pub fn neighbor_cells(&self, cell: &Vector<i64>, radius: Real) -> impl Iterator<Item = (Vector<i64>, &Vec<T>)> {
         let cells = &self.cells;
         let quantified_radius = Self::quantify_ceil(radius, self.cell_width);
 
@@ -111,13 +104,9 @@ impl<T> HGrid<T> {
     ) -> impl Iterator<Item = (Vector<i64>, &Vec<T>)> {
         let start = self.key(mins);
         let end = self.key(maxs);
-        let volume = (0..DIM).fold(1u64, |size, i| {
-            size.saturating_mul(start[i].abs_diff(end[i]).saturating_add(1))
-        });
+        let volume = (0..DIM).fold(1u64, |size, i| size.saturating_mul(start[i].abs_diff(end[i]).saturating_add(1)));
         let mut occupied: Vec<_> = if volume < self.cells.len() as u64 {
-            CellRangeIterator::new(start, end)
-                .filter_map(|cell| self.cells.get(&cell).map(|c| (cell, c)))
-                .collect()
+            CellRangeIterator::new(start, end).filter_map(|cell| self.cells.get(&cell).map(|c| (cell, c))).collect()
         } else {
             self.cells
                 .iter()
@@ -139,22 +128,12 @@ struct CellRangeIterator {
 
 impl CellRangeIterator {
     fn new(start: Vector<i64>, end: Vector<i64>) -> Self {
-        Self {
-            start,
-            end,
-            curr: start,
-            done: false,
-        }
+        Self { start, end, curr: start, done: false }
     }
 
     fn with_center(center: Vector<i64>, radius: i64) -> Self {
         let start = center - Vector::repeat(radius as i64);
-        Self {
-            start,
-            end: center + Vector::repeat(radius as i64),
-            curr: start,
-            done: false,
-        }
+        Self { start, end: center + Vector::repeat(radius as i64), curr: start, done: false }
     }
 }
 
@@ -195,9 +174,7 @@ mod test {
         use super::CellRangeIterator;
         use crate::math::Vector;
 
-        let expected: Vec<_> = (-1..=3)
-            .flat_map(|x| (0..=4).map(move |y| Vector::new(x, y)))
-            .collect();
+        let expected: Vec<_> = (-1..=3).flat_map(|x| (0..=4).map(move |y| Vector::new(x, y))).collect();
 
         let iter = CellRangeIterator::with_center(Vector::new(1, 2), 2);
 

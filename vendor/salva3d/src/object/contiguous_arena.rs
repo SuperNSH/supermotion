@@ -19,12 +19,7 @@ pub struct ContiguousArena<Idx, T> {
 impl<Idx, T> ContiguousArena<Idx, T> {
     /// Creates a new empty arena.
     pub fn new() -> Self {
-        Self {
-            objects: Vec::new(),
-            indices: Arena::new(),
-            rev_indices: Vec::new(),
-            phantoms: PhantomData,
-        }
+        Self { objects: Vec::new(), indices: Arena::new(), rev_indices: Vec::new(), phantoms: PhantomData }
     }
 
     #[inline]
@@ -83,9 +78,7 @@ impl<Idx, T> ContiguousArena<Idx, T> {
         Idx: From<ContiguousArenaIndex>,
     {
         let objects = &self.objects;
-        self.indices
-            .iter()
-            .map(move |(i, val)| (Idx::from(i), &objects[*val]))
+        self.indices.iter().map(move |(i, val)| (Idx::from(i), &objects[*val]))
     }
 
     #[inline]

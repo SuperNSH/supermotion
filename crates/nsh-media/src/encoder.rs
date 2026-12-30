@@ -1,5 +1,7 @@
 use std::{fmt, str::FromStr};
 
+#[cfg(any(target_os = "macos", test))]
+use crate::Container;
 #[cfg(target_os = "macos")]
 use crate::apple::{AppleCancel, AppleEncoder, VtPassthroughEncoder};
 #[cfg(target_os = "linux")]
@@ -8,8 +10,6 @@ use crate::gstreamer::GStreamerEncoder;
 use crate::nvenc_direct::{NvencCancel, NvencDirectEncoder};
 #[cfg(target_os = "windows")]
 use crate::windows::WindowsEncoder;
-#[cfg(any(target_os = "macos", test))]
-use crate::Container;
 use crate::{
     Codec, EncodeSummary, EncoderConfig, FfmpegEncoder, FfmpegProcess, Frame, FrameLayout, Hardware, MediaError,
 };

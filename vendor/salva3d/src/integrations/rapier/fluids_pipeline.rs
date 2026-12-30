@@ -80,12 +80,7 @@ impl FluidsPipeline {
         boundary_force_coefficient: math::Real,
     ) -> Self {
         let dfsph: DFSPHSolver = DFSPHSolver::new();
-        Self::new_with_solver_and_boundary_coef(
-            dfsph,
-            particle_radius,
-            smoothing_factor,
-            boundary_force_coefficient,
-        )
+        Self::new_with_solver_and_boundary_coef(dfsph, particle_radius, smoothing_factor, boundary_force_coefficient)
     }
 
     /// Initialize a new pipeline with a custom pressure solver.
@@ -94,12 +89,7 @@ impl FluidsPipeline {
         particle_radius: math::Real,
         smoothing_factor: math::Real,
     ) -> Self {
-        Self::new_with_solver_and_boundary_coef(
-            solver,
-            particle_radius,
-            smoothing_factor,
-            na::one::<math::Real>(),
-        )
+        Self::new_with_solver_and_boundary_coef(solver, particle_radius, smoothing_factor, na::one::<math::Real>())
     }
 
     /// Initialize a new pipeline with a custom pressure solver and boundary force coefficient.
@@ -110,12 +100,7 @@ impl FluidsPipeline {
         boundary_force_coefficient: math::Real,
     ) -> Self {
         Self {
-            liquid_world: LiquidWorld::new(
-                solver,
-                particle_radius,
-                smoothing_factor,
-                boundary_force_coefficient,
-            ),
+            liquid_world: LiquidWorld::new(solver, particle_radius, smoothing_factor, boundary_force_coefficient),
             coupling: ColliderCouplingSet::new(),
         }
     }
@@ -135,19 +120,9 @@ impl FluidsPipeline {
     /// All the fluid particles will be affected by an acceleration equal to `gravity`.
     /// This `step` function may apply forces to some rigid-bodies that interact with fluids.
     /// However, it will not integrate these forces. Use the `PhysicsPipeline` for this integration.
-    pub fn step(
-        &mut self,
-        gravity: &RapierVector,
-        dt: math::Real,
-        colliders: &ColliderSet,
-        bodies: &mut RigidBodySet,
-    ) {
+    pub fn step(&mut self, gravity: &RapierVector, dt: math::Real, colliders: &ColliderSet, bodies: &mut RigidBodySet) {
         let gravity = rapier_to_salva_vector(*gravity);
-        self.liquid_world.step_with_coupling(
-            dt,
-            &gravity,
-            &mut self.coupling.as_manager_mut(colliders, bodies),
-        );
+        self.liquid_world.step_with_coupling(dt, &gravity, &mut self.coupling.as_manager_mut(colliders, bodies));
         self.project_dynamic_contacts(colliders);
     }
 
@@ -234,9 +209,7 @@ pub struct ColliderCouplingSet {
 impl ColliderCouplingSet {
     /// Create a new collider coupling manager.
     pub fn new() -> Self {
-        Self {
-            entries: HashMap::default(),
-        }
+        Self { entries: HashMap::default() }
     }
 
     fn ordered_handles(&self) -> Vec<ColliderHandle> {
@@ -255,14 +228,8 @@ impl ColliderCouplingSet {
         collider: ColliderHandle,
         sampling_method: ColliderSampling,
     ) -> Option<BoundaryHandle> {
-        let old = self.entries.insert(
-            collider,
-            ColliderCouplingEntry {
-                sampling_method,
-                boundary,
-                features: Vec::new(),
-            },
-        );
+        let old =
+            self.entries.insert(collider, ColliderCouplingEntry { sampling_method, boundary, features: Vec::new() });
 
         old.map(|e| e.boundary)
     }
@@ -281,11 +248,7 @@ impl ColliderCouplingSet {
         colliders: &'a ColliderSet,
         bodies: &'a mut RigidBodySet,
     ) -> ColliderCouplingManager<'a> {
-        ColliderCouplingManager {
-            coupling: self,
-            colliders,
-            bodies,
-        }
+        ColliderCouplingManager { coupling: self, colliders, bodies }
     }
 }
 
@@ -310,10 +273,9 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
         let bodies = &self.bodies;
         for collider in self.coupling.ordered_handles() {
             let coupling = self.coupling.entries.get_mut(&collider).unwrap();
-            if let (Some(collider), Some(boundary)) = (
-                self.colliders.get(collider),
-                boundaries.get_mut(coupling.boundary),
-            ) {
+            if let (Some(collider), Some(boundary)) =
+                (self.colliders.get(collider), boundaries.get_mut(coupling.boundary))
+            {
                 let body = collider.parent().and_then(|p| bodies.get(p));
                 if let Some(body) = body {
                     if !body.is_dynamic() {
@@ -336,30 +298,20 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
                             boundary.positions.push(rapier_to_salva_vector(world_pt));
                             let velocity = body.map(|b| b.velocity_at_point(world_pt));
 
-                            boundary.velocities.push(rapier_to_salva_vector(
-                                velocity.unwrap_or(RapierVector::ZERO),
-                            ));
+                            boundary.velocities.push(rapier_to_salva_vector(velocity.unwrap_or(RapierVector::ZERO)));
                         }
 
-                        boundary
-                            .volumes
-                            .resize(points.len(), na::zero::<math::Real>());
+                        boundary.volumes.resize(points.len(), na::zero::<math::Real>());
                     }
                     ColliderSampling::DynamicContactSampling => {
                         let prediction = h * na::convert::<_, math::Real>(0.5);
                         let margin = particle_radius * na::convert::<_, math::Real>(0.1);
                         let collider_pos = collider.position();
-                        let aabb = collider
-                            .shape()
-                            .compute_aabb(&collider_pos)
-                            .loosened(h + prediction);
+                        let aabb = collider.shape().compute_aabb(&collider_pos).loosened(h + prediction);
                         let mins = rapier_to_salva_vector(aabb.mins);
                         let maxs = rapier_to_salva_vector(aabb.maxs);
 
-                        for particle in hgrid
-                            .cells_intersecting_aabb(&mins, &maxs)
-                            .flat_map(|e| e.1)
-                        {
+                        for particle in hgrid.cells_intersecting_aabb(&mins, &maxs).flat_map(|e| e.1) {
                             match particle {
                                 HGridEntry::FluidParticle(fluid_id, particle_id) => {
                                     let fluid = &mut fluids[*fluid_id];
@@ -371,34 +323,28 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
                                         continue;
                                     }
 
-                                    let particle_pos = fluid.positions[*particle_id]
-                                        + fluid.velocities[*particle_id] * timestep.dt();
+                                    let particle_pos =
+                                        fluid.positions[*particle_id] + fluid.velocities[*particle_id] * timestep.dt();
                                     let rapier_particle_pos = salva_to_rapier_vector(particle_pos);
 
                                     if aabb.contains_local_point(rapier_particle_pos) {
-                                        let (proj, feature) =
-                                            collider.shape().project_point_and_get_feature(
-                                                &collider_pos,
-                                                rapier_particle_pos,
-                                            );
+                                        let (proj, feature) = collider
+                                            .shape()
+                                            .project_point_and_get_feature(&collider_pos, rapier_particle_pos);
 
                                         let dpt = particle_pos - rapier_to_salva_vector(proj.point);
                                         let mut boundary_pt = rapier_to_salva_vector(proj.point);
 
-                                        if let Some((normal, depth)) = Unit::try_new_and_get(
-                                            dpt,
-                                            math::Real::default_epsilon(),
-                                        ) {
+                                        if let Some((normal, depth)) =
+                                            Unit::try_new_and_get(dpt, math::Real::default_epsilon())
+                                        {
                                             if proj.is_inside {
-                                                fluid.positions[*particle_id] -=
-                                                    *normal * (depth + margin);
+                                                fluid.positions[*particle_id] -= *normal * (depth + margin);
 
-                                                let vel_err =
-                                                    normal.dot(&fluid.velocities[*particle_id]);
+                                                let vel_err = normal.dot(&fluid.velocities[*particle_id]);
 
                                                 if vel_err > na::zero::<math::Real>() {
-                                                    fluid.velocities[*particle_id] -=
-                                                        *normal * vel_err;
+                                                    fluid.velocities[*particle_id] -= *normal * vel_err;
                                                 }
                                                 boundary_pt += *normal * particle_radius;
                                             } else if depth > h + prediction {
@@ -408,12 +354,11 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
                                             }
                                         }
 
-                                        let velocity =
-                                            body.map(|b| b.velocity_at_point(proj.point));
+                                        let velocity = body.map(|b| b.velocity_at_point(proj.point));
 
-                                        boundary.velocities.push(rapier_to_salva_vector(
-                                            velocity.unwrap_or(RapierVector::ZERO),
-                                        ));
+                                        boundary
+                                            .velocities
+                                            .push(rapier_to_salva_vector(velocity.unwrap_or(RapierVector::ZERO)));
                                         boundary.positions.push(boundary_pt);
                                         boundary.volumes.push(na::zero::<math::Real>());
                                         coupling.features.push(feature);
@@ -430,18 +375,11 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
         }
     }
 
-    fn transmit_forces(
-        &mut self,
-        timestep: &TimestepManager,
-        boundaries: &BoundarySet,
-        force_coefficient: math::Real,
-    ) {
+    fn transmit_forces(&mut self, timestep: &TimestepManager, boundaries: &BoundarySet, force_coefficient: math::Real) {
         for collider in self.coupling.ordered_handles() {
             let coupling = &self.coupling.entries[&collider];
-            if let (Some(collider), Some(boundary)) = (
-                self.colliders.get(collider),
-                boundaries.get(coupling.boundary),
-            ) {
+            if let (Some(collider), Some(boundary)) = (self.colliders.get(collider), boundaries.get(coupling.boundary))
+            {
                 if boundary.positions.is_empty() {
                     continue;
                 }
@@ -450,13 +388,9 @@ impl<'a> CouplingManager for ColliderCouplingManager<'a> {
                     let forces = forces.read().unwrap();
                     if let Some(parent) = collider.parent() {
                         if let Some(body) = self.bodies.get_mut(parent) {
-                            for (pos, force) in
-                                boundary.positions.iter().zip(forces.iter().cloned())
-                            {
+                            for (pos, force) in boundary.positions.iter().zip(forces.iter().cloned()) {
                                 body.apply_impulse_at_point(
-                                    salva_to_rapier_vector(
-                                        force * timestep.dt() * force_coefficient,
-                                    ),
+                                    salva_to_rapier_vector(force * timestep.dt() * force_coefficient),
                                     salva_to_rapier_vector(*pos),
                                     true,
                                 )

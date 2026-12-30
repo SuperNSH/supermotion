@@ -787,9 +787,8 @@ fn a_model_camera_refuses_the_equirect_projection() {
 #[test]
 fn a_path_traced_scene_takes_a_nested_shader_scene_from_the_gpu() {
     let stage = Stage::new();
-    let error = stage
-        .render("path.tsx", "nested", |job| job.allow_slow_cpu = true)
-        .expect_err("the CPU cannot run WGSL");
+    let error =
+        stage.render("path.tsx", "nested", |job| job.allow_slow_cpu = true).expect_err("the CPU cannot run WGSL");
     assert!(error.contains("shader material requires the GPU renderer (--renderer gpu)"), "{error}");
     if !have_gpu() {
         return;

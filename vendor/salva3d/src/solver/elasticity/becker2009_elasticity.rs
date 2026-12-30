@@ -16,11 +16,9 @@ fn elasticity_coefficients(young_modulus: Real, poisson_ratio: Real) -> (Real, R
     let _1 = na::one::<Real>();
     let _2: Real = na::convert::<_, Real>(2.0);
 
-    let d0 =
-        (young_modulus * (_1 - poisson_ratio)) / ((_1 + poisson_ratio) * (_1 - _2 * poisson_ratio));
+    let d0 = (young_modulus * (_1 - poisson_ratio)) / ((_1 + poisson_ratio) * (_1 - _2 * poisson_ratio));
     let d1 = (young_modulus * poisson_ratio) / ((_1 + poisson_ratio) * (_1 - _2 * poisson_ratio));
-    let d2 = (young_modulus * (_1 - _2 * poisson_ratio))
-        / (_2 * (_1 + poisson_ratio) * (_1 - _2 * poisson_ratio));
+    let d2 = (young_modulus * (_1 - _2 * poisson_ratio)) / (_2 * (_1 + poisson_ratio) * (_1 - _2 * poisson_ratio));
     (d0, d1, d2)
 }
 
@@ -38,10 +36,7 @@ fn sym_mat_mul_vec(mat: &SpatialVector<Real>, v: &Vector<Real>) -> Vector<Real> 
 
 // https://cg.informatik.uni-freiburg.de/publications/2009_NP_corotatedSPH.pdf
 /// Elasticity based on the method from Becker et al. 2009.
-pub struct Becker2009Elasticity<
-    KernelDensity: Kernel = CubicSplineKernel,
-    KernelGradient: Kernel = CubicSplineKernel,
-> {
+pub struct Becker2009Elasticity<KernelDensity: Kernel = CubicSplineKernel, KernelGradient: Kernel = CubicSplineKernel> {
     d0: Real,
     d1: Real,
     d2: Real,
@@ -55,9 +50,7 @@ pub struct Becker2009Elasticity<
     phantom: PhantomData<(KernelDensity, KernelGradient)>,
 }
 
-impl<KernelDensity: Kernel, KernelGradient: Kernel>
-    Becker2009Elasticity<KernelDensity, KernelGradient>
-{
+impl<KernelDensity: Kernel, KernelGradient: Kernel> Becker2009Elasticity<KernelDensity, KernelGradient> {
     /// Initialize elasticity from its young modulus and poisson ration.
     ///
     /// If `nonlinear_strain` is `true`, the nonlinear version of the strain tensor is used.
@@ -87,10 +80,8 @@ impl<KernelDensity: Kernel, KernelGradient: Kernel>
         if self.positions0.len() != nparticles {
             self.positions0 = fluid.positions.clone();
             self.volumes0.resize(nparticles, na::zero::<Real>());
-            self.rotations
-                .resize(nparticles, RotationMatrix::identity());
-            self.deformation_gradient_tr
-                .resize(nparticles, Matrix::identity());
+            self.rotations.resize(nparticles, RotationMatrix::identity());
+            self.deformation_gradient_tr.resize(nparticles, Matrix::identity());
             self.stress.resize(nparticles, SpatialVector::zeros());
             geometry::compute_self_contacts(kernel_radius, fluid, &mut self.contacts0);
 
@@ -118,22 +109,19 @@ impl<KernelDensity: Kernel, KernelGradient: Kernel>
         let contacts0 = &self.contacts0;
         let positions0 = &self.positions0;
 
-        par_iter_mut!(&mut self.rotations)
-            .enumerate()
-            .for_each(|(i, rotation)| {
-                let mut a_pq = Matrix::zeros();
+        par_iter_mut!(&mut self.rotations).enumerate().for_each(|(i, rotation)| {
+            let mut a_pq = Matrix::zeros();
 
-                for c in contacts0.particle_contacts(i).read().unwrap().iter() {
-                    let p_ji = fluid.positions[c.j] - fluid.positions[c.i];
-                    let p0_ji = positions0[c.j] - positions0[c.i];
-                    let coeff = c.weight * fluid.particle_mass(c.j);
-                    a_pq += p_ji * (p0_ji * coeff).transpose();
-                }
+            for c in contacts0.particle_contacts(i).read().unwrap().iter() {
+                let p_ji = fluid.positions[c.j] - fluid.positions[c.i];
+                let p0_ji = positions0[c.j] - positions0[c.i];
+                let coeff = c.weight * fluid.particle_mass(c.j);
+                a_pq += p_ji * (p0_ji * coeff).transpose();
+            }
 
-                // Extract the rotation matrix.
-                *rotation =
-                    RotationMatrix::from_matrix_eps(&a_pq, Real::default_epsilon(), 20, *rotation);
-            })
+            // Extract the rotation matrix.
+            *rotation = RotationMatrix::from_matrix_eps(&a_pq, Real::default_epsilon(), 20, *rotation);
+        })
     }
 
     fn compute_stresses(&mut self, _kernel_radius: Real, fluid: &Fluid) {
@@ -171,10 +159,8 @@ impl<KernelDensity: Kernel, KernelGradient: Kernel>
         let nonlinear_strain = self.nonlinear_strain;
         let volumes0 = &self.volumes0;
 
-        par_iter_mut!(&mut self.deformation_gradient_tr)
-            .zip(&mut self.stress)
-            .enumerate()
-            .for_each(|(i, (deformation_grad_tr, stress))| {
+        par_iter_mut!(&mut self.deformation_gradient_tr).zip(&mut self.stress).enumerate().for_each(
+            |(i, (deformation_grad_tr, stress))| {
                 let mut grad_tr = Matrix::zeros();
 
                 for c in contacts0.particle_contacts(i).read().unwrap().iter() {
@@ -217,8 +203,7 @@ impl<KernelDensity: Kernel, KernelGradient: Kernel>
                         //     (grad_tr.m23 + grad_tr.m32) * _0_5,
                         // );
 
-                        let stress012 =
-                            c_top_left * Vector::new(grad_tr.m11, grad_tr.m22, grad_tr.m33);
+                        let stress012 = c_top_left * Vector::new(grad_tr.m11, grad_tr.m22, grad_tr.m33);
                         *stress = SpatialVector::new(
                             stress012.x,
                             stress012.y,
@@ -236,9 +221,8 @@ impl<KernelDensity: Kernel, KernelGradient: Kernel>
                         let j = grad_tr + Matrix::identity();
                         let jjt = j * j.transpose();
 
-                        let stress01 = c_top_left
-                            * Vector::new(jjt.m11 - na::one::<Real>(), jjt.m22 - na::one::<Real>())
-                            * _0_5;
+                        let stress01 =
+                            c_top_left * Vector::new(jjt.m11 - na::one::<Real>(), jjt.m22 - na::one::<Real>()) * _0_5;
                         *stress = SpatialVector::new(stress01.x, stress01.y, jjt.m21 * _0_5 * d2);
                     } else {
                         // let strain = Vector::new(
@@ -251,14 +235,11 @@ impl<KernelDensity: Kernel, KernelGradient: Kernel>
                         // );
 
                         let stress01 = c_top_left * Vector::new(grad_tr.m11, grad_tr.m22);
-                        *stress = SpatialVector::new(
-                            stress01.x,
-                            stress01.y,
-                            (grad_tr.m21 + grad_tr.m12) * _0_5 * d2,
-                        );
+                        *stress = SpatialVector::new(stress01.x, stress01.y, (grad_tr.m21 + grad_tr.m12) * _0_5 * d2);
                     }
                 }
-            })
+            },
+        )
     }
 }
 
@@ -291,45 +272,41 @@ impl<KernelDensity: Kernel, KernelGradient: Kernel> NonPressureForce
         let density0 = fluid.density0;
 
         if self.nonlinear_strain {
-            par_iter_mut!(fluid.accelerations)
-                .enumerate()
-                .for_each(|(i, acceleration)| {
-                    for c in contacts0.particle_contacts(i).read().unwrap().iter() {
-                        let mut force = Vector::zeros();
+            par_iter_mut!(fluid.accelerations).enumerate().for_each(|(i, acceleration)| {
+                for c in contacts0.particle_contacts(i).read().unwrap().iter() {
+                    let mut force = Vector::zeros();
 
-                        let grad_tr_i = &deformation_gradient_tr[c.i];
-                        let d_ij = c.gradient * volumes0[c.j];
-                        let sigma_d_ij = sym_mat_mul_vec(&stress[c.i], &d_ij);
-                        let f_ji = (sigma_d_ij + grad_tr_i * sigma_d_ij) * -volumes0[c.i];
+                    let grad_tr_i = &deformation_gradient_tr[c.i];
+                    let d_ij = c.gradient * volumes0[c.j];
+                    let sigma_d_ij = sym_mat_mul_vec(&stress[c.i], &d_ij);
+                    let f_ji = (sigma_d_ij + grad_tr_i * sigma_d_ij) * -volumes0[c.i];
 
-                        let grad_tr_j = &deformation_gradient_tr[c.j];
-                        let d_ji = c.gradient * (-volumes0[c.i]);
-                        let sigma_d_ji = sym_mat_mul_vec(&stress[c.j], &d_ji);
-                        let f_ij = (sigma_d_ji + grad_tr_j * sigma_d_ji) * -volumes0[c.j];
+                    let grad_tr_j = &deformation_gradient_tr[c.j];
+                    let d_ji = c.gradient * (-volumes0[c.i]);
+                    let sigma_d_ji = sym_mat_mul_vec(&stress[c.j], &d_ji);
+                    let f_ij = (sigma_d_ji + grad_tr_j * sigma_d_ji) * -volumes0[c.j];
 
-                        force += (rotations[c.j] * f_ij - (rotations[c.i] * f_ji)) * _0_5;
+                    force += (rotations[c.j] * f_ij - (rotations[c.i] * f_ji)) * _0_5;
 
-                        *acceleration += force / (volumes[i] * density0);
-                    }
-                })
+                    *acceleration += force / (volumes[i] * density0);
+                }
+            })
         } else {
-            par_iter_mut!(fluid.accelerations)
-                .enumerate()
-                .for_each(|(i, acceleration)| {
-                    for c in contacts0.particle_contacts(i).read().unwrap().iter() {
-                        let mut force = Vector::zeros();
+            par_iter_mut!(fluid.accelerations).enumerate().for_each(|(i, acceleration)| {
+                for c in contacts0.particle_contacts(i).read().unwrap().iter() {
+                    let mut force = Vector::zeros();
 
-                        let d_ij = c.gradient * volumes0[c.j];
-                        let f_ji = sym_mat_mul_vec(&stress[c.i], &d_ij) * -volumes0[c.i];
+                    let d_ij = c.gradient * volumes0[c.j];
+                    let f_ji = sym_mat_mul_vec(&stress[c.i], &d_ij) * -volumes0[c.i];
 
-                        let d_ji = c.gradient * (-volumes0[c.i]);
-                        let f_ij = sym_mat_mul_vec(&stress[c.j], &d_ji) * -volumes0[c.j];
+                    let d_ji = c.gradient * (-volumes0[c.i]);
+                    let f_ij = sym_mat_mul_vec(&stress[c.j], &d_ji) * -volumes0[c.j];
 
-                        force += (rotations[c.j] * f_ij - (rotations[c.i] * f_ji)) * _0_5;
+                    force += (rotations[c.j] * f_ij - (rotations[c.i] * f_ji)) * _0_5;
 
-                        *acceleration += force / (volumes[i] * density0);
-                    }
-                })
+                    *acceleration += force / (volumes[i] * density0);
+                }
+            })
         }
     }
 

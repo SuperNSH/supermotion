@@ -44,7 +44,13 @@ fn edge_weight(center_z: f32, sample_z: f32, center_cov: f32, sample_cov: f32, h
     depth_w * (-(dc * dc)).exp()
 }
 
-fn composite_beam(pixel: [f32; 4], beam: Vec3, uv: Vec2, backdrop: &impl Fn(Vec2) -> Vec3, behind_is_baked: bool) -> [f32; 4] {
+fn composite_beam(
+    pixel: [f32; 4],
+    beam: Vec3,
+    uv: Vec2,
+    backdrop: &impl Fn(Vec2) -> Vec3,
+    behind_is_baked: bool,
+) -> [f32; 4] {
     let alpha = pixel[3];
     let mut out = Vec4::from_array(pixel) + beam.extend(0.0);
     if behind_is_baked {
@@ -178,11 +184,7 @@ impl Beam {
         let ys = coarse_axis(height, step);
         let (gw, gh) = (xs.len(), ys.len());
         let linear_z = |d: f32| {
-            if d >= 1.0 {
-                f32::INFINITY
-            } else {
-                range.map_or(d, |r| r.distance(d))
-            }
+            if d >= 1.0 { f32::INFINITY } else { range.map_or(d, |r| r.distance(d)) }
         };
         let mut coarse = vec![CoarseRay::default(); gw * gh];
         let coarse_rows = gh.div_ceil(threads.clamp(1, gh));

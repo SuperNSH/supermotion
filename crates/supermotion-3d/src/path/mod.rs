@@ -920,7 +920,9 @@ impl Point<'_> {
         let fresnel = self.fresnel(vh);
         let d = ggx(nh, cache.alpha2);
         let mut reflected = Reflected {
-            specular: fresnel * cache.compensation * (d * smith_with_nv_root(nl, nv, cache.alpha2, cache.nv_smith_root)),
+            specular: fresnel
+                * cache.compensation
+                * (d * smith_with_nv_root(nl, nv, cache.alpha2, cache.nv_smith_root)),
             diffuse: (Vec3::ONE - fresnel) * cache.diffuse_over_pi,
             density: cache.glossy_share * d * nh / (4.0 * vh) + (1.0 - cache.glossy_share) * nl / PI,
         };
@@ -934,9 +936,8 @@ impl Point<'_> {
             let coat_nh = self.coat_normal.dot(half).max(0.0);
             let coat = self.coat_fresnel(vh);
             let coat_d = ggx(coat_nh, cache.coat_alpha2);
-            let gloss = coat
-                * coat_d
-                * smith_with_nv_root(coat_nl, cache.coat_nv, cache.coat_alpha2, cache.coat_nv_smith_root);
+            let gloss =
+                coat * coat_d * smith_with_nv_root(coat_nl, cache.coat_nv, cache.coat_alpha2, cache.coat_nv_smith_root);
             let base = 1.0 - coat;
             reflected.specular *= base;
             reflected.diffuse *= base;

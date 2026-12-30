@@ -240,11 +240,8 @@ impl Tempo {
             }
             let offset = (shift + SEEK) as usize;
             let start = offset >> 1;
-            let slice = if offset & 1 == 0 {
-                &cand_even[start..start + HALF_HOP]
-            } else {
-                &cand_odd[start..start + HALF_HOP]
-            };
+            let slice =
+                if offset & 1 == 0 { &cand_even[start..start + HALF_HOP] } else { &cand_odd[start..start + HALF_HOP] };
             let score: f32 = slice.iter().zip(&nat).map(|(&a, &b)| a * b).sum();
             if score > best.0 {
                 best = (score, candidate);

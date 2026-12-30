@@ -305,8 +305,8 @@ impl Clip {
             Some(ducker) => ducker.block_state(from as f64 * inv_rate, (to - 1) as f64 * inv_rate),
             None => BlockDuck::Constant(1.0),
         };
-        let no_declick =
-            (!self.fade_in || from - self.start >= DECLICK_FRAMES) && self.fade_end.saturating_sub(to) >= DECLICK_FRAMES;
+        let no_declick = (!self.fade_in || from - self.start >= DECLICK_FRAMES)
+            && self.fade_end.saturating_sub(to) >= DECLICK_FRAMES;
         let mut exhausted = false;
         if self.filters.is_empty()
             && no_declick

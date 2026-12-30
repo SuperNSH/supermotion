@@ -17,35 +17,20 @@ pub mod code {
 
 #[derive(Debug)]
 pub enum Error {
-    Bundle {
-        entry: PathBuf,
-        message: String,
-    },
+    Bundle { entry: PathBuf, message: String },
     Engine(String),
     Composition(String),
     Metadata(String),
-    FrameOrder {
-        expected: u32,
-        got: u32,
-    },
-    DelayRenderTimeout {
-        labels: Vec<String>,
-        waited: Duration,
-    },
-    Io {
-        context: String,
-        source: std::io::Error,
-    },
+    FrameOrder { expected: u32, got: u32 },
+    DelayRenderTimeout { labels: Vec<String>, waited: Duration },
+    Io { context: String, source: std::io::Error },
     Invalid(String),
     Runner(String),
     SlowCpu(String),
     Media(nsh_media::MediaError),
     Render(nsh_render::RenderError),
     Cancelled,
-    Batch {
-        failed: usize,
-        rows: usize,
-    },
+    Batch { failed: usize, rows: usize },
 }
 
 impl Error {

@@ -92,17 +92,9 @@ fn join(faces: &[Image], (width, height): (u32, u32), reach: f32, nearest: bool)
             let (dx, dy, dz) = (lat_cos * lon_sin, lat_sin, lat_cos * lon_cos);
             let (ax, ay, az) = (dx.abs(), dy.abs(), dz.abs());
             let (index, depth, pu, pv) = if az >= ax && az >= ay {
-                if dz >= 0.0 {
-                    (0usize, dz, dx, -dy)
-                } else {
-                    (1usize, -dz, -dx, -dy)
-                }
+                if dz >= 0.0 { (0usize, dz, dx, -dy) } else { (1usize, -dz, -dx, -dy) }
             } else if ax >= ay {
-                if dx >= 0.0 {
-                    (2usize, dx, -dz, -dy)
-                } else {
-                    (3usize, -dx, dz, -dy)
-                }
+                if dx >= 0.0 { (2usize, dx, -dz, -dy) } else { (3usize, -dx, dz, -dy) }
             } else if dy >= 0.0 {
                 (4usize, dy, dx, dz)
             } else {
@@ -111,7 +103,10 @@ fn join(faces: &[Image], (width, height): (u32, u32), reach: f32, nearest: bool)
             let inv_scale = 1.0 / (depth * reach);
             let face = &faces[index];
             let face_side = face.width as f32;
-            let at = Vec2::new((pu * inv_scale * 0.5 + 0.5) * face_side - 0.5, (pv * inv_scale * 0.5 + 0.5) * face_side - 0.5);
+            let at = Vec2::new(
+                (pu * inv_scale * 0.5 + 0.5) * face_side - 0.5,
+                (pv * inv_scale * 0.5 + 0.5) * face_side - 0.5,
+            );
             *dst = if nearest { texel(face, at.round()) } else { bilinear(face, at) };
         }
     }

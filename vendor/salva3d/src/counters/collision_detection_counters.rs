@@ -59,11 +59,7 @@ impl Display for CollisionDetectionCounters {
         writeln!(f, "Number of contacts: {}", self.ncontacts)?;
         writeln!(f, "Boundary update time: {}", self.boundary_update_time)?;
         writeln!(f, "Grid insertion time: {}", self.grid_insertion_time)?;
-        writeln!(
-            f,
-            "Neighborhood search time: {}",
-            self.neighborhood_search_time
-        )?;
+        writeln!(f, "Neighborhood search time: {}", self.neighborhood_search_time)?;
         writeln!(f, "Contact sorting time: {}", self.contact_sorting_time)
     }
 }

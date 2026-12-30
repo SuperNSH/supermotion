@@ -401,8 +401,7 @@ mod simd_avx2 {
         let mut lanes = [0.0f32; 8];
         // SAFETY: `lanes` holds 8 contiguous `f32` elements.
         unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc) };
-        let mut sum =
-            ((lanes[0] + lanes[4]) + (lanes[1] + lanes[5])) + ((lanes[2] + lanes[6]) + (lanes[3] + lanes[7]));
+        let mut sum = ((lanes[0] + lanes[4]) + (lanes[1] + lanes[5])) + ((lanes[2] + lanes[6]) + (lanes[3] + lanes[7]));
         while i < len {
             sum += a[i] * b[i];
             i += 1;

@@ -22,8 +22,7 @@ impl Kernel for ViscosityKernel {
 
         if r > na::zero::<Real>() && r <= h {
             let rr_hh = r * r / (h * h);
-            normalizer
-                * (rr_hh * (na::one::<Real>() - r / (_2 * h)) + h / (_2 * r) - na::one::<Real>())
+            normalizer * (rr_hh * (na::one::<Real>() - r / (_2 * h)) + h / (_2 * r) - na::one::<Real>())
         } else {
             na::zero::<Real>()
         }

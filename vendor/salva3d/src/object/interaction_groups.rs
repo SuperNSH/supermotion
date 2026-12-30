@@ -28,10 +28,7 @@ pub struct InteractionGroups {
 impl InteractionGroups {
     /// Initializes with the given interaction groups and interaction mask.
     pub const fn new(memberships: Group, filter: Group) -> Self {
-        Self {
-            memberships,
-            filter,
-        }
+        Self { memberships, filter }
     }
 
     /// Allow interaction with everything.
@@ -65,17 +62,13 @@ impl InteractionGroups {
     pub const fn test(self, rhs: Self) -> bool {
         // NOTE: since const ops is not stable, we have to convert `Group` into u32
         // to use & operator in const context.
-        (self.memberships.bits() & rhs.filter.bits()) != 0
-            || (rhs.memberships.bits() & self.filter.bits()) != 0
+        (self.memberships.bits() & rhs.filter.bits()) != 0 || (rhs.memberships.bits() & self.filter.bits()) != 0
     }
 }
 
 impl Default for InteractionGroups {
     fn default() -> Self {
-        Self {
-            memberships: Group::GROUP_1,
-            filter: Group::ALL,
-        }
+        Self { memberships: Group::GROUP_1, filter: Group::ALL }
     }
 }
 

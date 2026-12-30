@@ -20,11 +20,7 @@ pub fn compute_points_z_order(points: &[Vector<Real>]) -> Vec<usize> {
 //
 // http://compgeom.com/~piyush/papers/tvcg_stann.pdf
 pub fn z_order_floats(p1: &[Real], p2: &[Real]) -> Option<Ordering> {
-    assert_eq!(
-        p1.len(),
-        p2.len(),
-        "Cannot compare array with different lengths."
-    );
+    assert_eq!(p1.len(), p2.len(), "Cannot compare array with different lengths.");
     let mut x = 0;
     let mut dim = 0;
 

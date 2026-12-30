@@ -84,10 +84,7 @@ fn svg_bytes(svg: &SvgImage) -> usize {
             .saturating_add(drawing.nodes.len().saturating_mul(std::mem::size_of::<nsh_core::canvas::CanvasNode>()))
             .saturating_add(drawing.slots.len().saturating_mul(std::mem::size_of::<nsh_core::animation::NodeId>()))
             .saturating_add(
-                drawing
-                    .view_paints
-                    .len()
-                    .saturating_mul(std::mem::size_of::<(u32, nsh_core::canvas::ViewPaint)>()),
+                drawing.view_paints.len().saturating_mul(std::mem::size_of::<(u32, nsh_core::canvas::ViewPaint)>()),
             ),
         SvgContent::SkiaDom(bytes) => bytes.len().saturating_mul(SKIA_DOM_MULTIPLIER),
     };
@@ -294,11 +291,18 @@ impl Lru {
         if bytes > self.limit || self.entries.contains_key(&key) {
             return false;
         }
-        while (self.bytes + bytes > self.limit || (is_svg && self.svg_count >= self.max_svgs))
-            && self.evict().is_some()
-        {}
-        let slot =
-            Slot { key: key.clone(), asset: Some(asset), bytes, is_svg, visited: false, newer: None, older: self.newest };
+        while (self.bytes + bytes > self.limit || (is_svg && self.svg_count >= self.max_svgs)) && self.evict().is_some()
+        {
+        }
+        let slot = Slot {
+            key: key.clone(),
+            asset: Some(asset),
+            bytes,
+            is_svg,
+            visited: false,
+            newer: None,
+            older: self.newest,
+        };
         let index = match self.free.pop() {
             Some(index) => {
                 self.slots[index] = slot;

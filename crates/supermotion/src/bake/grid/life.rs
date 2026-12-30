@@ -220,17 +220,11 @@ impl Life {
                 let byte = |value: f32| (value * 255.0).round() as u8;
                 let diff = [high[0] - low[0], high[1] - low[1], high[2] - low[2], high[3] - low[3]];
                 let low_px = [byte(low[0]), byte(low[1]), byte(low[2]), byte(low[3])];
-                let high_px = [
-                    byte(low[0] + diff[0]),
-                    byte(low[1] + diff[1]),
-                    byte(low[2] + diff[2]),
-                    byte(low[3] + diff[3]),
-                ];
+                let high_px =
+                    [byte(low[0] + diff[0]), byte(low[1] + diff[1]), byte(low[2] + diff[2]), byte(low[3] + diff[3])];
                 out.resize(start + cells * 4, 0);
                 let dst = &mut out[start..start + cells * 4];
-                for (row_words, dst_row) in
-                    self.now.chunks_exact(words_per_row).zip(dst.chunks_exact_mut(width * 4))
-                {
+                for (row_words, dst_row) in self.now.chunks_exact(words_per_row).zip(dst.chunks_exact_mut(width * 4)) {
                     let pixels = dst_row.as_chunks_mut::<4>().0;
                     let mut col = 0usize;
                     for &word in row_words {

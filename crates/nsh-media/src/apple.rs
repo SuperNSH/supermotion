@@ -864,11 +864,7 @@ fn parse_sample_buffer_slice_header(sample: &CMSampleBuffer, params: &H264SliceP
         header_buf[..4].copy_from_slice(&(take as u32).to_be_bytes());
         // SAFETY: `offset + take <= len` and `header_buf[4..4 + take]` is writable.
         let status = unsafe {
-            block.copy_data_bytes(
-                offset,
-                take,
-                NonNull::new_unchecked(header_buf[4..].as_mut_ptr().cast::<c_void>()),
-            )
+            block.copy_data_bytes(offset, take, NonNull::new_unchecked(header_buf[4..].as_mut_ptr().cast::<c_void>()))
         };
         if status != kCMBlockBufferNoErr {
             return None;
@@ -1624,10 +1620,8 @@ impl VtPassthroughEncoder {
             }
         }
         if self.pskip_state.is_none() {
-            self.pskip_state = self
-                .last_sample
-                .as_deref()
-                .and_then(|sample| parse_sample_buffer_slice_header(sample, &slice_params));
+            self.pskip_state =
+                self.last_sample.as_deref().and_then(|sample| parse_sample_buffer_slice_header(sample, &slice_params));
         }
         let Some(state) = self.pskip_state else {
             return Ok(false);
@@ -1674,9 +1668,10 @@ impl VtPassthroughEncoder {
                     return Err(writer_failure(&self.writer, "appending a compressed video sample"));
                 }
                 if let Some(desc) = unsafe { sample.format_description() } {
-                    let same_desc = self.last_params.as_ref().is_some_and(|params| {
-                        core::ptr::eq(&*params.format_description, &*desc)
-                    });
+                    let same_desc = self
+                        .last_params
+                        .as_ref()
+                        .is_some_and(|params| core::ptr::eq(&*params.format_description, &*desc));
                     if !same_desc {
                         self.cached_slice_params = None;
                     }
@@ -2615,11 +2610,7 @@ fn fill_nv12(lock: &PixelLock<'_>, frame: &Frame) -> Result<(), MediaError> {
     let uv_height = height / 2;
     let y_len = width * height;
     let expected = y_len + width * uv_height;
-    if y_base.is_null()
-        || uv_base.is_null()
-        || y_stride < width
-        || uv_stride < width
-        || frame.data().len() != expected
+    if y_base.is_null() || uv_base.is_null() || y_stride < width || uv_stride < width || frame.data().len() != expected
     {
         return Err(MediaError::native("the 420v pixel buffer has invalid plane layout"));
     }

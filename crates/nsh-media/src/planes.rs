@@ -908,11 +908,7 @@ unsafe fn map_quad_neon(
     r_code: core::arch::aarch64::float32x4_t,
     g_code: core::arch::aarch64::float32x4_t,
     b_code: core::arch::aarch64::float32x4_t,
-) -> (
-    core::arch::aarch64::float32x4_t,
-    core::arch::aarch64::float32x4_t,
-    core::arch::aarch64::float32x4_t,
-) {
+) -> (core::arch::aarch64::float32x4_t, core::arch::aarch64::float32x4_t, core::arch::aarch64::float32x4_t) {
     use core::arch::aarch64::*;
 
     let zero = vdupq_n_f32(0.0);
@@ -1125,7 +1121,8 @@ unsafe fn tone_mapped_row_avx2(
         let offset = index * 8;
         // SAFETY: `index < chunks` guarantees `offset + 8 <= len` for `luma`, `cb`, `cr`, and `out`, and tables are `>= STEPS + 2`.
         unsafe {
-            let y = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_loadu_si256(luma.as_ptr().add(offset).cast()), luma_zero));
+            let y =
+                _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_loadu_si256(luma.as_ptr().add(offset).cast()), luma_zero));
             let u =
                 _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_loadu_si256(cb.as_ptr().add(offset).cast()), chroma_zero));
             let v =
@@ -1133,7 +1130,8 @@ unsafe fn tone_mapped_row_avx2(
 
             let light = _mm256_mul_ps(y, k_luma);
             let r_code = _mm256_add_ps(light, _mm256_mul_ps(v, k_red_cr));
-            let g_code = _mm256_add_ps(_mm256_add_ps(light, _mm256_mul_ps(u, k_green_cb)), _mm256_mul_ps(v, k_green_cr));
+            let g_code =
+                _mm256_add_ps(_mm256_add_ps(light, _mm256_mul_ps(u, k_green_cb)), _mm256_mul_ps(v, k_green_cr));
             let b_code = _mm256_add_ps(light, _mm256_mul_ps(u, k_blue_cb));
 
             let mut lr = table_at_avx2(tables.linear, r_code);
@@ -1176,19 +1174,19 @@ unsafe fn tone_mapped_row_avx2(
             let lowest = _mm256_min_ps(_mm256_min_ps(r, g), b);
             if _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(lowest, fzero)) != 0 {
                 let lum = _mm256_add_ps(
-                    _mm256_add_ps(
-                        _mm256_mul_ps(_mm256_set1_ps(0.2126), r),
-                        _mm256_mul_ps(_mm256_set1_ps(0.7152), g),
-                    ),
+                    _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(0.2126), r), _mm256_mul_ps(_mm256_set1_ps(0.7152), g)),
                     _mm256_mul_ps(_mm256_set1_ps(0.0722), b),
                 );
                 let in_gamut = _mm256_cmp_ps::<_CMP_GE_OQ>(lowest, fzero);
                 let pos_lum = _mm256_cmp_ps::<_CMP_GT_OQ>(lum, fzero);
                 let denom = _mm256_max_ps(_mm256_sub_ps(lum, lowest), _mm256_set1_ps(1e-30));
                 let keep = _mm256_div_ps(lum, denom);
-                let cr_g = _mm256_blendv_ps(fzero, _mm256_add_ps(lum, _mm256_mul_ps(_mm256_sub_ps(r, lum), keep)), pos_lum);
-                let cg_g = _mm256_blendv_ps(fzero, _mm256_add_ps(lum, _mm256_mul_ps(_mm256_sub_ps(g, lum), keep)), pos_lum);
-                let cb_g = _mm256_blendv_ps(fzero, _mm256_add_ps(lum, _mm256_mul_ps(_mm256_sub_ps(b, lum), keep)), pos_lum);
+                let cr_g =
+                    _mm256_blendv_ps(fzero, _mm256_add_ps(lum, _mm256_mul_ps(_mm256_sub_ps(r, lum), keep)), pos_lum);
+                let cg_g =
+                    _mm256_blendv_ps(fzero, _mm256_add_ps(lum, _mm256_mul_ps(_mm256_sub_ps(g, lum), keep)), pos_lum);
+                let cb_g =
+                    _mm256_blendv_ps(fzero, _mm256_add_ps(lum, _mm256_mul_ps(_mm256_sub_ps(b, lum), keep)), pos_lum);
                 r = _mm256_blendv_ps(cr_g, r, in_gamut);
                 g = _mm256_blendv_ps(cg_g, g, in_gamut);
                 b = _mm256_blendv_ps(cb_g, b, in_gamut);

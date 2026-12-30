@@ -33,10 +33,7 @@ impl TimestepManager {
 
     fn max_substep(&self, fluids: &[Fluid]) -> Real {
         let mut max_sq_vel = na::zero::<Real>();
-        for (v, a) in fluids
-            .iter()
-            .flat_map(|f| f.velocities.iter().zip(f.accelerations.iter()))
-        {
+        for (v, a) in fluids.iter().flat_map(|f| f.velocities.iter().zip(f.accelerations.iter())) {
             max_sq_vel = max_sq_vel.max((v + a * self.remaining_time).norm_squared());
         }
 
@@ -74,11 +71,7 @@ impl TimestepManager {
     pub fn advance(&mut self, fluids: &[Fluid]) {
         let substep = self.compute_substep(fluids);
         self.dt = substep;
-        self.inv_dt = if substep.is_zero() {
-            na::zero::<Real>()
-        } else {
-            na::one::<Real>() / substep
-        };
+        self.inv_dt = if substep.is_zero() { na::zero::<Real>() } else { na::one::<Real>() / substep };
         self.remaining_time -= self.dt;
     }
 

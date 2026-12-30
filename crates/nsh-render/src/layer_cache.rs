@@ -45,11 +45,7 @@ struct LayerKey<'a> {
     items: &'a [DisplayItem],
 }
 
-fn matches_layer(
-    entry: LayerKey<'_>,
-    query: LayerKey<'_>,
-    same: &impl Fn(&DisplayItem, &DisplayItem) -> bool,
-) -> bool {
+fn matches_layer(entry: LayerKey<'_>, query: LayerKey<'_>, same: &impl Fn(&DisplayItem, &DisplayItem) -> bool) -> bool {
     entry.hash == query.hash
         && entry.placement == query.placement
         && entry.filters == query.filters

@@ -13,10 +13,7 @@ pub struct StagesCounters {
 impl StagesCounters {
     /// Create a new counter initialized to zero.
     pub fn new() -> Self {
-        StagesCounters {
-            collision_detection_time: Timer::new(),
-            solver_time: Timer::new(),
-        }
+        StagesCounters { collision_detection_time: Timer::new(), solver_time: Timer::new() }
     }
 
     /// Enables all the counters for the simulation stages.
@@ -40,11 +37,7 @@ impl StagesCounters {
 
 impl Display for StagesCounters {
     fn fmt(&self, f: &mut Formatter) -> Result {
-        writeln!(
-            f,
-            "Collision detection time: {}",
-            self.collision_detection_time
-        )?;
+        writeln!(f, "Collision detection time: {}", self.collision_detection_time)?;
         writeln!(f, "Solver time: {}", self.solver_time)
     }
 }
