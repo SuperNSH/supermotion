@@ -2,10 +2,12 @@ import { enablePreview, previewCompositions, setPreviewView } from "./host";
 import { createPlayer } from "./player";
 import { nativeStudioWindow } from "./native-studio";
 import { setLiveBaker } from "./bake";
-import { previewBaker } from "./three";
+import { setLiveKit } from "./kit";
+import { previewBaker, previewKit } from "./three";
 
 enablePreview();
 setLiveBaker(previewBaker());
+setLiveKit(previewKit());
 
 export const previewState = createPlayer({ entries: () => previewCompositions() });
 setPreviewView(nativeStudioWindow(previewState));

@@ -5,7 +5,7 @@ import type { LiveBaker } from "./bake";
 import type { Cut3D } from "./cut";
 import type { Deform3D } from "./deform";
 import { type BakedData, ConfigContext, isAudioPass, isLive, isPreview, rootFrame, send, wholeNumber, withSubframe } from "./host";
-import { useKit } from "./kit";
+import { type LiveKit, useKit } from "./kit";
 import { hashSeed, shownNumber } from "./math";
 import { cageReader, cutJson, deformJson, noCage } from "./shape-json";
 
@@ -273,7 +273,7 @@ export type BakedInstances3D = {
   colors?: ColorInput3D[];
 };
 
-export type Baked3D = { key: string; track: string; item: number; at: number };
+export type Baked3D = { key: string; track: string; item: number; at: number; from?: Vec3 };
 
 export type BakedPoints3D = { baked: { key: string; track: string; at: number } };
 
@@ -2640,9 +2640,9 @@ export type Preview3dTransport = {
 type PreviewRequest = {
   id: number;
   slotId: string;
-  op: "render" | "bake";
-  fields: { width: number; height: number } | { fps: number; frames: number };
-  field: "scene" | "specs";
+  op: "render" | "bake" | "fracture";
+  fields: { width: number; height: number } | { fps: number; frames: number } | null;
+  field: "scene" | "specs" | "options";
   json: string;
   paths: Preview3dPaths;
   cancelled: boolean;
@@ -2667,6 +2667,7 @@ export type Preview3dClient = {
     onDone: Parameters<LiveBaker>[1],
     onError: (message: string) => void,
   ) => void;
+  fracture: (options: string, paths: Preview3dPaths, onDone: (pieces: unknown) => void, onError: (message: string) => void) => void;
   cancel: (slotId: string) => void;
   dispose: () => void;
 };
@@ -2981,6 +2982,18 @@ export function createPreview3dClient(transport: Preview3dTransport = defaultPre
         onError,
       });
     },
+    fracture: (options, paths, onDone, onError) => {
+      enqueue({
+        slotId: `f${++nextSceneSlot}`,
+        op: "fracture",
+        fields: null,
+        field: "options",
+        json: options,
+        paths,
+        accept: ({ pieces }) => (Array.isArray(pieces) ? () => onDone(pieces) : null),
+        onError,
+      });
+    },
     cancel: (slotId) => {
       pending.delete(slotId);
       if (inFlight !== null && inFlight.slotId === slotId) inFlight.cancelled = true;
@@ -3022,6 +3035,17 @@ export function previewBaker(client: () => Preview3dClient = getPreviewClient): 
       client().cancel(slotId);
     };
   };
+}
+
+export function previewKit(client: () => Preview3dClient = getPreviewClient): LiveKit {
+  return (name, args) =>
+    new Promise((done, failed) => {
+      const refuse = (message: string): void => failed(new Error(message));
+      const paths = publishedPaths();
+      if (name !== "fracture") refuse(`${name} has no preview`);
+      else if (paths === null) refuse("fracture preview needs supermotion preview (no entry path)");
+      else client().fracture(JSON.stringify(args), paths, done, refuse);
+    });
 }
 
 function createSceneDescriptor(
@@ -3563,7 +3587,8 @@ export function Mesh(props: MeshProps): null {
     if (baked === undefined) return json;
     const { key, track, item } = baked;
     const at = finite(component, "baked.at", baked.at);
-    return `${json},"baked":${JSON.stringify({ key, track, item: finite(component, "baked.item", item), at })}`;
+    const from = baked.from === undefined ? undefined : vec3(component, "baked.from", baked.from);
+    return `${json},"baked":${JSON.stringify({ key, track, item: finite(component, "baked.item", item), at, from })}`;
   };
   return addObject(component, values, () => localMatrix(component, values), [shape, pose, ...solidParts(component, values)]);
 }

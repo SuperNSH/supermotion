@@ -3607,7 +3607,14 @@ fn baked_placement(fields: &Map<String, Value>, assets: &mut dyn Assets) -> Resu
         let (name, items) = (poses.name, track.items);
         return Err(Error::new(format!("track \"{name}\" has no item {item}; it has {items}")));
     }
-    Ok(poses.bake.matrix(track, item, poses.at).map(|pose| own * pose))
+    let from = match given(baked, "from") {
+        None => None,
+        value => Some(Mat4::from_translation(-vec3(value, "baked from")?)),
+    };
+    Ok(poses.bake.matrix(track, item, poses.at).map(|pose| match from {
+        None => own * pose,
+        Some(from) => own * pose * from,
+    }))
 }
 
 fn matrix(value: Option<&Value>) -> Result<Mat4> {

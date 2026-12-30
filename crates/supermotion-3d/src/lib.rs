@@ -9,6 +9,7 @@ mod env_map;
 mod equirect;
 mod error;
 mod extrude;
+mod fracture;
 mod fur;
 mod geometry;
 mod gltf_buffers;
@@ -57,6 +58,7 @@ pub use cache::{MeshCache, MeshKey, contours_key};
 pub use env_map::EnvMap;
 pub use error::{Error, Result};
 pub use extrude::{extrusion, extrusion_beveled};
+pub use fracture::{FractureOptions, FracturePiece, fracture};
 pub use geometry::{edges, lathe_mesh, polygon, primitive, ring, surface, tube};
 pub use gltf_model::{
     ReadFile, external_files as gltf_external_files, load as load_gltf, load_asset as load_gltf_asset,

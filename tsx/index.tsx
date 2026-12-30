@@ -133,6 +133,8 @@ export * from "./rope";
 export * from "./shatter";
 export * from "./three";
 export * from "./cut";
+export * from "./fracture";
+export * from "./pieces3d";
 export * from "./deform";
 export * from "./runtime-shader";
 export * from "./glossy";

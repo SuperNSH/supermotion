@@ -372,6 +372,20 @@ fn a_cut_a_group_deform_and_a_jelly_cage_reach_the_frame() {
 }
 
 #[test]
+fn a_model_is_drawn_whole_until_its_first_piece_is_hit() {
+    let stage = Stage::new();
+    let draw = |id: &str, workers| {
+        stage.render("broken.tsx", id, |job| job.concurrency = Some(workers)).unwrap_or_else(|error| panic!("{error}"))
+    };
+    let (whole, broken) = (draw("whole", 1), draw("broken", 1));
+    assert!(broken[0] == whole[0], "the model is not whole before the hit");
+    let green = |(_, rgba): &Image| rgba.as_chunks::<4>().0.iter().filter(|p| p[1] > 128 && p[0] < 64).count();
+    assert_eq!(green(&broken[0]), 0);
+    assert!(green(&broken[23]) > 10, "no cut face shows after the hit");
+    assert!(broken == draw("broken", 4), "the worker count changes nothing");
+}
+
+#[test]
 fn a_side_output_reaches_a_2d_effect_byte_for_byte_and_a_matte_puts_text_behind_an_object() {
     let stage = Stage::new();
     let draw = |id: &str, renderer, workers| {

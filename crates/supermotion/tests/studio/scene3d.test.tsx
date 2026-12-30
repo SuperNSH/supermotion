@@ -1,5 +1,5 @@
 import { expect, open, test } from "nsh/test";
-import { createPreview3dClient, previewBaker, previewPathsFrom, type Preview3dPaths } from "../../../../tsx/three.tsx";
+import { createPreview3dClient, previewBaker, previewKit, previewPathsFrom, type Preview3dPaths } from "../../../../tsx/three.tsx";
 
 type MockChild = {
   pid: number;
@@ -202,5 +202,25 @@ test("the preview bakes through the same helper as its 3D frames", async () => {
   const late = JSON.parse(child.written[2]);
   child.emitStdout(JSON.stringify({ id: late.id, ok: true, bakes: { pile: { key: "late" } } }));
   expect(events.length, "a cancelled bake answers nobody").toBe(2);
+  client.dispose();
+});
+
+test("the preview cuts a model through the same helper", async () => {
+  (globalThis as { __superMotionStudioPaths?: unknown }).__superMotionStudioPaths = { entry: "/app/video.tsx" };
+  const child = makeMockChild();
+  const client = createPreview3dClient({ spawn: async () => child, writeSceneFile: async () => {} });
+  const ask = previewKit(() => client);
+
+  const cut = ask("fracture", { src: "house.glb", pieces: 2 });
+  await flush();
+  const first = JSON.parse(child.written[0]);
+  expect(first).toEqual({ op: "fracture", id: first.id, options: '{"src":"house.glb","pieces":2}' });
+  child.emitStdout(JSON.stringify({ id: first.id, ok: true, pieces: [1, 2] }));
+  expect(await cut).toEqual([1, 2]);
+
+  const refused = ask("fracture", { src: "gone.glb" }).catch((error: Error) => error.message);
+  await flush();
+  child.emitStdout(JSON.stringify({ id: JSON.parse(child.written[1]).id, ok: false, error: "no gone.glb" }));
+  expect(await refused).toBe("no gone.glb");
   client.dispose();
 });

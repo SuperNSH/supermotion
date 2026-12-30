@@ -65,7 +65,7 @@ pub(super) fn check(groups: &[Group], joints: &[Joint]) -> Result<(), Error> {
                 "joint {at}: with multibody, a cannot be kinematic; tie a moving body to the chain without it"
             )));
         }
-        if [joint.a, joint.b].iter().any(|&end| bodies[end].2.release > bodies[end].2.start) {
+        if [joint.a, joint.b].iter().any(|&end| bodies[end].0.holds(bodies[end].2)) {
             return Err(refused(format!("joint {at}: a multibody joint takes no body with a release")));
         }
         if parents[joint.b].is_some() {

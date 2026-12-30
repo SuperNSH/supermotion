@@ -13,12 +13,14 @@ use super::{Job, Kind};
 use crate::Error;
 
 mod arm;
+mod burst;
 mod events;
 #[cfg(test)]
 mod flat_tests;
 mod joints;
 mod models;
 mod path;
+mod release;
 mod sim;
 mod soft;
 #[cfg(test)]
@@ -31,6 +33,7 @@ mod wind;
 #[cfg(test)]
 mod wind_tests;
 
+use burst::Burst;
 use joints::Joint;
 use models::Models;
 use path::Path;
@@ -39,10 +42,10 @@ use soft::Soft;
 use space::Space;
 use vehicle::Vehicle;
 
-pub(super) const KIND: Kind = Kind { name: "physics", version: 1, inputs: models::inputs, run };
+pub(super) const KIND: Kind = Kind { name: "physics", version: 2, inputs: models::inputs, run };
 
 const MAX_BODIES: usize = 10_000;
-const SCENE_FIELDS: [&str; 15] = [
+const SCENE_FIELDS: [&str; 16] = [
     "kind",
     "gravity",
     "stepsPerSecond",
@@ -58,8 +61,9 @@ const SCENE_FIELDS: [&str; 15] = [
     "joints",
     "events",
     "vehicle",
+    "burst",
 ];
-const BODY_FIELDS: [&str; 15] = [
+const BODY_FIELDS: [&str; 17] = [
     "shape",
     "type",
     "positions",
@@ -74,6 +78,8 @@ const BODY_FIELDS: [&str; 15] = [
     "path",
     "drag",
     "release",
+    "supports",
+    "neighbors",
     "goal",
 ];
 const PLACED_BY_PATH: [&str; 4] = ["positions", "rotations", "velocity", "spin"];
@@ -87,6 +93,8 @@ struct Scene {
     space: Space,
     joints: Vec<Joint>,
     groups: Vec<Group>,
+    links: Vec<Vec<usize>>,
+    bursts: Vec<Burst>,
     soft: Vec<Soft>,
     events: events::Settings,
     vehicle: Option<Vehicle>,
@@ -105,12 +113,19 @@ struct Group {
     disc: Option<f32>,
     path: Option<Path>,
     goal: Option<arm::Goal>,
+    hit: Option<release::Hit>,
+    supports: bool,
+    neighbors: Vec<String>,
     bodies: Vec<Body>,
 }
 
 impl Group {
     fn names(&self) -> impl Iterator<Item = String> {
         (0..self.bodies.len()).map(|item| format!("{}[{item}]", self.name))
+    }
+
+    fn holds(&self, body: &Body) -> bool {
+        self.hit.is_some() || body.release.is_some_and(|release| release > body.start)
     }
 }
 
@@ -120,7 +135,7 @@ struct Body {
     velocity: Vector,
     spin: Vector,
     start: u32,
-    release: u32,
+    release: Option<u32>,
 }
 
 fn refused(why: String) -> Error {
@@ -196,7 +211,8 @@ fn run(job: &Job) -> Result<BakeData, Error> {
             tracks.push(track(name, items as u32, Values::Indices(faces.into_flattened())));
         }
     }
-    let tore = events.iter().any(|event| event.kind == events::TEAR);
+    let any = |kind| events.iter().any(|event| event.kind == kind);
+    let (tore, released) = (any(events::TEAR), any(events::RELEASE));
     let mut event_kinds = Vec::new();
     let mut event_names = Vec::new();
     if !events.is_empty() {
@@ -206,6 +222,11 @@ fn run(job: &Job) -> Result<BakeData, Error> {
     if tore {
         event_kinds.push("tear".to_owned());
         event_names.extend(scene.soft.iter().map(|soft| soft.name.clone()));
+    }
+    if released {
+        let kind = event_kinds.len() as u32;
+        events.iter_mut().filter(|event| event.kind == events::RELEASE).for_each(|event| event.kind = kind);
+        event_kinds.push("release".to_owned());
     }
     Ok(BakeData {
         kind: KIND.name.to_owned(),
@@ -373,7 +394,17 @@ fn scene(spec: &Value, models: &Models) -> Result<Scene, Error> {
     if vehicle.is_some() && groups.len() >= MAX_TRACKS {
         return Err(refused(format!("{} body groups and a vehicle; the limit is {}", groups.len(), MAX_TRACKS - 1)));
     }
-    Ok(Scene { gravity, rate, ground, walls, wind, space, joints, groups, soft, events, vehicle })
+    let soft_tracks: usize = soft.iter().map(|soft| 1 + usize::from(soft.faces_name().is_some())).sum();
+    let tracks = groups.len() + soft_tracks + usize::from(vehicle.is_some());
+    if tracks > MAX_TRACKS {
+        return Err(refused(format!(
+            "{tracks} tracks; the limit is {MAX_TRACKS}: a cloth, jelly or balloon takes two, all else one"
+        )));
+    }
+    release::check(&groups)?;
+    let links = release::links(&groups)?;
+    let bursts = burst::bursts(fields.get("burst"), space)?;
+    Ok(Scene { gravity, rate, ground, walls, wind, space, joints, groups, links, bursts, soft, events, vehicle })
 }
 
 fn group(name: &str, value: &Value, space: Space, models: &Models) -> Result<Group, Error> {
@@ -406,6 +437,9 @@ fn group(name: &str, value: &Value, space: Space, models: &Models) -> Result<Gro
     };
     if kind != RigidBodyType::Dynamic && fields.contains_key("release") {
         return Err(refused(format!("{at}.release is only for a dynamic body")));
+    }
+    if kind != RigidBodyType::Dynamic && fields.contains_key("supports") {
+        return Err(refused(format!("{at}.supports is only for a dynamic body")));
     }
     let path = if kind == RigidBodyType::KinematicPositionBased {
         if let Some(field) = PLACED_BY_PATH.iter().find(|field| fields.contains_key(**field)) {
@@ -446,6 +480,9 @@ fn group(name: &str, value: &Value, space: Space, models: &Models) -> Result<Gro
         },
         path,
         goal: arm::goal(&at, fields.get("goal"), space)?,
+        hit: release::hit(&at, fields.get("release"))?,
+        supports: flag(fields, "supports", &format!("{at}.supports"))?,
+        neighbors: release::neighbors(&at, fields)?,
     })
 }
 
@@ -542,7 +579,7 @@ fn driven(at: &str, path: &Path, fields: &Map<String, Value>) -> Result<Body, Er
         }
     };
     let (pose, degrees) = path.at(f64::from(start));
-    Ok(Body { pose, degrees, velocity: Vector::ZERO, spin: Vector::ZERO, start, release: 0 })
+    Ok(Body { pose, degrees, velocity: Vector::ZERO, spin: Vector::ZERO, start, release: None })
 }
 
 fn frame(value: &Value) -> Option<u32> {
@@ -571,8 +608,10 @@ fn bodies(at: &str, fields: &Map<String, Value>, space: Space) -> Result<Vec<Bod
     let velocities = points("velocity")?;
     let spins = angles("spin")?;
     let starts = per_body(at_field("start"), fields.get("start"), count, false, "be a whole frame from 0", frame)?;
-    let releases =
-        per_body(at_field("release"), fields.get("release"), count, false, "be a whole frame from 0", frame)?;
+    let release = fields.get("release").filter(|value| !value.is_object());
+    let releases = per_body(at_field("release"), release, count, false, "be a whole frame from 0", |value| {
+        frame(value).map(Some)
+    })?;
     Ok((0..count)
         .map(|item| Body {
             pose: Pose::from_parts(positions[item], space::turn(rotations[item])),

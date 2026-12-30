@@ -215,6 +215,10 @@ pub(super) fn body(
 ) -> Result<(usize, String), Error> {
     let value = fields.get(end).ok_or_else(|| refused(format!("{at}.{end} is missing")))?;
     let wanted = value.as_str().ok_or_else(|| refused(format!("{at}.{end} must be a body name, got {value}")))?;
+    named(at, wanted, groups)
+}
+
+pub(super) fn named(at: &str, wanted: &str, groups: &[Group]) -> Result<(usize, String), Error> {
     let mut first = 0;
     for group in groups {
         let count = group.bodies.len();

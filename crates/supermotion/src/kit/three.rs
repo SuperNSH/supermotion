@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use supermotion_3d::{
-    Clumps, FontBook, Glyph3D, ScatterOptions, Text3DOptions, TextAlign, image_grid, primitive, scatter, surface,
-    text_contours, text_glyphs, triangles,
+    Clumps, FontBook, FractureOptions, Glyph3D, ModelPart, ScatterOptions, Text3DOptions, TextAlign, fracture,
+    image_grid, noise::Seed, primitive, scatter, surface, text_contours, text_glyphs, triangles,
 };
 
 use super::Kit;
@@ -16,6 +16,7 @@ pub(super) fn run(name: &str, args: &Value, kit: &Kit) -> Option<Result<Value, S
         "three-scene" => Some(store(args, kit)),
         "three-text" => Some(outline_handle(args, kit)),
         "model-info" => Some(model_info(args, kit)),
+        "fracture" => Some(fractured(args, |src| kit.three.model_parts(src))),
         "image-grid" => Some(grid(args, kit).map_err(|error| format!("useImageGrid: {error}"))),
         "scatter" => Some(scattered(args, kit).map_err(|error| format!("useScatter: {error}"))),
         _ => None,
@@ -94,6 +95,70 @@ fn source_triangles(args: &Value, kit: &Kit) -> Result<Vec<[glam::Vec3; 3]>, Str
         }
     };
     Ok(triangles(&mesh.map_err(message)?, glam::Mat4::IDENTITY).collect())
+}
+
+pub(crate) fn fractured(
+    args: &Value,
+    parts: impl FnOnce(&str) -> supermotion_3d::Result<Vec<ModelPart>>,
+) -> Result<Value, String> {
+    let options = fracture_options(args).map_err(|error| format!("fracture: {error}"))?;
+    let src = args["src"].as_str().ok_or("fracture: src must be a string")?;
+    let pieces = parts(src)
+        .and_then(|parts| fracture(&parts, &options))
+        .map_err(|error| format!("fracture: {src}: {}", error.message()))?;
+    let pieces: Vec<Value> = pieces
+        .iter()
+        .map(|piece| {
+            json!({
+                "center": piece.center.to_array(),
+                "points": piece.points.iter().map(|at| at.to_array()).collect::<Vec<_>>(),
+                "planes": piece.planes.iter().map(|plane| plane.to_array()).collect::<Vec<_>>(),
+                "volume": piece.volume,
+                "neighbors": piece.neighbors,
+            })
+        })
+        .collect();
+    Ok(Value::Array(pieces))
+}
+
+fn fracture_options(args: &Value) -> Result<FractureOptions, String> {
+    let default = FractureOptions::default();
+    let number = |value: &Value, name: &str| {
+        value.as_f64().map(|number| number as f32).ok_or_else(|| format!("{name} must be a number, got {value}"))
+    };
+    let vector = |name: &str| match &args[name] {
+        Value::Null => Ok(None),
+        value => match value.as_array().map(Vec::as_slice) {
+            Some([x, y, z]) => Ok(Some(glam::Vec3::new(number(x, name)?, number(y, name)?, number(z, name)?))),
+            _ => Err(format!("{name} must be [x, y, z], got {value}")),
+        },
+    };
+    Ok(FractureOptions {
+        pieces: match &args["pieces"] {
+            Value::Null => default.pieces,
+            value => value.as_u64().ok_or_else(|| format!("pieces must be a whole number, got {value}"))? as usize,
+        },
+        at: vector("at")?,
+        spread: match &args["spread"] {
+            value @ Value::Number(_) => Some(glam::Vec3::splat(number(value, "spread")?)),
+            _ => vector("spread")?,
+        },
+        size: vector("size")?,
+        grain: vector("grain")?.unwrap_or(default.grain),
+        seed: match &args["seed"] {
+            Value::Null => default.seed,
+            Value::String(text) => Seed::Text(text.clone()),
+            value => {
+                let number = value.as_u64().and_then(|number| u32::try_from(number).ok());
+                Seed::Number(number.ok_or_else(|| format!("seed must be text or a whole number, got {value}"))?)
+            }
+        },
+        thickness: match &args["thickness"] {
+            Value::Null => default.thickness,
+            value => number(value, "thickness")?,
+        },
+        fill: args["fill"].as_bool().unwrap_or(default.fill),
+    })
 }
 
 fn model_info(args: &Value, kit: &Kit) -> Result<Value, String> {

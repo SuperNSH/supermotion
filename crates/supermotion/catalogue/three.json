@@ -4302,6 +4302,24 @@
     "example": "<Text3D path={ring} pathOffset={frame() / 120}>AROUND</Text3D>"
   },
   {
+    "name": "fracture",
+    "kind": "function",
+    "one_line": "Cuts a 3D model file into solid pieces with inside faces, ready for physics to knock apart.",
+    "plain": ["demolish a house model", "smash a statue to rubble", "crumble a 3d model", "wrecking ball hits a building", "blow up a model"],
+    "technical": ["mesh fracture", "voronoi fracture", "destruction simulation", "rigid body debris"],
+    "related": ["Pieces3D", "physics", "shatter", "Mesh.cut"],
+    "example": "const house = fracture(\"house.glb\", { pieces: 40, at: [1, 3, 2], seed: 4 });"
+  },
+  {
+    "name": "Pieces3D",
+    "kind": "component",
+    "one_line": "Draws a model whole until its first piece breaks loose, then draws every piece where physics put it.",
+    "plain": ["draw the broken model", "show rubble flying off", "model stays whole until hit", "colour inside a broken wall"],
+    "technical": ["fractured mesh", "debris rendering"],
+    "related": ["fracture", "physics", "useBake"],
+    "example": "<Pieces3D of={house} baked=\"crash\" inside={{ color: \"#ffdf9a\" }} />"
+  },
+  {
     "name": "shatter",
     "kind": "function",
     "one_line": "Cuts a card or pane into pieces that can fly apart.",

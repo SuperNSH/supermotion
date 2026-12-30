@@ -202,7 +202,7 @@ fn a_spec_that_cannot_be_simulated_says_why() {
         json!({ "bodies": { "ball": body } })
     };
     let many: Vec<[u32; 3]> = vec![[0, 0, 0]; 10_001];
-    let groups: Map<String, Value> = (0..65)
+    let groups: Map<String, Value> = (0..257)
         .map(|item| {
             let body = json!({ "shape": "sphere", "radius": 1, "positions": [0, 0, 0], "spin": [3e38, 0, 0] });
             (format!("g{item}"), body)
@@ -215,7 +215,7 @@ fn a_spec_that_cannot_be_simulated_says_why() {
         (json!({ "bodies": { "a": 1 } }), "bodies.a must be an object"),
         (
             json!({ "bodies": { "a": {} }, "gravty": 1 }),
-            "gravty is not a field; it takes gravity, stepsPerSecond, ground, walls, wind, plane, bodies, cloth, softRope, jelly, balloon, joints, events, vehicle",
+            "gravty is not a field; it takes gravity, stepsPerSecond, ground, walls, wind, plane, bodies, cloth, softRope, jelly, balloon, joints, events, vehicle, burst",
         ),
         (json!({ "bodies": {}, "gravity": [0, 1] }), "gravity must be [x, y, z], got [0,1]"),
         (json!({ "bodies": {}, "stepsPerSecond": 30 }), "stepsPerSecond must be a whole number from 60 to 960, got 30"),
@@ -245,7 +245,7 @@ fn a_spec_that_cannot_be_simulated_says_why() {
             "bodies.a.points do not enclose a volume",
         ),
         (ball("positions", json!(many)), "10001 bodies; the limit is 10000"),
-        (json!({ "bodies": groups }), "65 body groups; the limit is 64"),
+        (json!({ "bodies": groups }), "257 body groups; the limit is 256"),
         (
             ball("spin", json!([3e38, 0, 0])),
             "body ball[0] left the finite range at 0.0 s; lower the speed or raise stepsPerSecond",

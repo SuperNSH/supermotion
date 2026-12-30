@@ -149,7 +149,7 @@ struct Hull {
     faces: Vec<Option<Span>>,
 }
 
-fn below(polygon: Vec<DVec3>, (normal, offset): (DVec3, f64), slack: f64) -> Vec<DVec3> {
+pub(crate) fn below(polygon: Vec<DVec3>, (normal, offset): (DVec3, f64), slack: f64) -> Vec<DVec3> {
     let height = |at: DVec3| normal.dot(at) + offset - slack;
     if polygon.iter().all(|at| height(*at) <= 0.0) {
         return polygon;

@@ -200,11 +200,23 @@ function checkPlain(bake: string, path: string, value: unknown): void {
   }
 }
 
-export function checkedBakes(id: string, specs: () => BakeSpecs | null): { specs: BakeSpecs } | { error: string } | null {
+export class BakePending extends Error {
+  readonly settled: Promise<void>;
+
+  constructor(message: string, settled: Promise<void>) {
+    super(message);
+    this.settled = settled;
+  }
+}
+
+type CheckedBakes = { specs: BakeSpecs } | { error: string } | { pending: Promise<void> } | null;
+
+export function checkedBakes(id: string, specs: () => BakeSpecs | null): CheckedBakes {
   let declared: BakeSpecs | null;
   try {
     declared = specs();
   } catch (reason) {
+    if (reason instanceof BakePending) return { pending: reason.settled };
     const why = reason instanceof Error ? reason.message : String(reason);
     return { error: `bakes of "${id}" failed: ${why}` };
   }
@@ -218,9 +230,11 @@ export function checkedBakes(id: string, specs: () => BakeSpecs | null): { specs
 }
 
 export function declareBakes(id: string, specs: () => BakeSpecs | null): void {
-  const answer = () => {
+  const answer = (): void => {
     const checked = checkedBakes(id, specs);
-    if (checked !== null) send("supermotion:bake-spec", { id, ...checked });
+    if (checked === null) return;
+    if ("pending" in checked) void checked.pending.then(() => untracked(answer));
+    else send("supermotion:bake-spec", { id, ...checked });
   };
   effect(() => {
     if (bakeRequest() === id) untracked(answer);

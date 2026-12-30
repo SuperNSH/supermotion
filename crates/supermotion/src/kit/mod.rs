@@ -41,6 +41,7 @@ fn is_shared_call(name: &str) -> bool {
             | "tex-layout"
             | "media-info"
             | "model-info"
+            | "fracture"
             | "scatter"
             | "image-grid"
             | "lottie-info"

@@ -1251,6 +1251,15 @@
     "example": "supermotion prep track clip.mp4 --point 640,360 -o pin.json"
   },
   {
+    "name": "previewKit",
+    "kind": "function",
+    "one_line": "Lets the preview window cut a model into pieces through its 3D helper.",
+    "plain": ["broken model in the preview", "see the rubble while editing", "preview a model breaking", "cut a model in the preview"],
+    "technical": ["preview-3d fracture op", "live preview fracture"],
+    "related": ["fracture", "previewBaker", "createPreview3dClient"],
+    "example": "const kit = previewKit();"
+  },
+  {
     "name": "previewBaker",
     "kind": "function",
     "one_line": "Lets the preview window bake through its 3D helper.",

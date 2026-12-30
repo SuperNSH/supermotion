@@ -8,6 +8,18 @@ export async function kitCall<T>(name: string, args: Record<string, unknown> = {
   return (await host.call("supermotion:kit", { fn: name, args })) as T;
 }
 
+export type LiveKit = (name: string, args: Record<string, unknown>) => Promise<unknown>;
+
+let liveKit: LiveKit | null = null;
+
+export function setLiveKit(next: LiveKit): void {
+  liveKit = next;
+}
+
+export async function sharedCall<T>(name: string, args: Record<string, unknown>): Promise<T> {
+  return isLive() && liveKit !== null ? ((await liveKit(name, args)) as T) : kitCall<T>(name, args);
+}
+
 export function useKit<T>(name: string, args: Record<string, unknown>, fallback: T): () => T {
   if (isLive()) return () => fallback;
   const key = JSON.stringify([name, args]);

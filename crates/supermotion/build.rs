@@ -75,6 +75,8 @@ const TSX_FILE_NAMES: &[&str] = &[
     "lottie.tsx",
     "three.tsx",
     "cut.ts",
+    "fracture.ts",
+    "pieces3d.tsx",
     "deform.ts",
     "shape-json.ts",
     "runtime-shader.tsx",
