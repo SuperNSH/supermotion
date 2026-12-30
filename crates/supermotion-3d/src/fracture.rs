@@ -226,8 +226,8 @@ fn solid(
             close: options.fill,
             repeats: Vec3::ONE,
         });
-        let cut = slice::cut(&part.mesh, &[tool.moved(&into_tool)], fill.as_ref());
-        faces.extend(triangles(&cut.skin, part.matrix));
+        let cut = slice::cut(&[part.mesh.as_ref()], &[tool.moved(&into_tool)], fill.as_ref());
+        faces.extend(triangles(&cut.skins[0], part.matrix));
         faces.extend(triangles(&cut.caps, part.matrix));
     }
     let (mut area, mut middle) = (0.0, DVec3::ZERO);
