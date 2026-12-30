@@ -2539,6 +2539,7 @@ fn a_crop_of_a_traced_scene_is_cut_from_the_same_picture() {
         let mut job = StillJob::new(&entry, &out);
         job.scale = 1.5;
         job.crop = crop;
+        job.allow_slow_cpu = true;
         render_still(&job).expect("the still renders");
         decode_still(&out)
     };

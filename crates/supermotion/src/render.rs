@@ -3,6 +3,7 @@ use std::sync::OnceLock;
 use std::{
     collections::{BTreeMap, VecDeque},
     ffi::OsStr,
+    io::{BufRead, IsTerminal, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -311,6 +312,7 @@ pub struct RenderJob {
     pub null_encoder: bool,
     pub renderer: Renderer,
     pub allow_software_gpu: bool,
+    pub allow_slow_cpu: bool,
     pub spherical: Option<SphericalProjection>,
     pub studio: Option<(String, EditDocument)>,
     pub subtitles: Vec<SubtitleTrack>,
@@ -345,6 +347,7 @@ impl RenderJob {
             null_encoder: false,
             renderer: Renderer::Auto,
             allow_software_gpu: false,
+            allow_slow_cpu: false,
             spherical: None,
             studio: None,
             subtitles: Vec::new(),
@@ -416,6 +419,7 @@ pub struct StillJob {
     pub extensions: Extensions,
     pub renderer: Renderer,
     pub allow_software_gpu: bool,
+    pub allow_slow_cpu: bool,
     pub studio: Option<(String, EditDocument)>,
 }
 
@@ -439,6 +443,7 @@ impl StillJob {
             extensions: Extensions::default(),
             renderer: Renderer::Auto,
             allow_software_gpu: false,
+            allow_slow_cpu: false,
             studio: None,
         }
     }
@@ -473,6 +478,7 @@ pub struct FramesJob {
     pub extensions: Extensions,
     pub renderer: Renderer,
     pub allow_software_gpu: bool,
+    pub allow_slow_cpu: bool,
     pub studio: Option<(String, EditDocument)>,
 }
 
@@ -497,6 +503,7 @@ impl FramesJob {
             extensions: Extensions::default(),
             renderer: Renderer::Auto,
             allow_software_gpu: false,
+            allow_slow_cpu: false,
             studio: None,
         }
     }
@@ -542,30 +549,33 @@ impl SharedRenderSetup {
 }
 
 pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) -> Result<RenderSummary, Error> {
-    render_inner(job, None, None, progress)
+    render_inner(job, None, None, false, progress)
 }
 
 pub(crate) fn render_with_bundle(
     job: &RenderJob,
     bundle: Arc<Bundle>,
+    interactive_cpu_prompt: bool,
     progress: impl FnMut(Progress) + Send + 'static,
 ) -> Result<RenderSummary, Error> {
-    render_inner(job, Some(bundle), None, progress)
+    render_inner(job, Some(bundle), None, interactive_cpu_prompt, progress)
 }
 
 pub(crate) fn render_with_setup(
     job: &RenderJob,
     bundle: Arc<Bundle>,
     setup: SharedRenderSetup,
+    interactive_cpu_prompt: bool,
     progress: impl FnMut(Progress) + Send + 'static,
 ) -> Result<RenderSummary, Error> {
-    render_inner(job, Some(bundle), Some(setup), progress)
+    render_inner(job, Some(bundle), Some(setup), interactive_cpu_prompt, progress)
 }
 
 fn render_inner(
     job: &RenderJob,
     bundle: Option<Arc<Bundle>>,
     shared_setup: Option<SharedRenderSetup>,
+    interactive_cpu_prompt: bool,
     progress: impl FnMut(Progress) + Send + 'static,
 ) -> Result<RenderSummary, Error> {
     if !job.null_encoder && Container::from_path(&job.output).is_ok_and(Container::is_audio_only) {
@@ -597,6 +607,8 @@ fn render_inner(
         profiler: profiler.clone(),
         renderer: job.renderer,
         allow_software_gpu: job.allow_software_gpu,
+        allow_slow_cpu: job.allow_slow_cpu,
+        interactive_cpu_prompt,
         studio: job.studio.clone(),
         mode: Mode::Video {
             output: job.output.clone(),
@@ -664,6 +676,8 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
         profiler: Arc::new(Profiler::default()),
         renderer: job.renderer,
         allow_software_gpu: job.allow_software_gpu,
+        allow_slow_cpu: job.allow_slow_cpu,
+        interactive_cpu_prompt: false,
         studio: job.studio.clone(),
         mode: Mode::Still { path: job.output.clone(), format: job.format, crop: job.crop, scope: job.scope },
     };
@@ -673,20 +687,22 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
 }
 
 pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 'static) -> Result<FramesSummary, Error> {
-    render_frames_inner(job, None, progress)
+    render_frames_inner(job, None, false, progress)
 }
 
 pub(crate) fn render_frames_with_bundle(
     job: &FramesJob,
     bundle: Arc<Bundle>,
+    interactive_cpu_prompt: bool,
     progress: impl FnMut(Progress) + Send + 'static,
 ) -> Result<FramesSummary, Error> {
-    render_frames_inner(job, Some(bundle), progress)
+    render_frames_inner(job, Some(bundle), interactive_cpu_prompt, progress)
 }
 
 fn render_frames_inner(
     job: &FramesJob,
     bundle: Option<Arc<Bundle>>,
+    interactive_cpu_prompt: bool,
     progress: impl FnMut(Progress) + Send + 'static,
 ) -> Result<FramesSummary, Error> {
     let started = Instant::now();
@@ -710,6 +726,8 @@ fn render_frames_inner(
         profiler: Arc::new(Profiler::default()),
         renderer: job.renderer,
         allow_software_gpu: job.allow_software_gpu,
+        allow_slow_cpu: job.allow_slow_cpu,
+        interactive_cpu_prompt,
         studio: job.studio.clone(),
         mode: Mode::Sequence {
             dir: job.output.clone(),
@@ -736,6 +754,8 @@ pub(crate) struct StillSessionConfig {
     pub(crate) extensions: Extensions,
     pub(crate) renderer: Renderer,
     pub(crate) allow_software_gpu: bool,
+    pub(crate) allow_slow_cpu: bool,
+    pub(crate) interactive_cpu_prompt: bool,
     pub(crate) studio: Option<(String, EditDocument)>,
     pub(crate) initial_frame: Option<u32>,
     pub(crate) crop: Option<Crop>,
@@ -891,7 +911,8 @@ impl StillSession {
             },
         )?;
         let painter = FramePainter::new(&assets, fonts, gpu.clone(), images.clone(), config.renderer)
-            .with_allow_software_gpu(allow_software_gpu);
+            .with_allow_software_gpu(allow_software_gpu)
+            .with_cpu_guard(config.allow_slow_cpu, config.interactive_cpu_prompt);
         let next_frame = stepper.start_frame();
         Ok(Self {
             bundle,
@@ -936,6 +957,14 @@ impl StillSession {
 
     pub(crate) fn is_broken(&self) -> bool {
         self.broken
+    }
+
+    pub(crate) fn set_allow_slow_cpu(&mut self, allow: bool) {
+        self.painter.set_allow_slow_cpu(allow);
+    }
+
+    pub(crate) fn set_expected_frames(&mut self, frames: u32) {
+        self.painter.set_expected_frames(frames);
     }
 
     pub(crate) fn asset_reads(&self) -> Vec<(PathBuf, Option<Stamp>)> {
@@ -1108,6 +1137,7 @@ pub(crate) fn render_stills(
     config.initial_frame = Some(first.frame);
     config.crop = first.crop;
     let mut session = StillSession::open(config)?;
+    session.set_expected_frames(targets.len() as u32);
     let mut slots: Vec<Option<StillCapture>> = (0..targets.len()).map(|_| None).collect();
     for index in order {
         slots[index] = Some(session.render_frame(&targets[index])?);
@@ -1275,6 +1305,8 @@ struct RunConfig {
     profiler: Arc<Profiler>,
     renderer: Renderer,
     allow_software_gpu: bool,
+    allow_slow_cpu: bool,
+    interactive_cpu_prompt: bool,
     studio: Option<(String, EditDocument)>,
     mode: Mode,
 }
@@ -2326,6 +2358,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             stepper.declares_bakes(),
         );
         let warned_auto_gpu = Arc::new(AtomicBool::new(false));
+        let mut cpu_slow_gate = CpuSlowGate::new(config.renderer, config.allow_slow_cpu, config.interactive_cpu_prompt);
         let mut emit_frame = |frame: u32, stepped: Option<Stepped>| -> Result<(), Error> {
             let in_range = frame >= range.start && frame.is_multiple_of(every);
             let lane = in_range.then(|| lanes.lane_of(frame));
@@ -2342,6 +2375,9 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 }
             }
             let on_gpu = should_use_gpu_with(config.renderer, allow_software_gpu, &parts, total, &warned_auto_gpu)?;
+            if !on_gpu {
+                cpu_slow_gate.check(&parts, total_to_paint, total)?;
+            }
             if on_gpu {
                 used_gpu.store(true, Ordering::Release);
             }
@@ -4658,6 +4694,8 @@ pub(crate) struct FramePainter {
     painters: LanePainters,
     renderer: Renderer,
     allow_software_gpu: bool,
+    cpu_slow_gate: CpuSlowGate,
+    expected_frames: u32,
     warned_auto_gpu: AtomicBool,
     assets: AssetResolver,
     fonts: Arc<FontRegistry>,
@@ -4681,6 +4719,8 @@ impl FramePainter {
             painters: LanePainters::default(),
             renderer,
             allow_software_gpu: env_truthy("SUPERMOTION_ALLOW_SOFTWARE_GPU"),
+            cpu_slow_gate: CpuSlowGate::new(renderer, false, false),
+            expected_frames: 1,
             warned_auto_gpu: AtomicBool::new(false),
             assets: assets.clone(),
             fonts,
@@ -4698,6 +4738,19 @@ impl FramePainter {
         self
     }
 
+    pub(crate) fn with_cpu_guard(mut self, allow_slow_cpu: bool, interactive: bool) -> Self {
+        self.cpu_slow_gate = CpuSlowGate::new(self.renderer, allow_slow_cpu, interactive);
+        self
+    }
+
+    pub(crate) fn set_allow_slow_cpu(&mut self, allow: bool) {
+        self.cpu_slow_gate.set_allow_slow_cpu(allow);
+    }
+
+    pub(crate) fn set_expected_frames(&mut self, frames: u32) {
+        self.expected_frames = frames.max(1);
+    }
+
     pub(crate) fn paint(&mut self, stepped: &Stepped) -> Result<Frame, Error> {
         let on_gpu = should_use_gpu_with(
             self.renderer,
@@ -4706,6 +4759,9 @@ impl FramePainter {
             stepped.total,
             &self.warned_auto_gpu,
         )?;
+        if !on_gpu {
+            self.cpu_slow_gate.check(&stepped.parts, self.expected_frames, stepped.total)?;
+        }
         let painter = self.painters.get(
             on_gpu,
             &self.assets,
@@ -4802,6 +4858,103 @@ fn select_auto_gpu(
             }
             Ok(false)
         }
+    }
+}
+
+const ALLOW_SLOW_CPU_ENV: &str = "SUPERMOTION_ALLOW_SLOW_CPU";
+
+pub(crate) struct CpuSlowGate {
+    renderer: Renderer,
+    allow_slow_cpu: bool,
+    interactive: bool,
+    consented: bool,
+}
+
+impl CpuSlowGate {
+    pub(crate) fn new(renderer: Renderer, allow_slow_cpu: bool, interactive: bool) -> Self {
+        Self::from_parts(renderer, allow_slow_cpu || env_truthy(ALLOW_SLOW_CPU_ENV), interactive)
+    }
+
+    fn from_parts(renderer: Renderer, allow_slow_cpu: bool, interactive: bool) -> Self {
+        Self { renderer, allow_slow_cpu, interactive, consented: false }
+    }
+
+    pub(crate) fn set_allow_slow_cpu(&mut self, allow: bool) {
+        self.allow_slow_cpu = allow || env_truthy(ALLOW_SLOW_CPU_ENV);
+    }
+
+    pub(crate) fn check(
+        &mut self,
+        parts: &[(DisplayList, u32)],
+        frame_count: u32,
+        motion_blur_samples: u32,
+    ) -> Result<(), Error> {
+        if self.allow_slow_cpu || self.consented {
+            return Ok(());
+        }
+        let Some(workload) = crate::three::slow_cpu_workload(parts, frame_count, motion_blur_samples) else {
+            return Ok(());
+        };
+        let is_tty = self.interactive && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+        if !is_tty {
+            let mut empty = std::io::empty();
+            let mut sink = std::io::sink();
+            return self.gate_workload(&workload, false, &mut empty, &mut sink);
+        }
+        let mut stdin = std::io::stdin().lock();
+        let mut stderr = std::io::stderr().lock();
+        self.gate_workload(&workload, true, &mut stdin, &mut stderr)
+    }
+
+    fn gate_workload(
+        &mut self,
+        workload: &crate::three::SlowCpuWorkload,
+        is_tty: bool,
+        input: &mut impl BufRead,
+        err: &mut impl Write,
+    ) -> Result<(), Error> {
+        if self.allow_slow_cpu || self.consented {
+            return Ok(());
+        }
+        let reason = match self.renderer {
+            Renderer::Cpu => "--renderer cpu",
+            Renderer::Auto => "--renderer auto fell back to CPU (no hardware GPU available)",
+            Renderer::Gpu => "CPU fallback",
+        };
+        let features = workload.features.join(", ");
+        let frame_label =
+            if workload.frames == 1 { "1 frame".to_owned() } else { format!("{} frames", workload.frames) };
+        let size_label = if workload.max_width > 0 && workload.max_height > 0 {
+            format!("{}x{}, {frame_label}", workload.max_width, workload.max_height)
+        } else {
+            frame_label
+        };
+        let speed_note = if workload.has_path_tracing {
+            "Ray tracing on CPU can drop below 1 fps and turn a short render into hours"
+        } else {
+            "GPU-heavy 3D passes on CPU can drop below 1 fps and take much longer than on a GPU"
+        };
+        if is_tty {
+            let _ = write!(
+                err,
+                "\r\x1b[2Kwarning: slow CPU render detected ({reason})\n  features: {features}\n  workload: {size_label}\n  note: {speed_note}.\n[y/N] Continue on CPU? "
+            );
+            let _ = err.flush();
+            let mut line = String::new();
+            let approved = input
+                .read_line(&mut line)
+                .is_ok_and(|n| n > 0 && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"));
+            if approved {
+                self.consented = true;
+                return Ok(());
+            }
+            return Err(Error::slow_cpu(format!(
+                "aborted slow CPU render ({size_label}): {features}. Use a GPU (--renderer gpu) or pass --allow-slow-cpu (or set {ALLOW_SLOW_CPU_ENV}=1) to run on CPU"
+            )));
+        }
+        Err(Error::slow_cpu(format!(
+            "refused slow CPU render ({reason}; {size_label}): {features}. {speed_note}; use a GPU (--renderer gpu), or pass --allow-slow-cpu (MCP: allow_slow_cpu: true, env: {ALLOW_SLOW_CPU_ENV}=1)"
+        )))
     }
 }
 
@@ -10912,6 +11065,8 @@ mount(() => <Composition id="session" width={96} height={64} fps={30} durationIn
                 extensions: Extensions::default(),
                 renderer: Renderer::Cpu,
                 allow_software_gpu: false,
+                allow_slow_cpu: false,
+                interactive_cpu_prompt: false,
                 studio: None,
                 initial_frame: None,
                 crop: None,
@@ -10935,6 +11090,8 @@ mount(() => <Composition id="session" width={96} height={64} fps={30} durationIn
             extensions: Extensions::default(),
             renderer: Renderer::Cpu,
             allow_software_gpu: false,
+            allow_slow_cpu: false,
+            interactive_cpu_prompt: false,
             studio: None,
             initial_frame: Some(20),
             crop: None,
@@ -10974,6 +11131,84 @@ mount(() => <Composition id="session" width={96} height={64} fps={30} durationIn
                 expected,
                 "StillSession out-of-order/repeat frame {frame} matches render_still byte-for-byte"
             );
+        }
+    }
+
+    fn sample_path_workload() -> crate::three::SlowCpuWorkload {
+        crate::three::SlowCpuWorkload {
+            features: vec!["path tracing (64 samples, 4 bounces)".to_owned(), "caustics (photon mapping)".to_owned()],
+            max_width: 1920,
+            max_height: 1080,
+            frames: 1800,
+            has_path_tracing: true,
+        }
+    }
+
+    #[test]
+    fn cpu_slow_gate_refuses_non_tty_with_actionable_code_and_features() {
+        let workload = sample_path_workload();
+        for (renderer, expected_reason) in
+            [(Renderer::Cpu, "--renderer cpu"), (Renderer::Auto, "--renderer auto fell back to CPU")]
+        {
+            let mut gate = CpuSlowGate::from_parts(renderer, false, false);
+            let mut input = std::io::Cursor::new(b"y\n".as_slice());
+            let mut err = Vec::new();
+            let error = gate.gate_workload(&workload, false, &mut input, &mut err).expect_err("must refuse non-tty");
+            assert_eq!(error.code(), crate::error::code::SLOW_CPU);
+            let text = error.to_string();
+            assert!(text.contains(expected_reason), "{text}");
+            assert!(text.contains("path tracing (64 samples, 4 bounces)"), "{text}");
+            assert!(text.contains("caustics (photon mapping)"), "{text}");
+            assert!(text.contains("1920x1080, 1800 frames"), "{text}");
+            assert!(text.contains("--renderer gpu"), "{text}");
+            assert!(text.contains("--allow-slow-cpu"), "{text}");
+            assert!(text.contains("allow_slow_cpu: true"), "{text}");
+            assert!(text.contains("SUPERMOTION_ALLOW_SLOW_CPU=1"), "{text}");
+            assert!(err.is_empty(), "non-tty refusal must not write interactive prompt");
+            assert_eq!(input.position(), 0, "non-tty refusal must not read stdin");
+        }
+    }
+
+    #[test]
+    fn cpu_slow_gate_allows_when_opted_in() {
+        let workload = sample_path_workload();
+        let mut gate = CpuSlowGate::from_parts(Renderer::Cpu, true, false);
+        let mut input = std::io::Cursor::new(b"".as_slice());
+        let mut err = Vec::new();
+        gate.gate_workload(&workload, false, &mut input, &mut err).expect("allow_slow_cpu opts in");
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn cpu_slow_gate_prompts_interactive_tty_and_remembers_consent() {
+        let workload = sample_path_workload();
+        for reply in [b"y\n".as_slice(), b"YES\r\n".as_slice()] {
+            let mut gate = CpuSlowGate::from_parts(Renderer::Auto, false, true);
+            let mut input = std::io::Cursor::new(reply);
+            let mut err = Vec::new();
+            gate.gate_workload(&workload, true, &mut input, &mut err).expect("yes approves");
+            let prompt = String::from_utf8(err).expect("utf8");
+            assert!(prompt.contains("path tracing (64 samples, 4 bounces)"), "{prompt}");
+            assert!(prompt.contains("caustics (photon mapping)"), "{prompt}");
+            assert!(prompt.contains("1920x1080, 1800 frames"), "{prompt}");
+            assert!(prompt.contains("[y/N] Continue on CPU?"), "{prompt}");
+
+            let mut second_input = std::io::Cursor::new(b"n\n".as_slice());
+            let mut second_err = Vec::new();
+            gate.gate_workload(&workload, true, &mut second_input, &mut second_err).expect("consent reused");
+            assert!(second_err.is_empty(), "must not prompt a second time after consent");
+        }
+
+        for reply in [b"n\n".as_slice(), b"\n".as_slice(), b"".as_slice(), b"nope\n".as_slice()] {
+            let mut gate = CpuSlowGate::from_parts(Renderer::Cpu, false, true);
+            let mut input = std::io::Cursor::new(reply);
+            let mut err = Vec::new();
+            let error = gate.gate_workload(&workload, true, &mut input, &mut err).expect_err("declined");
+            assert_eq!(error.code(), crate::error::code::SLOW_CPU);
+            let text = error.to_string();
+            assert!(text.contains("--allow-slow-cpu") && text.contains("--renderer gpu"), "{text}");
+            let prompt = String::from_utf8(err).expect("utf8");
+            assert!(prompt.contains("[y/N] Continue on CPU?"), "{prompt}");
         }
     }
 }

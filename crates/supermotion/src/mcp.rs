@@ -52,6 +52,7 @@ struct StillBaseKey {
     composition: Option<String>,
     props: Option<Value>,
     studio_path: Option<PathBuf>,
+    renderer: crate::Renderer,
 }
 
 struct CachedStillSession {
@@ -204,6 +205,8 @@ fn tools() -> Value {
                     "studio": { "type": "string", "description": "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over it and join its sound." },
                     "props": { "type": "object", "description": "Merged over the composition's defaultProps." },
                     "scale": { "type": "number", "exclusiveMinimum": 0 },
+                    "renderer": { "type": "string", "enum": ["auto", "cpu", "gpu"] },
+                    "allow_slow_cpu": { "type": "boolean", "description": "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without refusing." },
                 },
                 "required": ["entry", "output"],
                 "additionalProperties": false,
@@ -222,6 +225,8 @@ fn tools() -> Value {
                     "studio": { "type": "string", "description": "A Studio sidecar (<entry>.studio.json) whose layers for the composition paint over it and join its sound." },
                     "props": { "type": "object" },
                     "scale": { "type": "number", "exclusiveMinimum": 0 },
+                    "renderer": { "type": "string", "enum": ["auto", "cpu", "gpu"] },
+                    "allow_slow_cpu": { "type": "boolean", "description": "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without refusing." },
                     "subtitles": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -272,6 +277,8 @@ fn tools() -> Value {
                     "frames": { "type": "string", "description": "Sample only this range: 30-59, 1s..2s, Intro or Intro..Outro." },
                     "at": { "type": "string", "description": "Exact times, comma separated: 0s,Intro@50%,end. Conflicts with count, every and frames." },
                     "crop": { "type": "string", "description": "x,y,w,h in composition pixels to keep of each thumbnail." },
+                    "renderer": { "type": "string", "enum": ["auto", "cpu", "gpu"] },
+                    "allow_slow_cpu": { "type": "boolean", "description": "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without refusing." },
                 },
                 "required": ["entry", "output"],
                 "additionalProperties": false,
@@ -299,6 +306,7 @@ fn tools() -> Value {
                     "captionZone": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 100, "description": "Flag text in this bottom percent of the frame." },
                     "snapshots": { "type": "string", "description": "A folder for cropped PNG evidence of each finding." },
                     "renderer": { "type": "string", "enum": ["auto", "cpu", "gpu"] },
+                    "allow_slow_cpu": { "type": "boolean", "description": "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without refusing." },
                     "systemFonts": { "type": "boolean" },
                     "timeout": { "type": "number", "exclusiveMinimum": 0, "description": "Seconds a delayRender may hold a frame." },
                 },
@@ -601,6 +609,15 @@ fn plain_frame_list(list: &TimeList) -> Option<Vec<u32>> {
         .collect()
 }
 
+fn renderer_argument(arguments: &Value) -> Result<crate::Renderer, String> {
+    match optional_text(arguments, "renderer")? {
+        None | Some("auto") => Ok(crate::Renderer::Auto),
+        Some("cpu") => Ok(crate::Renderer::Cpu),
+        Some("gpu") => Ok(crate::Renderer::Gpu),
+        Some(other) => Err(format!("`renderer` is auto, cpu or gpu, got {other:?}")),
+    }
+}
+
 fn still_tool(
     arguments: &Value,
     cwd: &Path,
@@ -614,6 +631,8 @@ fn still_tool(
     let props = props_argument(arguments)?;
     let requested_scale = optional_scale(arguments)?;
     let scale_given = arguments.get("scale").is_some_and(|value| !value.is_null());
+    let renderer = renderer_argument(arguments)?;
+    let allow_slow_cpu = optional_bool(arguments, "allow_slow_cpu")?.unwrap_or(false);
     let list: TimeList = optional_spec(arguments, "frame")?.unwrap_or_else(|| "0".to_owned()).parse()?;
     let ids = optional_bool(arguments, "ids")?.unwrap_or(false);
     let format = still_format(&output, STILL_QUALITY).map_err(|error| error.to_string())?;
@@ -626,6 +645,7 @@ fn still_tool(
         composition: composition.clone(),
         props: props.clone(),
         studio_path: studio_path.clone(),
+        renderer,
     };
     if state.still_cache.as_ref().is_some_and(|cached| !cached.is_fresh()) {
         state.still_cache = None;
@@ -677,8 +697,10 @@ fn still_tool(
                 cancel: Cancel::new(),
                 delay_timeout: DriverOptions::default().delay_timeout,
                 extensions: extensions.clone(),
-                renderer: crate::Renderer::Auto,
+                renderer,
                 allow_software_gpu: false,
+                allow_slow_cpu,
+                interactive_cpu_prompt: false,
                 studio,
                 initial_frame: frames.iter().min().copied(),
                 crop,
@@ -744,8 +766,10 @@ fn still_tool(
             cancel: Cancel::new(),
             delay_timeout: DriverOptions::default().delay_timeout,
             extensions: extensions.clone(),
-            renderer: crate::Renderer::Auto,
+            renderer,
             allow_software_gpu: false,
+            allow_slow_cpu,
+            interactive_cpu_prompt: false,
             studio,
             initial_frame: frames.iter().min().copied(),
             crop,
@@ -770,6 +794,10 @@ fn still_tool(
     let mut order: Vec<usize> = (0..targets.len()).collect();
     order.sort_by_key(|&index| (targets[index].frame, index));
     let mut captures: Vec<Option<render::StillCapture>> = (0..targets.len()).map(|_| None).collect();
+    if let Some(cached) = state.still_cache.as_mut() {
+        cached.session.set_allow_slow_cpu(allow_slow_cpu);
+        cached.session.set_expected_frames(targets.len() as u32);
+    }
     for index in order {
         let result = {
             let cached = state.still_cache.as_mut().expect("cached still session");
@@ -880,6 +908,8 @@ fn render_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result
     job.scale = source.scale;
     job.props = source.props.clone();
     job.studio = source.studio.clone();
+    job.renderer = renderer_argument(arguments)?;
+    job.allow_slow_cpu = optional_bool(arguments, "allow_slow_cpu")?.unwrap_or(false);
     if let Some(text) = optional_text(arguments, "frames")? {
         let range: TimeRange = text.parse()?;
         job.frames = Some(timespec::resolve_range(&source, None, &range).map_err(|error| error.to_string())?);
@@ -1003,6 +1033,8 @@ fn strip_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<
     };
     let mut job = StripJob::new(&entry, &output);
     job.source = review_source(arguments, cwd, &entry, extensions, review::DEFAULT_SCALE)?;
+    job.source.renderer = renderer_argument(arguments)?;
+    job.source.allow_slow_cpu = optional_bool(arguments, "allow_slow_cpu")?.unwrap_or(false);
     job.sampling = sampling;
     job.columns = optional_u32(arguments, "cols")?.unwrap_or(4);
     job.frames = frames;
@@ -1033,12 +1065,8 @@ fn check_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<
         }
         source.delay_timeout = std::time::Duration::from_secs_f64(seconds);
     }
-    source.renderer = match optional_text(arguments, "renderer")? {
-        None | Some("auto") => crate::Renderer::Auto,
-        Some("cpu") => crate::Renderer::Cpu,
-        Some("gpu") => crate::Renderer::Gpu,
-        Some(other) => return Err(format!("`renderer` is auto, cpu or gpu, got {other:?}")),
-    };
+    source.renderer = renderer_argument(arguments)?;
+    source.allow_slow_cpu = optional_bool(arguments, "allow_slow_cpu")?.unwrap_or(false);
     let fail_on_warning = match optional_text(arguments, "failOn")? {
         None | Some("error") => false,
         Some("warning") => true,
@@ -2362,5 +2390,72 @@ mount(() => <Composition id="main" width={{320}} height={{180}} fps={{30}} durat
             before,
             "updated source renders new pixels"
         );
+    }
+
+    #[test]
+    fn still_tool_blocks_path_tracing_on_cpu_until_allow_slow_cpu_is_true() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().canonicalize().expect("canonical");
+        std::fs::write(
+            root.join("traced.tsx"),
+            r##"
+import { mount } from "nsh";
+import { AbsoluteFill, Composition, Light, Mesh, Scene3D } from "supermotion";
+
+function Scene() {
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+      <Scene3D
+        width={64}
+        height={48}
+        camera={{ position: [0, 0, 4], target: [0, 0, 0] }}
+        environment="none"
+        quality={{ mode: "path", samples: 1, bounces: 1 }}
+      >
+        <Light type="directional" position={[2, 4, 3]} intensity={1.5} />
+        <Mesh geometry="sphere" args={[0.8]} material={{ color: "#ffffff", roughness: 0.3 }} />
+      </Scene3D>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="traced" width={64} height={48} fps={30} durationInFrames={1} component={Scene} />);
+"##,
+        )
+        .expect("writes traced.tsx");
+
+        let extensions = Extensions::default();
+        let mut state = McpState::default();
+        let blocked_req = request(
+            "tools/call",
+            json!({
+                "name": "still",
+                "arguments": { "entry": "traced.tsx", "output": "blocked.png", "frame": 0, "renderer": "cpu" }
+            }),
+        );
+        let blocked = handle_with(&blocked_req, &root, &extensions, &mut state).expect("reply");
+        assert_eq!(blocked["result"]["isError"], true, "{blocked}");
+        let msg = blocked["result"]["content"][0]["text"].as_str().expect("error text");
+        assert!(msg.contains("ERR_MOTION_SLOW_CPU"), "{msg}");
+        assert!(msg.contains("path tracing"), "{msg}");
+        assert!(msg.contains("allow_slow_cpu: true"), "{msg}");
+        assert!(!root.join("blocked.png").exists());
+
+        let allowed_req = request(
+            "tools/call",
+            json!({
+                "name": "still",
+                "arguments": {
+                    "entry": "traced.tsx",
+                    "output": "allowed.png",
+                    "frame": 0,
+                    "renderer": "cpu",
+                    "allow_slow_cpu": true
+                }
+            }),
+        );
+        let allowed = handle_with(&allowed_req, &root, &extensions, &mut state).expect("reply");
+        assert_eq!(allowed["result"]["isError"], false, "{allowed}");
+        assert!(root.join("allowed.png").is_file());
     }
 }

@@ -139,7 +139,7 @@ impl FontRegistry {
                 })
                 .collect();
             if !missing.is_empty() {
-                let installed = FontMgr::new();
+                let installed = system_font_mgr();
                 for family in missing {
                     let mut set = installed.match_family(family);
                     for index in 0..set.count() {
@@ -218,7 +218,7 @@ impl FontRegistry {
                 .collect()
         };
         let own = named(family);
-        let installed = self.system_fonts.then(FontMgr::new);
+        let installed = self.system_fonts.then(system_font_mgr);
         let system = installed.as_ref().filter(|_| own.is_empty());
         let system = system.and_then(|manager| manager.match_family_style(family, style));
         // why: Skia's system manager answers an unknown name with a substitute family.
@@ -517,7 +517,7 @@ impl FontSet {
 
     pub(crate) fn collection(&self) -> &FontCollection {
         self.collection.get_or_init(|| {
-            let installed = self.system.then(|| self.system_fallback.get_or_init(FontMgr::new));
+            let installed = self.system.then(|| self.system_fallback.get_or_init(system_font_mgr));
             collection(&provider(&self.faces, self.bundled), installed)
         })
     }
@@ -538,7 +538,7 @@ impl FontSet {
                 })
                 .collect();
             if !missing.is_empty() {
-                let installed = self.system_fallback.get_or_init(FontMgr::new);
+                let installed = self.system_fallback.get_or_init(system_font_mgr);
                 for family in missing {
                     let mut set = installed.match_family(family);
                     for index in 0..set.count() {
@@ -562,7 +562,7 @@ impl FontSet {
 
     pub(crate) fn fallback_collection(&self) -> &FontCollection {
         self.fallback.get_or_init(|| {
-            let system = self.system_fallback.get_or_init(FontMgr::new);
+            let system = self.system_fallback.get_or_init(system_font_mgr);
             collection(&provider(&self.faces, self.bundled), Some(system))
         })
     }
@@ -575,7 +575,7 @@ impl FontSet {
     }
 
     pub(crate) fn system_draws(&self, c: char) -> bool {
-        let system = self.system_fallback.get_or_init(FontMgr::new);
+        let system = self.system_fallback.get_or_init(system_font_mgr);
         system.match_family_style_character(DEFAULT_FONT_FAMILY, FontStyle::normal(), &[], c as Unichar).is_some()
     }
 
@@ -695,7 +695,7 @@ impl FontSet {
         if !self.system {
             return None;
         }
-        let face = self.system_fallback.get_or_init(FontMgr::new).match_family_style(name, FontStyle::normal())?;
+        let face = self.system_fallback.get_or_init(system_font_mgr).match_family_style(name, FontStyle::normal())?;
         let family = face.family_name();
         // why: Skia's system manager answers an unknown name with a substitute family.
         if family.eq_ignore_ascii_case(name) { Some(Arc::from(family)) } else { None }
@@ -785,6 +785,130 @@ fn push_unique(families: &mut Vec<Arc<str>>, family: &Arc<str>) {
     if !families.contains(family) {
         families.push(family.clone());
     }
+}
+
+#[cfg(not(target_os = "android"))]
+fn system_font_mgr() -> FontMgr {
+    FontMgr::new()
+}
+
+#[cfg(target_os = "android")]
+fn system_font_mgr() -> FontMgr {
+    let mgr = FontMgr::new();
+    if mgr.match_family_style_character("", FontStyle::normal(), &[], 'A' as Unichar).is_some() {
+        return mgr;
+    }
+    let mut provider = TypefaceFontProvider::new();
+    for (family, path) in android_system_fonts() {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        if let Some(face) = mgr.new_from_data(Data::new_copy(&bytes), None) {
+            provider.register_typeface(face, family.as_deref());
+        }
+    }
+    FontMgr::from(provider)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn android_font_dirs(prefix: Option<&std::ffi::OsStr>, home: Option<&std::ffi::OsStr>) -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![
+        std::path::PathBuf::from("/system/fonts"),
+        std::path::PathBuf::from("/product/fonts"),
+        std::path::PathBuf::from("/system_ext/fonts"),
+        std::path::PathBuf::from("/data/fonts/files"),
+    ];
+    if let Some(prefix) = prefix.filter(|p| !p.is_empty()) {
+        dirs.push(std::path::PathBuf::from(prefix).join("share/fonts"));
+    }
+    if let Some(home) = home.filter(|h| !h.is_empty()) {
+        dirs.push(std::path::PathBuf::from(home).join(".local/share/fonts"));
+    }
+    dirs
+}
+
+#[cfg(any(target_os = "android", test))]
+fn parse_android_fonts_xml(xml: &str, dirs: &[std::path::PathBuf]) -> Vec<(Option<String>, std::path::PathBuf)> {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return Vec::new();
+    };
+    let resolve = |file: &str| -> Option<std::path::PathBuf> {
+        let name = file.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let candidate = std::path::Path::new(name);
+        if candidate.is_absolute() {
+            return candidate.is_file().then(|| candidate.to_path_buf());
+        }
+        dirs.iter().map(|dir| dir.join(name)).find(|path| path.is_file())
+    };
+    let mut family_paths: HashMap<String, Vec<std::path::PathBuf>> = HashMap::new();
+    let mut entries = Vec::new();
+    for node in doc.descendants().filter(|node| node.has_tag_name("family")) {
+        let name = node.attribute("name").map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        for child in node.children().filter(|child| child.has_tag_name("font")) {
+            let Some(file) = child.text() else {
+                continue;
+            };
+            let Some(path) = resolve(file) else {
+                continue;
+            };
+            if let Some(family) = &name {
+                family_paths.entry(family.clone()).or_default().push(path.clone());
+            }
+            entries.push((name.clone(), path));
+        }
+    }
+    for alias in doc.descendants().filter(|node| node.has_tag_name("alias")) {
+        let Some(name) = alias.attribute("name").map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(target) = alias.attribute("to").map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if let Some(paths) = family_paths.get(target) {
+            for path in paths {
+                entries.push((Some(name.to_owned()), path.clone()));
+            }
+        }
+    }
+    entries
+}
+
+#[cfg(target_os = "android")]
+fn android_system_fonts() -> &'static [(Option<String>, std::path::PathBuf)] {
+    static FONTS: std::sync::OnceLock<Vec<(Option<String>, std::path::PathBuf)>> = std::sync::OnceLock::new();
+    FONTS.get_or_init(|| {
+        let dirs = android_font_dirs(std::env::var_os("PREFIX").as_deref(), std::env::var_os("HOME").as_deref());
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for xml_path in ["/system/etc/fonts.xml", "/system/etc/font_fallback.xml"] {
+            if let Ok(xml) = std::fs::read_to_string(xml_path) {
+                for (family, path) in parse_android_fonts_xml(&xml, &dirs) {
+                    if seen.insert((family.clone(), path.clone())) {
+                        out.push((family, path));
+                    }
+                }
+            }
+        }
+        for dir in &dirs {
+            let Ok(read_dir) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for path in read_dir.filter_map(Result::ok).map(|entry| entry.path()) {
+                let is_font = path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("ttf")
+                        || ext.eq_ignore_ascii_case("otf")
+                        || ext.eq_ignore_ascii_case("ttc")
+                });
+                if is_font && seen.insert((None, path.clone())) {
+                    out.push((None, path));
+                }
+            }
+        }
+        out
+    })
 }
 
 fn bundled_faces() -> &'static [(Arc<str>, Typeface)] {
@@ -1052,5 +1176,41 @@ mod tests {
         let bold = registry.text_outline("m", MONOSPACE_FONT_FAMILY, 700, 10.0).expect("bold");
         assert_eq!(regular.advance, bold.advance);
         assert_ne!(regular.contours, bold.contours);
+    }
+
+    #[test]
+    fn android_fonts_xml_resolves_families_aliases_and_fallback_files() {
+        let dir = std::env::temp_dir().join(format!("nsh-android-fonts-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("creates test dir");
+        let roboto = dir.join("Roboto-Regular.ttf");
+        let noto_emoji = dir.join("NotoColorEmoji.ttf");
+        std::fs::write(&roboto, b"ttf").expect("writes roboto");
+        std::fs::write(&noto_emoji, b"ttf").expect("writes emoji");
+
+        let xml = r#"<familyset version="23">
+            <family name="sans-serif">
+                <font weight="400" style="normal">Roboto-Regular.ttf</font>
+                <font weight="700" style="normal">Missing-Bold.ttf</font>
+            </family>
+            <alias name="arial" to="sans-serif" />
+            <family>
+                <font weight="400" style="normal">NotoColorEmoji.ttf</font>
+            </family>
+        </familyset>"#;
+
+        let parsed = parse_android_fonts_xml(xml, std::slice::from_ref(&dir));
+        assert_eq!(
+            parsed,
+            vec![
+                (Some("sans-serif".to_owned()), roboto.clone()),
+                (None, noto_emoji),
+                (Some("arial".to_owned()), roboto),
+            ]
+        );
+        let dirs = android_font_dirs(Some(std::ffi::OsStr::new("/data/data/com.termux/files/usr")), None);
+        assert!(dirs.contains(&std::path::PathBuf::from("/system/fonts")));
+        assert!(dirs.contains(&std::path::PathBuf::from("/data/data/com.termux/files/usr/share/fonts")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

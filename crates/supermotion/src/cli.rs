@@ -339,6 +339,11 @@ struct RenderArgs {
         help = "Allow --renderer gpu and --renderer auto to use a CPU software GPU adapter (such as SwiftShader or llvmpipe)."
     )]
     allow_software_gpu: bool,
+    #[arg(
+        long,
+        help = "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without prompting."
+    )]
+    allow_slow_cpu: bool,
     /// Device pixels per point: 0.5 renders half resolution.
     #[arg(long, default_value_t = 1.0)]
     scale: f32,
@@ -539,6 +544,11 @@ struct StripArgs {
     /// forces one, and gpu fails without a GPU.
     #[arg(long, value_enum, default_value = "auto")]
     renderer: RendererArg,
+    #[arg(
+        long,
+        help = "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without prompting."
+    )]
+    allow_slow_cpu: bool,
 }
 
 #[derive(Args)]
@@ -590,6 +600,11 @@ struct CheckArgs {
     /// forces one, and gpu fails without a GPU.
     #[arg(long, value_enum, default_value = "auto")]
     renderer: RendererArg,
+    #[arg(
+        long,
+        help = "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without prompting."
+    )]
+    allow_slow_cpu: bool,
     /// Fall back to the system's installed fonts after the registered and bundled ones.
     #[arg(long)]
     system_fonts: bool,
@@ -719,6 +734,11 @@ struct StillArgs {
         help = "Allow --renderer gpu and --renderer auto to use a CPU software GPU adapter (such as SwiftShader or llvmpipe)."
     )]
     allow_software_gpu: bool,
+    #[arg(
+        long,
+        help = "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without prompting."
+    )]
+    allow_slow_cpu: bool,
     /// A Studio sidecar (<entry>.studio.json) whose layers for the still's composition paint over it.
     #[arg(long, value_name = "FILE")]
     studio: Option<PathBuf>,
@@ -752,6 +772,11 @@ struct HandoutArgs {
     /// Fall back to the system's installed fonts after the registered and bundled ones.
     #[arg(long)]
     system_fonts: bool,
+    #[arg(
+        long,
+        help = "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without prompting."
+    )]
+    allow_slow_cpu: bool,
     #[arg(long, help = "Print one JSON object: the result or an error.")]
     json: bool,
 }
@@ -787,6 +812,11 @@ struct FramesArgs {
         help = "Allow --renderer gpu and --renderer auto to use a CPU software GPU adapter (such as SwiftShader or llvmpipe)."
     )]
     allow_software_gpu: bool,
+    #[arg(
+        long,
+        help = "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without prompting."
+    )]
+    allow_slow_cpu: bool,
     /// Device pixels per point.
     #[arg(long, default_value_t = 1.0)]
     scale: f32,
@@ -959,6 +989,8 @@ struct BatchArgs {
     concurrency: Option<usize>,
     #[arg(long, help = "Allow --renderer gpu and --renderer auto to use a CPU software GPU adapter.")]
     allow_software_gpu: bool,
+    #[arg(long, help = "Allow CPU rendering of GPU-heavy or ray-traced 3D scenes without prompting.")]
+    allow_slow_cpu: bool,
     #[arg(
         long,
         value_enum,
@@ -2301,6 +2333,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.concurrency = args.concurrency;
     job.renderer = args.renderer.into();
     job.allow_software_gpu = args.allow_software_gpu;
+    job.allow_slow_cpu = args.allow_slow_cpu;
     job.scale = scale;
     job.fps = args.fps;
     job.props = source.props;
@@ -2329,7 +2362,10 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
         );
         return Ok(());
     }
-    let summary = with_progress(&args.quiet, args.json, |progress| render::render_with_bundle(&job, bundle, progress))?;
+    let interactive_cpu_prompt = !args.json && !args.stop_with_stdin;
+    let summary = with_progress(&args.quiet, args.json, |progress| {
+        render::render_with_bundle(&job, bundle, interactive_cpu_prompt, progress)
+    })?;
     report_left_out(&summary.left_out);
     if summary.audio_left_out {
         say!("note: {codec} has no sound; the audio is left out");
@@ -2414,6 +2450,8 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
             extensions: extensions.clone(),
             renderer: args.renderer.into(),
             allow_software_gpu: args.allow_software_gpu,
+            allow_slow_cpu: args.allow_slow_cpu,
+            interactive_cpu_prompt: !args.json,
             studio: source.studio,
             initial_frame: None,
             crop,
@@ -2500,6 +2538,8 @@ fn run_handout(args: HandoutArgs, cancel: &Cancel, extensions: &Extensions) -> R
             extensions: extensions.clone(),
             renderer: Renderer::Auto,
             allow_software_gpu: false,
+            allow_slow_cpu: args.allow_slow_cpu,
+            interactive_cpu_prompt: !args.json,
             studio: None,
             initial_frame: None,
             crop: None,
@@ -2627,6 +2667,7 @@ fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.concurrency = args.concurrency;
     job.renderer = args.renderer.into();
     job.allow_software_gpu = args.allow_software_gpu;
+    job.allow_slow_cpu = args.allow_slow_cpu;
     job.scale = scale;
     job.fps = args.fps;
     job.props = source.props;
@@ -2641,8 +2682,9 @@ fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     job.system_fonts = args.system_fonts;
     system_fonts_note(args.system_fonts);
-    let summary =
-        with_progress(&args.quiet, args.json, |progress| render::render_frames_with_bundle(&job, bundle, progress))?;
+    let summary = with_progress(&args.quiet, args.json, |progress| {
+        render::render_frames_with_bundle(&job, bundle, !args.json, progress)
+    })?;
     if args.json {
         report::emit(&report::frames(&summary));
         return Ok(());
@@ -2711,6 +2753,8 @@ fn run_strip(args: StripArgs, extensions: &Extensions) -> Result<(), Error> {
     let mut compiled = CompiledEntry::new(&args.entry, extensions, None, true);
     let mut source = compiled.review_source(args.composition, args.props.as_deref(), args.scale, args.studio.as_deref())?;
     source.renderer = args.renderer.into();
+    source.allow_slow_cpu = args.allow_slow_cpu;
+    source.interactive_cpu_prompt = true;
     let job = review::StripJob {
         source,
         output: args.output,
@@ -2731,6 +2775,8 @@ fn run_check(args: CheckArgs, extensions: &Extensions) -> Result<ExitCode, Error
     let mut compiled = CompiledEntry::new(&args.entry, extensions, None, true);
     let mut source = compiled.review_source(args.composition, args.props.as_deref(), args.scale, args.studio.as_deref())?;
     source.renderer = args.renderer.into();
+    source.allow_slow_cpu = args.allow_slow_cpu;
+    source.interactive_cpu_prompt = !args.json;
     source.system_fonts = args.system_fonts;
     source.delay_timeout = args.timeout.unwrap_or(source.delay_timeout);
     system_fonts_note(args.system_fonts);
@@ -3278,6 +3324,8 @@ fn run_batch(args: BatchArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
     job.null_encoder = null_encoder;
     job.renderer = args.renderer.into();
     job.allow_software_gpu = args.allow_software_gpu;
+    job.allow_slow_cpu = args.allow_slow_cpu;
+    job.interactive_cpu_prompt = !args.json;
     job.concurrency = args.concurrency;
     job.spherical = args.spherical.map(Into::into);
     job.system_fonts = args.system_fonts;
@@ -4590,5 +4638,96 @@ mod fast_exit_tests {
             .expect("VideoToolbox note");
         assert!(note.contains("--crf is ignored by VideoToolbox"), "{note}");
         assert!(super::videotoolbox_crf_note(super::Codec::H264, super::Hardware::Software, false).is_none());
+    }
+
+    #[test]
+    fn allow_slow_cpu_parses_across_render_commands() {
+        let render = Cli::try_parse_from([
+            "supermotion",
+            "render",
+            "video.tsx",
+            "-o",
+            "out.mp4",
+            "--renderer",
+            "cpu",
+            "--allow-slow-cpu",
+        ])
+        .expect("render parses");
+        let super::Cmd::Render(args) = render.command else { panic!("expected render") };
+        assert!(args.allow_slow_cpu);
+
+        let still = Cli::try_parse_from([
+            "supermotion",
+            "still",
+            "video.tsx",
+            "-o",
+            "out.png",
+            "--renderer",
+            "cpu",
+            "--allow-slow-cpu",
+        ])
+        .expect("still parses");
+        let super::Cmd::Still(args) = still.command else { panic!("expected still") };
+        assert!(args.allow_slow_cpu);
+
+        let frames = Cli::try_parse_from([
+            "supermotion",
+            "frames",
+            "video.tsx",
+            "-o",
+            "frames",
+            "--renderer",
+            "cpu",
+            "--allow-slow-cpu",
+        ])
+        .expect("frames parses");
+        let super::Cmd::Frames(args) = frames.command else { panic!("expected frames") };
+        assert!(args.allow_slow_cpu);
+
+        let strip = Cli::try_parse_from([
+            "supermotion",
+            "strip",
+            "video.tsx",
+            "-o",
+            "strip.png",
+            "--renderer",
+            "cpu",
+            "--allow-slow-cpu",
+        ])
+        .expect("strip parses");
+        let super::Cmd::Strip(args) = strip.command else { panic!("expected strip") };
+        assert!(args.allow_slow_cpu);
+
+        let batch = Cli::try_parse_from([
+            "supermotion",
+            "batch",
+            "video.tsx",
+            "--data",
+            "rows.jsonl",
+            "-o",
+            "out/{id}.mp4",
+            "--allow-slow-cpu",
+        ])
+        .expect("batch parses");
+        let super::Cmd::Batch(args) = batch.command else { panic!("expected batch") };
+        assert!(args.allow_slow_cpu);
+
+        let check = Cli::try_parse_from(["supermotion", "check", "video.tsx", "--allow-slow-cpu"]).expect("check parses");
+        let super::Cmd::Check(args) = check.command else { panic!("expected check") };
+        assert!(args.allow_slow_cpu);
+
+        let handout = Cli::try_parse_from([
+            "supermotion",
+            "handout",
+            "video.tsx",
+            "-o",
+            "out.pdf",
+            "--at",
+            "0",
+            "--allow-slow-cpu",
+        ])
+        .expect("handout parses");
+        let super::Cmd::Handout(args) = handout.command else { panic!("expected handout") };
+        assert!(args.allow_slow_cpu);
     }
 }
