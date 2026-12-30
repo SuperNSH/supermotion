@@ -22,11 +22,11 @@ use crate::path;
 use crate::procedural::{self, Kind, Procedural};
 use crate::scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Environment, Fog, GodRays, Instance, LensBend, Light, LightKind,
-    MAX_CLIP_PLANES, MAX_GOBOS, MAX_IOR, MAX_PATH_BOUNCES, MAX_PATH_SAMPLES, MAX_POINT_ATTRIBUTES, MAX_SHADER_MAPS,
-    MAX_SHADER_UNIFORMS, MIN_IOR, Material, Mesh, MotionBlur, Object, Output, OutputColorSpace, PathTrace, PostFx,
-    Scene, ShaderMaterial, ShaderUniformKind, ShadowMapType, Ssao, StencilFunc, StencilOp, StencilState, Texture,
-    TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_contact_shadows, check_points, check_reflector,
-    check_sprite, check_transform, rect_area_basis, srgb_color,
+    MAX_CLIP_PLANES, MAX_DOF_SAMPLES, MAX_GOBOS, MAX_IOR, MAX_PATH_BOUNCES, MAX_PATH_SAMPLES, MAX_POINT_ATTRIBUTES,
+    MAX_SHADER_MAPS, MAX_SHADER_UNIFORMS, MIN_DOF_SAMPLES, MIN_IOR, Material, Mesh, MotionBlur, Object, Output,
+    OutputColorSpace, PathTrace, PostFx, Scene, ShaderMaterial, ShaderUniformKind, ShadowMapType, Ssao, StencilFunc,
+    StencilOp, StencilState, Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_contact_shadows,
+    check_points, check_reflector, check_sprite, check_transform, rect_area_basis, srgb_color,
 };
 use crate::sdf::{
     self, DEFAULT_SDF_RESOLUTION, MAX_SDF_RESOLUTION, MIN_SDF_RESOLUTION, SdfColor, SdfColorZone, SdfNode, SdfOptions,
@@ -35,7 +35,7 @@ use crate::sdf::{
 use crate::sky::Sky;
 use crate::surface_maps::{SurfaceMap, normal_from_height, texture_digest};
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
-use crate::volume::{MAX_STEPS, Volume, VolumeKind};
+use crate::volume::{MAX_STEPS, Ramp, Volume, VolumeKind};
 use crate::water::Water;
 
 #[derive(Clone, Default)]
@@ -197,8 +197,7 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
             audiences.push(audience);
         }
     }
-    let masked = audiences.iter().any(Option::is_some);
-    if masked && scene.traced_path().is_some_and(|path| path.caustics) {
+    if audiences.iter().any(Option::is_some) && scene.traced_path().is_some_and(|path| path.caustics) {
         return Err(path::caustics_with_masked_light());
     }
     let mut grouped = Vec::new();
@@ -226,11 +225,19 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
             let groups = group_names(fields.get("lightGroup"), "lightGroup")
                 .map_err(|error| Error::new(format!("{}: {}", component_of(fields), error.message())))?;
             grouped.push((start..scene.objects.len(), groups.unwrap_or_default()));
+            if let Some(Object::Volume(volume)) = scene.objects.get(start)
+                && let Some((light, audience)) = fire_light(fields, volume)
+                    .map_err(|error| Error::new(format!("{}: {}", component_of(fields), error.message())))?
+            {
+                audiences.resize_with(scene.lights.len(), || None);
+                scene.lights.push(light);
+                audiences.push(audience);
+            }
             model_lights(value, assets, &mut scene.lights)
                 .map_err(|error| Error::new(format!("Mesh: {}", error.message())))?;
         }
     }
-    if masked {
+    if audiences.iter().any(Option::is_some) {
         for (drawn, groups) in grouped {
             let mask = light_mask(&scene.lights, &audiences, &groups);
             for object in &mut scene.objects[drawn] {
@@ -272,6 +279,33 @@ fn light_audience(value: &Value) -> Result<Option<Audience<'_>>> {
         (None, Some(names)) => Ok(Some(Audience { names, except: true })),
         (None, None) => Ok(None),
     }
+}
+
+fn fire_light<'a>(fields: &'a Map<String, Value>, volume: &Volume) -> Result<Option<(Light, Option<Audience<'a>>)>> {
+    let value = match fields.get("light") {
+        None | Some(Value::Null | Value::Bool(false)) => return Ok(None),
+        Some(value) => value,
+    };
+    if volume.kind != VolumeKind::Fire {
+        return Err(Error::new("light is for fire"));
+    }
+    let (scale, cast_shadow, audience) = match value {
+        Value::Bool(_) => (1.0, false, None),
+        Value::Number(_) => (positive_or_zero(Some(value), "light")?, false, None),
+        Value::Object(options) => (
+            match options.get("intensity").filter(|value| !value.is_null()) {
+                Some(value) => positive_or_zero(Some(value), "light intensity")?,
+                None => 1.0,
+            },
+            flag(options.get("castShadow"), "light castShadow", false)?,
+            light_audience(value)?,
+        ),
+        _ => return Err(Error::new("light must be true, false, a number or an object")),
+    };
+    Ok(volume
+        .lamp()
+        .filter(|_| scale > 0.0)
+        .map(|lamp| (Light { intensity: lamp.intensity * scale, cast_shadow, ..lamp }, audience)))
 }
 
 fn light_mask(lights: &[Light], audiences: &[Option<Audience>], groups: &[&str]) -> u128 {
@@ -1323,6 +1357,23 @@ fn shapes(
                 Some(value) => u32_range(Some(value), key, min, max).map_err(fail),
                 None => Ok(default),
             };
+            let given = |key: &str| fields.get(key).filter(|v| !v.is_null());
+            let is_fire = kind == VolumeKind::Fire;
+            let albedo = match given("color") {
+                Some(_) if is_fire => {
+                    return Err(fail(Error::new("color is for cloud and smoke; fire takes colors")));
+                }
+                color @ Some(_) => color3(color, "color").map_err(fail)?,
+                None => kind.albedo(),
+            };
+            let ramp = match given("colors") {
+                Some(_) if !is_fire => return Err(fail(Error::new("colors is for fire"))),
+                Some(value) => Some(fire_colors(value).map_err(fail)?),
+                None => None,
+            };
+            if given("glow").is_some() && !is_fire {
+                return Err(fail(Error::new("glow is for fire")));
+            }
             let volume = Volume {
                 kind,
                 matrix,
@@ -1331,6 +1382,9 @@ fn shapes(
                 seed: whole("seed", defaults.seed, 0, u32::MAX)?,
                 time: or("time", defaults.time)?,
                 steps: whole("steps", defaults.steps, 1, MAX_STEPS)?,
+                albedo,
+                ramp,
+                glow: or("glow", defaults.glow)?,
             };
             volume.check()?;
             out.push(Object::Volume(volume));
@@ -1465,6 +1519,12 @@ fn shapes(
         }
         other => Err(fail(Error::new(format!("unknown object kind \"{other}\" at object {index}")))),
     }
+}
+
+fn fire_colors(value: &Value) -> Result<Ramp> {
+    let list = value.as_array().ok_or_else(|| Error::new("colors must be a list of colors"))?;
+    let colors = list.iter().map(|color| color3(Some(color), "colors")).collect::<Result<Vec<_>>>()?;
+    Ramp::new(&colors)
 }
 
 fn billboard_appearance(
@@ -3026,6 +3086,16 @@ fn dof(value: Option<&Value>) -> Result<Option<Dof>> {
     }
     if let Some(value) = fields.get("squeeze").filter(|value| !value.is_null()) {
         dof.squeeze = positive(Some(value), "dof squeeze")?;
+    }
+    if let Some(value) = fields.get("samples").filter(|value| !value.is_null()) {
+        let (least, most) = (MIN_DOF_SAMPLES, MAX_DOF_SAMPLES);
+        dof.samples = value
+            .as_f64()
+            .filter(|count| count.fract() == 0.0 && (f64::from(least)..=f64::from(most)).contains(count))
+            .map(|count| count as u32)
+            .ok_or_else(|| {
+                Error::new(format!("dof samples must be a whole number from {least} to {most}, not {value}"))
+            })?;
     }
     Ok(Some(dof))
 }

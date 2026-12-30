@@ -130,7 +130,7 @@ pub(crate) fn check_lights(lights: &[Light]) -> Result<()> {
     let count = lights.iter().filter(|light| light.kind != LightKind::Ambient).count();
     if count > MAX_LIGHTS {
         return Err(Error::new(format!(
-            "Scene3D: a scene takes up to {MAX_LIGHTS} lights besides ambient ones, this one has {count}; remove some or merge them"
+            "Scene3D: a scene takes up to {MAX_LIGHTS} lights besides ambient ones, this one has {count}; remove some or merge them (the light of a Volume3D counts)"
         )));
     }
     for light in lights {
@@ -2301,7 +2301,12 @@ pub struct Dof {
     pub blades: u32,
     pub blade_rotation: f32,
     pub squeeze: f32,
+    pub samples: u32,
 }
+
+pub(crate) const MIN_DOF_SAMPLES: u32 = 8;
+pub(crate) const MAX_DOF_SAMPLES: u32 = 128;
+pub(crate) const DEFAULT_DOF_SAMPLES: u32 = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -2338,7 +2343,15 @@ impl GodRays {
 
 impl Default for Dof {
     fn default() -> Self {
-        Self { focus_distance: 5.0, aperture: 1.0, max_blur: 0.02, blades: 0, blade_rotation: 0.0, squeeze: 1.0 }
+        Self {
+            focus_distance: 5.0,
+            aperture: 1.0,
+            max_blur: 0.02,
+            blades: 0,
+            blade_rotation: 0.0,
+            squeeze: 1.0,
+            samples: DEFAULT_DOF_SAMPLES,
+        }
     }
 }
 
@@ -2370,6 +2383,12 @@ impl Dof {
         }
         if !(1.0..=4.0).contains(&self.squeeze) {
             return Err(Error::new(format!("Scene3D: dof squeeze must be from 1 to 4, not {}", self.squeeze)));
+        }
+        if !(MIN_DOF_SAMPLES..=MAX_DOF_SAMPLES).contains(&self.samples) {
+            return Err(Error::new(format!(
+                "Scene3D: dof samples must be a whole number from {MIN_DOF_SAMPLES} to {MAX_DOF_SAMPLES}, not {}",
+                self.samples
+            )));
         }
         Ok(())
     }

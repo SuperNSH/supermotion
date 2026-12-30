@@ -4032,6 +4032,15 @@
     "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} dof={{ focusDistance: 5, aperture: 0.8, squeeze: 2 }}><Mesh geometry=\"box\" /></Scene3D>"
   },
   {
+    "name": "dof.samples",
+    "kind": "setting",
+    "one_line": "How many samples blur each pixel, 8 to 128; more is smoother and slower.",
+    "plain": ["dots in the blur", "grainy background blur", "smoother background blur", "speckled blurred lights"],
+    "technical": ["bokeh sample count"],
+    "related": ["Scene3D.dof", "dof.maxBlur"],
+    "example": "dof={{ focusDistance: 5, samples: 96 }}"
+  },
+  {
     "name": "Water3D",
     "kind": "component",
     "one_line": "Makes a moving 3D sea that mirrors the sky.",
@@ -4498,6 +4507,42 @@
     "technical": ["ray march steps"],
     "related": ["Volume3D"],
     "example": "<Volume3D kind=\"cloud\" steps={96} />"
+  },
+  {
+    "name": "Volume3D.color",
+    "kind": "setting",
+    "one_line": "Color of a cloud or smoke.",
+    "plain": ["pink cloud", "tinted smoke", "darker smoke", "white smoke"],
+    "technical": ["scattering albedo"],
+    "related": ["Volume3D.colors", "Volume3D.kind"],
+    "example": "<Volume3D kind=\"smoke\" color=\"#c46a5a\" />"
+  },
+  {
+    "name": "Volume3D.colors",
+    "kind": "setting",
+    "one_line": "One to four fire colors, from the coolest part to the hottest.",
+    "plain": ["blue flames", "green fire", "magic fire", "gas burner flame"],
+    "technical": ["emission color ramp"],
+    "related": ["Volume3D.glow", "Volume3D.color"],
+    "example": "<Volume3D kind=\"fire\" colors={[\"#1a0a5a\", \"#3a7bff\", \"#e8fbff\"]} />"
+  },
+  {
+    "name": "Volume3D.glow",
+    "kind": "setting",
+    "one_line": "How bright the hottest part of a fire is.",
+    "plain": ["brighter flames", "dimmer flames", "hotter looking fire", "fire too bright"],
+    "technical": ["emission strength"],
+    "related": ["Volume3D.light", "Volume3D.colors"],
+    "example": "<Volume3D kind=\"fire\" glow={6} />"
+  },
+  {
+    "name": "Volume3D.light",
+    "kind": "setting",
+    "one_line": "Lets a fire light the meshes around it.",
+    "plain": ["fire lights the room", "campfire lights up faces", "flickering fire light", "firelight on the walls"],
+    "technical": ["emissive volume light"],
+    "related": ["Volume3D.glow", "Light.only"],
+    "example": "<Volume3D kind=\"fire\" light={{ intensity: 1.5, castShadow: true }} time={() => frame() / fps} />"
   },
   {
     "name": "Volume3D.position",

@@ -3,12 +3,15 @@ use glam::{Mat4, Vec2, Vec3};
 use crate::error::{Error, Result};
 use crate::noise::{self, Seed, TABLE_PERIOD, TABLE_SIDE};
 use crate::render::camera_basis;
-use crate::scene::{Object, Scene, check_transform};
+use crate::scene::{Light, LightKind, Object, Scene, check_transform};
 use crate::shade::Lighting;
 
 pub(crate) const MAX_STEPS: u32 = 256;
 const LIGHT_STEPS: u32 = 4;
 const LIGHT_STEP: f32 = 0.2;
+pub(crate) const MAX_FIRE_COLORS: usize = 4;
+pub(crate) const DEFAULT_FIRE_GLOW: f32 = 4.0;
+const LAMP_CELLS: usize = 12;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VolumeKind {
@@ -16,6 +19,48 @@ pub enum VolumeKind {
     Cloud,
     Smoke,
     Fire,
+}
+
+impl VolumeKind {
+    pub(crate) fn albedo(self) -> Vec3 {
+        match self {
+            VolumeKind::Cloud => Vec3::new(0.9, 0.9, 0.92),
+            VolumeKind::Smoke | VolumeKind::Fire => Vec3::new(0.22, 0.22, 0.24),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ramp {
+    stops: [Vec3; MAX_FIRE_COLORS],
+    count: u32,
+}
+
+impl Ramp {
+    pub fn new(colors: &[Vec3]) -> Result<Self> {
+        if !(1..=MAX_FIRE_COLORS).contains(&colors.len()) {
+            return Err(Error::new(format!("colors takes 1 to {MAX_FIRE_COLORS} colors, not {}", colors.len())));
+        }
+        let mut stops = [Vec3::ZERO; MAX_FIRE_COLORS];
+        stops[..colors.len()].copy_from_slice(colors);
+        Ok(Self { stops, count: colors.len() as u32 })
+    }
+
+    pub(crate) fn stops(&self) -> [Vec3; MAX_FIRE_COLORS] {
+        self.stops
+    }
+
+    pub(crate) fn count(&self) -> u32 {
+        self.count
+    }
+
+    fn at(&self, heat: f32) -> Vec3 {
+        let last = self.count - 1;
+        let along = heat * last as f32;
+        let low = (along as u32).min(last);
+        let high = (low + 1).min(last);
+        self.stops[low as usize].lerp(self.stops[high as usize], along - low as f32)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,6 +72,9 @@ pub struct Volume {
     pub seed: u32,
     pub time: f32,
     pub steps: u32,
+    pub albedo: Vec3,
+    pub ramp: Option<Ramp>,
+    pub glow: f32,
 }
 
 impl Default for Volume {
@@ -39,6 +87,9 @@ impl Default for Volume {
             seed: 0,
             time: 0.0,
             steps: 64,
+            albedo: VolumeKind::Cloud.albedo(),
+            ramp: None,
+            glow: DEFAULT_FIRE_GLOW,
         }
     }
 }
@@ -59,7 +110,117 @@ impl Volume {
         if !(1..=MAX_STEPS).contains(&self.steps) {
             return fail(format!("steps must be a whole number from 1 to {MAX_STEPS}, not {}", self.steps));
         }
+        if !(self.glow.is_finite() && self.glow >= 0.0) {
+            return fail(format!("glow must be a finite number 0 or above, not {}", self.glow));
+        }
+        if !self.albedo.is_finite() || self.ramp.is_some_and(|ramp| !ramp.stops.iter().all(|stop| stop.is_finite())) {
+            return fail("a color must be finite".to_owned());
+        }
         Ok(())
+    }
+
+    fn to_world(&self) -> Mat4 {
+        self.matrix * Mat4::from_scale(self.size * 0.5)
+    }
+
+    fn marched(&self, inverse: Mat4, (to_light, light): (Vec3, Vec3), ambient: Vec3) -> Marched {
+        let mut next = noise::mulberry32(noise::hash_seed(&Seed::Number(self.seed)));
+        Marched {
+            kind: self.kind,
+            inverse,
+            stretch: self.size / self.size.max_element(),
+            offset: Vec3::from_array(std::array::from_fn(|_| (next() * TABLE_PERIOD) as f32)),
+            to_light,
+            light,
+            ambient,
+            density: self.density,
+            time: self.time,
+            steps: self.steps,
+            albedo: self.albedo,
+            ramp: self.ramp,
+            glow: self.glow,
+        }
+    }
+
+    pub(crate) fn lamp(&self) -> Option<Light> {
+        let to_world = self.to_world();
+        let inverse = to_world.inverse();
+        if self.kind != VolumeKind::Fire || self.density <= 0.0 || !inverse.is_finite() {
+            return None;
+        }
+        let fire = self.marched(inverse, (Vec3::Y, Vec3::ZERO), Vec3::ZERO);
+        let table = noise::table();
+        let grid = LampGrid::new(|q| fire.thickness(table, q));
+        let half_sizes = [to_world.x_axis, to_world.y_axis, to_world.z_axis].map(|axis| axis.truncate().length());
+        let q_per_world_unit = half_sizes.iter().map(|half| half.recip()).sum::<f32>() / 3.0;
+        let cell_volume = to_world.determinant().abs() * LampGrid::CELL.powi(3);
+        let depth_per_thickness = fire.extinction() * LampGrid::CELL;
+        let (mut power, mut place, mut weight) = (Vec3::ZERO, Vec3::ZERO, 0.0);
+        for cell in LampGrid::cells() {
+            let thickness = grid.at(cell);
+            if thickness <= 0.0 {
+                continue;
+            }
+            let q = LampGrid::center(cell);
+            let emitted = fire.glow(table, q, thickness) * (thickness * fire.extinction() * q_per_world_unit);
+            let light = emitted * (grid.escape(cell, depth_per_thickness) * cell_volume);
+            let bright = light.element_sum();
+            power += light;
+            place += q * bright;
+            weight += bright;
+        }
+        let intensity = power.max_element();
+        (intensity > 0.0 && intensity.is_finite() && weight.is_finite()).then(|| Light {
+            kind: LightKind::Point,
+            color: power / intensity,
+            intensity,
+            position: to_world.transform_point3(place / weight),
+            cast_shadow: false,
+            ..Light::default()
+        })
+    }
+}
+
+struct LampGrid {
+    thickness: Vec<f32>,
+}
+
+impl LampGrid {
+    const CELL: f32 = 2.0 / LAMP_CELLS as f32;
+
+    fn new(thickness: impl Fn(Vec3) -> f32) -> Self {
+        Self { thickness: Self::cells().map(|cell| thickness(Self::center(cell))).collect() }
+    }
+
+    fn cells() -> impl Iterator<Item = [usize; 3]> {
+        (0..LAMP_CELLS.pow(3))
+            .map(|index| [index % LAMP_CELLS, index / LAMP_CELLS % LAMP_CELLS, index / (LAMP_CELLS * LAMP_CELLS)])
+    }
+
+    fn center(cell: [usize; 3]) -> Vec3 {
+        Vec3::from_array(cell.map(|at| (at as f32 + 0.5) * Self::CELL - 1.0))
+    }
+
+    fn at(&self, [x, y, z]: [usize; 3]) -> f32 {
+        self.thickness[(z * LAMP_CELLS + y) * LAMP_CELLS + x]
+    }
+
+    fn escape(&self, cell: [usize; 3], depth_per_thickness: f32) -> f32 {
+        let beside = |axis: usize, at: usize| {
+            let mut other = cell;
+            other[axis] = at;
+            self.at(other)
+        };
+        let own = 0.5 * self.at(cell);
+        let out = |covering: f32| (-(own + covering) * depth_per_thickness).exp();
+        (0..3)
+            .map(|axis| {
+                let below: f32 = (0..cell[axis]).map(|at| beside(axis, at)).sum();
+                let above: f32 = (cell[axis] + 1..LAMP_CELLS).map(|at| beside(axis, at)).sum();
+                out(below) + out(above)
+            })
+            .sum::<f32>()
+            / 6.0
     }
 }
 
@@ -103,6 +264,9 @@ pub(crate) struct Marched {
     pub(crate) density: f32,
     pub(crate) time: f32,
     pub(crate) steps: u32,
+    pub(crate) albedo: Vec3,
+    pub(crate) ramp: Option<Ramp>,
+    pub(crate) glow: f32,
 }
 
 pub(crate) fn prepare(scene: &Scene, aspect: f32) -> Result<(Rays, Vec<Marched>)> {
@@ -147,27 +311,14 @@ pub(crate) fn prepare(scene: &Scene, aspect: f32) -> Result<(Rays, Vec<Marched>)
         .iter()
         .filter(|volume| volume.density > 0.0)
         .filter_map(|volume| {
-            let inverse = (volume.matrix * Mat4::from_scale(volume.size * 0.5)).inverse();
+            let inverse = volume.to_world().inverse();
             if !inverse.is_finite() {
                 return None;
             }
-            let mut next = noise::mulberry32(noise::hash_seed(&Seed::Number(volume.seed)));
-            let offset = Vec3::from_array(std::array::from_fn(|_| (next() * TABLE_PERIOD) as f32));
-            let (to_light, light) = sun.map_or((Vec3::Y, Vec3::ZERO), |(direction, radiance)| {
+            let sunlight = sun.map_or((Vec3::Y, Vec3::ZERO), |(direction, radiance)| {
                 (inverse.transform_vector3(direction).normalize_or(Vec3::Y), radiance / std::f32::consts::PI)
             });
-            Some(Marched {
-                kind: volume.kind,
-                inverse,
-                stretch: volume.size / volume.size.max_element(),
-                offset,
-                to_light,
-                light,
-                ambient,
-                density: volume.density,
-                time: volume.time,
-                steps: volume.steps,
-            })
+            Some(volume.marched(inverse, sunlight, ambient))
         })
         .collect();
     Ok((rays, marched))
@@ -351,21 +502,23 @@ impl Marched {
     }
 
     fn glow(&self, table: &[f32], q: Vec3, thickness: f32) -> Vec3 {
-        let albedo = match self.kind {
-            VolumeKind::Fire => {
-                let heat = (thickness * (1.2 - 0.6 * (q.y * 0.5 + 0.5))).clamp(0.0, 1.0);
-                return Vec3::new(4.0 * heat, 1.6 * heat * heat, 0.5 * heat * heat * heat * heat);
-            }
-            VolumeKind::Cloud => Vec3::new(0.9, 0.9, 0.92),
-            VolumeKind::Smoke => Vec3::new(0.22, 0.22, 0.24),
-        };
+        if self.kind == VolumeKind::Fire {
+            let heat = (thickness * (1.2 - 0.6 * (q.y * 0.5 + 0.5))).clamp(0.0, 1.0);
+            return match self.ramp {
+                Some(ramp) => ramp.at(heat) * (heat * self.glow),
+                None => {
+                    let orange = Vec3::new(4.0 * heat, 1.6 * heat * heat, 0.5 * heat * heat * heat * heat);
+                    orange * (self.glow / DEFAULT_FIRE_GLOW)
+                }
+            };
+        }
         let mut shade = 0.0;
         if self.light != Vec3::ZERO {
             for step in 0..LIGHT_STEPS {
                 shade += self.thickness(table, q + self.to_light * (LIGHT_STEP * (step as f32 + 0.5)));
             }
         }
-        albedo * (self.light * (-shade * self.extinction() * LIGHT_STEP).exp() + self.ambient)
+        self.albedo * (self.light * (-shade * self.extinction() * LIGHT_STEP).exp() + self.ambient)
     }
 
     fn march(&self, table: &[f32], origin: Vec3, direction: Vec3, (near, far): (f32, f32)) -> [f32; 4] {
@@ -403,5 +556,70 @@ impl Marched {
             alpha = alpha.max(color.max_element().min(1.0));
         }
         [color.x, color.y, color.z, alpha]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STEPS: u32 = 64;
+
+    fn flame(size: f32, density: f32, time: f32) -> Volume {
+        Volume { kind: VolumeKind::Fire, size: Vec3::splat(size), density, time, steps: STEPS, ..Volume::default() }
+    }
+
+    fn lamp_power(volume: &Volume) -> Vec3 {
+        let lamp = volume.lamp().expect("a burning fire is a lamp");
+        lamp.color * lamp.intensity
+    }
+
+    fn pictured_power(volume: &Volume) -> Vec3 {
+        const SIDE: usize = 48;
+        let fire = volume.marched(volume.to_world().inverse(), (Vec3::Y, Vec3::ZERO), Vec3::ZERO);
+        let table = noise::table();
+        let across = |at: usize| ((at as f32 + 0.5) / SIDE as f32 - 0.5) * volume.size.x;
+        let pixel_area = (volume.size.x / SIDE as f32).powi(2);
+        let mut power = Vec3::ZERO;
+        for (forward, right, up) in
+            [(Vec3::X, Vec3::Y, Vec3::Z), (Vec3::Y, Vec3::Z, Vec3::X), (Vec3::Z, Vec3::X, Vec3::Y)]
+        {
+            for direction in [forward, -forward] {
+                for index in 0..SIDE * SIDE {
+                    let beside = right * across(index % SIDE) + up * across(index / SIDE);
+                    let origin = beside - direction * volume.size.x;
+                    let [r, g, b, _] = fire.march(table, origin, direction, (0.0, volume.size.x * 2.0));
+                    power += Vec3::new(r, g, b) * pixel_area / 6.0;
+                }
+            }
+        }
+        power
+    }
+
+    #[test]
+    fn a_fire_lamp_is_as_strong_as_the_picture_of_the_fire() {
+        for density in [0.5, 1.0, 3.0] {
+            for time in [0.0, 0.4, 1.3] {
+                let fire = flame(2.0, density, time);
+                let ratio = lamp_power(&fire) / pictured_power(&fire);
+                assert!(
+                    (ratio - Vec3::ONE).abs().max_element() < 0.25,
+                    "density {density}, time {time}: lamp over picture is {ratio}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_fire_lamp_grows_with_the_square_of_its_size() {
+        let ratio = lamp_power(&flame(2.0, 1.0, 0.0)).x / lamp_power(&flame(0.4, 1.0, 0.0)).x;
+        assert!((ratio / 25.0 - 1.0).abs() < 0.01, "{ratio}");
+    }
+
+    #[test]
+    fn only_a_burning_fire_is_a_lamp() {
+        assert!(Volume::default().lamp().is_none());
+        assert!(flame(2.0, 0.0, 0.0).lamp().is_none());
+        assert!(Volume { glow: 0.0, ..flame(2.0, 1.0, 0.0) }.lamp().is_none());
     }
 }

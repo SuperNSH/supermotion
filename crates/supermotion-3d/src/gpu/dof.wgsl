@@ -1,4 +1,4 @@
-const DOF_TAPS: u32 = 32u;
+const BUILT_IN_TAPS: u32 = 32u;
 const DOF_DISK: array<vec3f, 32> = array<vec3f, 32>(
     vec3f(0.12500000, 0.00000000, 0.12500000),
     vec3f(-0.15964504, 0.14624794, 0.21650635),
@@ -37,7 +37,7 @@ const DOF_DISK: array<vec3f, 32> = array<vec3f, 32>(
 struct DofParams {
     params0: vec4f,
     params1: vec4f,
-    taps: array<vec4f, 32>,
+    taps: array<vec4f, 128>,
 }
 
 @group(0) @binding(0) var<uniform> dof: DofParams;
@@ -125,13 +125,16 @@ fn fs_single(@builtin(position) position: vec4f) -> @location(0) vec4f {
         return center_col;
     }
     let depth_edge = 0.05 * max(center_z, 1e-4);
-    let custom_taps = dof.params1.z > 0.5;
+    let custom_taps = u32(dof.params1.z);
+    let taps = select(BUILT_IN_TAPS, custom_taps, custom_taps > 0u);
     var acc = max(center_col, vec4f(0.0));
     var total_w = 1.0;
-    for (var i = 0u; i < DOF_TAPS; i++) {
-        var disk = DOF_DISK[i];
-        if custom_taps {
+    for (var i = 0u; i < taps; i++) {
+        var disk: vec3f;
+        if custom_taps > 0u {
             disk = dof.taps[i].xyz;
+        } else {
+            disk = DOF_DISK[i];
         }
         let r = disk.z;
         let sample_px = position.xy + disk.xy * center_coc;
@@ -177,13 +180,16 @@ fn fs_single_layered(@builtin(position) position: vec4f) -> @location(0) vec4f {
         return center_col;
     }
     let depth_edge = 0.05 * max(center_z, 1e-4);
-    let custom_taps = dof.params1.z > 0.5;
+    let custom_taps = u32(dof.params1.z);
+    let taps = select(BUILT_IN_TAPS, custom_taps, custom_taps > 0u);
     var acc = max(center_col, vec4f(0.0));
     var total_w = 1.0;
-    for (var i = 0u; i < DOF_TAPS; i++) {
-        var disk = DOF_DISK[i];
-        if custom_taps {
+    for (var i = 0u; i < taps; i++) {
+        var disk: vec3f;
+        if custom_taps > 0u {
             disk = dof.taps[i].xyz;
+        } else {
+            disk = DOF_DISK[i];
         }
         let r = disk.z;
         let sample_px = position.xy + disk.xy * center_coc;

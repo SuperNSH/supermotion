@@ -1,5 +1,6 @@
 #![cfg(feature = "gpu")]
 
+mod bloom_and_dof;
 mod contact_shadows;
 mod displacement;
 mod features;

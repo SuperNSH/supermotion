@@ -17,9 +17,9 @@ use crate::raster::{
 use crate::rays::Beam;
 use crate::refraction::{Mip, Refraction};
 use crate::scene::{
-    AlphaMode, Blending, Bloom, Camera, Dof, Fog, LensBend, Light, Material, Mesh, Object, Output, OutputColorSpace,
-    PathTrace, PostFx, Scene, ShadowMapType, Ssao, Texture, ToneMapping, check_clip_plane, check_contact_shadows,
-    check_lights, check_points, check_reflector, check_sprite, check_transform, linear_to_srgb,
+    AlphaMode, Blending, Bloom, Camera, DEFAULT_DOF_SAMPLES, Dof, Fog, LensBend, Light, Material, Mesh, Object, Output,
+    OutputColorSpace, PathTrace, PostFx, Scene, ShadowMapType, Ssao, Texture, ToneMapping, check_clip_plane,
+    check_contact_shadows, check_lights, check_points, check_reflector, check_sprite, check_transform, linear_to_srgb,
 };
 use crate::shade::Lighting;
 use crate::shadow::{self, CasterPart, Casters, LightShadow};
@@ -53,7 +53,10 @@ impl Window {
 }
 
 fn spread(scene: &Scene, (width, height): (u32, u32)) -> u32 {
-    let bloom = scene.bloom.map_or(0.0, |bloom| bloom.radius * height as f32 + 2.0);
+    let bloom = scene.bloom.map_or(0.0, |bloom| {
+        let radius_px = bloom.radius * height as f32;
+        radius_px + BLOOM_SPILL_TEXELS * (1u32 << bloom_level(radius_px)) as f32
+    });
     let post = scene.post.as_ref().filter(|post| post.is_active()).map_or(0.0, |post| {
         let halation = if post.halation > 0.0 { halation_steps((width, height)).0 as f32 } else { 0.0 };
         halation + post.chromatic_aberration * 0.5 * width.max(height) as f32 + 2.0
@@ -1253,18 +1256,23 @@ fn resolve_tile_depth(tile: Tile, depth: &[f32], samples: usize) -> Vec<f32> {
     pixels
 }
 
-pub(crate) const DOF_TAPS: usize = 32;
+type DofTap = (f32, f32, f32);
+
 const DOF_GOLDEN_ANGLE: f32 = 2.399_963_2;
 
-fn dof_kernel() -> &'static [(f32, f32, f32); DOF_TAPS] {
-    static KERNEL: OnceLock<[(f32, f32, f32); DOF_TAPS]> = OnceLock::new();
-    KERNEL.get_or_init(|| {
-        std::array::from_fn(|i| {
-            let r = ((i as f32 + 0.5) / DOF_TAPS as f32).sqrt();
+fn dof_spiral(samples: u32) -> Vec<DofTap> {
+    (0..samples)
+        .map(|i| {
+            let r = ((i as f32 + 0.5) / samples as f32).sqrt();
             let (s, c) = (i as f32 * DOF_GOLDEN_ANGLE).sin_cos();
             (r * c, r * s, r)
         })
-    })
+        .collect()
+}
+
+fn default_dof_taps() -> &'static [DofTap] {
+    static TAPS: OnceLock<Vec<DofTap>> = OnceLock::new();
+    TAPS.get_or_init(|| dof_spiral(DEFAULT_DOF_SAMPLES))
 }
 
 pub(crate) fn linearize_depth(d: f32, near: f32, far: f32, ortho: bool) -> f32 {
@@ -1272,20 +1280,24 @@ pub(crate) fn linearize_depth(d: f32, near: f32, far: f32, ortho: bool) -> f32 {
     if ortho { near + d * (far - near) } else { (near * far) / (far - d * (far - near)).max(1e-6) }
 }
 
-pub(crate) fn aperture_taps(dof: Dof) -> Option<[(f32, f32, f32); DOF_TAPS]> {
-    if dof.blades == 0 && dof.squeeze == 1.0 {
+pub(crate) fn custom_dof_taps(dof: Dof) -> Option<Vec<DofTap>> {
+    let round = dof.blades == 0 && dof.squeeze == 1.0;
+    if round && dof.samples == DEFAULT_DOF_SAMPLES {
         return None;
     }
-    Some(dof_kernel().map(|(x, y, r)| {
-        let mut reach = 1.0;
-        if dof.blades > 0 {
-            let side = TAU / dof.blades as f32;
-            let along = ((-x).atan2(-y) - dof.blade_rotation).rem_euclid(side) - side * 0.5;
-            reach = (side * 0.5).cos() / along.cos();
-        }
-        let tap = Vec2::new(-x * reach / dof.squeeze, -y * reach);
-        (tap.x, tap.y, r * reach * Vec2::new(x / dof.squeeze, y).length() / Vec2::new(x, y).length())
-    }))
+    let spiral = dof_spiral(dof.samples);
+    Some(if round { spiral } else { spiral.into_iter().map(|tap| shaped_dof_tap(dof, tap)).collect() })
+}
+
+fn shaped_dof_tap(dof: Dof, (x, y, r): DofTap) -> DofTap {
+    let mut reach = 1.0;
+    if dof.blades > 0 {
+        let side = TAU / dof.blades as f32;
+        let along = ((-x).atan2(-y) - dof.blade_rotation).rem_euclid(side) - side * 0.5;
+        reach = (side * 0.5).cos() / along.cos();
+    }
+    let tap = Vec2::new(-x * reach / dof.squeeze, -y * reach);
+    (tap.x, tap.y, r * reach * Vec2::new(x / dof.squeeze, y).length() / Vec2::new(x, y).length())
 }
 
 pub(crate) fn compute_coc(linear_depth: f32, dof: Dof, max_blur_px: f32) -> f32 {
@@ -1350,8 +1362,11 @@ fn sample_dof_tap(
 
 fn apply_dof(radiance: &[[f32; 4]], focus: &[(f32, f32)], dof: Dof, size: (u32, u32), threads: usize) -> Vec<[f32; 4]> {
     let (width, height) = (size.0 as usize, size.1 as usize);
-    let shaped = aperture_taps(dof);
-    let kernel = shaped.as_ref().unwrap_or_else(|| dof_kernel());
+    let custom = custom_dof_taps(dof);
+    let kernel = match &custom {
+        Some(taps) => taps.as_slice(),
+        None => default_dof_taps(),
+    };
     let mut out = vec![[0.0f32; 4]; radiance.len()];
     let rows = height.div_ceil(threads.clamp(1, height));
     std::thread::scope(|scope| {
@@ -1403,20 +1418,91 @@ struct Look {
     sky: Option<SkyBackdrop>,
 }
 
-pub(crate) const BLOOM_TAPS: i32 = 16;
+pub(crate) const MAX_BLOOM_REACH: usize = 16;
+const MAX_BLOOM_LEVEL: u32 = (MAX_SIDE / MAX_BLOOM_REACH as u32).ilog2();
+const BLOOM_SPILL_TEXELS: f32 = 4.0;
 
-pub(crate) fn bloom_weights() -> [f32; (2 * BLOOM_TAPS + 1) as usize] {
-    static WEIGHTS: OnceLock<[f32; (2 * BLOOM_TAPS + 1) as usize]> = OnceLock::new();
-    *WEIGHTS.get_or_init(|| {
-        let mut weights = [0.0f32; (2 * BLOOM_TAPS + 1) as usize];
-        let mut total = 0.0;
-        for (slot, tap) in weights.iter_mut().zip(-BLOOM_TAPS..=BLOOM_TAPS) {
-            let x = tap as f32 / BLOOM_TAPS as f32;
-            *slot = (-4.5 * x * x).exp();
-            total += *slot;
+pub(crate) struct BloomKernel {
+    pub(crate) weights: [f32; MAX_BLOOM_REACH + 1],
+    pub(crate) reach: usize,
+}
+
+impl BloomKernel {
+    pub(crate) fn new(radius_px: f32) -> Self {
+        let mut weights = [0.0f32; MAX_BLOOM_REACH + 1];
+        if radius_px <= 0.0 {
+            weights[0] = 1.0;
+            return Self { weights, reach: 0 };
         }
-        weights.map(|weight| weight / total)
+        let reach = (radius_px.ceil() as usize).clamp(1, MAX_BLOOM_REACH);
+        let mut total = 0.0f32;
+        for (distance, weight) in weights.iter_mut().take(reach + 1).enumerate() {
+            let x = distance as f32 / radius_px;
+            *weight = (-4.5 * x * x).exp();
+            total += if distance == 0 { *weight } else { *weight * 2.0 };
+        }
+        let inv_total = 1.0 / total;
+        Self { weights: weights.map(|weight| weight * inv_total), reach }
+    }
+}
+
+pub(crate) fn bloom_level(radius_px: f32) -> u32 {
+    (0..MAX_BLOOM_LEVEL)
+        .find(|&level| radius_px / (1u32 << level) as f32 <= MAX_BLOOM_REACH as f32)
+        .unwrap_or(MAX_BLOOM_LEVEL)
+}
+
+pub(crate) fn halved((width, height): (u32, u32)) -> (u32, u32) {
+    (width.div_ceil(2), height.div_ceil(2))
+}
+
+fn halving(at: usize, side: usize) -> [(usize, f32); 3] {
+    let weights = if side.is_multiple_of(2) {
+        [0.0, 0.5, 0.5]
+    } else {
+        let half = side.div_ceil(2);
+        [at, half, half - 1 - at].map(|share| share as f32 / side as f32)
+    };
+    let first = 2 * at;
+    [(first.saturating_sub(1), weights[0]), (first, weights[1]), ((first + 1).min(side - 1), weights[2])]
+}
+
+fn halve(source: &[Vec3], size: (u32, u32), threads: usize) -> (Vec<Vec3>, (u32, u32)) {
+    let half = halved(size);
+    let (width, height) = (size.0 as usize, size.1 as usize);
+    let rows = parallel::map(half.1 as usize, threads, |y| {
+        let rows = halving(y, height);
+        (0..half.0 as usize)
+            .map(|x| {
+                let columns = halving(x, width);
+                let across = |row: usize| {
+                    columns.iter().fold(Vec3::ZERO, |sum, &(at, weight)| sum + source[row * width + at] * weight)
+                };
+                rows.iter().fold(Vec3::ZERO, |sum, &(at, weight)| sum + across(at) * weight)
+            })
+            .collect::<Vec<_>>()
+    });
+    (rows.concat(), half)
+}
+
+fn enlarge(source: &[Vec3], from: (u32, u32), size: (u32, u32), threads: usize) -> Vec<Vec3> {
+    let width = from.0 as usize;
+    let between = |at: usize, side: u32, wide: u32| {
+        let last = side as usize - 1;
+        let place = ((at as f32 + 0.5) * (side as f32 / wide as f32) - 0.5).clamp(0.0, last as f32);
+        (place as usize, (place as usize + 1).min(last), place.fract())
+    };
+    parallel::map(size.1 as usize, threads, |y| {
+        let (top, bottom, down) = between(y, from.1, size.1);
+        (0..size.0 as usize)
+            .map(|x| {
+                let (left, right, along) = between(x, from.0, size.0);
+                let across = |row: usize| source[row * width + left].lerp(source[row * width + right], along);
+                across(top).lerp(across(bottom), down)
+            })
+            .collect::<Vec<_>>()
     })
+    .concat()
 }
 
 fn bright(pixel: [f32; 4], exposure: f32, threshold: f32) -> Vec3 {
@@ -1432,9 +1518,9 @@ fn bright(pixel: [f32; 4], exposure: f32, threshold: f32) -> Vec3 {
     straight * contribution.max(0.0) * pixel[3]
 }
 
-fn blur_pass(source: &[Vec3], size: (u32, u32), step: f32, horizontal: bool, threads: usize) -> Vec<Vec3> {
+fn blur_pass(source: &[Vec3], size: (u32, u32), kernel: &BloomKernel, horizontal: bool, threads: usize) -> Vec<Vec3> {
     let (width, height) = (size.0 as usize, size.1 as usize);
-    let weights = bloom_weights();
+    let (center, sides) = (kernel.weights[0], &kernel.weights[1..=kernel.reach]);
     let mut out = vec![Vec3::ZERO; source.len()];
     let rows = height.div_ceil(threads.clamp(1, height));
     std::thread::scope(|scope| {
@@ -1450,13 +1536,10 @@ fn blur_pass(source: &[Vec3], size: (u32, u32), step: f32, horizontal: bool, thr
                         let at = at as usize;
                         if horizontal { source[y * width + at] } else { source[at * width + x] }
                     };
-                    let mut sum = Vec3::ZERO;
-                    for (weight, tap) in weights.iter().zip(-BLOOM_TAPS..=BLOOM_TAPS) {
-                        let position = along as f32 + tap as f32 * step;
-                        let base = position.floor();
-                        let fraction = position - base;
-                        let base = base as i64;
-                        sum += fetch(base).lerp(fetch(base + 1), fraction) * *weight;
+                    let along = along as i64;
+                    let mut sum = fetch(along) * center;
+                    for (weight, distance) in sides.iter().zip(1i64..) {
+                        sum += (fetch(along - distance) + fetch(along + distance)) * *weight;
                     }
                     *cell = sum;
                 }
@@ -1467,10 +1550,17 @@ fn blur_pass(source: &[Vec3], size: (u32, u32), step: f32, horizontal: bool, thr
 }
 
 fn glow(radiance: &[[f32; 4]], size: (u32, u32), exposure: f32, bloom: Bloom, threads: usize) -> Vec<Vec3> {
-    let bright: Vec<Vec3> = radiance.iter().map(|pixel| bright(*pixel, exposure, bloom.threshold)).collect();
-    let step = bloom.radius * size.1 as f32 / BLOOM_TAPS as f32;
-    let across = blur_pass(&bright, size, step, true, threads);
-    blur_pass(&across, size, step, false, threads)
+    let mut light: Vec<Vec3> = radiance.iter().map(|pixel| bright(*pixel, exposure, bloom.threshold)).collect();
+    let radius_px = bloom.radius * size.1 as f32;
+    let level = bloom_level(radius_px);
+    let mut small = size;
+    for _ in 0..level {
+        (light, small) = halve(&light, small, threads);
+    }
+    let kernel = BloomKernel::new(radius_px / (1u32 << level) as f32);
+    let across = blur_pass(&light, small, &kernel, true, threads);
+    let blurred = blur_pass(&across, small, &kernel, false, threads);
+    if level == 0 { blurred } else { enlarge(&blurred, small, size, threads) }
 }
 
 fn finish(radiance: &[[f32; 4]], size: (u32, u32), look: Look, bloom: Option<Bloom>, threads: usize) -> Image {
@@ -2442,4 +2532,110 @@ fn neutral(color: Vec3) -> Vec3 {
     let color = color * (new_peak / peak);
     let fade = 1.0 - 1.0 / (DESATURATION * (peak - new_peak) + 1.0);
     color.lerp(Vec3::splat(new_peak), fade).clamp(Vec3::ZERO, Vec3::ONE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAMES: [(u32, u32); 2] = [(961, 541), (960, 540)];
+
+    fn spark((width, height): (u32, u32), (x, y): (u32, u32)) -> Vec<[f32; 4]> {
+        let mut radiance = vec![[0.0, 0.0, 0.0, 1.0]; (width * height) as usize];
+        radiance[(y * width + x) as usize] = [9000.0, 6000.0, 3000.0, 1.0];
+        radiance
+    }
+
+    fn wide(radius: f32) -> Bloom {
+        Bloom { radius, ..Bloom::default() }
+    }
+
+    fn rises<'a>(lights: impl Iterator<Item = &'a Vec3>, level_step: f32) -> bool {
+        let mut least = f32::INFINITY;
+        for light in lights {
+            if light.x > least + level_step {
+                return true;
+            }
+            least = least.min(light.x);
+        }
+        false
+    }
+
+    #[test]
+    fn a_wide_glow_only_falls_on_the_way_out() {
+        for size in FRAMES {
+            for place in [(480, 270), (477, 268)] {
+                for radius in [0.02, 0.04, 0.06, 0.12, 0.3, 0.5] {
+                    let light = glow(&spark(size, place), size, 1.0, wide(radius), 4);
+                    let row = &light[(place.1 * size.0) as usize..][..size.0 as usize];
+                    let level_step = row.iter().map(|light| light.x).fold(0.0, f32::max) / 255.0;
+                    let texel = 1usize << bloom_level(radius * size.1 as f32);
+                    let center = place.0 as usize;
+                    assert!(
+                        !rises(row[center + texel..].iter(), level_step),
+                        "{size:?} {place:?} radius {radius}, right"
+                    );
+                    assert!(
+                        !rises(row[..=center - texel].iter().rev(), level_step),
+                        "{size:?} {place:?} radius {radius}, left"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_glow_keeps_the_light_it_spreads() {
+        for size in FRAMES {
+            let place = (477, 268);
+            let radiance = spark(size, place);
+            let source = bright(radiance[(place.1 * size.0 + place.0) as usize], 1.0, Bloom::default().threshold);
+            for radius in [0.01, 0.02, 0.06, 0.12, 0.3, 0.5] {
+                let total = glow(&radiance, size, 1.0, wide(radius), 4)
+                    .iter()
+                    .fold([0.0f64; 3], |sum, light| std::array::from_fn(|at| sum[at] + f64::from(light[at])));
+                for (at, total) in total.into_iter().enumerate() {
+                    let kept = total / f64::from(source[at]);
+                    assert!((kept - 1.0).abs() < 0.02, "{size:?} radius {radius}, channel {at}: {kept}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn any_number_of_threads_spreads_the_same_glow() {
+        for size in FRAMES {
+            let radiance = spark(size, (477, 268));
+            for radius in [0.02, 0.12, 0.5] {
+                let one = glow(&radiance, size, 1.0, wide(radius), 1);
+                for threads in [3, 8] {
+                    assert!(glow(&radiance, size, 1.0, wide(radius), threads) == one, "{size:?} {radius} {threads}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn more_dof_samples_come_closer_to_a_smooth_disc() {
+        let size = (200u32, 160u32);
+        let mut radiance = vec![[0.0, 0.0, 0.0, 1.0]; (size.0 * size.1) as usize];
+        for (left, top) in [(50, 80), (125, 80)] {
+            for (x, y) in (0..16).map(|at| (left + at % 4, top + at / 4)) {
+                radiance[y * size.0 as usize + x] = [8.0, 8.0, 8.0, 1.0];
+            }
+        }
+        let focus = vec![(10.0, 24.0); radiance.len()];
+        let blurred = |samples: u32| apply_dof(&radiance, &focus, Dof { samples, ..Dof::default() }, size, 4);
+        let smooth = blurred(1024);
+        let decibels = |samples: u32| {
+            let squared: f32 = blurred(samples)
+                .iter()
+                .zip(&smooth)
+                .map(|(seen, wanted)| (seen[0].min(1.0) - wanted[0].min(1.0)).powi(2))
+                .sum();
+            -10.0 * (squared / smooth.len() as f32).log10()
+        };
+        let (few, many) = (decibels(32), decibels(128));
+        assert!(many > few + 8.0, "32 samples {few} dB, 128 samples {many} dB");
+    }
 }

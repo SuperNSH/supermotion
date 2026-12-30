@@ -473,6 +473,8 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   text?: string;
   size?: number | Vec2 | Vec3;
   type?: VolumeKind3D;
+  glow?: number;
+  light?: VolumeLight3D;
   density?: number;
   steps?: number;
   waves?: number;
@@ -580,6 +582,7 @@ export type Dof3D = {
   blades?: number;
   bladeRotation?: number;
   squeeze?: number;
+  samples?: number;
 };
 export type Lens3D = { type: "radial"; k1?: number; k2?: number } | { type: "panini"; amount: number };
 export type GodRays3D = { position: Vec3; intensity?: number; decay?: number; samples?: number };
@@ -779,12 +782,21 @@ export type Water3DProps = Reactive3D<Solid3D & WaterValues>;
 
 export type VolumeKind3D = "cloud" | "smoke" | "fire";
 
+export type VolumeLight3D =
+  | boolean
+  | number
+  | { intensity?: number; castShadow?: boolean; only?: string | string[]; except?: string | string[] };
+
 type VolumeValues = {
   size?: number | Vec3;
   density?: number;
   seed?: number;
   time?: number;
   steps?: number;
+  color?: ColorInput3D;
+  colors?: ColorInput3D[];
+  glow?: number;
+  light?: VolumeLight3D;
 };
 
 export type Volume3DProps = Reactive3D<VolumeValues & { kind: VolumeKind3D; position?: Vec3; rotation?: Vec3; scale?: number | Vec3 }>;
@@ -2382,6 +2394,7 @@ function dofJson(
     blades: optionalFinite(component, "dof blades", dof.blades),
     bladeRotation: optionalFinite(component, "dof bladeRotation", dof.bladeRotation),
     squeeze: optionalFinite(component, "dof squeeze", dof.squeeze),
+    samples: optionalFinite(component, "dof samples", dof.samples),
   };
   if (lens === undefined || size === undefined) return out;
   if (out.aperture !== null) throw new Error("dof: give aperture or camera.fStop, not both");
@@ -4223,6 +4236,18 @@ export function Water3D(props: Water3DProps): null {
   return addObject(component, values, () => localMatrix(component, values), [shape, ...solidParts(component, values)]);
 }
 
+function volumeLightJson(component: string, light: VolumeLight3D): boolean | number | Record<string, unknown> {
+  if (typeof light === "boolean") return light;
+  if (typeof light === "number") return finite(component, "light", light);
+  if (typeof light !== "object" || light === null || Array.isArray(light)) {
+    throw new Error(`${component}: light must be true, false, a number or an object, got ${JSON.stringify(light)}`);
+  }
+  const out: Record<string, unknown> = { ...audienceJson(component, light) };
+  if (light.intensity !== undefined) out.intensity = finite(component, "light intensity", light.intensity);
+  if (light.castShadow !== undefined) out.castShadow = boolean(component, "light castShadow", light.castShadow);
+  return out;
+}
+
 function volumeFields(component: string, kind: unknown, values: VolumeValues): Record<string, unknown> {
   if (kind !== "cloud" && kind !== "smoke" && kind !== "fire") {
     throw new Error(`${component}: kind must be cloud, smoke or fire, got ${JSON.stringify(kind)}`);
@@ -4234,10 +4259,15 @@ function volumeFields(component: string, kind: unknown, values: VolumeValues): R
         ? [values.size, values.size, values.size].map((side) => positive(component, "size", side))
         : vec3(component, "size", values.size);
   }
-  for (const prop of ["density", "seed", "time", "steps"] as const) {
+  for (const prop of ["density", "seed", "time", "steps", "glow"] as const) {
     const value = values[prop];
     if (value !== undefined) out[prop] = finite(component, prop, value);
   }
+  if (values.color !== undefined) out.color = colorInputJson(component, values.color).slice(0, 3);
+  if (values.colors !== undefined) {
+    out.colors = colorListJson(component, "colors", values.colors)?.map((color) => color.slice(0, 3));
+  }
+  if (values.light !== undefined) out.light = volumeLightJson(component, values.light);
   return out;
 }
 

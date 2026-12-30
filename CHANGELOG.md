@@ -7,6 +7,10 @@
 - `supermotion-3d`: material `clipPlanes` cut the shadow as `clipPlane` does, and a material with `clipPlane` and four `clipPlanes` no longer loses one on the GPU. **Pixels change** for shadows of materials with `clipPlanes`.
 - `supermotion-3d`: `material.stencil` together with `Reflector3D`, `dof`, `ssao`, `ssr` or `Volume3D` no longer stops the GPU renderer.
 - `supermotion-3d`: `post.outline` on the CPU uses the GPU's kernel, so the two renderers draw the same line. **Pixels change** on the CPU.
+- `supermotion`: `Volume3D` takes `color` for cloud and smoke, and `colors`, `glow` and `light` for fire. `light` adds a point light with the fire's colour and strength that flickers with it.
+- `supermotion`: `dof` takes `samples`, 8 to 128. The default 32 draws the same bytes as before.
+- `supermotion-3d`: a wide `bloom` no longer shows stripes or dots, and the CPU and GPU renderers use the same blur weights. **Pixels change** with `bloom` wider than 16 px on both renderers, and slightly below that on the CPU.
+- `supermotion-3d`: the lists of Vulkan driver manifests are split and joined with `;` on Windows, so paths with a drive letter stay whole.
 - `supermotion`: `supermotion find` answers "light only some objects", "portal to another room", "bend a 3d model" and "attach a prop to a hand".
 
 ## [0.2.1] - 2026-12-30

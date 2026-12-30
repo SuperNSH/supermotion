@@ -11,6 +11,9 @@ const DEV_DIR: &str = "/dev";
 #[cfg(any(target_os = "linux", test))]
 const NVIDIA_EGL_LIB: &str = "libEGL_nvidia.so.0";
 
+#[cfg(any(target_os = "linux", test))]
+const PATH_LIST_SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
+
 #[cfg(target_os = "linux")]
 const DEFAULT_VK_API_VERSION: &str = "1.0.0";
 
@@ -323,7 +326,7 @@ struct ScannedIcds {
 fn split_env_paths(value: Option<&str>) -> Vec<PathBuf> {
     value
         .into_iter()
-        .flat_map(|raw| raw.split(':'))
+        .flat_map(|raw| raw.split(PATH_LIST_SEPARATOR))
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
         .map(PathBuf::from)
@@ -537,7 +540,7 @@ fn build_driver_files_env(
             parts.push(text);
         }
     }
-    parts.join(":")
+    parts.join(PATH_LIST_SEPARATOR)
 }
 
 #[cfg(target_os = "linux")]
@@ -821,7 +824,7 @@ mod tests {
             |library| (library == egl_lib.to_str().unwrap()).then(|| "1.3.277".to_owned()),
         )
         .expect("synthesizes headless NVIDIA EGL ICD");
-        let entries: Vec<&str> = result.split(':').collect();
+        let entries: Vec<&str> = result.split(PATH_LIST_SEPARATOR).collect();
         assert_eq!(entries.len(), 3, "{result}");
         assert_eq!(Path::new(entries[1]), extra_manifest.as_path());
         assert_eq!(Path::new(entries[2]), lvp_manifest.as_path());
