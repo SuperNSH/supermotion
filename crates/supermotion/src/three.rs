@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use glam::Vec2;
+use glam::{Mat4, Vec2};
 use nsh_render::{FontRegistry, SharedGpuContext, TextureSource, rasterize_svg, render_canvas_rgba};
 use nsh_scene::{
     DisplayItem, DisplayList,
@@ -572,6 +572,11 @@ pub(crate) fn parse_on_cpu(assets: &SceneAssets, scene: &str) -> Result<Scene, S
     supermotion_3d::parse_scene(scene, &mut loader).map_err(|error| error.message().to_owned())
 }
 
+pub(crate) fn flatten_on_cpu(assets: &SceneAssets, scene: &mut Value) -> Result<(), String> {
+    let mut loader = SharedLoader { assets, gpu: None, canvases: None, depth: 0, max_subtree_depth: 0 };
+    supermotion_3d::flatten_children(scene, &mut loader).map_err(|error| error.message().to_owned())
+}
+
 pub(crate) fn render_preview_rgba(
     assets: &SceneAssets,
     scene_json: &str,
@@ -839,6 +844,10 @@ impl ThreeScenes {
 
     pub(crate) fn model_info(&self, src: &str) -> supermotion_3d::Result<ModelInfo> {
         self.scene_assets.model_asset(src)?.info()
+    }
+
+    pub(crate) fn model_pose(&self, src: &str, posing: &Value) -> supermotion_3d::Result<Vec<(String, Mat4)>> {
+        supermotion_3d::posed_nodes(&self.scene_assets.model_asset(src)?, posing)
     }
 
     #[cfg(test)]

@@ -765,6 +765,15 @@
     "example": "const info = useModelInfo(\"assets/car.glb\"); const clips = info().clips;"
   },
   {
+    "name": "useModelPose",
+    "kind": "function",
+    "one_line": "Tells you where every node of a model is at a given clip time, as one matrix per node name.",
+    "plain": ["where is the hand right now", "position of a bone over time", "find where the head is", "draw a trail behind the sword"],
+    "technical": ["joint matrices", "node world matrix", "skeleton pose readout"],
+    "related": ["useModelInfo", "Group3D.node", "projectToScreen"],
+    "example": "const nodes = useModelPose(\"assets/hero.glb\", () => ({ animation: \"Walk\", animationTime: frame() / 30 })); const hand = nodes().Hand;"
+  },
+  {
     "name": "Camera3D.focalLength",
     "kind": "setting",
     "one_line": "Frames a 3D shot by lens length in millimetres instead of fov; give one or the other.",
@@ -1474,6 +1483,24 @@
     "technical": ["node transform override"],
     "related": ["Mesh.materialOverrides", "composeMatrix"],
     "example": "<Mesh src=\"assets/laptop.glb\" nodeOverrides={{ Lid: composeMatrix({ rotation: [-90, 0, 0] }) }} />"
+  },
+  {
+    "name": "Mesh.hide",
+    "kind": "setting",
+    "one_line": "Leaves out the named nodes of a model, their children and the skin that follows them; they cast no shadow either.",
+    "plain": ["hide one part of model", "remove the helmet from character", "first person without the head", "take the lid off"],
+    "technical": ["node visibility", "hide submesh"],
+    "related": ["Mesh.only", "Mesh.nodeOverrides", "useModelInfo"],
+    "example": "<Mesh src=\"assets/hero.glb\" hide={[\"Head\"]} />"
+  },
+  {
+    "name": "Mesh.only",
+    "kind": "setting",
+    "one_line": "Draws only the named nodes of a model, with their children and the skin that follows them.",
+    "plain": ["show just one part", "only the arms of character", "pull one piece out", "draw a single model part"],
+    "technical": ["isolate node", "submesh selection"],
+    "related": ["Mesh.hide", "useModelInfo"],
+    "example": "<Mesh src=\"assets/engine.glb\" only={[\"Piston\"]} />"
   },
   {
     "name": "Mesh.colors",
@@ -3724,6 +3751,24 @@
     "technical": ["group visibility check", "occlusion check"],
     "related": ["Mesh.watch", "cli:check", "cli:frame"],
     "example": "<Group3D watch=\"hero\"><Mesh geometry=\"box\" /></Group3D>"
+  },
+  {
+    "name": "Group3D.node",
+    "kind": "setting",
+    "one_line": "Inside a Mesh with src, puts the group on a named node of the model, so its objects and lights move with that bone.",
+    "plain": ["put a sword in hand", "character carries a lamp", "glue an object to bone", "hat stays on the head", "prop follows the animation"],
+    "technical": ["bone attachment", "socket", "parent to joint"],
+    "related": ["Group3D.nodeScale", "useModelPose", "Mesh.reach"],
+    "example": "<Mesh src=\"assets/hero.glb\"><Group3D node=\"Hand\"><Mesh geometry=\"box\" args={[0.05, 0.6, 0.05]} /></Group3D></Mesh>"
+  },
+  {
+    "name": "Group3D.nodeScale",
+    "kind": "setting",
+    "one_line": "Whether a group on a node takes the node's scale: \"keep\" (default) does, \"ignore\" takes only its place and turn.",
+    "plain": ["my prop is too tiny", "sword is a hundred times bigger", "keep real size of prop", "ignore the size of bone"],
+    "technical": ["inherit scale", "scale compensation"],
+    "related": ["Group3D.node"],
+    "example": "<Mesh src=\"assets/hero.glb\"><Group3D node=\"Hand\" nodeScale=\"ignore\"><Mesh geometry=\"sphere\" args={[0.1]} /></Group3D></Mesh>"
   },
   {
     "name": "Lathe3D.objectId",

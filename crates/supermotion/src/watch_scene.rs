@@ -2,9 +2,9 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use glam::{Mat4, Vec3};
 use serde_json::{Map, Value, json};
-use supermotion_3d::{AlphaMode, Blending, Camera, Material, Mesh, NodeShare, Object, Scene};
+use supermotion_3d::{AlphaMode, Blending, Camera, Cut, Material, Mesh, NodeShare, Object, Scene};
 
-use crate::three::{SceneAssets, parse_on_cpu};
+use crate::three::{SceneAssets, flatten_on_cpu, parse_on_cpu};
 
 pub(crate) const WATCH_FIELD: &str = "\"watch\":[";
 
@@ -115,6 +115,7 @@ impl Thing {
 struct Source {
     label: String,
     src: Option<String>,
+    cut: Option<Cut>,
     asks: Vec<(usize, Option<String>)>,
 }
 
@@ -157,6 +158,7 @@ impl WatchScene {
         if root.get("output").is_some_and(|output| !output.is_null() && output != "color") {
             return Ok(None);
         }
+        flatten_on_cpu(assets, &mut root).map_err(ReadError::Picture)?;
         let Some(Value::Array(objects)) = root.get_mut("objects").map(Value::take) else { return Ok(None) };
         let mut things: Vec<Thing> = Vec::new();
         let mut sources = Vec::with_capacity(objects.len());
@@ -355,6 +357,7 @@ pub(crate) fn picture_size((width, height): (f32, f32), short_side: u32) -> (u32
 fn source_of(fields: &mut Map<String, Value>, wanted: &[String], things: &mut Vec<Thing>) -> Source {
     let src = fields.get("src").and_then(Value::as_str).map(str::to_owned);
     let label = label_of(fields, src.as_deref());
+    let cut = Cut::read(fields).unwrap_or_default();
     let mut given: Vec<Thing> = match fields.remove("watch") {
         Some(Value::Array(entries)) => entries.iter().filter_map(Thing::read).collect(),
         _ => Vec::new(),
@@ -383,7 +386,7 @@ fn source_of(fields: &mut Map<String, Value>, wanted: &[String], things: &mut Ve
             (index, node)
         })
         .collect();
-    Source { label, src, asks }
+    Source { label, src, cut, asks }
 }
 
 fn label_of(fields: &Map<String, Value>, src: Option<&str>) -> String {
@@ -483,7 +486,7 @@ fn node_shares(
             };
             let asset = assets.model_asset(src).map_err(|error| ReadError::Picture(error.message().to_owned()))?;
             let parts = asset
-                .under_node(node)
+                .under_node(node, source.cut.as_ref())
                 .map_err(|error| ReadError::Watch(format!("watch \"{name}\": {}", error.message())))?;
             Ok((*thing, Some(parts)))
         })

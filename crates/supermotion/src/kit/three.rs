@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use supermotion_3d::{
     Clumps, FontBook, Glyph3D, ScatterOptions, Text3DOptions, TextAlign, image_grid, primitive, scatter, surface,
     text_contours, text_glyphs, triangles,
@@ -16,6 +16,7 @@ pub(super) fn run(name: &str, args: &Value, kit: &Kit) -> Option<Result<Value, S
         "three-scene" => Some(store(args, kit)),
         "three-text" => Some(outline_handle(args, kit)),
         "model-info" => Some(model_info(args, kit)),
+        "model-pose" => Some(model_pose(args, kit).map_err(|error| format!("useModelPose: {error}"))),
         "image-grid" => Some(grid(args, kit).map_err(|error| format!("useImageGrid: {error}"))),
         "scatter" => Some(scattered(args, kit).map_err(|error| format!("useScatter: {error}"))),
         _ => None,
@@ -129,6 +130,16 @@ fn model_info(args: &Value, kit: &Kit) -> Result<Value, String> {
         "triangles": info.triangles,
         "bounds": { "min": info.bounds[0].to_array(), "max": info.bounds[1].to_array() },
     }))
+}
+
+fn model_pose(args: &Value, kit: &Kit) -> Result<Value, String> {
+    let src = args["src"].as_str().ok_or("src must be a string")?;
+    let nodes = kit.three.model_pose(src, &args["posing"]).map_err(|error| error.message().to_owned())?;
+    let mut matrices = Map::new();
+    for (name, matrix) in nodes {
+        matrices.entry(name).or_insert_with(|| json!(matrix.to_cols_array()));
+    }
+    Ok(Value::Object(matrices))
 }
 
 fn outline_handle(args: &Value, kit: &Kit) -> Result<Value, String> {

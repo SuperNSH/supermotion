@@ -1,3 +1,4 @@
+mod attach;
 pub mod bake;
 mod cache;
 mod caustics;
@@ -52,6 +53,7 @@ mod volume;
 mod water;
 mod world;
 
+pub use attach::{flatten_children, posed_nodes};
 pub use cache::{MeshCache, MeshKey, contours_key};
 pub use env_map::EnvMap;
 pub use error::{Error, Result};
@@ -67,7 +69,7 @@ pub use ik::{LookAt, Reach};
 pub use json::{Assets, ModelPart, PartNames, SvgEmbed, parse_scene};
 pub use lut::Lut3D;
 pub use mesh_files::load_model_asset_with;
-pub use model::{Bind, ClipInfo, ClipLayer, ModelAsset, ModelInfo, Posing, RigNode, Selector};
+pub use model::{Bind, ClipInfo, ClipLayer, Cut, ModelAsset, ModelInfo, Posing, RigNode, Selector};
 pub use node_pick::NodeShare;
 pub use render::{Image, Window, map_tone, render, render_scenes, render_window};
 pub use scatter::{Clumps, ScatterOptions, scatter, triangles};

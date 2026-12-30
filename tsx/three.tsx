@@ -3,7 +3,7 @@ import { Canvas, cleanup, computed, context, effect, Image, signal, Text, untrac
 import { parseColor, type Rgba } from "./color-parse";
 import type { LiveBaker } from "./bake";
 import { type BakedData, ConfigContext, isAudioPass, isLive, isPreview, rootFrame, send, wholeNumber, withSubframe } from "./host";
-import { useKit } from "./kit";
+import { useKit, useKitLive } from "./kit";
 import { hashSeed, shownNumber } from "./math";
 
 export type Vec2 = [number, number];
@@ -659,8 +659,9 @@ export type Watch3D = {
 
 type Watched3D = { watch?: string | Watch3D };
 
-export type MeshProps = Reactive3D<
-  Solid3D & ModelPose3D & Watched3D & {
+type MeshValues = Solid3D &
+  ModelPose3D &
+  Watched3D & {
     decals?: Decal3D[];
     fur?: Fur3D;
     geometry?: Geometry;
@@ -676,8 +677,11 @@ export type MeshProps = Reactive3D<
     reach?: Reach3D[];
     lookAt?: LookAt3D[];
     floor?: number;
-  }
->;
+    hide?: string[];
+    only?: string[];
+  };
+
+export type MeshProps = Reactive3D<MeshValues> & { children?: JSX.Element };
 
 export type Reach3D = { end: string; target: Vec3; pole?: Vec3; weight?: number; chain?: number };
 
@@ -723,7 +727,11 @@ export type CustomMesh3DProps = Reactive3D<
   }
 >;
 
-export type GroupProps = Reactive3D<Transform3D & Watched3D> & { children?: JSX.Element };
+type NodeGroup3D = { node?: string; nodeScale?: "keep" | "ignore" };
+
+type GroupValues = Transform3D & Watched3D & NodeGroup3D;
+
+export type GroupProps = Reactive3D<GroupValues> & { children?: JSX.Element };
 
 export type LightProps = Reactive3D<{
   type: "directional" | "point" | "spot" | "ambient" | "hemisphere" | "rectArea";
@@ -3377,12 +3385,26 @@ function watchTag(watch: string, inherited: string, world: Matrix): string {
   return inherited === "" ? own : `${inherited},${own}`;
 }
 
+function nodeGroupJson(component: string, { node, nodeScale }: NodeGroup3D): string {
+  if (node !== undefined) return JSON.stringify({ kind: "nodeGroup", node, nodeScale }).slice(0, -1);
+  if (nodeScale !== undefined) throw new Error(`${component}: nodeScale needs node`);
+  return "";
+}
+
+function heldJson(emitters: Emit[], world: Matrix, objectId: number, watching: string): string {
+  const lights: string[] = [];
+  const objects: string[] = [];
+  for (const emit of emitters) emit(world, lights, objects, objectId, watching);
+  return `"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]`;
+}
+
 function addObject(
   component: string,
   values: { objectId?: number } & Watched3D,
   local: () => Matrix,
   parts: Part[],
   pieces?: () => Piece[] | null | undefined,
+  children: Emit[] = [],
 ): null {
   const parent = requireParent(component, Scene3DContext());
   if (isAudioPass()) return null;
@@ -3406,6 +3428,7 @@ function addObject(
   let cachedId = 0;
   let cachedWatch = "";
   let cachedWatching = "";
+  let cachedHeld = "";
   let cachedPieces: Piece[] | undefined;
   let cachedJson = "";
   const remove = parent.add((world, _lights, objects, inherited, watching = "") => {
@@ -3416,6 +3439,7 @@ function addObject(
     const watch = readWatch();
     const list = readPieces?.();
     if (list === null) return;
+    const held = children.length === 0 ? "" : `,"children":{${heldJson(children, IDENTITY, id, "")}}`;
     const watchChanged = watch !== cachedWatch || watching !== cachedWatching;
     if (
       world !== cachedWorld ||
@@ -3423,6 +3447,7 @@ function addObject(
       body !== cachedBody ||
       id !== cachedId ||
       watchChanged ||
+      held !== cachedHeld ||
       list !== cachedPieces
     ) {
       cachedWorld = world;
@@ -3431,10 +3456,11 @@ function addObject(
       cachedId = id;
       cachedWatch = watch;
       cachedWatching = watching;
+      cachedHeld = held;
       cachedPieces = list;
       const placed = multiply(world, matrix);
       const watched = watchTag(watch, watching, placed);
-      const tag = `${id === 0 ? "" : `,"objectId":${id}`}${watched === "" ? "" : `,"watch":[${watched}]`}`;
+      const tag = `${id === 0 ? "" : `,"objectId":${id}`}${watched === "" ? "" : `,"watch":[${watched}]`}${held}`;
       cachedJson =
         list === undefined
           ? `{${body},"matrix":${formatMatrix(placed)}${tag}}`
@@ -3515,6 +3541,27 @@ export function useModelInfo(src: string): () => ModelInfo3D {
   return useKit<ModelInfo3D>("model-info", { src }, EMPTY_MODEL);
 }
 
+export type ModelPosing3D = ModelPose3D &
+  Pick<Transform3D, "position" | "rotation" | "scale"> &
+  Pick<MeshValues, "reach" | "lookAt" | "floor">;
+
+export type ModelNodes3D = Readonly<Record<string, number[] | undefined>>;
+
+const NO_NODES: ModelNodes3D = {};
+
+export function useModelPose(src: string, posing: Value<ModelPosing3D> = {}): () => ModelNodes3D {
+  const component = "useModelPose";
+  if (typeof src !== "string" || src.length === 0) {
+    throw new Error(`${component}: src must be a non-empty string, got ${JSON.stringify(src)}`);
+  }
+  const args = (): Record<string, unknown> => {
+    const given = read(posing);
+    const matrix = localMatrix(component, given);
+    return { src, posing: { ...modelPose(component, given), ...solveJson(component, given), matrix } };
+  };
+  return useKitLive<ModelNodes3D>("model-pose", args, NO_NODES);
+}
+
 const MODEL_ONLY = [
   "reach",
   "lookAt",
@@ -3528,6 +3575,8 @@ const MODEL_ONLY = [
   "animationLoop",
   "variant",
   "lights",
+  "hide",
+  "only",
 ] as const;
 
 function refuseModelProps(component: string, values: Partial<Record<(typeof MODEL_ONLY)[number], unknown>>): void {
@@ -3536,9 +3585,10 @@ function refuseModelProps(component: string, values: Partial<Record<(typeof MODE
   throw new Error(`${component}: ${given.join(", ")} ${given.length === 1 ? "needs" : "need"} a model file (src); a geometry has no named parts, nodes or clips`);
 }
 
-export function Mesh(props: MeshProps): null {
+export function Mesh(props: MeshProps): JSX.Element {
   const component = "Mesh";
-  const values = current(props);
+  const values = current<MeshValues>(props);
+  const { collector: inner, emitters } = collector(requireParent(component, Scene3DContext()).bump);
   const shape: Part = () => {
     const src = values.src;
     const primitive = primitiveJson(component, values);
@@ -3561,14 +3611,17 @@ export function Mesh(props: MeshProps): null {
     if (values.decals !== undefined) pose.decals = decalsJson(component, values.decals);
     if (values.subdivide !== undefined) pose.subdivide = finite(component, "subdivide", values.subdivide);
     if (values.fur !== undefined) pose.fur = furJson(component, values.fur);
-    if (values.src !== undefined) Object.assign(pose, solveJson(component, values));
+    if (values.src !== undefined) Object.assign(pose, solveJson(component, values), { hide: values.hide, only: values.only });
     const json = JSON.stringify({ nodeOverrides: null, ...pose }).slice(1, -1);
     if (baked === undefined) return json;
     const { key, track, item } = baked;
     const at = finite(component, "baked.at", baked.at);
     return `${json},"baked":${JSON.stringify({ key, track, item: finite(component, "baked.item", item), at })}`;
   };
-  return addObject(component, values, () => localMatrix(component, values), [shape, pose, ...solidParts(component, values)]);
+  const parts = [shape, pose, ...solidParts(component, values)];
+  addObject(component, values, () => localMatrix(component, values), parts, undefined, emitters);
+  if (!("children" in props)) return null;
+  return <Scene3DContext.Provider value={inner}>{props.children}</Scene3DContext.Provider>;
 }
 
 export function Lathe3D(props: Lathe3DProps): null {
@@ -3962,7 +4015,7 @@ export function CustomMesh3D(props: CustomMesh3DProps): null {
 export function Group3D(props: GroupProps): JSX.Element {
   const component = "Group3D";
   const parent = requireParent(component, Scene3DContext());
-  const values = current<Transform3D & Watched3D>(props);
+  const values = current<GroupValues>(props);
   const { collector: inner, emitters } = collector(parent.bump);
   if (!isAudioPass()) {
     const readLocal = reactive(() => localMatrix(component, values));
@@ -3971,14 +4024,23 @@ export function Group3D(props: GroupProps): JSX.Element {
     let cachedMatrix: Matrix = IDENTITY;
     const readId = reactive(() => objectIdOf(component, values.objectId));
     const readWatch = reactive(() => watchJson(component, values.watch));
+    const readNode = reactive(() => nodeGroupJson(component, values));
     const remove = parent.add((world, lights, objects, inherited, watching = "") => {
       const local = readLocal();
-      if (world !== cachedWorld || local !== cachedLocal) {
-        cachedWorld = world;
+      const node = readNode();
+      const base = node === "" ? world : IDENTITY;
+      if (base !== cachedWorld || local !== cachedLocal) {
+        cachedWorld = base;
         cachedLocal = local;
-        cachedMatrix = multiply(world, local);
+        cachedMatrix = multiply(base, local);
       }
-      const watched = watchTag(readWatch(), watching, cachedMatrix);
+      const watched = watchTag(readWatch(), node === "" ? watching : "", cachedMatrix);
+      if (node !== "") {
+        const held = heldJson(emitters, cachedMatrix, readId() || inherited, watched);
+        const outer = watching === "" ? "" : `,"watch":[${watching}]`;
+        objects.push(`${node},"matrix":${formatMatrix(world)}${outer},${held}}`);
+        return;
+      }
       for (let i = 0; i < emitters.length; i++) {
         emitters[i](cachedMatrix, lights, objects, readId() || inherited, watched);
       }

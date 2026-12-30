@@ -4,6 +4,8 @@
 
 - `supermotion`: `watch` on `Mesh` and `Group3D` names a subject. `check` warns when it is hidden (`MOTION_W020`), cut by the edge (`MOTION_W021`), too small (`MOTION_W022`) or too dark (`MOTION_W023`), when its scene stays dark (`MOTION_W024`) and when it jumps across a cut (`MOTION_W025`); `check --json` lists the measurements under `watched`.
 - `supermotion`: `supermotion frame` searches for cameras that show the named 3D subjects of a frame, and prints the best as props to paste, with a contact sheet.
+- `supermotion`: `<Mesh src>` takes children, and `<Group3D node="Hand">` inside it puts objects and lights on a node of the model. `nodeScale="ignore"` leaves out the node's scale.
+- `supermotion`: `hide` and `only` on `<Mesh src>` pick the nodes that are drawn, skin included, and `useModelPose(src, posing)` returns the matrix of every named node.
 
 ## [0.2.1] - 2026-12-30
 

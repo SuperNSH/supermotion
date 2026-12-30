@@ -7,6 +7,7 @@ use base64::Engine as _;
 use glam::{EulerRot, Mat4, Quat, Vec2, Vec3, Vec4};
 use serde_json::{Map, Value};
 
+use crate::attach::flatten_children;
 use crate::bake::{Bake, Track, TrackKind};
 use crate::cache::MeshKey;
 use crate::decal::Decal;
@@ -17,7 +18,7 @@ use crate::fur::{self, Fur};
 use crate::geometry;
 use crate::ik::{LookAt, Reach};
 use crate::lut::Lut3D;
-use crate::model::{Bind, ClipLayer, ModelAsset, Posing, Selector, unknown_name};
+use crate::model::{Bind, ClipLayer, Cut, ModelAsset, Posing, Selector, unknown_name};
 use crate::path;
 use crate::procedural::{self, Kind, Procedural};
 use crate::scene::{
@@ -118,8 +119,9 @@ pub trait Assets {
 }
 
 pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
-    let root: Value =
+    let mut root: Value =
         serde_json::from_str(json).map_err(|error| Error::new(format!("a scene is not JSON: {error}")))?;
+    flatten_children(&mut root, assets)?;
     let root = object(&root, "scene").map_err(scene_error)?;
     let camera = field(root, "camera", "scene").and_then(|value| camera(value, assets)).map_err(scene_error)?;
     let background = background(root.get("background")).map_err(scene_error)?;
@@ -239,7 +241,7 @@ fn model_lights(value: &Value, assets: &mut dyn Assets, out: &mut Vec<Light>) ->
     Ok(())
 }
 
-struct ModelRequest<'a> {
+pub(crate) struct ModelRequest<'a> {
     layers: Vec<ClipLayer<'a>>,
     nodes: Vec<(String, Mat4)>,
     morphs: Vec<(String, f32)>,
@@ -248,10 +250,11 @@ struct ModelRequest<'a> {
     look_at: Vec<LookAt>,
     floor: Option<f32>,
     placement: Mat4,
+    cut: Option<Cut>,
 }
 
 impl<'a> ModelRequest<'a> {
-    fn read(fields: &'a Map<String, Value>, matrix: Mat4) -> Result<Self> {
+    pub(crate) fn read(fields: &'a Map<String, Value>, matrix: Mat4) -> Result<Self> {
         let time = fields.get("animationTime").filter(|value| !value.is_null());
         let clip = selector(fields.get("animation"), "model animation", "clip")?;
         let mut layers = match fields.get("animations").filter(|value| !value.is_null()) {
@@ -289,10 +292,11 @@ impl<'a> ModelRequest<'a> {
             look_at,
             floor,
             placement,
+            cut: Cut::read(fields)?,
         })
     }
 
-    fn posing(&self) -> Posing<'_> {
+    pub(crate) fn posing(&self) -> Posing<'_> {
         Posing {
             layers: &self.layers,
             nodes: &self.nodes,
@@ -302,12 +306,14 @@ impl<'a> ModelRequest<'a> {
             look_at: &self.look_at,
             floor: self.floor,
             placement: self.placement,
+            cut: self.cut.as_ref(),
         }
     }
 
     fn parts(&self, src: &str, assets: &mut dyn Assets) -> Result<Arc<Vec<ModelPart>>> {
         let solved = !self.reach.is_empty() || !self.look_at.is_empty();
-        let held = self.layers.is_empty() && self.morphs.is_empty() && self.variant.is_none() && !solved;
+        let still = self.layers.is_empty() && self.morphs.is_empty() && !solved;
+        let held = still && self.variant.is_none() && self.cut.is_none();
         if held && self.nodes.is_empty() {
             return assets.model(src);
         }
@@ -327,9 +333,40 @@ impl<'a> ModelRequest<'a> {
         }
         Ok(Arc::new(parts))
     }
+
+    fn rest(&self, src: &str, assets: &mut dyn Assets) -> Result<Arc<Vec<ModelPart>>> {
+        if self.cut.is_none() {
+            return assets.model(src);
+        }
+        let posing = Posing { cut: self.cut.as_ref(), ..Posing::default() };
+        hierarchy(src, assets)?.pose(&posing).map(Arc::new)
+    }
 }
 
-fn hierarchy(src: &str, assets: &mut dyn Assets) -> Result<Arc<ModelAsset>> {
+impl Cut {
+    pub fn read(fields: &Map<String, Value>) -> Result<Option<Self>> {
+        let hide = node_names(fields.get("hide"), "model hide")?.filter(|nodes| !nodes.is_empty());
+        let only = node_names(fields.get("only"), "model only")?;
+        match (hide, only) {
+            (Some(_), Some(_)) => Err(Error::new("model hide and only cannot both be set")),
+            (Some(nodes), None) => Ok(Some(Self { only: false, nodes })),
+            (None, Some(nodes)) => Ok(Some(Self { only: true, nodes })),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
+fn node_names(value: Option<&Value>, what: &str) -> Result<Option<Vec<String>>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else { return Ok(None) };
+    let list = value.as_array().ok_or_else(|| Error::new(format!("{what} must be a list of node names")))?;
+    let names = list.iter().map(|name| text(Some(name), what).map(str::to_owned));
+    let mut names = names.collect::<Result<Vec<String>>>()?;
+    names.sort_unstable();
+    names.dedup();
+    Ok(Some(names))
+}
+
+pub(crate) fn hierarchy(src: &str, assets: &mut dyn Assets) -> Result<Arc<ModelAsset>> {
     assets.model_asset(src)?.ok_or_else(|| without_hierarchy(src))
 }
 
@@ -464,6 +501,9 @@ fn subdivided(mesh: &Mesh, bind: Option<&Bind>, levels: u32, assets: &mut dyn As
 fn subdivided_parts(parts: &[ModelPart], levels: u32, assets: &mut dyn Assets) -> Result<Arc<Vec<ModelPart>>> {
     check_subdivided(parts.iter().map(|part| part.mesh.triangle_count()).sum(), levels)?;
     let smooth = |part: &ModelPart| {
+        if part.mesh.positions.is_empty() {
+            return Ok(part.clone());
+        }
         Ok(ModelPart { mesh: subdivided(&part.mesh, part.bind.as_deref(), levels, assets)?, ..part.clone() })
     };
     parts.iter().map(smooth).collect::<Result<_>>().map(Arc::new)
@@ -862,8 +902,8 @@ fn shapes(
         }
         "model" => {
             let src = text(fields.get("src"), "model src").map_err(fail)?;
-            let mut posed =
-                ModelRequest::read(fields, matrix).and_then(|request| request.parts(src, assets)).map_err(fail)?;
+            let request = ModelRequest::read(fields, matrix).map_err(fail)?;
+            let mut posed = request.parts(src, assets).map_err(fail)?;
             if levels > 0 {
                 posed = subdivided_parts(&posed, levels, assets).map_err(fail)?;
             }
@@ -881,6 +921,9 @@ fn shapes(
             out.reserve(posed.len());
             let first = out.len();
             for (part, material) in posed.iter().zip(&materials) {
+                if request.cut.is_some() && part.mesh.indices.is_empty() {
+                    continue;
+                }
                 check_projection(&part.mesh, material).map_err(fail)?;
                 let material = material.clone();
                 let (mesh, matrix) = (part.mesh.clone(), matrix * part.matrix);
@@ -894,7 +937,7 @@ fn shapes(
             }
             push_fur(first, fields, assets, out).map_err(fail)?;
             if fields.get("decals").is_some_and(|value| !value.is_null()) {
-                let mut rest = assets.model(src).map_err(fail)?;
+                let mut rest = request.rest(src, assets).map_err(fail)?;
                 if levels > 0 {
                     rest = subdivided_parts(&rest, levels, assets).map_err(fail)?;
                 }
@@ -1582,7 +1625,7 @@ fn checked_camera(camera: Camera) -> Result<Camera> {
     Ok(camera)
 }
 
-fn light(value: &Value) -> Result<Light> {
+pub(crate) fn light(value: &Value) -> Result<Light> {
     let fields = object(value, "light")?;
     let kind_str = text(fields.get("type").or_else(|| fields.get("kind")), "light type")?;
     let kind = match kind_str {
@@ -3173,7 +3216,7 @@ fn antialias(value: Option<&Value>) -> Result<u32> {
     }
 }
 
-fn placement(fields: &Map<String, Value>) -> Result<Mat4> {
+pub(crate) fn placement(fields: &Map<String, Value>) -> Result<Mat4> {
     match fields.get("matrix").filter(|value| !value.is_null()) {
         Some(value) => matrix(Some(value)),
         None => Ok(Mat4::IDENTITY),
@@ -3215,7 +3258,7 @@ fn track_of<'a>(bake: &'a Bake, name: &str, wanted: TrackKind) -> Result<&'a Tra
     Err(Error::new(format!("track \"{name}\" holds {}, not {}", held(track.kind), held(wanted))))
 }
 
-fn baked_placement(fields: &Map<String, Value>, assets: &mut dyn Assets) -> Result<Option<Mat4>> {
+pub(crate) fn baked_placement(fields: &Map<String, Value>, assets: &mut dyn Assets) -> Result<Option<Mat4>> {
     let own = placement(fields)?;
     let Some(value) = fields.get("baked").filter(|value| !value.is_null()) else { return Ok(Some(own)) };
     let baked = object(value, "baked")?;
@@ -3534,7 +3577,7 @@ fn clip_plane(value: Option<&Value>) -> Result<Option<Vec4>> {
     check_clip_plane(raw).map(Some)
 }
 
-fn vec3(value: Option<&Value>, what: &str) -> Result<Vec3> {
+pub(crate) fn vec3(value: Option<&Value>, what: &str) -> Result<Vec3> {
     let array =
         value.and_then(Value::as_array).ok_or_else(|| Error::new(format!("{what} must be an array of numbers")))?;
     if array.len() != 3 {
@@ -3885,11 +3928,11 @@ fn flag(value: Option<&Value>, what: &str, default: bool) -> Result<bool> {
     }
 }
 
-fn text<'a>(value: Option<&'a Value>, what: &str) -> Result<&'a str> {
+pub(crate) fn text<'a>(value: Option<&'a Value>, what: &str) -> Result<&'a str> {
     value.and_then(Value::as_str).ok_or_else(|| Error::new(format!("{what} must be a string")))
 }
 
-fn object<'a>(value: &'a Value, what: &str) -> Result<&'a Map<String, Value>> {
+pub(crate) fn object<'a>(value: &'a Value, what: &str) -> Result<&'a Map<String, Value>> {
     value.as_object().ok_or_else(|| Error::new(format!("{what} must be an object")))
 }
 

@@ -1034,15 +1034,12 @@ fn sdf3d_builders_morph_and_emissive_from_color_render_identically_across_worker
     }
 }
 
-#[test]
-fn reach_and_look_at_pose_a_model_towards_a_point() {
-    use base64::Engine as _;
-    let stage = Stage::new();
+fn arm_model() -> serde_json::Value {
     let corners: [[f32; 3]; 4] = [[-0.1, 0.1, 0.0], [0.1, 0.1, 0.0], [0.1, -0.1, 0.0], [-0.1, -0.1, 0.0]];
     let mut bytes: Vec<u8> = corners.iter().flatten().flat_map(|value| value.to_le_bytes()).collect();
     bytes.extend([0, 0, 2, 0, 1, 0, 0, 0, 3, 0, 2, 0].iter().map(|&byte| byte as u8));
     let buffer = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    let model = serde_json::json!({
+    serde_json::json!({
         "asset": {"version": "2.0"},
         "scene": 0,
         "scenes": [{"nodes": [0]}],
@@ -1059,7 +1056,45 @@ fn reach_and_look_at_pose_a_model_towards_a_point() {
             {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-0.1, -0.1, 0], "max": [0.1, 0.1, 0]},
             {"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"},
         ],
-    });
+    })
+}
+
+#[test]
+fn a_box_in_a_hand_follows_its_reach_and_a_hidden_hand_is_not_drawn() {
+    let stage = Stage::new();
+    std::fs::write(stage.entry("arm.gltf"), arm_model().to_string()).expect("writes the model");
+    let draw = |mode: &str, workers: usize| {
+        stage.render("attach.tsx", "held", |job| {
+            job.props = Some(serde_json::json!({ "mode": mode }));
+            job.concurrency = Some(workers);
+        })
+    };
+    let bare = draw("bare", 1).expect("renders");
+    let held = draw("held", 1).expect("renders");
+    let posed = draw("posed", 1).expect("renders");
+    let hidden = draw("hidden", 1).expect("renders");
+    for (frame, y) in [38, 58, 79, 99].into_iter().enumerate() {
+        let lit = |images: &[Image], x: usize| pixel(&images[frame], x, y)[0] > 60;
+        assert!(lit(&bare, 160) && !lit(&bare, 175), "frame {frame}: the hand alone is small");
+        assert!(lit(&held, 175) && lit(&held, 145), "frame {frame}: the box is around the hand");
+        assert!(lit(&posed, 175) && lit(&posed, 145), "frame {frame}: useModelPose finds the same place");
+        assert!(!lit(&hidden, 160), "frame {frame}: the hidden hand is not drawn");
+    }
+    for (mode, single) in [("held", held), ("posed", posed)] {
+        assert!(draw(mode, 4).expect("renders") == single, "{mode}: the worker count changes the pixels");
+    }
+    for (mode, message) in
+        [("outside", "Group3D: node needs a <Mesh src> around it"), ("shape", "Mesh: children need a model file (src)")]
+    {
+        let Err(error) = draw(mode, 1) else { panic!("{mode} fails the render") };
+        assert!(error.contains(message), "{error}");
+    }
+}
+
+#[test]
+fn reach_and_look_at_pose_a_model_towards_a_point() {
+    let stage = Stage::new();
+    let model = arm_model();
     std::fs::write(stage.entry("arm.gltf"), model.to_string()).expect("writes the model");
     let mut tail = model.clone();
     tail["nodes"] = serde_json::json!([
