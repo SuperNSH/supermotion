@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `supermotion`: a render with a missing `<Audio src>` file returns the error instead of sometimes hanging; a paint worker that finds the frame pump stopped now stops the other paint workers too.
+
 ## [0.2.3] - 2026-12-31
 
 - `skills/stickman/` is a new agent skill for stick-figure comedy shorts: a TSX character kit with five drawing styles, a gunshot and foley set, a sound mixer with lip-sync, a comedy-timing guide and an 8-second starter.
