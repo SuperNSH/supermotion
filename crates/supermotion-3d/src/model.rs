@@ -14,6 +14,9 @@ use crate::scene::{AlphaMode, Camera, Light, LightKind, Material, Mesh, Texture}
 use crate::skeleton::{NodeLocal, NodePoses, with_pose};
 use crate::surface_maps::SurfaceMap;
 
+const STRIDE_SAMPLES: usize = 32;
+const MIN_STRIDE: f32 = 1e-3;
+
 pub struct ModelAsset {
     pub(crate) nodes: Vec<AssetNode>,
     pub(crate) order: Vec<usize>,
@@ -85,6 +88,7 @@ pub struct RigNode {
 pub struct ClipInfo {
     pub name: Option<String>,
     pub seconds: f32,
+    pub stride: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -767,9 +771,10 @@ impl ModelAsset {
         let clips = self
             .clips
             .iter()
-            .map(|clip| {
-                let motion = clip.motion.as_ref().map_err(Clone::clone)?;
-                Ok(ClipInfo { name: clip.name.clone(), seconds: motion.duration })
+            .enumerate()
+            .map(|(index, clip)| {
+                let seconds = clip.motion.as_ref().map_err(Clone::clone)?.duration;
+                Ok(ClipInfo { name: clip.name.clone(), seconds, stride: self.stride(index, seconds)? })
             })
             .collect::<Result<_>>()?;
         let mut bounds = [Vec3::INFINITY, Vec3::NEG_INFINITY];
@@ -806,6 +811,32 @@ impl ModelAsset {
             triangles: parts.iter().map(|part| part.mesh.indices.len() / 3).sum(),
             bounds,
         })
+    }
+
+    fn stride(&self, clip: usize, seconds: f32) -> Result<Option<f32>> {
+        let named = |word: &str| -> Vec<usize> {
+            let matches = |node: &AssetNode| node.name.as_ref().is_some_and(|name| name.to_lowercase().contains(word));
+            (0..self.nodes.len()).filter(|&node| matches(&self.nodes[node])).collect()
+        };
+        let Some(feet) = ["foot", "ankle"].into_iter().map(named).find(|feet| !feet.is_empty()) else {
+            return Ok(None);
+        };
+        let mut seen: Vec<Vec<Vec3>> = Vec::with_capacity(STRIDE_SAMPLES);
+        for sample in 0..STRIDE_SAMPLES {
+            let time = seconds * sample as f32 / STRIDE_SAMPLES as f32;
+            let layer = ClipLayer::new(Selector::Index(clip), time, true);
+            let (world, _) = self.world(&Posing { layers: &[layer], ..Posing::default() })?;
+            seen.push(feet.iter().map(|&node| world[node].w_axis.truncate()).collect());
+        }
+        let mut travel = Vec3::ZERO;
+        for (before, after) in seen.iter().zip(seen.iter().cycle().skip(1)) {
+            let steps = before.iter().zip(after);
+            if let Some((from, to)) = steps.min_by(|a, b| (a.0.y + a.1.y).total_cmp(&(b.0.y + b.1.y))) {
+                travel += from - to;
+            }
+        }
+        let stride = Vec3::new(travel.x, 0.0, travel.z).length();
+        Ok((stride > MIN_STRIDE).then_some(stride))
     }
 
     pub fn warnings(&self) -> &[String] {

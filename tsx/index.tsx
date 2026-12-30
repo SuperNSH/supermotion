@@ -130,6 +130,7 @@ export * from "./lottie";
 export * from "./physics";
 export * from "./sim";
 export * from "./springs";
+export * from "./crowd";
 export * from "./rope";
 export * from "./shatter";
 export * from "./three";

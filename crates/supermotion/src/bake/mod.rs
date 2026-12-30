@@ -23,6 +23,7 @@ mod arm_tests;
 mod bones;
 #[cfg(test)]
 mod collider_tests;
+mod crowd;
 #[cfg(test)]
 mod declare_tests;
 #[cfg(test)]
@@ -30,6 +31,7 @@ mod draw_tests;
 mod grid;
 #[cfg(test)]
 mod lines;
+mod orca;
 mod physics;
 #[cfg(test)]
 mod physics_tests;
@@ -74,6 +76,7 @@ const KINDS: &[Kind] = &[
     physics::KIND,
     grid::KIND,
     springs::KIND,
+    crowd::KIND,
     #[cfg(test)]
     lines::KIND,
 ];
@@ -588,7 +591,7 @@ mod tests {
         let message = |spec: Value| run.get_at(&process(), &spec, 30.0).expect_err("fails").to_string();
         assert_eq!(
             message(json!({ "kind": "fluid" })),
-            "ERR_MOTION_INVALID: bake \"pile\": unknown kind \"fluid\"; this build has physics, gridSim, springs, lines"
+            "ERR_MOTION_INVALID: bake \"pile\": unknown kind \"fluid\"; this build has physics, gridSim, springs, crowd, lines"
         );
         assert_eq!(message(json!({})), "ERR_MOTION_INVALID: bake \"pile\": it has no \"kind\"");
         let mut missing = spec("missing");

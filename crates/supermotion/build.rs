@@ -18,6 +18,7 @@ const TSX_FILE_NAMES: &[&str] = &[
     "bake.ts",
     "physics.ts",
     "sim.ts",
+    "crowd.tsx",
     "rope.ts",
     "shatter.ts",
     "timing.ts",

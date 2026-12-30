@@ -145,8 +145,8 @@ Format callouts as crisp 2-line spec badges (`TITLE` uppercase mono + `MATERIAL 
 | Export | Signature | Purpose |
 |---|---|---|
 | `Scene3D` | `({ width, height, camera, lens?, background?, environment?, envIntensity?, envRotation?, backgroundRotation?, backgroundBlurriness?, shadows?, antialias?, toneMapping?, exposure?, fog?, bloom?, ssao?, dof?, godRays?, post?, motionBlur?, quality?, children })` | Renders its 3D children at `width x height` points (`antialias`: `1`, `2` preview, `4` final). `environment` is a preset (`"studio"`, `"sunset"`, `"night"`, `"none"`), `{ src }` with a Radiance `.hdr` or PNG/JPEG/WebP equirectangular map, `{ sky }` for a physical sky, or `{ base, panels }` for light panels over one of those. `envIntensity` scales the environment (`0` turns it off, backdrop included); reactive `envRotation` (radians around `+Y`) turns the map for reflections and, unless `backgroundRotation` is set, for the backdrop. `background="environment"` paints the tone-mapped map behind the objects, turned by reactive `backgroundRotation` (radians around `+Y`, default `envRotation`) and softened by reactive `backgroundBlurriness` (`0..1`, default `0` is sharp) through the map's mip chain; a colour or omitting it is as before. Set `camera.orthoHeight` for orthographic/isometric projection. `motionBlur` (`{ samples?, shutterAngle? }`) evaluates centered subframes and accumulates pre-tonemap linear HDR radiance before bloom, tone mapping, and `post`. |
-| `Mesh` | `({ geometry \| src, args?, colors?, instances?, cut?, deform?, decals?, fur?, position?, rotation?, scale?, material?, materialOverrides?, morphWeights?, subdivide?, nodeOverrides?, hide?, only?, reach?, lookAt?, floor?, variant?, lights?, animation?, animationTime?, animationLoop?, animations?, baked?, nodes?, castShadow?, receiveShadow?, children? })` | Primitive geometry or a model from `src`: glTF/GLB (its PBR textures and the extensions listed in Section 4), OBJ with its MTL, STL or PLY, with optional per-vertex `colors` and GPU-instanced `instances`. `rotation` in degrees. `animationTime` plays a glTF animation clip and `animations` mixes several (Section 8). `materialOverrides` and `nodeOverrides` restyle or move single parts of a `src` model (Section 4). `hide`, `only` and `children` leave out nodes and attach things to them (Section 8). `baked={pile.transform(track, item, at)}` poses the mesh from a bake, inside its own `position`, `rotation` and `scale`; an item that has not started, or `null`, is not drawn. `instances={pile.instances(track, at)}` draws a whole pose track (see "Bakes" in `reference/api.md`). `subdivide` (`0..4`) rounds off the shape by Loop subdivision. |
-| `useModelInfo` | `(src) => () => ModelInfo3D` | Getter of what a model file holds: `clips` (`{ name, duration }`, seconds), `variants`, `cameras`, `lights`, `materials`, `nodes`, `rig` (`{ name, parent, position }` per named node, the position at rest in model space), `morphs` (morph target names, or indexes where the file gives none), `parts`, `vertices`, `triangles` and `bounds` (`{ min, max }`, ready for `fitCamera`). Empty lists in the audio pass. |
+| `Mesh` | `({ geometry \| src, args?, colors?, instances?, cut?, deform?, decals?, fur?, position?, rotation?, scale?, material?, materialOverrides?, morphWeights?, subdivide?, nodeOverrides?, hide?, only?, reach?, lookAt?, floor?, poseStep?, variant?, lights?, animation?, animationTime?, animationLoop?, animations?, baked?, nodes?, castShadow?, receiveShadow?, children? })` | Primitive geometry or a model from `src`: glTF/GLB (its PBR textures and the extensions listed in Section 4), OBJ with its MTL, STL or PLY, with optional per-vertex `colors` and GPU-instanced `instances`. `rotation` in degrees. `animationTime` plays a glTF animation clip and `animations` mixes several (Section 8). `materialOverrides` and `nodeOverrides` restyle or move single parts of a `src` model (Section 4). `hide`, `only` and `children` leave out nodes and attach things to them (Section 8). `baked={pile.transform(track, item, at)}` poses the mesh from a bake, inside its own `position`, `rotation` and `scale`; an item that has not started, or `null`, is not drawn. `instances={pile.instances(track, at)}` draws a whole pose track (see "Bakes" in `reference/api.md`), and a list of objects gives each copy its own place, clip, variant, `hide` and materials (Section 8, "Copies in different poses"). `subdivide` (`0..4`) rounds off the shape by Loop subdivision. |
+| `useModelInfo` | `(src) => () => ModelInfo3D` | Getter of what a model file holds: `clips` (`{ name, duration, stride }`: seconds, and the meters one loop walks, measured from nodes whose names contain `foot`, else `ankle`; `null` without such nodes or when they do not travel), `variants`, `cameras`, `lights`, `materials`, `nodes`, `rig` (`{ name, parent, position }` per named node, the position at rest in model space), `morphs` (morph target names, or indexes where the file gives none), `parts`, `vertices`, `triangles` and `bounds` (`{ min, max }`, ready for `fitCamera`). Empty lists in the audio pass. |
 | `useModelPose` | `(src, posing?) => () => ModelNodes3D` | Getter of `{ [node]: matrix }`: where each named node of a model is, as 16 column-major numbers in the space the `Mesh` stands in (elements 12 to 14 are the position). `posing` is an object or a function returning one, with the `Mesh` props that pose it (`ModelPosing3D`): `position`, `rotation`, `scale`, the `animation` props, `animations`, `nodeOverrides`, `reach`, `lookAt`, `floor`. Pass the same values as the `Mesh` to get the matrices it is drawn with. Of nodes that share a name the first is returned. Empty in the audio pass. |
 | `sunDirection` | `(elevation, azimuth) => [x, y, z]` | Unit vector towards the sun of a physical sky, both angles in degrees; use it to aim a directional light. `Sky3D` and `Panel3D` type the `sky` and `panels` of `environment`. |
 | `Lathe3D` | `({ points, segments?, phiStart?, phiLength?, colors?, instances?, cut?, deform?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | Revolves a 2D `[radius, y]` profile around `+Y` with optional per-ring or per-vertex `colors`. |
@@ -508,7 +508,7 @@ import bobRender from "./assets/part.png";
 - `chain` on a `reach` entry (2 to 32, default 2) is how many parents of `end` bend, for tails, tentacles and spines. Above 2 the posed chain is curled or straightened as a whole until its end is as far from the root as the target, then turned onto it, so it lands on the target and follows a moving one smoothly. It takes no `pole`. It curls to the side the pose already bends, and a straight chain picks one, so a clip that swings the chain through straight flips the curl. A target that moves across the axis of the bend (straight out of the plane the chain curls in) spins the chain, and one nearer the root than the bones can fold is missed.
 - `<Mesh lookAt={[{ node: "Head", target, weight? }]}>` (each entry is a `LookAt3D`) turns a node so that what faces the model's +Z at rest (the front of a glTF model) faces `target`.
 - `floor={0}` stops a reached end going below that world height. It does not lock a foot in place while walking.
-- `reach` and `lookAt` are solved on every frame after the clips and `nodeOverrides`, all `lookAt` entries before all `reach` entries, and the skin follows. They need a glTF model and cannot be used with `instances`. An unknown node fails the render listing the nodes the model has.
+- `reach` and `lookAt` are solved on every frame after the clips and `nodeOverrides`, all `lookAt` entries before all `reach` entries, and the skin follows. They need a glTF model. On a `Mesh` with `instances` they go in the entries, not on the `Mesh`. An unknown node fails the render listing the nodes the model has.
 - Children of a `<Mesh src>` are drawn in the model's own space, right after it. `<Group3D node="Hand">` among them puts its children, lights included, on that node after the clips, `lookAt` and `reach`: `<Mesh src="hero.glb" animation="Walk" animationTime={t}><Group3D node="Hand"><Mesh src="sword.glb" /></Group3D></Mesh>`. `position`, `rotation` and `scale` on that group are in the node's space.
 - `nodeScale="ignore"` takes the place and turn of the node but not its scale, for a prop sized in world units on a rig exported at 0.01. The default `"keep"` follows the scale; children of a node scaled to 0 are not drawn.
 - Models with children nest up to 4 levels. `node` outside a `<Mesh src>`, `node` inside another `Group3D` with `node`, an unknown node, and children on a mesh with `instances` or `geometry` fail the render.
@@ -540,6 +540,84 @@ const wave = () => model().clips.find((clip) => clip.name === "Wave")?.duration 
   ]}
 />
 ```
+
+### Copies in different poses
+
+`instances` on a `<Mesh src>` takes a list of objects (each a `PosedInstance3D`) as well as matrices:
+
+```tsx
+<Mesh
+  src="cast/kai.glb"
+  instances={() => people.map((p) => ({
+    position: p.at,
+    rotation: [0, p.turn, 0],
+    scale: p.tall,
+    animations: [{ clip: p.clip, time: frame() / fps + p.offset }],
+    variant: p.face,
+    lookAt: { Head: hero() },
+  }))}
+/>
+```
+
+- An entry takes `position`, `rotation` (degrees), `scale`, `animations`, `variant`, `reach`, `lookAt`, `hide`, `materialOverrides` and `objectId`. All are optional, and what an entry leaves out comes from the `Mesh`. `lookAt` is a list of `LookAt3D` or a record of node to world point.
+- Copies with the same clips, times, variant, `reach` and `lookAt` share one pose, and those that also share materials and `objectId` are drawn as one instanced mesh. A `lookAt` or `reach` depends on where the copy stands, so each such copy usually has a pose of its own.
+- `poseStep` on the `Mesh` (seconds, default `1 / 60`) is what clip times are rounded to before they are compared. `1 / 15` poses fewer characters for a crowd far away; `0` does not round.
+- `animations`, `variant`, `reach`, `lookAt`, `hide`, `materialOverrides` and `objectId` need a `Mesh` with `src`. Entries that only place a copy work on every mesh that takes `instances`. Model `lights` cannot be used with posed entries.
+
+### Crowds: `crowd()` and `Crowd3D`
+
+`crowd()` (`CrowdOptions`) is a bake (see "Bakes" in `reference/api.md`): it walks people over the floor `y = 0` once, and `Crowd3D` draws them.
+
+```tsx
+<Composition
+  id="street" component={Street} width={1920} height={1080} fps={30} durationInFrames={300}
+  bakes={{
+    street: crowd({
+      people: 60,
+      area: [[-20, -8], [20, 8]],
+      speed: [1.1, 1.7],
+      seed: 3,
+      avoid: { hero: heroPath, stall: { circle: [4, 0], radius: 2 } },
+      events: [{ frame: 96, at: [2, 0], react: "scare", speed: 40, radius: 15, then: "away" }],
+    }),
+  }}
+/>
+
+<Scene3D width={1920} height={1080} camera={cam} shadows>
+  <Crowd3D
+    baked="street"
+    cast={["cast/kai.glb", "cast/mia.glb"]}
+    clips={{ walk: "Walk", run: "Run", idle: "Idle", scare: "Scare" }}
+  />
+</Scene3D>
+```
+
+Points on the floor (`CrowdPoint`) are `[x, z]` or `[x, y, z]` (the `y` is ignored), in meters. A path is a list of `{ frame, position }` keys (`CrowdPathKey`). The other types are `CrowdObstacle` for an entry of `avoid`, `CrowdEvent` for one of `events`, `CrowdClip` and `CrowdClips` for `clips`, and `Crowd3DProps`.
+
+| `crowd()` option | Default | Meaning |
+|---|---|---|
+| `people` | required | 1 to 1000 |
+| `area` | required | Two corners. People start and wander inside it; avoiding others can push them slightly over the edge |
+| `speed` | `[1, 1.6]` | Meters per second, one number or slow to fast |
+| `radius` | `0.35` | Room a person takes. Centres stay twice this apart |
+| `seed` | `0` | Same seed, same crowd |
+| `goals` | `"wander"` | `"wander"`, a list of points to walk between, or a list of paths to follow (a path that ends where it starts is a loop) |
+| `avoid` | none | By name: `{ circle, radius }`, a path, or `{ path, radius }`. People step aside for a moving one |
+| `events` | none | Reactions, below |
+
+An event reaches a person at `frame + distance / speed` plus a seeded wait of up to `delay` seconds. That person stops, turns to `at` and plays the clip named by `react` for `seconds`; then `then: "back"` walks on and `"away"` runs from `at`. `speed` (default 20) is how fast the wave travels in meters per second, `radius` how far it goes (default everyone), `delay` defaults to 0.25 and `seconds` to 1.5. `useBake("street").events({ kind: "scare" })` lists who reacted and when, for sounds.
+
+| `Crowd3D` prop | Default | Meaning |
+|---|---|---|
+| `baked` | required | Name of the bake |
+| `cast` | required | Model files, dealt out in turn. Each must face +Z |
+| `clips` | `walk` required | Clip names for `walk`, `run`, `idle` and each `react`, the same for the whole cast. Without `idle` people who stand hold the walk clip; a reaction without a clip shows what they did before |
+| `scale` | `1` | Size of the models |
+| `runFrom` | `2.2` | People at this pace in meters per second or more use `run` |
+
+- Clip time follows the distance walked, so feet keep pace with the ground on a straight path. The length of one loop is `stride` from `useModelInfo`. The clip must walk on the spot. When the model has no foot nodes the render fails and asks for `walk: { clip: "Walk", stride: 1.4 }`, in meters per loop at scale 1.
+- The bake holds two tracks for your own drawing: `people` (poses) and `motion`, five numbers per person: meters walked, speed, pace, how far into a reaction (0 to 1) and the frame the last one began.
+- People do not climb, sit or hold things, and the floor is flat. Feet slide a little in sharp turns.
 
 ## 9. Shot Helpers: Looks, Ink, Portals, Faces, Impacts
 

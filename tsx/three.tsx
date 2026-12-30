@@ -274,6 +274,21 @@ export type BakedInstances3D = {
   colors?: ColorInput3D[];
 };
 
+export type PosedInstance3D = {
+  position?: Vec3;
+  rotation?: Vec3;
+  scale?: number | Vec3;
+  animations?: AnimationLayer3D[];
+  variant?: string | number;
+  reach?: Reach3D[];
+  lookAt?: LookAt3D[] | Record<string, Vec3>;
+  hide?: string[];
+  materialOverrides?: Record<string, Material3D>;
+  objectId?: number;
+};
+
+type InstanceSource3D = Instances3D | BakedInstances3D | PosedInstance3D[];
+
 export type Baked3D = { key: string; track: string; item: number; at: number; from?: Vec3 };
 
 export type BakedPoints3D = { baked: { key: string; track: string; at: number } };
@@ -500,7 +515,7 @@ export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & Shaped3D & {
   rotation?: Vec3 | number;
   scale?: number | Vec3;
   matrix?: number[];
-  instances?: Instances3D | BakedInstances3D;
+  instances?: InstanceSource3D;
   material?: Material3D;
   shader?: ShaderMaterial3D | null;
   attributes?: Record<string, number[]>;
@@ -629,7 +644,7 @@ type Transform3D = {
 };
 type Bent3D = { deform?: Deform3D | null };
 type Shaped3D = Bent3D & { cut?: Cut3D | null };
-type Solid3D = ShadowFlags3D & Transform3D & { instances?: Instances3D | BakedInstances3D; material?: Material3D };
+type Solid3D = ShadowFlags3D & Transform3D & { instances?: InstanceSource3D; material?: Material3D };
 
 type SceneValues = {
   width: number;
@@ -700,6 +715,7 @@ type MeshValues = Solid3D &
     floor?: number;
     hide?: string[];
     only?: string[];
+    poseStep?: number;
   };
 
 export type MeshProps = Reactive3D<MeshValues> & { children?: JSX.Element };
@@ -1361,6 +1377,12 @@ function solveJson(component: string, values: { reach?: Reach3D[]; lookAt?: Look
   return out;
 }
 
+function poseStepJson(component: string, step: number): number {
+  const value = finite(component, "poseStep", step);
+  if (value < 0) throw new Error(`${component}: poseStep must be 0 or above, got ${value}`);
+  return value;
+}
+
 function modelLights(component: string, lights: boolean | number | undefined): boolean | number {
   if (lights === undefined || typeof lights === "boolean") return lights ?? false;
   const scale = finite(component, "lights", lights);
@@ -1484,8 +1506,31 @@ function bakedPointsJson(component: string, points: BakedPoints3D): string {
   return JSON.stringify({ baked: { key, track, at: finite(component, "positions.baked.at", at) } });
 }
 
-function instancesJsonString(component: string, instances: Instances3D | BakedInstances3D | null | undefined): string {
+function posedInstancesJson(component: string, copies: PosedInstance3D[]): Record<string, unknown> {
+  const entries = copies.map((copy) => {
+    const out: Record<string, unknown> = { matrix: localMatrix(component, copy) };
+    if (copy.animations !== undefined) out.animations = animationLayers(component, copy.animations);
+    if (copy.variant !== undefined) out.variant = modelName(component, "variant", "variant", copy.variant);
+    const { lookAt } = copy;
+    const looks =
+      lookAt === undefined || Array.isArray(lookAt)
+        ? lookAt
+        : Object.entries(lookAt).map(([node, target]) => ({ node, target }));
+    Object.assign(out, solveJson(component, { reach: copy.reach, lookAt: looks }));
+    if (copy.hide !== undefined) out.hide = copy.hide;
+    if (copy.materialOverrides !== undefined) {
+      out.materialOverrides = materialOverridesJson(component, copy.materialOverrides);
+    }
+    if (copy.objectId !== undefined) out.objectId = objectIdOf(component, copy.objectId);
+    return out;
+  });
+  const placedOnly = entries.every((entry) => Object.keys(entry).length === 1);
+  return placedOnly ? { matrices: entries.map((entry) => entry.matrix) } : { copies: entries };
+}
+
+function instancesJsonString(component: string, instances: InstanceSource3D | null | undefined): string {
   if (instances === undefined || instances === null) return "null";
+  if (Array.isArray(instances)) return JSON.stringify(posedInstancesJson(component, instances));
   if ("baked" in instances) return JSON.stringify(bakedInstancesJson(component, instances));
   if (!Array.isArray(instances.matrices)) {
     throw new Error(`${component}: instances.matrices must be an array of 16-number matrices`);
@@ -1512,9 +1557,10 @@ function instancesJsonString(component: string, instances: Instances3D | BakedIn
 
 function instancesJson(
   component: string,
-  instances: Instances3D | BakedInstances3D | null | undefined,
+  instances: InstanceSource3D | null | undefined,
 ): Record<string, unknown> | null {
   if (instances === undefined || instances === null) return null;
+  if (Array.isArray(instances)) return posedInstancesJson(component, instances);
   if ("baked" in instances) return bakedInstancesJson(component, instances);
   if (!Array.isArray(instances.matrices)) {
     throw new Error(`${component}: instances.matrices must be an array of 16-number matrices`);
@@ -3701,7 +3747,7 @@ function primitiveJson(component: string, values: { geometry?: Geometry; args?: 
 }
 
 export type ModelInfo3D = {
-  readonly clips: readonly { readonly name: string | null; readonly duration: number }[];
+  readonly clips: readonly { readonly name: string | null; readonly duration: number; readonly stride: number | null }[];
   readonly variants: readonly string[];
   readonly cameras: readonly (Required<Omit<Camera3D, "orthoHeight">> & {
     readonly name: string | null;
@@ -3777,6 +3823,7 @@ const MODEL_ONLY = [
   "lights",
   "hide",
   "only",
+  "poseStep",
 ] as const;
 
 function refuseModelProps(component: string, values: Partial<Record<(typeof MODEL_ONLY)[number], unknown>>): void {
@@ -3836,6 +3883,7 @@ export function Mesh(props: MeshProps): JSX.Element {
       pose.nodes = bakedNodesJson(component, values.nodes, findBake, frame);
     }
     if (values.src !== undefined) Object.assign(pose, solveJson(component, values), { hide: values.hide, only: values.only });
+    if (values.poseStep !== undefined) pose.poseStep = poseStepJson(component, values.poseStep);
     const json = JSON.stringify({ nodeOverrides: null, ...pose }).slice(1, -1);
     if (baked === undefined) return json;
     const { key, track, item } = baked;
