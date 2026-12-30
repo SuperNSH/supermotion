@@ -161,6 +161,15 @@ impl FontRegistry {
         self.lock()[from..to].to_vec()
     }
 
+    pub(crate) fn push_registered(&self, font: RegisteredFont) {
+        let mut fonts = self.lock();
+        if fonts.iter().any(|existing| existing.hash == font.hash) {
+            return;
+        }
+        fonts.push(font);
+        self.version.store(fonts.len() as u32, Ordering::Release);
+    }
+
     pub(crate) fn svg_font_mgr(&self, svg_bytes: &[u8]) -> FontMgr {
         let mut set = FontSet::new(self.system_fonts);
         set.sync(self, self.version());

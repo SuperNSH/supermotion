@@ -176,7 +176,7 @@ impl FontBook {
         } else {
             let combined = FontRegistry::new(registry.system_fonts());
             for existing in registry.range(0, registry.version() as usize) {
-                let _ = combined.register(existing.data.as_bytes());
+                combined.push_registered(existing);
             }
             for bytes in embedded_bytes {
                 let _ = combined.register(&bytes);
