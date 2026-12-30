@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `supermotion-3d`: the GPU renderer follows `renderOrder` between see-through and custom-shader meshes, as the CPU renderer does for see-through ones, instead of sorting them by distance alone; **pixels change** on the GPU for scenes that set `renderOrder` on them.
+
 ## [0.2.3] - 2026-12-31
 
 - `skills/stickman/` is a new agent skill for stick-figure comedy shorts: a TSX character kit with five drawing styles, a gunshot and foley set, a sound mixer with lip-sync, a comedy-timing guide and an 8-second starter.

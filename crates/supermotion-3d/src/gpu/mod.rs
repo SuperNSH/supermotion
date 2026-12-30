@@ -10189,18 +10189,20 @@ impl WorldScene {
     }
 
     fn back_to_front(&self) -> Vec<usize> {
-        let refractive: Vec<bool> = self.materials.iter().map(|(material, _)| material.transmission > 0.0).collect();
-        let mut keys: Vec<u64> = self
+        let layers: Vec<(i32, bool)> =
+            self.materials.iter().map(|(material, _)| (material.render_order(), material.transmission > 0.0)).collect();
+        let mut keys: Vec<(i32, u64)> = self
             .transparent
             .iter()
             .enumerate()
             .map(|(index, triangle)| {
+                let (render_order, refractive) = layers[triangle.material];
                 let farthest_first = u64::from(!ordered_bits(triangle.key)) << 31;
-                (u64::from(!refractive[triangle.material]) << 63) | farthest_first | index as u64
+                (render_order, (u64::from(!refractive) << 63) | farthest_first | index as u64)
             })
             .collect();
         keys.sort_unstable();
-        keys.into_iter().map(|key| (key & ((1 << 31) - 1)) as usize).collect()
+        keys.into_iter().map(|(_, key)| (key & ((1 << 31) - 1)) as usize).collect()
     }
 }
 
