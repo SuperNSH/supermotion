@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-30
+
+- `supermotion`, `supermotion-3d`, `nsh-render`, `nsh-media`: Fix `clippy -D warnings` on Linux/Windows (`smoke.rs`, `gltf_model.rs`, `lottie/paint.rs`, `windows.rs`), TypeScript checks (`tsx/artistic.tsx`, `tsx/pixels.ts`, `tsx/stack.tsx`), and the `track_3d_lottie_physics` adjustment-layer fixture (`adjustmentLayer: 1`).
+
 ## [0.2.0] - 2026-12-30
 
 - `supermotion`: `Fx.custom({ source, uniforms, maps })` adds custom WGSL post-processing effects with named maps and device-pixel safety limits.
