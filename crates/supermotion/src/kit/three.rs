@@ -116,7 +116,7 @@ fn model_info(args: &Value, kit: &Kit) -> Result<Value, String> {
         })
         .collect();
     Ok(json!({
-        "clips": info.clips.iter().map(|clip| json!({ "name": clip.name, "duration": clip.seconds })).collect::<Vec<_>>(),
+        "clips": info.clips.iter().map(|clip| json!({ "name": clip.name, "duration": clip.seconds, "stride": clip.stride })).collect::<Vec<_>>(),
         "variants": info.variants,
         "cameras": cameras,
         "lights": info.lights,

@@ -3125,11 +3125,20 @@
   {
     "name": "Mesh.instances",
     "kind": "setting",
-    "one_line": "Draws many copies of the model from a list of 4x4 matrices, with optional colours.",
-    "plain": ["many copies of the model", "repeat the model", "crowd of model copies", "scatter the model around"],
-    "technical": ["model instancing"],
-    "related": ["ringInstances", "gridInstances", "Mesh"],
+    "one_line": "Draws many copies of the model from a list of 4x4 matrices, or of places that each have their own clip, variant and materials.",
+    "plain": ["many copies of the model", "repeat the model", "crowd of model copies", "scatter the model around", "each copy in another pose", "different clip per copy"],
+    "technical": ["model instancing", "instanced skinned mesh"],
+    "related": ["ringInstances", "gridInstances", "Mesh", "Mesh.poseStep", "Crowd3D"],
     "example": "<Mesh geometry=\"box\" instances={ringInstances(12, 2)} />"
+  },
+  {
+    "name": "Mesh.poseStep",
+    "kind": "setting",
+    "one_line": "Rounds the clip times of posed instances, so copies at almost the same moment share one pose.",
+    "plain": ["fewer poses for many copies", "copies share a pose", "speed up posed copies", "round clip times of copies"],
+    "technical": ["pose sharing", "pose quantization"],
+    "related": ["Mesh.instances", "Crowd3D"],
+    "example": "<Mesh src=\"assets/fan.glb\" poseStep={1 / 15} instances={fans} />"
   },
   {
     "name": "Mesh.material",
@@ -4426,6 +4435,24 @@
     "technical": ["grid simulation", "wave equation", "cellular automaton", "reaction-diffusion", "gray-scott", "stable fluids", "ripple simulation"],
     "related": ["useBake", "Img", "Smoke"],
     "example": "bakes={{ ink: gridSim({ rule: \"smoke\", width: 320, height: 180, obstacles: [{ radius: 8, emit: 1, path: [{ frame: 0, position: [160, 165] }] }] }) }}"
+  },
+  {
+    "name": "crowd",
+    "kind": "function",
+    "one_line": "Walks up to 1000 people around an area without collisions, once, and lets them react to events.",
+    "plain": ["crowd of people walking", "people walk around each other", "pedestrians on a street", "crowd runs from something", "wave of reactions in a crowd", "extras behind the hero"],
+    "technical": ["crowd simulation", "orca", "reciprocal collision avoidance", "steering agents"],
+    "related": ["Crowd3D", "useBake", "physics"],
+    "example": "bakes={{ street: crowd({ people: 60, area: [[-20, -8], [20, 8]], seed: 3, events: [{ frame: 96, at: [2, 0], react: \"scare\", then: \"away\" }] }) }}"
+  },
+  {
+    "name": "Crowd3D",
+    "kind": "component",
+    "one_line": "Draws a crowd bake with character models whose feet keep pace with the ground.",
+    "plain": ["crowd of characters", "characters walk without sliding feet", "busy street with people", "many people walking in 3d"],
+    "technical": ["crowd rendering", "stride matching"],
+    "related": ["crowd", "Mesh.instances", "useModelInfo"],
+    "example": "<Crowd3D baked=\"street\" cast={[\"assets/kai.glb\", \"assets/mia.glb\"]} clips={{ walk: \"Walk\", run: \"Run\", idle: \"Idle\", scare: \"Scare\" }} />"
   },
   {
     "name": "Volume3D",

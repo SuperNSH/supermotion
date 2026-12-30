@@ -38,6 +38,8 @@ use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 use crate::volume::{MAX_STEPS, Volume, VolumeKind};
 use crate::water::Water;
 
+mod copies;
+
 #[derive(Clone, Default)]
 pub struct ModelPart {
     pub mesh: Arc<Mesh>,
@@ -217,7 +219,14 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
                 continue;
             }
             let start = scene.objects.len();
-            drawables(value, index, assets, &mut scene.objects)?;
+            match copies::of(fields) {
+                Some(instances) => {
+                    let id = object_id(value).map_err(scene_error)?;
+                    copies::draw(fields, instances, id, assets, &mut scene.objects, &mut scene.object_ids)
+                        .map_err(|error| Error::new(format!("{}: {}", component_of(fields), error.message())))?;
+                }
+                None => drawables(value, index, assets, &mut scene.objects)?,
+            }
             if scene.traced_path().is_some() {
                 path::check_objects(&scene.objects[start..], Some(component_of(fields)))?;
             }

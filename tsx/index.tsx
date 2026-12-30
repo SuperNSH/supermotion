@@ -129,6 +129,7 @@ export { useBake, type BakeEvent, type BakeHandle, type BakeRows, type BakeSpec,
 export * from "./lottie";
 export * from "./physics";
 export * from "./sim";
+export * from "./crowd";
 export * from "./rope";
 export * from "./shatter";
 export * from "./three";
