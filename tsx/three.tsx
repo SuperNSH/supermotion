@@ -643,6 +643,7 @@ type SceneValues = {
   shadowMapType?: ShadowMapType3D;
   clipPlanes?: [number, number, number, number][];
   output?: Output3D;
+  outputs?: Record<string, Output3D>;
   quality?: Quality3D | null;
   exposure?: number;
   fog?: Fog3D | null;
@@ -656,6 +657,8 @@ type SceneValues = {
 };
 
 export type Scene3DProps = Reactive3D<SceneValues> & { children?: JSX.Element };
+
+export type SceneOutputProps = { of: Value<string>; style?: Value<ViewStyle> };
 
 export type Decal3D = { map: TextureSource3D; position?: Vec3; rotation?: Vec3; size: Vec3 };
 
@@ -979,7 +982,15 @@ type TextGlyphs = { glyphs: { index: number; x: number; y: number; outline: stri
 type Piece = { fields: string; matrix: Matrix };
 type Pose = Required<Omit<LetterPose3D, "scale">> & { scale: Vec3 };
 
+type SceneSize = { width: number; height: number };
+type SceneOutputs = {
+  known: () => string[];
+  picture: (of: () => string, style: () => ViewStyle) => JSX.Element;
+  size: () => SceneSize;
+};
+
 const Scene3DContext = context<Collector | null>(null);
+const SceneOutputsContext = context<SceneOutputs | null>(null);
 let nextSceneSlot = 0;
 
 const IDENTITY: Matrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
@@ -2598,6 +2609,26 @@ function outputJson(component: string, output: Output3D | undefined): Output3D |
   throw new Error(`${component}: output must be color, normal, objectId, depth or matte`);
 }
 
+function outputsJson(
+  component: string,
+  outputs: Record<string, Output3D> | undefined,
+): Record<string, Output3D> | null {
+  if (outputs === undefined) return null;
+  if (typeof outputs !== "object" || outputs === null || Array.isArray(outputs)) {
+    throw new Error(`${component}: outputs must be an object of names, like { ink: "normal" }`);
+  }
+  const named: Record<string, Output3D> = {};
+  for (const [name, output] of Object.entries(outputs)) {
+    if (name === "color" || !/^[A-Za-z][\w-]*$/.test(name)) {
+      throw new Error(
+        `${component}: outputs name "${name}" must start with a letter, hold letters, digits, _ and -, and not be color`,
+      );
+    }
+    named[name] = outputJson(`${component} outputs ${name}`, output) ?? "color";
+  }
+  return named;
+}
+
 function qualityJson(component: string, quality: Quality3D | null | undefined): Quality3D | null {
   if (quality === undefined || quality === null) return null;
   if (quality.mode !== "path") throw new Error(`${component}: quality mode must be "path", not "${quality.mode}"`);
@@ -3132,6 +3163,8 @@ function createSceneDescriptor(
     const post = values.post === undefined ? "" : `"post":${JSON.stringify(postJson(component, values.post))},`;
     const picture = outputJson(component, values.output);
     const output = picture === null ? "" : `"output":${JSON.stringify(picture)},`;
+    const named = outputsJson(component, values.outputs);
+    const outputs = named === null ? "" : `"outputs":${JSON.stringify(named)},`;
     const traced = qualityJson(component, values.quality);
     const quality = traced === null ? "" : `"quality":${JSON.stringify(traced)},`;
     const lights: string[] = [];
@@ -3146,7 +3179,7 @@ function createSceneDescriptor(
     }
     const canvases = [...canvasMap.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     return {
-      json: `{"camera":${camera},${envRotation}${backgroundRotation}${backgroundBlurriness}${outputColorSpace}${shadowMapType}${clipPlanes}${ssao}${dof}${godRays}${lens}${post}${output}${quality}${motionBlur}${fields}${settings},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}` ,
+      json: `{"camera":${camera},${envRotation}${backgroundRotation}${backgroundBlurriness}${outputColorSpace}${shadowMapType}${clipPlanes}${ssao}${dof}${godRays}${lens}${post}${output}${outputs}${quality}${motionBlur}${fields}${settings},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}` ,
       canvases,
     };
   };
@@ -3200,7 +3233,8 @@ function createSceneDescriptor(
   };
 }
 
-function previewScene3D(props: Scene3DProps, size: () => { width: number; height: number }): JSX.Element {
+function previewScene3D(props: Scene3DProps, size: () => SceneSize): JSX.Element {
+  const values = current<SceneValues>(props);
   const revision = signal(0);
   let generation = 0;
   const bump = (): void => {
@@ -3208,7 +3242,62 @@ function previewScene3D(props: Scene3DProps, size: () => { width: number; height
     revision.set(generation);
   };
   const { collector: root, emitters } = collector(bump);
-  const description = computed(createSceneDescriptor(current<SceneValues>(props), emitters, revision));
+  const described = computed(createSceneDescriptor(values, emitters, revision));
+  const description = (): string => {
+    const raw = described();
+    return typeof raw === "string" ? raw : raw[0];
+  };
+  const main = previewPicture(description, size, size);
+  const outputs: SceneOutputs = {
+    known: () => outputNames(values.outputs),
+    size,
+    picture: (of, style) =>
+      previewPicture(
+        () => {
+          const { outputs: named, ...scene } = JSON.parse(description());
+          return JSON.stringify({ ...scene, output: named[of()] });
+        },
+        size,
+        style,
+      ),
+  };
+  return (
+    <SceneFrame root={root} outputs={outputs} layered={values.outputs !== undefined} picture={() => main}>
+      {props.children}
+    </SceneFrame>
+  );
+}
+
+function SceneFrame(props: {
+  root: Collector;
+  outputs: SceneOutputs;
+  layered: boolean;
+  picture: () => JSX.Element;
+  children?: JSX.Element;
+}): JSX.Element {
+  if (untracked(() => props.layered)) {
+    return (
+      <Scene3DContext.Provider value={props.root}>
+        <SceneOutputsContext.Provider value={props.outputs}>
+          <View style={props.outputs.size()}>
+            {props.picture()}
+            {props.children}
+          </View>
+        </SceneOutputsContext.Provider>
+      </Scene3DContext.Provider>
+    );
+  }
+  return (
+    <Scene3DContext.Provider value={props.root}>
+      <SceneOutputsContext.Provider value={props.outputs}>
+        {props.children}
+        {props.picture()}
+      </SceneOutputsContext.Provider>
+    </Scene3DContext.Provider>
+  );
+}
+
+function previewPicture(description: () => string, size: () => SceneSize, style: () => ViewStyle): JSX.Element {
   const imageUrl = signal("");
   const error = signal<string | null>(null);
   const pathsReady = signal(0);
@@ -3224,8 +3313,7 @@ function previewScene3D(props: Scene3DProps, size: () => { width: number; height
     void pathsReady();
     let json: string;
     try {
-      const raw = description();
-      json = typeof raw === "string" ? raw : raw[0];
+      json = description();
     } catch (caught) {
       error.set(previewErrorMessage(caught));
       imageUrl.set("");
@@ -3269,49 +3357,50 @@ function previewScene3D(props: Scene3DProps, size: () => { width: number; height
   const fontSize = (): number => Math.max(12, Math.round(side() * 0.045));
   const pad = (): number => Math.max(8, Math.round(side() * 0.05));
   return (
-    <Scene3DContext.Provider value={root}>
-      {props.children}
-      <View style={{ ...size(), overflow: "hidden" }}>
-        {() => {
-          const message = error();
-          if (message !== null) {
-            return (
-              <View
-                testID="scene3d-preview-error"
-                style={{
-                  flex: 1,
-                  backgroundColor: "#141016",
-                  justifyContent: "center",
-                  alignItems: "center",
-                  padding: pad(),
-                }}
-              >
-                <Text style={{ color: "#fb7185", fontSize: fontSize(), textAlign: "center" }}>{message}</Text>
-              </View>
-            );
-          }
-          const url = imageUrl();
-          if (url === "") {
-            return (
-              <View
-                testID="scene3d-preview-loading"
-                style={{ flex: 1, backgroundColor: "#0f141c", justifyContent: "center", alignItems: "center", padding: pad() }}
-              >
-                <Text style={{ color: "#94a3b8", fontSize: fontSize(), textAlign: "center" }}>Rendering 3D preview…</Text>
-              </View>
-            );
-          }
-          return <Image testID="scene3d-preview-image" src={url} style={{ ...size(), objectFit: "fill" }} />;
-        }}
-      </View>
-    </Scene3DContext.Provider>
+    <View style={{ ...style(), overflow: "hidden" }}>
+      {() => {
+        const message = error();
+        if (message !== null) {
+          return (
+            <View
+              testID="scene3d-preview-error"
+              style={{
+                flex: 1,
+                backgroundColor: "#141016",
+                justifyContent: "center",
+                alignItems: "center",
+                padding: pad(),
+              }}
+            >
+              <Text style={{ color: "#fb7185", fontSize: fontSize(), textAlign: "center" }}>{message}</Text>
+            </View>
+          );
+        }
+        const url = imageUrl();
+        if (url === "") {
+          return (
+            <View
+              testID="scene3d-preview-loading"
+              style={{ flex: 1, backgroundColor: "#0f141c", justifyContent: "center", alignItems: "center", padding: pad() }}
+            >
+              <Text style={{ color: "#94a3b8", fontSize: fontSize(), textAlign: "center" }}>Rendering 3D preview…</Text>
+            </View>
+          );
+        }
+        return <Image testID="scene3d-preview-image" src={url} style={{ ...size(), objectFit: "fill" }} />;
+      }}
+    </View>
   );
+}
+
+function outputNames(outputs: Record<string, Output3D> | undefined): string[] {
+  return Object.keys(outputs ?? {});
 }
 
 export function Scene3D(props: Scene3DProps): JSX.Element {
   const component = "Scene3D";
   const values = current<SceneValues>(props);
-  const size = (): { width: number; height: number } => {
+  const size = (): SceneSize => {
     const width = integer(component, "width", values.width);
     const height = integer(component, "height", values.height);
     if (width < 1 || height < 1) throw new Error(`${component}: width and height must be at least 1`);
@@ -3322,11 +3411,15 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
   if (isLive()) return <View style={size()} />;
   if (isAudioPass()) {
     const noop: Collector = { add: () => () => {}, bump: () => {} };
+    const silent: SceneOutputs = {
+      known: () => outputNames(values.outputs),
+      size,
+      picture: (_, style) => <View style={style()} />,
+    };
     return (
-      <Scene3DContext.Provider value={noop}>
+      <SceneFrame root={noop} outputs={silent} layered={values.outputs !== undefined} picture={() => <View style={size()} />}>
         {props.children}
-        <View style={size()} />
-      </Scene3DContext.Provider>
+      </SceneFrame>
     );
   }
   const revision = signal(0);
@@ -3377,9 +3470,15 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
     const { width, height } = size();
     source.set(`asset:/.supermotion-3d/${slotId}_${rev}/${width}x${height}`);
   });
-  return (
-    <Scene3DContext.Provider value={root}>
-      {props.children}
+  const layered = values.outputs !== undefined;
+  const named = (name: string): string => (source() === "" ? "" : `${source()}/${name}`);
+  const outputs: SceneOutputs = {
+    known: () => outputNames(values.outputs),
+    size,
+    picture: (of, style) => <Image src={named(of())} style={style()} />,
+  };
+  const picture = (): JSX.Element => (
+    <>
       {() =>
         canvases().map((entry) => (
           <View
@@ -3390,9 +3489,29 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
           </View>
         ))
       }
-      <Image src={source()} style={size()} />
-    </Scene3DContext.Provider>
+      <Image src={layered ? named("color") : source()} style={size()} />
+    </>
   );
+  return (
+    <SceneFrame root={root} outputs={outputs} layered={layered} picture={picture}>
+      {props.children}
+    </SceneFrame>
+  );
+}
+
+export function SceneOutput(props: SceneOutputProps): JSX.Element {
+  const component = "SceneOutput";
+  const outputs = SceneOutputsContext();
+  if (outputs === null) throw new Error(`${component} must be placed inside a Scene3D`);
+  const of = (): string => {
+    const name = read(props.of);
+    const known = outputs.known();
+    if (known.includes(name)) return name;
+    const has = known.length === 0 ? "it names none in outputs" : `only ${known.join(", ")}`;
+    throw new Error(`${component}: the Scene3D has no output "${name}", ${has}`);
+  };
+  of();
+  return outputs.picture(of, () => ({ position: "absolute", left: 0, top: 0, ...outputs.size(), ...read(props.style) }));
 }
 
 type Part = () => string | null;

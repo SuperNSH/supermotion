@@ -58,5 +58,6 @@
   ["portal to another room",["Scene3D.output"]],
   ["bend a 3d model",["shaderMaterial"]],
   ["sparks that bounce on the ground in 3d",["Emitter3D"]],
-  ["smoke cut by the floor in 3d",["Emitter3D.soft","Sprite3D.soft"]]
+  ["smoke cut by the floor in 3d",["Emitter3D.soft","Sprite3D.soft"]],
+  ["reuse one 3d render for a normal pass",["Scene3D.outputs","SceneOutput"]]
 ]

@@ -60,6 +60,11 @@ test("live preview renders a Scene3D error viewport instead of an empty box when
   expect(app.texts().some((t) => t.includes("supermotion preview"))).toBe(true);
 });
 
+test("the preview shows a viewport for the scene and one for each SceneOutput", async () => {
+  const app = await open("./scene_output.tsx", { width: 1175, height: 800, platform: "macos" });
+  await app.waitUntil(() => app.count("id:scene3d-preview-error") === 2, { timeout: 3000 });
+});
+
 test("preview studio with no Scene3D mounts no preview viewport", async () => {
   const app = await open("./studio.tsx", { width: 1175, height: 800, platform: "macos" });
   expect(app.count("id:scene3d-preview-image")).toBe(0);

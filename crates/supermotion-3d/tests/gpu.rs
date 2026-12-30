@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use graphics_card::device;
-use supermotion_3d::gpu::{GpuRenderer, render_gpu};
+use supermotion_3d::gpu::{GpuImage, GpuRenderer, render_gpu};
 use supermotion_3d::{
     AlphaMode, Blending, Bloom, Dof, EnvMap, Environment, Fog, FontBook, GodRays, Image, Instance, LensBend, Light,
     LightKind, Material, Mesh, Object, Output, PathTrace, PostFx, Result, Scene, ShaderMaterial, Ssao, SurfaceMap,
@@ -253,13 +253,7 @@ fn the_gpu_renderer_matches_the_cpu_on_fog_bloom_tone_mapping_and_a_shadow_catch
     Ok(())
 }
 
-#[test]
-fn the_gpu_renderer_matches_the_cpu_on_every_side_output() -> Result<()> {
-    let Some((device, queue)) = device() else {
-        return Ok(());
-    };
-    let outputs =
-        [Output::Depth { near: 2.0, far: 9.0 }, Output::Normal, Output::ObjectId, Output::Matte { ids: vec![2] }];
+fn side_output_scene() -> Result<Scene> {
     let mut scene = Scene::default();
     scene.camera.position = Vec3::new(1.5, 1.5, 4.5);
     scene.antialias = 2;
@@ -295,6 +289,57 @@ fn the_gpu_renderer_matches_the_cpu_on_every_side_output() -> Result<()> {
         },
     ];
     scene.object_ids = vec![1, 2, 3, 4];
+    Ok(scene)
+}
+
+#[test]
+fn named_outputs_of_one_draw_are_the_pictures_the_gpu_draws_alone() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let outputs = [
+        Output::Normal,
+        Output::Depth { near: 2.0, far: 9.0 },
+        Output::Matte { ids: vec![1] },
+        Output::Matte { ids: vec![2, 3] },
+        Output::Matte { ids: vec![4] },
+        Output::ObjectId,
+    ];
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    let read = |image: &GpuImage| image.read(&device, &queue).map(|image| image.rgba);
+    let bend = LensBend::Radial { k1: -0.2, k2: 0.0 };
+    for (antialias, lens, frames) in [(1, None, 1), (2, None, 1), (4, None, 1), (2, Some(bend), 1), (2, None, 3)] {
+        let mut scene = side_output_scene()?;
+        (scene.antialias, scene.lens) = (antialias, lens);
+        let label = format!("antialias {antialias}, lens {lens:?}, {frames} frames");
+        let draw = |scene: &Scene| renderer.encode_and_submit_scenes(&vec![scene; frames], 160, 120);
+        let picture = read(&draw(&scene)?)?;
+        let mut named = scene.clone();
+        named.outputs = outputs.iter().enumerate().map(|(at, output)| (format!("o{at}"), output.clone())).collect();
+        let drawn = renderer.encode_and_submit_outputs(&vec![&named; frames], 160, 120)?;
+        assert_eq!(drawn.len(), 1 + outputs.len(), "{label}");
+        assert!(read(&drawn[0])? == picture, "{label}: the picture itself");
+        for (output, image) in outputs.iter().zip(&drawn[1..]) {
+            scene.output = output.clone();
+            let (alone, shared) = (read(&draw(&scene)?)?, read(image)?);
+            if *output == Output::ObjectId {
+                assert!(shared == alone, "{label}: ids are exact");
+            }
+            let db = psnr(&shared, &alone);
+            assert!(db >= 50.0, "{label}: {output:?} is {db:.2} dB from the picture drawn alone");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_gpu_renderer_matches_the_cpu_on_every_side_output() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let outputs =
+        [Output::Depth { near: 2.0, far: 9.0 }, Output::Normal, Output::ObjectId, Output::Matte { ids: vec![2] }];
+    let mut scene = side_output_scene()?;
     for (output, antialias) in outputs.iter().flat_map(|output| [(output, 1), (output, 2)]) {
         scene.output = output.clone();
         scene.antialias = antialias;
