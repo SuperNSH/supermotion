@@ -3,14 +3,14 @@ use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
-    io::{ErrorKind, Read},
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
     process::{ChildStdout, Command, ExitStatus, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -21,9 +21,9 @@ use serde_json::Value;
 
 use crate::{
     BufferPool, FrameSize, MediaError, USER_LOG_TARGET,
-    ffmpeg::{FfmpegProcess, ffmpeg_binary},
+    ffmpeg::{FfmpegProcess, ffmpeg_binary, ffmpeg_encoders},
     picture::{Developer, Picture, View},
-    planes::{Chroma, Colour, Converter, PlaneFormat, PlanePacking, Planes, Siting, YuvMatrix, stretch_rows},
+    planes::{Chroma, Colour, Converter, PlaneFormat, PlanePacking, Planes, Siting, YuvMatrix},
     probe::{ffprobe_binary, ffprobe_error, number, number_f64, parse_fps, text},
     tone::{DEFAULT_PEAK_NITS, ToneMapping, Transfer},
     util::stderr_tail,
@@ -884,16 +884,52 @@ fn platform_hw_decode_candidates() -> &'static [HwDecodeBackend] {
     }
 }
 
-fn live_probe_hw_decoder(binary: &str, sample_clip: Option<&Path>, backend: HwDecodeBackend, use_cuvid: bool) -> bool {
+struct ProbeClip {
+    file: tempfile::NamedTempFile,
+    codec: &'static str,
+}
+
+fn probe_clip_candidates(listed: Option<&HashSet<String>>) -> Vec<(&'static str, &'static str, &'static str)> {
+    const ALL: &[(&str, &str, &str)] = &[
+        ("libx264", "h264", ".mp4"),
+        ("libopenh264", "h264", ".mp4"),
+        ("h264_videotoolbox", "h264", ".mp4"),
+        ("h264_nvenc", "h264", ".mp4"),
+        ("h264_qsv", "h264", ".mp4"),
+        ("h264_amf", "h264", ".mp4"),
+        ("h264_mf", "h264", ".mp4"),
+        ("libx265", "hevc", ".mp4"),
+        ("hevc_videotoolbox", "hevc", ".mp4"),
+        ("hevc_nvenc", "hevc", ".mp4"),
+        ("libvpx-vp9", "vp9", ".webm"),
+        ("mpeg4", "mpeg4", ".mp4"),
+    ];
+    let mut out: Vec<_> = match listed {
+        Some(encoders) => ALL.iter().copied().filter(|(enc, _, _)| encoders.contains(*enc)).collect(),
+        None => ALL.to_vec(),
+    };
+    out.push(("rawvideo", "rawvideo", ".nut"));
+    out
+}
+
+fn live_probe_hw_decoder(
+    binary: &str,
+    sample_clip: Option<&ProbeClip>,
+    backend: HwDecodeBackend,
+    use_cuvid: bool,
+) -> bool {
     let Some(clip) = sample_clip else {
         return false;
     };
+    if use_cuvid && cuvid_decoder_for(clip.codec).is_none() {
+        return false;
+    }
     let sel =
-        HwDecodeSelection { backend, plane_format: HwDecodePlaneFormat::Nv12, use_cuvid, codec: "h264".to_owned() };
+        HwDecodeSelection { backend, plane_format: HwDecodePlaneFormat::Nv12, use_cuvid, codec: clip.codec.to_owned() };
     let mut command = Command::new(binary);
     command.args(["-hide_banner", "-loglevel", "error"]);
     command.args(sel.input_arguments());
-    command.arg("-i").arg(clip);
+    command.arg("-i").arg(clip.file.path());
     command.args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1"]);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
@@ -907,32 +943,57 @@ fn live_probe_hw_decoder(binary: &str, sample_clip: Option<&Path>, backend: HwDe
     process.wait(Some(HW_DECODE_PROBE_TIMEOUT)).is_ok_and(|status| status.success())
 }
 
-fn make_probe_clip(binary: &str) -> Option<tempfile::NamedTempFile> {
-    let clip = tempfile::Builder::new().prefix("nsh-hwdec-probe-").suffix(".mp4").tempfile().ok()?;
-    let output = Command::new(binary)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            &format!("color=c=black:s={HW_DECODE_PROBE_SIZE}x{HW_DECODE_PROBE_SIZE}:d=0.1:r=10"),
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-frames:v",
-            "1",
-        ])
-        .arg(clip.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    output.status.success().then_some(clip)
+fn make_probe_clip(binary: &str) -> Option<ProbeClip> {
+    let frame_bytes = (HW_DECODE_PROBE_SIZE as usize) * (HW_DECODE_PROBE_SIZE as usize) * 3 / 2;
+    let size = format!("{HW_DECODE_PROBE_SIZE}x{HW_DECODE_PROBE_SIZE}");
+    for (encoder, codec, suffix) in probe_clip_candidates(ffmpeg_encoders()) {
+        let Ok(clip) = tempfile::Builder::new().prefix("nsh-hwdec-probe-").suffix(suffix).tempfile() else {
+            continue;
+        };
+        let mut command = Command::new(binary);
+        command
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "yuv420p",
+                "-s",
+                &size,
+                "-r",
+                "10",
+                "-i",
+                "pipe:0",
+                "-c:v",
+                encoder,
+                "-pix_fmt",
+                "yuv420p",
+                "-frames:v",
+                "1",
+            ])
+            .arg(clip.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        command.process_group(0);
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        let Ok(mut child) = command.spawn() else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&vec![0u8; frame_bytes]);
+        }
+        let process = FfmpegProcess::new(child);
+        if process.wait(Some(HW_DECODE_PROBE_TIMEOUT)).is_ok_and(|status| status.success()) {
+            return Some(ProbeClip { file: clip, codec });
+        }
+    }
+    None
 }
 
 pub fn probe_hw_decoders() -> &'static HwDecodeProbe {
@@ -958,9 +1019,8 @@ pub fn probe_hw_decoders() -> &'static HwDecodeProbe {
             .map(|out| parse_cuvid_decoders(&out.stdout))
             .unwrap_or_default();
         let clip = make_probe_clip(&binary);
-        let clip_path = clip.as_ref().map(tempfile::NamedTempFile::path);
         probe_hw_decoders_with(&hwaccels, &cuvid_decoders, platform_hw_decode_candidates(), |backend, cuvid| {
-            live_probe_hw_decoder(&binary, clip_path, backend, cuvid)
+            live_probe_hw_decoder(&binary, clip.as_ref(), backend, cuvid)
         })
     })
 }
@@ -1068,6 +1128,16 @@ impl VideoSource {
     pub fn configure_hw_decode(&mut self, mode: DecodeMode, preferred: HwDecodeBackend) -> Result<(), MediaError> {
         self.decode_mode = mode;
         if self.info.native {
+            self.hw_decode = None;
+            return Ok(());
+        }
+        if self.developer.is_none() {
+            if mode == DecodeMode::StrictHardware {
+                return Err(MediaError::native(format!(
+                    "hardware decode skipped for {} ({}): pixel format lacks planar YUV developer",
+                    self.info.codec, self.info.pix_fmt
+                )));
+            }
             self.hw_decode = None;
             return Ok(());
         }
@@ -1373,27 +1443,6 @@ struct Decoded {
     made: Vec<(View, Picture)>,
 }
 
-fn develop_hw_planes(
-    planes: Planes,
-    stretched_width: Option<u32>,
-    packing: PlanePacking,
-    raw: &[u8],
-    view: View,
-    pool: &BufferPool,
-) -> Picture {
-    let converter = Converter::new_packed(planes, view.tone, packing);
-    let (width, height) = (planes.width as u32 >> view.level, planes.height as u32 >> view.level);
-    let mut rgba = pool.take(converter.output_len(view.level));
-    converter.convert(raw, view.level, &mut rgba);
-    let Some(stretched) = stretched_width else {
-        return Picture::pooled(width, height, rgba, pool);
-    };
-    let mut wide = pool.take(stretched as usize * height as usize * 4);
-    stretch_rows(&rgba, width as usize, stretched as usize, &mut wide);
-    pool.give(rgba);
-    Picture::pooled(stretched, height, wide, pool)
-}
-
 impl Decoded {
     fn new(
         source: &VideoSource,
@@ -1409,12 +1458,8 @@ impl Decoded {
             return Self { raw: None, hw_packing: None, made: vec![(View::default(), picture)] };
         };
         let made = (index >= demand.from).then(|| {
-            let picture = match (hw_packing, source.info.planes) {
-                (Some(packing), Some(planes)) => {
-                    develop_hw_planes(planes, source.info.stretched_width, packing, &bytes, demand.view, rgba_pool)
-                }
-                _ => developer.develop(&bytes, demand.view, rgba_pool),
-            };
+            let packing = hw_packing.unwrap_or(PlanePacking::Planar);
+            let picture = developer.develop_packed(&bytes, demand.view, packing, rgba_pool);
             (demand.view, picture)
         });
         Self {
@@ -1429,12 +1474,8 @@ impl Decoded {
             return Some(picture.clone());
         }
         let (developer, raw) = (source.developer.as_ref()?, self.raw.as_ref()?);
-        let picture = match (self.hw_packing, source.info.planes) {
-            (Some(packing), Some(planes)) => {
-                develop_hw_planes(planes, source.info.stretched_width, packing, &raw.bytes, view, &raw.rgba_pool)
-            }
-            _ => developer.develop(&raw.bytes, view, &raw.rgba_pool),
-        };
+        let packing = self.hw_packing.unwrap_or(PlanePacking::Planar);
+        let picture = developer.develop_packed(&raw.bytes, view, packing, &raw.rgba_pool);
         self.made.push((view, picture.clone()));
         Some(picture)
     }
@@ -1503,7 +1544,20 @@ struct Feed {
     generation: u64,
     frames: Option<Receiver<Frame>>,
     worker: Option<JoinHandle<()>>,
+    hw_failed: Arc<AtomicBool>,
     next: usize,
+}
+
+struct ReadAheadContext {
+    source: VideoSource,
+    start: usize,
+    demand: Arc<Mutex<Demand>>,
+    sender: SyncSender<Frame>,
+    killer: DecoderKill,
+    generation: u64,
+    raw_pool: BufferPool,
+    rgba_pool: BufferPool,
+    hw_failed: Arc<AtomicBool>,
 }
 
 impl Feed {
@@ -1519,25 +1573,23 @@ impl Feed {
     ) -> Result<Self, MediaError> {
         let decoder = Frames::open(source, start, killer, generation)?;
         let process = decoder.process();
-        let worker_killer = killer.clone();
         let demand = Arc::new(Mutex::new(demand));
-        let (read_source, read_demand) = (source.clone(), Arc::clone(&demand));
+        let hw_failed = Arc::new(AtomicBool::new(false));
         let (sender, frames) = mpsc::sync_channel(ahead);
+        let ctx = ReadAheadContext {
+            source: source.clone(),
+            start,
+            demand: Arc::clone(&demand),
+            sender,
+            killer: killer.clone(),
+            generation,
+            raw_pool,
+            rgba_pool,
+            hw_failed: Arc::clone(&hw_failed),
+        };
         let worker = thread::Builder::new()
             .name("nsh-media-read-ahead".into())
-            .spawn(move || {
-                read_ahead(
-                    decoder,
-                    &read_source,
-                    start,
-                    &read_demand,
-                    &sender,
-                    worker_killer,
-                    generation,
-                    raw_pool,
-                    rgba_pool,
-                );
-            })
+            .spawn(move || read_ahead(decoder, ctx))
             .map_err(|error| MediaError::io("spawn the read-ahead thread", error))?;
         Ok(Self {
             demand,
@@ -1546,6 +1598,7 @@ impl Feed {
             generation,
             frames: Some(frames),
             worker: Some(worker),
+            hw_failed,
             next: start,
         })
     }
@@ -1588,65 +1641,48 @@ impl Feed {
     }
 }
 
-#[allow(clippy::too_many_arguments, reason = "the state of one thread")]
-fn read_ahead(
-    decoder: Frames,
-    source: &VideoSource,
-    start: usize,
-    demand: &Mutex<Demand>,
-    sender: &SyncSender<Frame>,
-    killer: DecoderKill,
-    generation: u64,
-    raw_pool: BufferPool,
-    rgba_pool: BufferPool,
-) {
-    read_ahead_with(decoder, source, start, demand, sender, killer.clone(), generation, raw_pool, rgba_pool, || {
-        Decoder::open_with_hw(source, start, &killer, generation, None).map(Frames::Ffmpeg)
+fn read_ahead(decoder: Frames, ctx: ReadAheadContext) {
+    let source = ctx.source.clone();
+    let start = ctx.start;
+    let killer = ctx.killer.clone();
+    let generation = ctx.generation;
+    read_ahead_with(decoder, &ctx, move || {
+        Decoder::open_with_hw(&source, start, &killer, generation, None).map(Frames::Ffmpeg)
     });
 }
 
-#[allow(clippy::too_many_arguments, reason = "the state of one thread")]
-fn read_ahead_with(
-    mut decoder: Frames,
-    source: &VideoSource,
-    start: usize,
-    demand: &Mutex<Demand>,
-    sender: &SyncSender<Frame>,
-    killer: DecoderKill,
-    generation: u64,
-    raw_pool: BufferPool,
-    rgba_pool: BufferPool,
-    open_sw: impl FnOnce() -> Result<Frames, MediaError>,
-) {
+fn read_ahead_with(mut decoder: Frames, ctx: &ReadAheadContext, open_sw: impl FnOnce() -> Result<Frames, MediaError>) {
+    let source = &ctx.source;
     let mut hw_packing = source.hw_decode.as_ref().map(|hw| hw.plane_format.packing());
     let frame_len = source.raw_len();
-    let frame_pool = if source.developer.is_some() { &raw_pool } else { &rgba_pool };
-    let mut index = start;
+    let frame_pool = if source.developer.is_some() { &ctx.raw_pool } else { &ctx.rgba_pool };
+    let mut index = ctx.start;
     let mut open_sw = Some(open_sw);
     loop {
-        if killer.generation() != generation {
-            let _ = sender.try_send(Err(decode_cancelled()));
+        if ctx.killer.generation() != ctx.generation {
+            let _ = ctx.sender.try_send(Err(decode_cancelled()));
             return;
         }
         let mut buffer = frame_pool.take(frame_len);
         let frame = match decoder.read_into(&mut buffer) {
             Ok(true) => {
-                let demand = *demand.lock().unwrap_or_else(PoisonError::into_inner);
-                Ok((index, Decoded::new(source, buffer, demand, index, &raw_pool, &rgba_pool, hw_packing)))
+                let demand = *ctx.demand.lock().unwrap_or_else(PoisonError::into_inner);
+                Ok((index, Decoded::new(source, buffer, demand, index, &ctx.raw_pool, &ctx.rgba_pool, hw_packing)))
             }
             Ok(false) => {
                 frame_pool.give(buffer);
-                if killer.generation() != generation {
-                    let _ = sender.try_send(Err(decode_cancelled()));
+                if ctx.killer.generation() != ctx.generation {
+                    let _ = ctx.sender.try_send(Err(decode_cancelled()));
                 }
                 return;
             }
             Err(error) => {
-                if index == start
+                if index == ctx.start
                     && source.hw_decode.is_some()
                     && source.decode_mode == DecodeMode::Auto
                     && let Some(open_sw) = open_sw.take()
                 {
+                    ctx.hw_failed.store(true, Ordering::Release);
                     log::warn!(
                         target: USER_LOG_TARGET,
                         "Hardware video decode failed ({error}); falling back to deterministic CPU decode"
@@ -1655,11 +1691,14 @@ fn read_ahead_with(
                         let mut sw_buf = frame_pool.take(frame_len);
                         let retry = match sw_decoder.read_into(&mut sw_buf) {
                             Ok(true) => {
-                                let demand = *demand.lock().unwrap_or_else(PoisonError::into_inner);
+                                let demand = *ctx.demand.lock().unwrap_or_else(PoisonError::into_inner);
                                 hw_packing = None;
                                 decoder = sw_decoder;
                                 frame_pool.give(buffer);
-                                Ok((index, Decoded::new(source, sw_buf, demand, index, &raw_pool, &rgba_pool, None)))
+                                Ok((
+                                    index,
+                                    Decoded::new(source, sw_buf, demand, index, &ctx.raw_pool, &ctx.rgba_pool, None),
+                                ))
                             }
                             Ok(false) => {
                                 frame_pool.give(buffer);
@@ -1672,12 +1711,12 @@ fn read_ahead_with(
                                 Err(sw_err)
                             }
                         };
-                        if killer.generation() != generation {
-                            let _ = sender.try_send(Err(decode_cancelled()));
+                        if ctx.killer.generation() != ctx.generation {
+                            let _ = ctx.sender.try_send(Err(decode_cancelled()));
                             return;
                         }
                         let failed = retry.is_err();
-                        if sender.send(retry).is_err() || failed {
+                        if ctx.sender.send(retry).is_err() || failed {
                             return;
                         }
                         index += 1;
@@ -1688,12 +1727,12 @@ fn read_ahead_with(
                 Err(error)
             }
         };
-        if killer.generation() != generation {
-            let _ = sender.try_send(Err(decode_cancelled()));
+        if ctx.killer.generation() != ctx.generation {
+            let _ = ctx.sender.try_send(Err(decode_cancelled()));
             return;
         }
         let failed = frame.is_err();
-        if sender.send(frame).is_err() || failed {
+        if ctx.sender.send(frame).is_err() || failed {
             return;
         }
         index += 1;
@@ -1755,6 +1794,7 @@ pub struct Decoders {
     ahead: usize,
     decode_mode: DecodeMode,
     hw_backend: HwDecodeBackend,
+    hw_resolved: HashMap<PathBuf, Option<HwDecodeSelection>>,
     readers: Vec<Reader>,
     raw_pool: BufferPool,
     rgba_pool: BufferPool,
@@ -1773,6 +1813,7 @@ impl Decoders {
             ahead: READ_AHEAD,
             decode_mode: DecodeMode::SoftwareOnly,
             hw_backend: HwDecodeBackend::Auto,
+            hw_resolved: HashMap::new(),
             readers: Vec::new(),
             raw_pool: BufferPool::default(),
             rgba_pool: BufferPool::default(),
@@ -1785,7 +1826,21 @@ impl Decoders {
     pub fn with_hw_decode(mut self, mode: DecodeMode, backend: HwDecodeBackend) -> Self {
         self.decode_mode = mode;
         self.hw_backend = backend;
+        self.hw_resolved.clear();
         self
+    }
+
+    fn resolve_cached_hw_decode(&mut self, source: &VideoSource) -> Result<Option<HwDecodeSelection>, MediaError> {
+        if self.decode_mode == DecodeMode::SoftwareOnly || source.decode_mode != DecodeMode::SoftwareOnly {
+            return Ok(source.hw_decode.clone());
+        }
+        if let Some(cached) = self.hw_resolved.get(source.path()) {
+            return Ok(cached.clone());
+        }
+        let mut cloned = source.clone();
+        cloned.configure_hw_decode(self.decode_mode, self.hw_backend)?;
+        self.hw_resolved.insert(source.path().to_path_buf(), cloned.hw_decode.clone());
+        Ok(cloned.hw_decode)
     }
 
     pub fn decode_mode(&self) -> DecodeMode {
@@ -1836,15 +1891,6 @@ impl Decoders {
 
     pub fn picture(&mut self, source: &VideoSource, k: usize, view: View) -> Result<Picture, MediaError> {
         self.ensure_active()?;
-        let effective_source =
-            if self.decode_mode != DecodeMode::SoftwareOnly && source.decode_mode == DecodeMode::SoftwareOnly {
-                let mut cloned = source.clone();
-                cloned.configure_hw_decode(self.decode_mode, self.hw_backend)?;
-                std::borrow::Cow::Owned(cloned)
-            } else {
-                std::borrow::Cow::Borrowed(source)
-            };
-        let source = effective_source.as_ref();
         let k = k.min(source.info().frames().saturating_sub(1));
         let view = source.nearest(view);
         self.stamp += 1;
@@ -1877,6 +1923,7 @@ impl Decoders {
 
     pub fn forget(&mut self, path: &Path) {
         self.readers.retain(|reader| reader.source.path() != path);
+        self.hw_resolved.remove(path);
     }
 
     pub fn end_pass(&mut self) {
@@ -1977,16 +2024,22 @@ impl Decoders {
         demand: Demand,
         window: usize,
     ) -> Result<(), MediaError> {
-        let start = source.info().decode_start(k);
-        let frame_len = source.held_len(demand.view);
+        let hw_decode = self.resolve_cached_hw_decode(source)?;
+        let mut effective = source.clone();
+        if self.decode_mode != DecodeMode::SoftwareOnly && effective.decode_mode == DecodeMode::SoftwareOnly {
+            effective.decode_mode = self.decode_mode;
+            effective.hw_decode = hw_decode;
+        }
+        let start = effective.info().decode_start(k);
+        let frame_len = effective.held_len(demand.view);
         let ahead = self.read_ahead_frames(slot, frame_len);
         let reader = &mut self.readers[slot];
         reader.feed = None;
         reader.window.clear();
-        reader.source = source.clone();
+        reader.source = effective.clone();
         reader.window_len = (window / frame_len.max(1)).clamp(MIN_WINDOW, MAX_WINDOW);
         reader.feed = Some(Feed::open(
-            source,
+            &effective,
             start,
             demand,
             &self.killer,
@@ -2009,14 +2062,25 @@ impl Decoders {
     }
 
     fn advance(&mut self, slot: usize, target: usize, demand: Demand) -> Result<(), MediaError> {
-        let reader = &mut self.readers[slot];
-        while let Some(feed) = reader.feed.as_mut().filter(|feed| feed.next <= target) {
-            feed.expect(demand);
-            let Some((index, decoded)) = feed.next_frame()? else {
-                reader.feed = None;
-                break;
-            };
-            reader.push(index, decoded);
+        let mut failed_path = None;
+        {
+            let reader = &mut self.readers[slot];
+            while let Some(feed) = reader.feed.as_mut().filter(|feed| feed.next <= target) {
+                feed.expect(demand);
+                let next = feed.next_frame();
+                if feed.hw_failed.load(Ordering::Acquire) {
+                    failed_path = Some(reader.source.path().to_path_buf());
+                    reader.source.hw_decode = None;
+                }
+                let Some((index, decoded)) = next? else {
+                    reader.feed = None;
+                    break;
+                };
+                reader.push(index, decoded);
+            }
+        }
+        if let Some(path) = failed_path {
+            self.hw_resolved.insert(path, None);
         }
         Ok(())
     }
@@ -2281,6 +2345,18 @@ mod tests {
     }
 
     #[test]
+    fn probe_clip_candidates_fall_back_past_libx264_to_other_encoders_and_rawvideo() {
+        let no_x264: HashSet<String> = ["libopenh264", "mpeg4"].into_iter().map(str::to_owned).collect();
+        let candidates = probe_clip_candidates(Some(&no_x264));
+        assert_eq!(candidates[0], ("libopenh264", "h264", ".mp4"));
+        assert_eq!(candidates[1], ("mpeg4", "mpeg4", ".mp4"));
+        assert_eq!(*candidates.last().unwrap(), ("rawvideo", "rawvideo", ".nut"));
+
+        let empty: HashSet<String> = HashSet::new();
+        assert_eq!(probe_clip_candidates(Some(&empty)), vec![("rawvideo", "rawvideo", ".nut")]);
+    }
+
+    #[test]
     fn live_probe_rejects_backend_when_probe_clip_is_none() {
         assert!(!live_probe_hw_decoder("ffmpeg", None, HwDecodeBackend::VideoToolbox, false));
         assert!(!live_probe_hw_decoder("ffmpeg", None, HwDecodeBackend::Nvdec, true));
@@ -2364,24 +2440,20 @@ mod tests {
             let hw_frames = Frames::Mock(VecDeque::from([Err(MediaError::ffmpeg_failed("hw failed", "init"))]));
             let sw_frames = Frames::Mock(VecDeque::from([Ok(f0.clone()), Ok(f1.clone()), Ok(f2.clone())]));
 
-            let thread_source = source.clone();
-            let thread_demand = Arc::clone(&demand);
-            let thread_killer = killer.clone();
-            let thread_raw = raw_pool.clone();
-            let thread_rgba = rgba_pool.clone();
+            let hw_failed = Arc::new(AtomicBool::new(false));
+            let ctx = ReadAheadContext {
+                source: source.clone(),
+                start: 0,
+                demand: Arc::clone(&demand),
+                sender,
+                killer: killer.clone(),
+                generation,
+                raw_pool: raw_pool.clone(),
+                rgba_pool: rgba_pool.clone(),
+                hw_failed: Arc::clone(&hw_failed),
+            };
             let worker = thread::spawn(move || {
-                read_ahead_with(
-                    hw_frames,
-                    &thread_source,
-                    0,
-                    &thread_demand,
-                    &sender,
-                    thread_killer,
-                    generation,
-                    thread_raw,
-                    thread_rgba,
-                    move || Ok(sw_frames),
-                );
+                read_ahead_with(hw_frames, &ctx, move || Ok(sw_frames));
             });
 
             let feed = Feed {
@@ -2391,6 +2463,7 @@ mod tests {
                 generation,
                 frames: Some(receiver),
                 worker: Some(worker),
+                hw_failed: Arc::clone(&hw_failed),
                 next: 0,
             };
             let mut reader = Reader {
@@ -2405,28 +2478,42 @@ mod tests {
                 reader.push(index, decoded);
             }
             reader.feed = None;
+            assert!(hw_failed.load(Ordering::Acquire));
 
             let ref_pool = BufferPool::default();
             let ref_dev = source.developer.as_ref().unwrap();
             let down_view = View { level: 1, tone: ToneMapping::Auto };
 
             let p0 = reader.picture(0, View::default()).unwrap();
-            let expected0 = ref_dev.develop(&f0, View::default(), &ref_pool);
+            let expected0 = ref_dev.develop_packed(&f0, View::default(), PlanePacking::Planar, &ref_pool);
             assert_eq!(p0.rgba().as_slice(), expected0.rgba().as_slice());
 
             let p1 = reader.picture(1, View::default()).unwrap();
-            let expected1 = ref_dev.develop(&f1, View::default(), &ref_pool);
+            let expected1 = ref_dev.develop_packed(&f1, View::default(), PlanePacking::Planar, &ref_pool);
             assert_eq!(p1.rgba().as_slice(), expected1.rgba().as_slice());
-            let wrong1 = develop_hw_planes(planes, None, hw_plane_format.packing(), &f1, View::default(), &ref_pool);
+            let wrong1 = ref_dev.develop_packed(&f1, View::default(), hw_plane_format.packing(), &ref_pool);
             assert_ne!(p1.rgba().as_slice(), wrong1.rgba().as_slice());
 
             let p1_down = reader.picture(1, down_view).unwrap();
-            let expected1_down = ref_dev.develop(&f1, down_view, &ref_pool);
+            let expected1_down = ref_dev.develop_packed(&f1, down_view, PlanePacking::Planar, &ref_pool);
             assert_eq!(p1_down.rgba().as_slice(), expected1_down.rgba().as_slice());
 
             let p2 = reader.picture(2, View::default()).unwrap();
-            let expected2 = ref_dev.develop(&f2, View::default(), &ref_pool);
+            let expected2 = ref_dev.develop_packed(&f2, View::default(), PlanePacking::Planar, &ref_pool);
             assert_eq!(p2.rgba().as_slice(), expected2.rgba().as_slice());
         }
+    }
+
+    #[test]
+    fn decoders_cache_hw_decode_resolution_per_path_and_forget_clears_it() {
+        let clip = source(vec![0.0, 0.04], vec![0]);
+        let mut decoders =
+            Decoders::new(DecoderKill::default(), 1).with_hw_decode(DecodeMode::Auto, HwDecodeBackend::Auto);
+        assert!(decoders.hw_resolved.is_empty());
+        assert_eq!(decoders.resolve_cached_hw_decode(&clip).unwrap(), None);
+        assert!(decoders.hw_resolved.contains_key(clip.path()));
+        assert_eq!(decoders.resolve_cached_hw_decode(&clip).unwrap(), None);
+        decoders.forget(clip.path());
+        assert!(!decoders.hw_resolved.contains_key(clip.path()));
     }
 }

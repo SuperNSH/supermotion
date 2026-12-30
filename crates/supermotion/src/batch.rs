@@ -35,6 +35,7 @@ pub(crate) struct BatchJob {
     pub allow_software_gpu: bool,
     pub concurrency: Option<usize>,
     pub spherical: Option<SphericalProjection>,
+    pub system_fonts: bool,
     pub skip_existing: bool,
     pub keep_going: bool,
     pub cancel: Cancel,
@@ -59,6 +60,7 @@ impl BatchJob {
             allow_software_gpu: false,
             concurrency: None,
             spherical: None,
+            system_fonts: false,
             skip_existing: false,
             keep_going: false,
             cancel: Cancel::new(),
@@ -125,7 +127,7 @@ pub(crate) fn run(job: &BatchJob, mut report: impl FnMut(&Outcome)) -> Result<Su
             &job.entry,
             &CompileOptions { extensions: job.extensions.clone(), studio: true, ..CompileOptions::default() },
         )?);
-        let setup = SharedRenderSetup::new(false, job.renderer, job.allow_software_gpu)?;
+        let setup = SharedRenderSetup::new(job.system_fonts, job.renderer, job.allow_software_gpu)?;
         Some((bundle, setup))
     } else {
         None
@@ -186,6 +188,7 @@ fn render_row(
     render_job.allow_software_gpu = job.allow_software_gpu;
     render_job.concurrency = job.concurrency;
     render_job.spherical = job.spherical;
+    render_job.system_fonts = job.system_fonts;
     render_job.scale = job.scale;
     render_job.props = Some(row.props.clone());
     render_with_setup(&render_job, bundle, setup, |_| {})
@@ -514,5 +517,13 @@ mod tests {
         let other = dir.path().join("rows.txt");
         std::fs::write(&other, "{}").unwrap();
         assert!(load_rows(&other).is_err());
+    }
+
+    #[test]
+    fn batch_job_defaults_system_fonts_false_and_preserves_opt_in() {
+        let mut job = BatchJob::new("video.tsx", "rows.jsonl", "out/{id}.mp4");
+        assert!(!job.system_fonts);
+        job.system_fonts = true;
+        assert!(job.system_fonts);
     }
 }

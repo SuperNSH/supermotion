@@ -2522,7 +2522,7 @@ struct Bitmap {
 
 enum Reader {
     Images(Vec<(u32, PathBuf)>),
-    Video { source: VideoSource, decoders: Decoders, frames: u32 },
+    Video { source: VideoSource, decoders: Box<Decoders>, frames: u32 },
 }
 
 impl Reader {
@@ -2558,7 +2558,7 @@ impl Reader {
             let killer = DecoderKill::default();
             let source = VideoSource::open(path, &killer)?;
             let frames = source.info().frames() as u32;
-            Ok(Self::Video { source, decoders: Decoders::new(killer, 2), frames })
+            Ok(Self::Video { source, decoders: Box::new(Decoders::new(killer, 2)), frames })
         }
     }
 

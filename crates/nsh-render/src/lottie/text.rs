@@ -1,6 +1,7 @@
 use std::{
+    cell::RefCell,
     collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
 
 use serde_json::Value;
@@ -21,8 +22,33 @@ use super::{
 use crate::{
     emoji,
     fonts::{FontRegistry, FontSet},
-    text::{NATURAL_WIDTH, ParagraphSpec, RunStyle, TextRun, TextShape, TextShaper, TextStroke, paragraph_from_spec},
+    text::{NATURAL_WIDTH, ParagraphSpec, RunStyle, TextRun, TextStroke, paragraph_from_spec},
 };
+
+thread_local! {
+    static FONT_SET_CACHE: RefCell<Vec<(Weak<FontRegistry>, FontSet)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_cached_font_set<R>(registry: &Arc<FontRegistry>, f: impl FnOnce(&FontSet) -> R) -> R {
+    FONT_SET_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.retain(|(weak, _)| weak.strong_count() > 0);
+        if let Some(pos) =
+            cache.iter().position(|(weak, _)| weak.upgrade().is_some_and(|held| Arc::ptr_eq(&held, registry)))
+        {
+            let entry = cache.remove(pos);
+            cache.push(entry);
+        } else {
+            if cache.len() >= 8 {
+                cache.remove(0);
+            }
+            cache.push((Arc::downgrade(registry), FontSet::new(registry.system_fonts())));
+        }
+        let font_set = &mut cache.last_mut().expect("cached font set").1;
+        font_set.sync(registry, registry.version());
+        f(font_set)
+    })
+}
 
 const CHAR_UNITS: f64 = 100.0;
 const LINE_HEIGHT: f64 = 1.2;
@@ -624,21 +650,12 @@ impl TextDef {
             _ => nsh_core::TextAlign::Left,
         };
         let max_width = doc.box_size.map(|[w, _]| (w as f32).max(1.0));
-        let shape = TextShape {
-            text: text.clone(),
-            family: Some(face.family.clone()),
-            font_size: doc.size.max(0.0) as f32,
-            font_weight: (*face.style.weight()).clamp(1, 1000) as u16,
-            italic: face.style.slant() != Slant::Upright,
-            variant: nsh_core::FontVariant::default(),
-            variations: nsh_core::FontVariationSettings::default(),
-            letter_spacing: doc.tracking as f32,
-            line_height: doc.line_height.max(0.0) as f32,
-            align,
-            max_width,
-            max_lines: 0,
-        };
-        let shaped = TextShaper::new(registry).shape(&shape, &[]);
+        let font_size = doc.size.max(0.0) as f32;
+        let font_weight = (*face.style.weight()).clamp(1, 1000) as u16;
+        let italic = face.style.slant() != Slant::Upright;
+        let letter_spacing = doc.tracking as f32;
+        let line_height = doc.line_height.max(0.0) as f32;
+        let family: Option<Arc<str>> = Some(Arc::from(face.family.as_str()));
         let animators: Vec<Animated> = self
             .animators
             .iter()
@@ -663,18 +680,19 @@ impl TextDef {
                 (a.clamp(0.0, 1.0) * 255.0).round() as u8,
             ])
         };
-        let mut font_set = FontSet::new(registry.system_fonts());
-        font_set.sync(registry, registry.version());
-        let build_and_paint =
-            |canvas: &skia_safe::Canvas, color: u32, stroke_spec: Option<TextStroke>, at: [f32; 2]| {
-                let run_style = RunStyle {
+        let make_spec = |color: u32, stroke_spec: Option<TextStroke>, no_wrap: bool| ParagraphSpec {
+            text: text.clone(),
+            runs: vec![TextRun {
+                start: 0,
+                end: utf16_total,
+                style: RunStyle {
                     color,
-                    font_size: shape.font_size,
-                    font_weight: shape.font_weight,
-                    family: shape.family.as_deref().map(Arc::<str>::from),
-                    italic: shape.italic,
-                    letter_spacing: shape.letter_spacing,
-                    line_height: shape.line_height,
+                    font_size,
+                    font_weight,
+                    family: family.clone(),
+                    italic,
+                    letter_spacing,
+                    line_height,
                     line_height_multiple: 0.0,
                     underline: false,
                     line_through: false,
@@ -686,62 +704,77 @@ impl TextDef {
                     background: None,
                     baseline_shift: 0.0,
                     hidden: false,
-                };
-                let no_wrap = max_width.is_none() && matches!(align, nsh_core::TextAlign::Left);
-                let spec = ParagraphSpec {
-                    text: text.clone(),
-                    runs: vec![TextRun { start: 0, end: utf16_total, style: run_style }],
-                    align,
-                    max_lines: 0,
-                    ellipsize: nsh_core::EllipsizeMode::Clip,
-                    no_wrap,
-                    rtl,
-                    locale: None,
-                    shadow: None,
-                    strut: None,
-                    stroke: stroke_spec,
-                    placeholders: Vec::new(),
-                };
-                let mut paragraph = paragraph_from_spec(&font_set, &spec);
-                let wrap = max_width.unwrap_or_else(|| if no_wrap { NATURAL_WIDTH } else { shaped.width.max(1.0) });
-                paragraph.layout(wrap);
-                paragraph.paint(canvas, Point::new(at[0], at[1]));
+                },
+            }],
+            align,
+            max_lines: 0,
+            ellipsize: nsh_core::EllipsizeMode::Clip,
+            no_wrap,
+            rtl,
+            locale: None,
+            shadow: None,
+            strut: None,
+            stroke: stroke_spec,
+            placeholders: Vec::new(),
+        };
+        let picture = with_cached_font_set(registry, |font_set| {
+            let measure_no_wrap = max_width.is_none();
+            let measure_wrap = max_width.unwrap_or(NATURAL_WIDTH);
+            let mut measured = paragraph_from_spec(font_set, &make_spec(0xFFFF_FFFF, None, measure_no_wrap));
+            measured.layout(measure_wrap);
+            let shaped_width = if measure_no_wrap {
+                measured.max_intrinsic_width()
+            } else {
+                measured.max_intrinsic_width().min(measure_wrap)
             };
-        let [ox, oy] = if let Some([bx, by]) = doc.box_position.filter(|_| doc.box_size.is_some()) {
-            [bx as f32, by as f32]
-        } else {
-            let x = match doc.justify {
-                1 => -shaped.width,
-                2 => -shaped.width / 2.0,
-                _ => 0.0,
+            let shaped_height = measured.height();
+            let shaped_ascent = measured.alphabetic_baseline();
+            let no_wrap = max_width.is_none() && matches!(align, nsh_core::TextAlign::Left);
+            let paint_wrap = max_width.unwrap_or_else(|| if no_wrap { NATURAL_WIDTH } else { shaped_width.max(1.0) });
+            let build_and_paint =
+                |canvas: &skia_safe::Canvas, color: u32, stroke_spec: Option<TextStroke>, at: [f32; 2]| {
+                    let mut paragraph = paragraph_from_spec(font_set, &make_spec(color, stroke_spec, no_wrap));
+                    paragraph.layout(paint_wrap);
+                    paragraph.paint(canvas, Point::new(at[0], at[1]));
+                };
+            let [ox, oy] = if let Some([bx, by]) = doc.box_position.filter(|_| doc.box_size.is_some()) {
+                [bx as f32, by as f32]
+            } else {
+                let x = match doc.justify {
+                    1 => -shaped_width,
+                    2 => -shaped_width / 2.0,
+                    _ => 0.0,
+                };
+                [x, -shaped_ascent - doc.baseline_shift as f32]
             };
-            [x, -shaped.ascent - doc.baseline_shift as f32]
-        };
-        let pad = (look.stroke_width as f32).max(0.0) + shape.font_size * 0.5 + 4.0;
-        let width = max_width.unwrap_or(shaped.width).max(1.0);
-        let height = shaped.height.max(shape.font_size).max(1.0);
-        let bounds = Rect::from_xywh(ox - pad, oy - pad, width + 2.0 * pad, height + 2.0 * pad);
-        let mut recorder = PictureRecorder::new();
-        let canvas = recorder.begin_recording(bounds, false);
-        let paint_fill = || {
-            if let Some(c) = fill {
-                build_and_paint(canvas, to_u32_rgba(c), None, [ox, oy]);
+            let pad = (look.stroke_width as f32).max(0.0) + font_size * 0.5 + 4.0;
+            let width = max_width.unwrap_or(shaped_width).max(1.0);
+            let height = shaped_height.max(font_size).max(1.0);
+            let bounds = Rect::from_xywh(ox - pad, oy - pad, width + 2.0 * pad, height + 2.0 * pad);
+            let mut recorder = PictureRecorder::new();
+            let canvas = recorder.begin_recording(bounds, false);
+            let paint_fill = || {
+                if let Some(c) = fill {
+                    build_and_paint(canvas, to_u32_rgba(c), None, [ox, oy]);
+                }
+            };
+            let paint_stroke = || {
+                if let Some(c) = stroke {
+                    let s =
+                        TextStroke { width: look.stroke_width as f32, color: to_u32_rgba(c), join: PaintJoin::Round };
+                    build_and_paint(canvas, 0x0000_0000, Some(s), [ox, oy]);
+                }
+            };
+            if doc.stroke_over_fill {
+                paint_fill();
+                paint_stroke();
+            } else {
+                paint_stroke();
+                paint_fill();
             }
-        };
-        let paint_stroke = || {
-            if let Some(c) = stroke {
-                let s = TextStroke { width: look.stroke_width as f32, color: to_u32_rgba(c), join: PaintJoin::Round };
-                build_and_paint(canvas, 0x0000_0000, Some(s), [ox, oy]);
-            }
-        };
-        if doc.stroke_over_fill {
-            paint_fill();
-            paint_stroke();
-        } else {
-            paint_stroke();
-            paint_fill();
-        }
-        let Some(picture) = recorder.finish_recording_as_picture(Some(&bounds)) else {
+            recorder.finish_recording_as_picture(Some(&bounds))
+        });
+        let Some(picture) = picture else {
             return Ok(Vec::new());
         };
         Ok(vec![LetterDraw {

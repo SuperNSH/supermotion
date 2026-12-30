@@ -102,6 +102,25 @@ impl Bvh {
         &self.triangles
     }
 
+    #[cfg(feature = "gpu")]
+    pub(crate) fn max_depth(&self) -> usize {
+        if self.nodes.is_empty() {
+            return 0;
+        }
+        let mut stack = vec![(0usize, 1usize)];
+        let mut deepest = 0usize;
+        while let Some((index, depth)) = stack.pop() {
+            deepest = deepest.max(depth);
+            let node = &self.nodes[index];
+            if node.count == 0 {
+                let first = node.first as usize;
+                stack.push((first, depth + 1));
+                stack.push((first + 1, depth + 1));
+            }
+        }
+        deepest
+    }
+
     pub(super) fn closest(&self, ray: &Ray, near: f32, far: f32) -> Option<Hit> {
         if self.nodes.is_empty() {
             return None;

@@ -227,7 +227,24 @@ impl<'a> Painter<'a> {
                                 && layer.blend == NORMAL
                                 && layer.matte.is_none();
                             if replaces {
-                                scratch.canvas().clear(Color::TRANSPARENT);
+                                if let Content::Adjustment { size: Some(adj_size) } = layer.content {
+                                    let world = self.world(stage.comp, index, time);
+                                    let place = match stage.view.filter(|_| layer.in_space) {
+                                        Some(view) => view.onto_screen(&world),
+                                        None => flat(&on_plane(&world)),
+                                    };
+                                    if is_finite4(&place) {
+                                        let mut clear = SkPaint::default();
+                                        clear.set_blend_mode(BlendMode::Clear);
+                                        let canvas = scratch.canvas();
+                                        canvas.save();
+                                        canvas.concat_44(&to_m44(&place));
+                                        canvas.draw_rect(bounds_of(adj_size), &clear);
+                                        canvas.restore();
+                                    }
+                                } else {
+                                    scratch.canvas().clear(Color::TRANSPARENT);
+                                }
                             }
                             let sub = Painter {
                                 canvas: scratch.canvas(),
@@ -611,9 +628,12 @@ impl<'a> Painter<'a> {
         let layer = drawn.layer;
         match &layer.content {
             Content::Nothing | Content::Camera { .. } => {}
-            Content::Adjustment { .. } => {
+            Content::Adjustment { size } => {
                 if let Some((backdrop, inv)) = &drawn.backdrop {
                     self.canvas.save();
+                    if let Some(adj_size) = *size {
+                        self.canvas.clip_rect(bounds_of(adj_size), None, true);
+                    }
                     self.canvas.concat_44(inv);
                     let mut paint = smooth_paint();
                     paint.set_alpha_f(drawn.alpha as f32);

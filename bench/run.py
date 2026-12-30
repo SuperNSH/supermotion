@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import re
@@ -27,6 +28,7 @@ class SceneSpec:
     fps: int
     frames: int
     frame_span: str | None = None
+    expect_audio: bool = False
 
 
 BUILTIN_SCENES: tuple[tuple[str, str, str, int, int, int, int], ...] = (
@@ -40,6 +42,8 @@ BUILTIN_SCENES: tuple[tuple[str, str, str, int, int, int, int], ...] = (
     ("stress", "stress", "stress.tsx", 1920, 1080, 30, 90),
 )
 
+AUDIO_SCENES: frozenset[str] = frozenset({"stress"})
+
 SHOWCASE_SCENES: tuple[tuple[str, str, str, int, int, int, int], ...] = (
     ("ripples", "ripples", "ripples.tsx", 1920, 1080, 30, 90),
     ("sakura", "sakura", "sakura.tsx", 1920, 1080, 30, 90),
@@ -48,11 +52,16 @@ SHOWCASE_SCENES: tuple[tuple[str, str, str, int, int, int, int], ...] = (
 )
 
 RENDERERS: tuple[str, ...] = ("cpu", "auto", "gpu")
-HARDWARE_CHOICES: tuple[str, ...] = ("auto", "software", "videotoolbox", "nvenc")
+HARDWARE_CHOICES: tuple[str, ...] = ("auto", "software", "videotoolbox", "nvenc", "qsv", "amf", "vaapi")
+HARDWARE_ENCODERS: tuple[str, ...] = ("videotoolbox", "nvenc", "qsv", "amf", "vaapi")
+HARDWARE_ENCODER_MARKERS: tuple[str, ...] = ("videotoolbox", "nvenc", "qsv", "amf", "vaapi", "windows_mf")
+NATIVE_ENCODERS: tuple[str, ...] = ("apple_videotoolbox", "windows_mf", "gstreamer", "nvenc_direct")
 ENCODER_CHOICES: tuple[str, ...] = ("auto", "native", "ffmpeg")
 PARITY_PSNR_DB = 40.0
 PARITY_SSIM = 0.995
 PARITY_SAMPLES = 8
+# why: WCAG 2.3.1 (>3 flashes/s) requires >=6 fps Nyquist and --flicker inspects adjacent frames.
+QA_FRAME_STEP = 1
 
 SOFTWARE_GPU_MARKERS: tuple[str, ...] = (
     "llvmpipe",
@@ -360,11 +369,36 @@ def is_gpu_required_error(error: Exception) -> bool:
     )
 
 
+def parse_ffprobe_rate(value: Any) -> float | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        if "/" in text:
+            num_s, den_s = text.split("/", 1)
+            num = float(num_s)
+            den = float(den_s)
+            if den <= 0.0:
+                return None
+            rate = num / den
+        else:
+            rate = float(text)
+    except ValueError:
+        return None
+    if not math.isfinite(rate) or rate <= 0.0:
+        return None
+    return rate
+
+
 def validate_mp4_ffprobe(
     mp4_path: Path,
     expected_width: int,
     expected_height: int,
     expected_frames: int,
+    expected_fps: float,
+    expect_audio: bool = False,
 ) -> dict[str, Any]:
     ffprobe_bin = os.environ.get("FFPROBE") or shutil.which("ffprobe") or "ffprobe"
     proc = subprocess.run(
@@ -402,10 +436,15 @@ def validate_mp4_ffprobe(
     pix_fmt = str(video.get("pix_fmt") or "")
     nb_frames_raw = video.get("nb_frames")
     nb_frames = int(nb_frames_raw) if nb_frames_raw is not None and str(nb_frames_raw).isdigit() else None
+    fps_measured = parse_ffprobe_rate(video.get("avg_frame_rate")) or parse_ffprobe_rate(video.get("r_frame_rate"))
     duration = float(video.get("duration") or fmt.get("duration") or 0.0)
     bit_rate_raw = video.get("bit_rate") or fmt.get("bit_rate") or 0
     bit_rate = int(float(bit_rate_raw)) if bit_rate_raw else 0
     size_bytes = int(fmt.get("size") or mp4_path.stat().st_size)
+
+    audio_codec = str(audio.get("codec_name") or "") if audio else None
+    audio_channels = int(audio.get("channels") or 0) if audio else 0
+    audio_sample_rate = int(audio.get("sample_rate") or 0) if audio else 0
 
     problems: list[str] = []
     if width != expected_width or height != expected_height:
@@ -414,14 +453,35 @@ def validate_mp4_ffprobe(
         problems.append("missing codec_name")
     if not pix_fmt:
         problems.append("missing pix_fmt")
-    if nb_frames is not None and nb_frames != expected_frames:
+    if nb_frames is None:
+        problems.append("missing nb_frames")
+    elif nb_frames != expected_frames:
         problems.append(f"nb_frames {nb_frames} != expected {expected_frames}")
+    if fps_measured is None:
+        problems.append("missing video fps")
+    elif abs(fps_measured - expected_fps) > max(0.25, expected_fps * 0.01):
+        problems.append(f"fps {fps_measured:.3f} != expected {expected_fps:g}")
     if duration <= 0.0:
         problems.append(f"non-positive duration {duration}")
     if bit_rate <= 0:
         problems.append(f"non-positive bit_rate {bit_rate}")
     if size_bytes <= 0:
         problems.append(f"non-positive size_bytes {size_bytes}")
+    if expect_audio:
+        if audio is None:
+            problems.append("missing expected audio stream")
+        else:
+            if not audio_codec:
+                problems.append("missing audio codec_name")
+            if audio_channels <= 0:
+                problems.append(f"non-positive audio channels {audio_channels}")
+            if audio_sample_rate <= 0:
+                problems.append(f"non-positive audio sample_rate {audio_sample_rate}")
+    elif audio is not None:
+        if not audio_codec:
+            problems.append("missing audio codec_name")
+        if audio_channels <= 0:
+            problems.append(f"non-positive audio channels {audio_channels}")
     if problems:
         raise RuntimeError(f"ffprobe validation failed for {mp4_path.name}: {'; '.join(problems)}")
 
@@ -431,11 +491,14 @@ def validate_mp4_ffprobe(
         "height": height,
         "codec": codec,
         "pix_fmt": pix_fmt,
-        "nb_frames": nb_frames if nb_frames is not None else expected_frames,
+        "nb_frames": nb_frames,
+        "fps": round(fps_measured, 3),
         "duration": round(duration, 6),
         "bit_rate": bit_rate,
         "size_bytes": size_bytes,
-        "audio_codec": audio.get("codec_name") if audio else None,
+        "audio_codec": audio_codec,
+        "audio_channels": audio_channels if audio else None,
+        "audio_sample_rate": audio_sample_rate if audio else None,
     }
 
 
@@ -486,56 +549,96 @@ def render_args(
     return cmd
 
 
+def require_timing_number(
+    raw: dict[str, Any],
+    key: str,
+    label: str,
+    allow_zero: bool,
+    fallback_key: str | None = None,
+) -> float:
+    chosen_key = key
+    if key in raw and raw[key] is not None:
+        val = raw[key]
+    elif fallback_key and fallback_key in raw and raw[fallback_key] is not None:
+        chosen_key = fallback_key
+        val = raw[fallback_key]
+    else:
+        raise RuntimeError(f"{label}: missing required timing field {key!r}")
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise RuntimeError(f"{label}: non-numeric timing field {chosen_key!r}: {val!r}")
+    num = float(val)
+    if not math.isfinite(num):
+        raise RuntimeError(f"{label}: non-finite timing field {chosen_key!r}: {val!r}")
+    if num < 0.0 or (not allow_zero and num <= 0.0):
+        raise RuntimeError(f"{label}: invalid timing field {chosen_key!r}: {num}")
+    return num
+
+
 def normalize_timings(
     timings_data: dict[str, Any] | None,
     sample: dict[str, Any],
     scene: SceneSpec,
     renderer: str,
-    file_size_bytes: int | None,
 ) -> dict[str, Any]:
-    raw = dict(timings_data or {})
+    label = f"{scene.name} ({renderer})"
+    if not isinstance(timings_data, dict):
+        raise RuntimeError(f"{label}: missing or invalid --timings JSON object")
+    raw = dict(timings_data)
     res = sample.get("result") or {}
-    audio_ms = raw.get("audio_ms")
-    if audio_ms is None:
-        audio_ms = raw.get("audio_prepass_ms", 0.0)
-    total_ms = raw.get("total_ms")
-    if total_ms is None:
-        total_ms = round(sample["wall_seconds"] * 1000.0, 3)
-    fps_val = raw.get("fps")
-    if fps_val is None:
-        fps_val = res.get("fps") or (scene.frames / sample["wall_seconds"])
-    warnings = raw.get("warnings")
-    if warnings is None:
-        warnings = res.get("warnings") or []
-    size_bytes = raw.get("size_bytes")
-    if size_bytes is None:
-        size_bytes = res.get("size_bytes") or file_size_bytes or 0
-    vram_bytes = raw.get("vram_bytes")
-    if vram_bytes is None:
-        vram_bytes = res.get("vram_bytes") or 0
-    renderer_used = raw.get("renderer_used") or res.get("renderer_used") or renderer
+
+    bundle_ms = require_timing_number(raw, "bundle_ms", label, allow_zero=False)
+    audio_ms = require_timing_number(raw, "audio_ms", label, allow_zero=True, fallback_key="audio_prepass_ms")
+    audio_prepass_ms = require_timing_number(raw, "audio_prepass_ms", label, allow_zero=True, fallback_key="audio_ms")
+    step_ms = require_timing_number(raw, "step_ms", label, allow_zero=False)
+    paint_ms = require_timing_number(raw, "paint_ms", label, allow_zero=False)
+    encode_ms = require_timing_number(raw, "encode_ms", label, allow_zero=False)
+    total_ms = require_timing_number(raw, "total_ms", label, allow_zero=False)
+    fps_val = require_timing_number(raw, "fps", label, allow_zero=False)
+    frames = int(require_timing_number(raw, "frames", label, allow_zero=False))
+    if frames != scene.frames:
+        raise RuntimeError(f"{label}: timings frames {frames} != expected {scene.frames}")
+    held_frames = int(require_timing_number(raw, "held_frames", label, allow_zero=True))
+    cache_hits = int(require_timing_number(raw, "cache_hits", label, allow_zero=True))
+    zero_copy_frames = int(require_timing_number(raw, "zero_copy_frames", label, allow_zero=True))
+    vram_bytes = int(require_timing_number(raw, "vram_bytes", label, allow_zero=True))
+    size_bytes = int(require_timing_number(raw, "size_bytes", label, allow_zero=False))
+
+    renderer_used = raw.get("renderer_used")
+    if renderer_used is None:
+        renderer_used = res.get("renderer_used")
+    if renderer_used not in ("cpu", "gpu"):
+        raise RuntimeError(f"{label}: missing or invalid renderer_used in timings/result: {renderer_used!r}")
+
     gpu_adapter = raw.get("gpu_adapter")
     if gpu_adapter is None:
         gpu_adapter = res.get("gpu_adapter")
     encoder_used = raw.get("encoder_used")
     if encoder_used is None:
         encoder_used = res.get("encoder_used")
+    if not isinstance(encoder_used, str) or not encoder_used.strip():
+        raise RuntimeError(f"{label}: missing encoder_used in timings/result")
+
+    warnings = raw.get("warnings")
+    if warnings is None:
+        warnings = res.get("warnings")
+    if not isinstance(warnings, list):
+        raise RuntimeError(f"{label}: missing warnings list in timings/result")
 
     return {
-        "bundle_ms": float(raw.get("bundle_ms", 0.0)),
-        "audio_ms": float(audio_ms),
-        "audio_prepass_ms": float(raw.get("audio_prepass_ms", audio_ms)),
-        "step_ms": float(raw.get("step_ms", 0.0)),
-        "paint_ms": float(raw.get("paint_ms", 0.0)),
-        "encode_ms": float(raw.get("encode_ms", 0.0)),
-        "total_ms": float(total_ms),
-        "fps": float(fps_val),
-        "frames": int(raw.get("frames", res.get("frames", scene.frames))),
-        "held_frames": int(raw.get("held_frames", res.get("held", 0) or 0)),
-        "cache_hits": int(raw.get("cache_hits", 0)),
-        "zero_copy_frames": int(raw.get("zero_copy_frames", 0)),
-        "vram_bytes": int(vram_bytes),
-        "size_bytes": int(size_bytes),
+        "bundle_ms": bundle_ms,
+        "audio_ms": audio_ms,
+        "audio_prepass_ms": audio_prepass_ms,
+        "step_ms": step_ms,
+        "paint_ms": paint_ms,
+        "encode_ms": encode_ms,
+        "total_ms": total_ms,
+        "fps": fps_val,
+        "frames": frames,
+        "held_frames": held_frames,
+        "cache_hits": cache_hits,
+        "zero_copy_frames": zero_copy_frames,
+        "vram_bytes": vram_bytes,
+        "size_bytes": size_bytes,
         "renderer_used": renderer_used,
         "gpu_adapter": gpu_adapter,
         "gpu_device_type": raw.get("gpu_device_type"),
@@ -568,12 +671,31 @@ def check_silent_fallbacks(
                 failures.append(
                     f"{scene_name}: --renderer gpu selected software GPU adapter {timings.get('gpu_adapter')!r} without --allow-software-gpu"
                 )
+    elif requested_renderer == "cpu":
+        if renderer_used != "cpu":
+            failures.append(f"{scene_name}: --renderer cpu produced renderer_used={renderer_used!r}")
 
-    if requested_encoder != "null" and requested_hardware in ("videotoolbox", "nvenc"):
-        if requested_hardware not in encoder_used:
-            failures.append(
-                f"{scene_name}: --hardware {requested_hardware} produced encoder_used={timings.get('encoder_used')!r}"
-            )
+    if requested_encoder != "null":
+        if requested_hardware in HARDWARE_ENCODERS:
+            if requested_hardware not in encoder_used:
+                failures.append(
+                    f"{scene_name}: --hardware {requested_hardware} produced encoder_used={timings.get('encoder_used')!r}"
+                )
+        elif requested_hardware == "software":
+            if not encoder_used or any(marker in encoder_used for marker in HARDWARE_ENCODER_MARKERS):
+                failures.append(
+                    f"{scene_name}: --hardware software produced non-software encoder_used={timings.get('encoder_used')!r}"
+                )
+        if requested_encoder == "native":
+            if encoder_used not in NATIVE_ENCODERS:
+                failures.append(
+                    f"{scene_name}: --encoder native fell back to encoder_used={timings.get('encoder_used')!r}"
+                )
+        elif requested_encoder == "ffmpeg":
+            if not encoder_used or encoder_used in NATIVE_ENCODERS:
+                failures.append(
+                    f"{scene_name}: --encoder ffmpeg produced non-ffmpeg encoder_used={timings.get('encoder_used')!r}"
+                )
 
     if not allow_fallback_warnings:
         for warning in timings.get("warnings") or []:
@@ -617,13 +739,15 @@ def benchmark_scene(
     if not scene.entry.exists():
         raise FileNotFoundError(f"scene entry not found: {scene.entry}")
 
+    if not caps["timings"]:
+        raise RuntimeError(f"{scene.name} ({renderer}): supermotion binary does not support --timings")
+
     expected_w = round(scene.width * args.scale)
     expected_h = round(scene.height * args.scale)
     scene_work = work_dir / scene.name.replace(":", "_") / renderer
     scene_work.mkdir(parents=True, exist_ok=True)
     use_wrapper = not args.no_time_wrapper
     timings_raw: dict[str, Any] | None = None
-    first_mp4_size: int | None = None
     ffprobe_report: dict[str, Any] | None = None
     encoder_arg = None if args.encoder == "auto" else args.encoder
 
@@ -642,13 +766,13 @@ def benchmark_scene(
                 caps=caps,
             )
             measure_command(cmd, use_time_wrapper=False)
-            validate_mp4_ffprobe(out_w, expected_w, expected_h, scene.frames)
+            validate_mp4_ffprobe(out_w, expected_w, expected_h, scene.frames, scene.fps, scene.expect_audio)
             out_w.unlink(missing_ok=True)
 
         default_samples: list[dict[str, Any]] = []
         for r in range(args.runs):
             out_r = scene_work / f"default-{r}.mp4"
-            timings_file = (scene_work / f"timings-{r}.json") if (caps["timings"] and r == 0) else None
+            timings_file = (scene_work / f"timings-{r}.json") if r == 0 else None
             cmd = render_args(
                 binary,
                 scene,
@@ -663,15 +787,26 @@ def benchmark_scene(
             )
             sample = measure_command(cmd, use_time_wrapper=use_wrapper)
             default_samples.append(sample)
-            probe = validate_mp4_ffprobe(out_r, expected_w, expected_h, scene.frames)
+            probe = validate_mp4_ffprobe(out_r, expected_w, expected_h, scene.frames, scene.fps, scene.expect_audio)
             if r == 0:
                 ffprobe_report = probe
-                first_mp4_size = probe["size_bytes"]
-            if timings_file and timings_file.is_file():
+                if timings_file is None or not timings_file.is_file():
+                    raise RuntimeError(f"{scene.name} ({renderer}): --timings JSON was not written: {timings_file}")
                 try:
-                    timings_raw = json.loads(timings_file.read_text(encoding="utf-8"))
-                except json.JSONDecodeError:
-                    timings_raw = None
+                    parsed_timings = json.loads(timings_file.read_text(encoding="utf-8"))
+                except json.JSONDecodeError as err:
+                    raise RuntimeError(
+                        f"{scene.name} ({renderer}): corrupt --timings JSON in {timings_file}: {err}"
+                    ) from err
+                if not isinstance(parsed_timings, dict):
+                    raise RuntimeError(f"{scene.name} ({renderer}): --timings JSON must be an object")
+                timings_raw = parsed_timings
+                if args.qa and probe.get("audio_codec"):
+                    qa_mp4_dir = work_dir / "qa_mp4"
+                    qa_mp4_dir.mkdir(parents=True, exist_ok=True)
+                    qa_mp4 = qa_mp4_dir / f"{scene.name.replace(':', '_')}.mp4"
+                    if not qa_mp4.exists() or renderer == "gpu":
+                        shutil.copy2(out_r, qa_mp4)
             out_r.unlink(missing_ok=True)
     except RuntimeError as err:
         if renderer == "cpu" and is_gpu_required_error(err):
@@ -690,7 +825,11 @@ def benchmark_scene(
             }
         raise
 
-    timings = normalize_timings(timings_raw, default_samples[0], scene, renderer, first_mp4_size)
+    timings = normalize_timings(timings_raw, default_samples[0], scene, renderer)
+    if timings["audio_ms"] > 0.0 and ffprobe_report and not ffprobe_report.get("audio_codec"):
+        raise RuntimeError(
+            f"{scene.name} ({renderer}): timings reported audio_ms={timings['audio_ms']} but ffprobe found no audio stream"
+        )
     fallback_failures = check_silent_fallbacks(
         scene.name,
         renderer,
@@ -717,7 +856,7 @@ def benchmark_scene(
             caps=caps,
         )
         c1_samples.append(measure_command(cmd, use_time_wrapper=use_wrapper))
-        validate_mp4_ffprobe(out_c1, expected_w, expected_h, scene.frames)
+        validate_mp4_ffprobe(out_c1, expected_w, expected_h, scene.frames, scene.fps, scene.expect_audio)
         out_c1.unlink(missing_ok=True)
 
     null_summary: dict[str, Any] | None = None
@@ -764,7 +903,7 @@ def benchmark_scene(
                 ),
                 use_time_wrapper=False,
             )
-            validate_mp4_ffprobe(mp4, expected_w, expected_h, scene.frames)
+            validate_mp4_ffprobe(mp4, expected_w, expected_h, scene.frames, scene.fps, scene.expect_audio)
             hashes[label] = hash_file.read_text(encoding="utf-8").splitlines()
             mp4.unlink(missing_ok=True)
         passed = hashes["c1"] == hashes["c4"] == hashes["default"] and len(hashes["c1"]) == scene.frames
@@ -890,18 +1029,54 @@ def parity_check(
     }
 
 
+def detect_bloodshot_qa_flags(bloodshot_bin: str) -> dict[str, bool]:
+    help_text = command_output([bloodshot_bin, "qa", "--help"], require_zero=False) or ""
+    return {
+        "strict_health": "--strict-health" in help_text,
+        "flicker": "--flicker" in help_text,
+        "audio": "--audio" in help_text,
+    }
+
+
+def extract_wav_for_qa(mp4_path: Path, wav_path: Path) -> None:
+    ffmpeg_bin = os.environ.get("FFMPEG") or shutil.which("ffmpeg") or "ffmpeg"
+    proc = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            str(mp4_path),
+            "-vn",
+            "-c:a",
+            "pcm_s16le",
+            str(wav_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not wav_path.is_file():
+        raise RuntimeError(
+            f"ffmpeg failed extracting QA audio from {mp4_path.name}: {(proc.stderr or proc.stdout).strip()}"
+        )
+
+
 def run_bloodshot_qa_for_scene(
     bloodshot_bin: str,
+    bloodshot_flags: dict[str, bool],
     binary: Path,
     scene: SceneSpec,
     args: argparse.Namespace,
     work_dir: Path,
     caps: dict[str, bool],
 ) -> dict[str, Any]:
-    frames_dir = work_dir / "qa_frames" / scene.name.replace(":", "_")
+    safe_name = scene.name.replace(":", "_")
+    frames_dir = work_dir / "qa_frames" / safe_name
     shutil.rmtree(frames_dir, ignore_errors=True)
     renderer = "gpu" if "gpu" in args.renderer else args.renderer[0]
-    every = max(1, scene.frames // 16)
+    every = QA_FRAME_STEP
     cmd = [
         str(binary),
         "frames",
@@ -924,14 +1099,32 @@ def run_bloodshot_qa_for_scene(
         cmd.append("--allow-software-gpu")
     measure_command(cmd, use_time_wrapper=False)
 
-    effective_fps = max(1.0, float(scene.fps) / float(every))
-    proc = subprocess.run(
-        [bloodshot_bin, "qa", "--frames", str(frames_dir), "--fps", f"{effective_fps:g}", "--json"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    effective_fps = float(scene.fps) / float(every)
+    qa_cmd = [
+        bloodshot_bin,
+        "qa",
+        "--frames",
+        str(frames_dir),
+        "--fps",
+        f"{effective_fps:g}",
+    ]
+    if bloodshot_flags["strict_health"]:
+        qa_cmd.append("--strict-health")
+    if bloodshot_flags["flicker"]:
+        qa_cmd.append("--flicker")
+
+    wav_path: Path | None = None
+    qa_mp4 = work_dir / "qa_mp4" / f"{safe_name}.mp4"
+    if bloodshot_flags["audio"] and qa_mp4.is_file():
+        wav_path = work_dir / "qa_mp4" / f"{safe_name}.wav"
+        extract_wav_for_qa(qa_mp4, wav_path)
+        qa_cmd.extend(["--audio", str(wav_path)])
+
+    qa_cmd.append("--json")
+    proc = subprocess.run(qa_cmd, capture_output=True, text=True, check=False)
     shutil.rmtree(frames_dir, ignore_errors=True)
+    if wav_path is not None:
+        wav_path.unlink(missing_ok=True)
     parsed: Any = None
     for candidate in (proc.stdout, proc.stderr):
         text = (candidate or "").strip()
@@ -941,11 +1134,14 @@ def run_bloodshot_qa_for_scene(
                 break
             except json.JSONDecodeError:
                 pass
-    passed = proc.returncode == 0
-    if isinstance(parsed, dict) and "passed" in parsed:
-        passed = bool(parsed["passed"]) and proc.returncode == 0
+    passed = proc.returncode == 0 and isinstance(parsed, dict) and bool(parsed.get("passed"))
     return {
         "scene": scene.name,
+        "fps": effective_fps,
+        "every": every,
+        "strict_health": bloodshot_flags["strict_health"],
+        "flicker": bloodshot_flags["flicker"],
+        "audio_checked": wav_path is not None,
         "returncode": proc.returncode,
         "passed": passed,
         "result": parsed,
@@ -965,30 +1161,61 @@ def run_qa_checks(
     bloodshot_bin = shutil.which("bloodshot")
     bloodshot_report: dict[str, Any]
     if not bloodshot_bin:
-        bloodshot_report = {"installed": False, "status": "not_installed", "scenes": []}
+        qa_ok = False
+        bloodshot_report = {
+            "installed": False,
+            "passed": False,
+            "status": "missing",
+            "error": "bloodshot binary not found on PATH",
+            "scenes": [],
+        }
     else:
+        bloodshot_flags = detect_bloodshot_qa_flags(bloodshot_bin)
         scene_qa = []
         for scene in selected_scenes:
-            entry_qa = run_bloodshot_qa_for_scene(bloodshot_bin, binary, scene, args, work_dir, caps)
+            entry_qa = run_bloodshot_qa_for_scene(
+                bloodshot_bin,
+                bloodshot_flags,
+                binary,
+                scene,
+                args,
+                work_dir,
+                caps,
+            )
             scene_qa.append(entry_qa)
             if not entry_qa["passed"]:
                 qa_ok = False
+        bloodshot_passed = bool(scene_qa) and all(row["passed"] for row in scene_qa)
+        if not bloodshot_passed:
+            qa_ok = False
         bloodshot_report = {
             "installed": True,
             "path": bloodshot_bin,
-            "status": "ok" if all(row["passed"] for row in scene_qa) else "failed",
+            "passed": bloodshot_passed,
+            "status": "ok" if bloodshot_passed else "failed",
+            "flags": bloodshot_flags,
             "scenes": scene_qa,
         }
 
     sm_qa_bin = resolve_sm_qa(repo_root)
     sm_qa_report: dict[str, Any]
     if not sm_qa_bin:
-        sm_qa_report = {"installed": False, "status": "not_installed", "result": None}
+        qa_ok = False
+        sm_qa_report = {
+            "installed": False,
+            "passed": False,
+            "status": "missing",
+            "error": "sm-qa binary not found on PATH or in tools/sm-qa",
+            "result": None,
+        }
     else:
         report_file = work_dir / "qa-bench-report.json"
         report_file.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        sm_qa_cmd = [str(sm_qa_bin), "--bench-report", str(report_file), "--json"]
+        if not ("cpu" in args.renderer and "gpu" in args.renderer):
+            sm_qa_cmd.append("--allow-empty-parity")
         proc = subprocess.run(
-            [str(sm_qa_bin), "--bench-report", str(report_file), "--json"],
+            sm_qa_cmd,
             capture_output=True,
             text=True,
             check=False,
@@ -1000,9 +1227,7 @@ def run_qa_checks(
                 parsed = json.loads(stdout)
             except json.JSONDecodeError:
                 parsed = None
-        passed = proc.returncode == 0
-        if isinstance(parsed, dict) and "passed" in parsed:
-            passed = bool(parsed["passed"]) and proc.returncode == 0
+        passed = proc.returncode == 0 and isinstance(parsed, dict) and bool(parsed.get("passed"))
         if not passed:
             qa_ok = False
         sm_qa_report = {
@@ -1322,7 +1547,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Do not fail on fallback warnings emitted during render.",
     )
-    parser.add_argument("--qa", action="store_true", help="Run optional sm-qa and bloodshot qa --json checks when installed on PATH.")
+    parser.add_argument("--qa", action="store_true", help="Run sm-qa and bloodshot qa --json checks (fails if either binary is missing).")
     parser.add_argument("--skip-parity", action="store_true", help="Skip the GPU vs CPU PSNR/SSIM check when both renderers run.")
     parser.add_argument("--skip-null", action="store_true", help="Skip --encoder null pass even when supported.")
     parser.add_argument("--skip-determinism", action="store_true", help="Skip the 1T vs 4T vs default frame-hashes verification.")
@@ -1376,6 +1601,7 @@ def main(argv: list[str] | None = None) -> int:
             fps=fps,
             frames=parse_frame_span_count(args.frames, frames),
             frame_span=args.frames,
+            expect_audio=name in AUDIO_SCENES,
         )
         for name, comp, filename, w, h, fps, frames in BUILTIN_SCENES
     ]

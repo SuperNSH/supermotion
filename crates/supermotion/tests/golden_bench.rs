@@ -31,32 +31,75 @@ fn repo_root() -> PathBuf {
 }
 
 fn bench_scene(name: &str) -> PathBuf {
-    repo_root().join("bench/scenes").join(name)
+    let path = repo_root().join("bench/scenes").join(name);
+    assert!(path.is_file(), "expected benchmark scene at {}", path.display());
+    path
+}
+
+fn showcase_scene(name: &str) -> PathBuf {
+    let path = repo_root().join("examples/showcase").join(name);
+    assert!(path.is_file(), "expected showcase scene at {}", path.display());
+    path
 }
 
 fn scratch(name: &str) -> tempfile::TempDir {
     tempfile::Builder::new().prefix(&format!("supermotion-golden-{name}-")).tempdir().expect("temp dir")
 }
 
-fn have_ffmpeg() -> bool {
+fn env_flag(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+fn have_ffmpeg(test_name: &str) -> bool {
     let ffmpeg_ok =
         Command::new(ffmpeg_binary()).arg("-version").output().map(|out| out.status.success()).unwrap_or(false);
     let ffprobe_ok =
         Command::new(ffprobe_binary()).arg("-version").output().map(|out| out.status.success()).unwrap_or(false);
     if ffmpeg_ok && ffprobe_ok {
-        true
-    } else {
-        eprintln!("skipping: ffmpeg/ffprobe unavailable");
-        false
+        return true;
     }
+    let missing = match (ffmpeg_ok, ffprobe_ok) {
+        (false, false) => "ffmpeg and ffprobe",
+        (false, true) => "ffmpeg",
+        (true, false) => "ffprobe",
+        (true, true) => unreachable!(),
+    };
+    let required = env_flag("NSH_REQUIRE_FFMPEG");
+    assert!(!required, "{test_name}: NSH_REQUIRE_FFMPEG is set, but {missing} is unavailable");
+    eprintln!("SKIP {test_name}: {missing} unavailable (set NSH_REQUIRE_FFMPEG=1 to fail instead of skipping)");
+    false
 }
 
-fn have_gpu() -> bool {
+fn have_gpu(test_name: &str) -> bool {
     let ready = nsh_render::SharedGpuContext::get().and_then(|shared| shared.ganesh_available());
-    let required =
-        cfg!(target_os = "macos") || std::env::var_os("NSH_REQUIRE_GPU").is_some_and(|value| !value.is_empty());
-    assert!(ready.is_ok() || !required, "GPU required on this host: {ready:?}");
-    ready.is_ok()
+    let required = cfg!(target_os = "macos") || env_flag("NSH_REQUIRE_GPU");
+    if let Err(err) = &ready {
+        assert!(
+            !required,
+            "{test_name}: GPU required on this host (macOS or NSH_REQUIRE_GPU=1), but GPU init failed: {err:?}"
+        );
+        eprintln!("SKIP {test_name}: GPU unavailable ({err:?}); set NSH_REQUIRE_GPU=1 to fail instead of skipping");
+        return false;
+    }
+    true
+}
+
+fn parse_ffprobe_rate(value: Option<&Value>) -> Option<f64> {
+    let text = value?.as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let rate = if let Some((num_s, den_s)) = text.split_once('/') {
+        let num: f64 = num_s.parse().ok()?;
+        let den: f64 = den_s.parse().ok()?;
+        if den <= 0.0 {
+            return None;
+        }
+        num / den
+    } else {
+        text.parse().ok()?
+    };
+    if rate.is_finite() && rate > 0.0 { Some(rate) } else { None }
 }
 
 fn parse_ndjson_result(stdout: &[u8]) -> Value {
@@ -69,7 +112,14 @@ fn parse_ndjson_result(stdout: &[u8]) -> Value {
         .expect("result JSON line on stdout")
 }
 
-fn assert_ffprobe_mp4(mp4: &Path, expected_w: u64, expected_h: u64, expected_frames: u64, expect_audio: bool) {
+fn assert_ffprobe_mp4(
+    mp4: &Path,
+    expected_w: u64,
+    expected_h: u64,
+    expected_frames: u64,
+    expected_fps: f64,
+    expect_audio: bool,
+) {
     let output = Command::new(ffprobe_binary())
         .args(["-v", "error", "-show_streams", "-show_format", "-of", "json"])
         .arg(mp4)
@@ -91,9 +141,17 @@ fn assert_ffprobe_mp4(mp4: &Path, expected_w: u64, expected_h: u64, expected_fra
     assert!(video.get("codec_name").and_then(Value::as_str).is_some_and(|c| !c.is_empty()));
     assert!(video.get("pix_fmt").and_then(Value::as_str).is_some_and(|p| !p.is_empty()));
 
-    if let Some(nb) = video.get("nb_frames").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok()) {
-        assert_eq!(nb, expected_frames);
-    }
+    let nb = video
+        .get("nb_frames")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+        .expect("video stream nb_frames");
+    assert_eq!(nb, expected_frames);
+
+    let fps = parse_ffprobe_rate(video.get("avg_frame_rate"))
+        .or_else(|| parse_ffprobe_rate(video.get("r_frame_rate")))
+        .expect("video stream frame rate");
+    assert!((fps - expected_fps).abs() <= (expected_fps * 0.01).max(0.25), "expected fps ~{expected_fps}, got {fps}");
 
     let format = probe.get("format").expect("format object");
     let duration = video
@@ -231,13 +289,14 @@ fn ssim(a: &[u8], b: &[u8], width: usize, height: usize, channels: usize) -> f64
 
 #[test]
 fn timings_and_json_schema_and_ffprobe_on_stress_scene() {
-    if !have_ffmpeg() {
+    let test_name = "timings_and_json_schema_and_ffprobe_on_stress_scene";
+    if !have_ffmpeg(test_name) {
         return;
     }
     let dir = scratch("timings-stress");
     let mp4 = dir.path().join("stress.mp4");
     let timings_path = dir.path().join("timings.json");
-    let renderer = if have_gpu() { "gpu" } else { "cpu" };
+    let renderer = if have_gpu(test_name) { "gpu" } else { "cpu" };
     let output = Command::new(binary())
         .args(["render"])
         .arg(bench_scene("stress.tsx"))
@@ -273,7 +332,7 @@ fn timings_and_json_schema_and_ffprobe_on_stress_scene() {
     assert!(result.get("vram_bytes").and_then(Value::as_u64).is_some());
     assert!(result.get("warnings").and_then(Value::as_array).is_some());
 
-    assert_ffprobe_mp4(&mp4, 1920, 1080, 6, true);
+    assert_ffprobe_mp4(&mp4, 1920, 1080, 6, 30.0, true);
 }
 
 #[test]
@@ -298,7 +357,7 @@ fn cpu_determinism_1t_vs_4t_on_simple_and_stress() {
 
 #[test]
 fn gpu_vs_cpu_golden_parity_on_simple_and_stress() {
-    if !have_gpu() {
+    if !have_gpu("gpu_vs_cpu_golden_parity_on_simple_and_stress") {
         return;
     }
     let dir = scratch("gpu-parity");
@@ -322,7 +381,7 @@ fn gpu_vs_cpu_golden_parity_on_simple_and_stress() {
 
 #[test]
 fn gpu_determinism_1t_vs_4t_on_stress() {
-    if !have_gpu() {
+    if !have_gpu("gpu_determinism_1t_vs_4t_on_stress") {
         return;
     }
     let dir = scratch("gpu-determinism");
@@ -334,21 +393,90 @@ fn gpu_determinism_1t_vs_4t_on_stress() {
 }
 
 #[test]
-fn showcase_scenes_validate_when_present() {
-    if !have_ffmpeg() || !have_gpu() {
+fn fourk_scene_determinism_and_ffprobe() {
+    let test_name = "fourk_scene_determinism_and_ffprobe";
+    if !have_ffmpeg(test_name) {
         return;
     }
-    let showcase_dir = repo_root().join("examples/showcase");
+    let dir = scratch("fourk");
+    let entry = bench_scene("4k.tsx");
+
+    let c1 = frame_hashes(&entry, "fourk", Renderer::Cpu, 1, 2, dir.path());
+    let c4 = frame_hashes(&entry, "fourk", Renderer::Cpu, 4, 2, dir.path());
+    assert_eq!(c1.len(), 3);
+    assert_eq!(c1, c4);
+
+    let renderer = if have_gpu(test_name) {
+        let g1 = frame_hashes(&entry, "fourk", Renderer::Gpu, 1, 2, dir.path());
+        let g4 = frame_hashes(&entry, "fourk", Renderer::Gpu, 4, 2, dir.path());
+        assert_eq!(g1.len(), 3);
+        assert_eq!(g1, g4);
+        "gpu"
+    } else {
+        "cpu"
+    };
+
+    let mp4 = dir.path().join("4k.mp4");
+    let timings_path = dir.path().join("4k-timings.json");
+    let output = Command::new(binary())
+        .args(["render"])
+        .arg(&entry)
+        .args(["--composition", "fourk", "--frames", "0-2", "--renderer", renderer, "-o"])
+        .arg(&mp4)
+        .arg("--timings")
+        .arg(&timings_path)
+        .arg("--json")
+        .output()
+        .expect("supermotion runs");
+    assert!(
+        output.status.success(),
+        "4k render failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let timings: Value =
+        serde_json::from_slice(&std::fs::read(&timings_path).expect("timings json")).expect("valid timings json");
+    assert_timings_schema(&timings, 3, Some(renderer));
+    assert_ffprobe_mp4(&mp4, 3840, 2160, 3, 30.0, false);
+}
+
+#[test]
+fn oil_painting_cpu_determinism_1t_vs_4t() {
+    let dir = scratch("oil-painting-cpu-determinism");
+    let entry = showcase_scene("oil-painting.tsx");
+    let c1 = frame_hashes(&entry, "oil-painting", Renderer::Cpu, 1, 3, dir.path());
+    let c4 = frame_hashes(&entry, "oil-painting", Renderer::Cpu, 4, 3, dir.path());
+    assert_eq!(c1.len(), 4);
+    assert_eq!(c1, c4, "oil-painting CPU 1T vs 4T frame hashes diverged");
+}
+
+#[test]
+#[ignore = "oil-painting GPU 1T vs 4T diverges on frame 0 (pending GPU artistic shader/surface determinism fix)"]
+fn oil_painting_gpu_determinism_1t_vs_4t() {
+    if !have_gpu("oil_painting_gpu_determinism_1t_vs_4t") {
+        return;
+    }
+    let dir = scratch("oil-painting-gpu-determinism");
+    let entry = showcase_scene("oil-painting.tsx");
+    let g1 = frame_hashes(&entry, "oil-painting", Renderer::Gpu, 1, 3, dir.path());
+    let g4 = frame_hashes(&entry, "oil-painting", Renderer::Gpu, 4, 3, dir.path());
+    assert_eq!(g1.len(), 4);
+    assert_eq!(g1, g4, "oil-painting GPU 1T vs 4T frame hashes diverged");
+}
+
+#[test]
+fn showcase_scenes_validate() {
+    let test_name = "showcase_scenes_validate";
+    if !have_ffmpeg(test_name) || !have_gpu(test_name) {
+        return;
+    }
     for (filename, comp) in [
         ("ripples.tsx", "ripples"),
         ("sakura.tsx", "sakura"),
         ("mecha.tsx", "mecha"),
         ("oil-painting.tsx", "oil-painting"),
     ] {
-        let entry = showcase_dir.join(filename);
-        if !entry.is_file() {
-            continue;
-        }
+        let entry = showcase_scene(filename);
         let dir = scratch(&format!("showcase-{comp}"));
         let mp4 = dir.path().join(format!("{comp}.mp4"));
         let timings_path = dir.path().join(format!("{comp}-timings.json"));
@@ -371,6 +499,6 @@ fn showcase_scenes_validate_when_present() {
         let timings: Value =
             serde_json::from_slice(&std::fs::read(&timings_path).expect("timings json")).expect("valid timings json");
         assert_timings_schema(&timings, 3, Some("gpu"));
-        assert_ffprobe_mp4(&mp4, 1920, 1080, 3, false);
+        assert_ffprobe_mp4(&mp4, 1920, 1080, 3, 30.0, false);
     }
 }

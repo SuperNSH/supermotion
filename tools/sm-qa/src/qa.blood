@@ -8,6 +8,7 @@ pub struct QaConfig {
     min_psnr_db: f64,
     min_ssim: f64,
     strict_warnings: bool,
+    allow_empty_parity: bool,
     beat_bpm: Option<f64>,
     beat_offset_ms: f64,
     beat_tol_ms: f64,
@@ -31,6 +32,7 @@ pub fn QaConfig.default() -> QaConfig {
         min_psnr_db: 40.0,
         min_ssim: 0.995,
         strict_warnings: false,
+        allow_empty_parity: false,
         beat_bpm: .None,
         beat_offset_ms: 0.0,
         beat_tol_ms: 35.0,
@@ -180,23 +182,29 @@ pub fn validate_timings_value(mut r: QaReport, label: str, v: view std.json.Valu
         return
     }
     let failures: Vec<str> = Vec.new()
-    let required_non_neg = [
+    let required_positive = [
         "bundle_ms",
-        "audio_ms",
         "step_ms",
         "paint_ms",
         "encode_ms",
+        "total_ms",
+        "fps",
+        "size_bytes",
+    ]
+    for key in required_positive {
+        if check_finite_non_neg(v, key, false) is .Some(err) {
+            failures.push(err)
+        }
+    }
+    let required_non_neg = [
+        "audio_ms",
         "zero_copy_frames",
         "vram_bytes",
-        "size_bytes",
     ]
     for key in required_non_neg {
         if check_finite_non_neg(v, key, true) is .Some(err) {
             failures.push(err)
         }
-    }
-    if check_finite_non_neg(v, "fps", false) is .Some(err) {
-        failures.push(err)
     }
     if strict_warnings {
         if v.get_view("warnings") is .Some(w) {
@@ -206,7 +214,7 @@ pub fn validate_timings_value(mut r: QaReport, label: str, v: view std.json.Valu
         }
     }
     if failures.is_empty() {
-        r.record_pass("timings:$label", "all 9 required metrics valid")
+        r.record_pass("timings:$label", "all 10 required metrics valid")
     } else {
         let joined = std.text.join(failures, "; ")
         r.record_fail("timings:$label", joined)
@@ -348,17 +356,69 @@ fn validate_parity_row(mut r: QaReport, row: view std.json.Value, min_psnr_db: f
     }
 }
 
-pub fn validate_bench_report_value(
-    mut r: QaReport,
-    v: view std.json.Value,
+fn list_contains(items: Vec<str>, target: str) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+fn config_has_both_renderers(v: view std.json.Value) -> bool {
+    let .Some(cfg) = v.get_view("config") else { return false }
+    let .Some(rends) = cfg.get_view("renderers") else { return false }
+    if !rends.is_array() {
+        return false
+    }
+    let has_cpu = false
+    let has_gpu = false
+    for i in 0..rends.len() {
+        if rends.at_view(i) is .Some(rv) {
+            if rv.as_str() is .Some(name) {
+                if name == "cpu" {
+                    has_cpu = true
+                } else if name == "gpu" {
+                    has_gpu = true
+                }
+            }
+        }
+    }
+    has_cpu && has_gpu
+}
+
+@derive(Copy)
+pub struct BenchReportOptions {
     min_psnr_db: f64,
     min_ssim: f64,
     strict_warnings: bool,
+    allow_empty_parity: bool,
+}
+
+pub fn validate_bench_report_value(
+    mut r: QaReport,
+    v: view std.json.Value,
+    opts: BenchReportOptions,
 ) {
+    let min_psnr_db = opts.min_psnr_db
+    let min_ssim = opts.min_ssim
+    let strict_warnings = opts.strict_warnings
+    let allow_empty_parity = opts.allow_empty_parity
     if !v.is_object() {
         r.record_fail("bench_report", "bench report is not a JSON object")
         return
     }
+    let schema_ver: u64 = if v.get_view("schema") is .Some(sv) {
+        sv.as_u64() ?? 0
+    } else {
+        0
+    }
+    if schema_ver != 2 && schema_ver != 3 {
+        r.record_fail("bench_report:schema", "unsupported or missing schema version (expected 2 or 3)")
+        return
+    }
+    r.record_pass("bench_report:schema", "schema v${schema_ver}")
+
     let .Some(scenes) = v.get_view("scenes") else {
         r.record_fail("bench_report", "missing scenes array")
         return
@@ -367,11 +427,40 @@ pub fn validate_bench_report_value(
         r.record_fail("bench_report", "scenes array is empty")
         return
     }
+    let has_cpu = false
+    let has_gpu = false
+    let ok_scenes: Vec<str> = Vec.new()
     for i in 0..scenes.len() {
         let .Some(row) = scenes.at_view(i) else { continue }
         let scene_name = if row.get_view("scene") is .Some(sv) { sv.as_str() ?? "scene_$i" } else { "scene_$i" }
         let renderer = if row.get_view("renderer") is .Some(rv) { rv.as_str() ?? "auto" } else { "auto" }
         let label = "${scene_name}:${renderer}"
+        if renderer == "cpu" {
+            has_cpu = true
+        } else if renderer == "gpu" {
+            has_gpu = true
+        }
+        let status_ok = if row.get_view("status") is .Some(stv) {
+            if stv.as_str() is .Some(st) {
+                if st == "ok" {
+                    true
+                } else {
+                    r.record_fail("status:$label", "unexpected scene status '${st}'")
+                    false
+                }
+            } else {
+                r.record_fail("status:$label", "scene status is not a string")
+                false
+            }
+        } else if schema_ver >= 3 {
+            r.record_fail("status:$label", "missing scene status")
+            false
+        } else {
+            true
+        }
+        if status_ok {
+            ok_scenes.push(scene_name.clone())
+        }
         if row.get_view("timings") is .Some(t) {
             if t.is_null() {
                 r.record_fail("timings:$label", "missing timings object")
@@ -403,21 +492,71 @@ pub fn validate_bench_report_value(
             }
         }
         if row.get_view("ffprobe") is .Some(fp) {
-            if !fp.is_null() {
+            if fp.is_null() {
+                if schema_ver >= 3 {
+                    r.record_fail("ffprobe:$label", "null ffprobe validation")
+                }
+            } else {
                 validate_ffprobe_value(mut r, label, fp)
             }
+        } else if schema_ver >= 3 {
+            r.record_fail("ffprobe:$label", "missing ffprobe validation")
         }
         if row.get_view("fallback_check") is .Some(fb) {
-            validate_fallback_check(mut r, label, fb)
+            if fb.is_null() {
+                if schema_ver >= 3 {
+                    r.record_fail("fallback_check:$label", "null fallback_check")
+                }
+            } else {
+                validate_fallback_check(mut r, label, fb)
+            }
+        } else if schema_ver >= 3 {
+            r.record_fail("fallback_check:$label", "missing fallback_check")
         }
     }
+    if v.get_view("skipped_scenes") is .Some(skipped) {
+        if !skipped.is_array() {
+            r.record_fail("skipped_scenes", "skipped_scenes is not an array")
+        } else {
+            for i in 0..skipped.len() {
+                let .Some(srow) = skipped.at_view(i) else { continue }
+                let sname = if srow.get_view("scene") is .Some(sv) { sv.as_str() ?? "skipped_$i" } else { "skipped_$i" }
+                let srend = if srow.get_view("renderer") is .Some(rv) { rv.as_str() ?? "unknown" } else { "unknown" }
+                let sstatus = if srow.get_view("status") is .Some(stv) { stv.as_str() ?? "" } else { "" }
+                let sreason = if srow.get_view("reason") is .Some(rsv) { rsv.as_str() ?? "" } else { "" }
+                let slabel = "skipped_scenes:${sname}:${srend}"
+                if sstatus == "skipped_gpu_only" && srend == "cpu" && !sreason.trim().is_empty() {
+                    if list_contains(ok_scenes, sname) {
+                        r.record_skip(slabel, "skipped_gpu_only (${sreason})")
+                    } else {
+                        r.record_fail(slabel, "skipped_gpu_only with no passing run in scenes")
+                    }
+                } else {
+                    r.record_fail(slabel, "unexpected skipped scene status='${sstatus}' renderer='${srend}'")
+                }
+            }
+        }
+    }
+    let both_renderers = (has_cpu && has_gpu) || config_has_both_renderers(v)
     if v.get_view("parity") is .Some(parity) {
-        if parity.is_array() {
+        if !parity.is_array() {
+            r.record_fail("parity", "parity is not an array")
+        } else if parity.len() == 0 {
+            if allow_empty_parity && !both_renderers {
+                r.record_skip("parity", "single-renderer report (--allow-empty-parity)")
+            } else if both_renderers {
+                r.record_fail("parity", "parity array is empty despite cpu and gpu renderers")
+            } else {
+                r.record_fail("parity", "parity array is empty")
+            }
+        } else {
             for i in 0..parity.len() {
                 let .Some(prow) = parity.at_view(i) else { continue }
                 validate_parity_row(mut r, prow, min_psnr_db, min_ssim)
             }
         }
+    } else {
+        r.record_fail("parity", "missing parity array")
     }
 }
 
@@ -647,6 +786,7 @@ fn build_bloodshot_cmd(exe: str, cfg: QaConfig) -> std.sys.Command {
     if cfg.bloodshot_frames is .Some(dir) {
         cmd.args.push("--frames")
         cmd.args.push(dir.clone())
+        cmd.args.push("--strict-health")
         cmd.args.push("--flicker")
         if cfg.bloodshot_fps is .Some(fps) {
             cmd.args.push("--fps")
@@ -730,7 +870,13 @@ pub fn run_qa(cfg: QaConfig) -> QaReport needs { std.sys.Env, std.sys.Fs, std.sy
     }
     let bench_val: Option<std.json.Value> = if cfg.bench_report_path is .Some(bpath) {
         let bv = read_json_file(bpath)?
-        validate_bench_report_value(mut r, bv, cfg.min_psnr_db, cfg.min_ssim, cfg.strict_warnings)
+        let opts = BenchReportOptions {
+            min_psnr_db: cfg.min_psnr_db,
+            min_ssim: cfg.min_ssim,
+            strict_warnings: cfg.strict_warnings,
+            allow_empty_parity: cfg.allow_empty_parity,
+        }
+        validate_bench_report_value(mut r, bv, opts)
         .Some(bv)
     } else {
         .None

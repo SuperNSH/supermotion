@@ -22,11 +22,14 @@ Rewriting `supermotion` in Blood is rejected:
 
 Targeted components and patterns worth adopting:
 
-1. **Blood-authored QA & benchmark gatekeeper (`tools/sm-qa/`)**: replaces ad-hoc Python benchmark-diff, timings-schema, golden-threshold, and `BeatGrid` alignment verification glue with a single compiled Blood binary (`sm_qa`) using `std.json` and capability-checked `std.sys.Process` / `std.sys.Fs`. `cargo test --workspace` and `bench/run.py` retain zero dependency on Blood when `sm-qa` / `bloodshot` are absent.
+1. **Blood-authored post-run QA & benchmark gatekeeper (`tools/sm-qa/`)**: a compiled Blood binary (`sm_qa`) using `std.json` and capability-checked `std.sys.Process` / `std.sys.Fs` that validates already-generated benchmark/timings JSON artifacts, checks regression budgets against a baseline, checks `BeatGrid` cue alignment, and wraps `bloodshot qa --json`.
+   - **What Python (`bench/run.py`) owns**: invoking `supermotion render` / `supermotion frames`, measuring wall/CPU/RSS times, requiring non-corrupt `--timings` JSON with real positive stage timings and explicit `renderer_used`/`encoder_used`, running live `ffprobe` validation on every `.mp4` (dimensions, codec, `pix_fmt`, `nb_frames`, FPS, duration, bitrate, size, and expected audio streams), enforcing zero-silent-fallback checks across `--renderer`, `--hardware`, `--encoder`, and warnings, verifying 1T/4T/default frame-hash determinism, computing GPU vs CPU PSNR/SSIM parity via `ffmpeg`, and running `bloodshot qa` (at full frame rate with `--strict-health`, `--flicker`, and `--audio` when present) plus `sm-qa` when `--qa` is passed.
+   - **What `sm-qa` owns**: post-run JSON schema and invariant enforcement (`schema` 2 or 3, positive required timings/size, `scenes[].status`, `skipped_scenes`, `ffprobe`, `fallback_check`, `determinism`, non-empty `parity[]` thresholds), `--baseline` slowdown/FPS-drop regression budgets, `BeatGrid` cue timing alignment, and `bloodshot qa --json` invocation/ingestion. It does not render scenes, run `ffprobe`, compute PSNR/SSIM, or hash frames.
+   - `cargo test --workspace` and default `bench/run.py` runs retain zero dependency on Blood; passing `--qa` to `bench/run.py` requires both `bloodshot` and `sm-qa` and fails explicitly if either is missing.
 2. **Design patterns from `bloodshot`**:
    - **`BeatGrid` beat-locked cue verification**: validates cue timestamps against `(bpm, offset_ms, tolerance_ms)` in `tools/sm-qa/`.
-   - **`bloodshot qa --json` aggregation**: optional external WCAG 2.3.1 flash/flicker and BS.1770 audio QA pass aggregated into the `sm-qa` report when `bloodshot` is on `PATH`.
-   - **`InkWater` painterly stamp concepts**: edge-bleed and pigment accumulation insights applied to `supermotion`'s WGSL artistic presets (`Fx.oilPaint` / `Fx.inkWash`) rather than importing `bloodshot`'s renderer.
+   - **`bloodshot qa --json` aggregation**: external WCAG 2.3.1 flash/flicker/health and BS.1770 audio QA pass aggregated into the `sm-qa` report when `bloodshot` is on `PATH`.
+   - **`InkWater` painterly stamp concepts**: edge-bleed and pigment accumulation insights applied to `supermotion`'s WGSL artistic presets (`ArtisticFx.oilPaint` / `ArtisticFx.inkWash` in `tsx/artistic.tsx`, also exported as `oilPaint` / `inkWash`) rather than importing `bloodshot`'s renderer.
 
 ## `tools/sm-qa` CLI & JSON Contract
 
@@ -48,15 +51,16 @@ sm-qa [verify] [OPTIONS]
 
 ### Flags
 
-- `--bench-report PATH`: verify `bench/run.py --out-json` (`schema` `2` or `3`). Checks `scenes[].timings` required metrics, `scenes[].determinism` when checked, `scenes[].ffprobe` when present, and `parity[]` thresholds.
-- `--timings PATH`: verify a standalone `supermotion --timings` JSON file (repeatable). Enforces finite, non-negative values for `bundle_ms`, `audio_ms`, `step_ms`, `paint_ms`, `encode_ms`, `zero_copy_frames`, `vram_bytes`, `size_bytes`, and positive `fps`.
+- `--bench-report PATH`: verify `bench/run.py --out-json` (enforces `schema` `2` or `3`). Checks `scenes[].status`, `scenes[].timings` positive stage/size metrics, `scenes[].determinism` when checked, `scenes[].ffprobe` and `scenes[].fallback_check` (required in schema `3`), `skipped_scenes`, and non-empty `parity[]` thresholds.
+- `--timings PATH`: verify a standalone `supermotion --timings` JSON file (repeatable). Enforces finite, strictly positive values for `bundle_ms`, `step_ms`, `paint_ms`, `encode_ms`, `total_ms`, `fps`, and `size_bytes`, and finite non-negative values for `audio_ms`, `zero_copy_frames`, and `vram_bytes`.
 - `--baseline PATH`: compare against a previous `bench-report.json` or `--timings` JSON and fail if `wall_median_s` / `total_ms` slows down or `fps_median` drops past `--max-regression-pct` (default `15.0`).
 - `--max-regression-pct PCT`: allowed regression percentage (default `15.0`).
 - `--min-psnr DB`: minimum GPU vs CPU PSNR in dB (default `40.0`; `null` in `psnr_min_db` represents `inf` and passes).
 - `--min-ssim VAL`: minimum GPU vs CPU SSIM (default `0.995`).
 - `--strict-warnings`: fail if `warnings` arrays are non-empty.
+- `--allow-empty-parity`: allow empty `parity: []` only on single-renderer reports (still fails when both `cpu` and `gpu` renderers ran).
 - `--beat-bpm BPM`, `--beat-offset-ms MS` (default `0.0`), `--beat-tol-ms MS` (default `35.0`), `--beat-cues SPEC` (`0.5,1.0`, `500ms`, or `name:sec,...`): enforce `BeatGrid` alignment.
-- `--bloodshot-frames DIR`, `--bloodshot-audio WAV`, `--bloodshot-fps FPS` (default `30`), `--bloodshot-cues SPEC`: invoke `bloodshot qa ... --flicker --json` when `bloodshot` is on `PATH`. If `bloodshot` is missing, records `bloodshot_qa` as `skipped` unless `--require-bloodshot` is set.
+- `--bloodshot-frames DIR`, `--bloodshot-audio WAV`, `--bloodshot-fps FPS` (default `30`), `--bloodshot-cues SPEC`: invoke `bloodshot qa ... --strict-health --flicker --json` when `bloodshot` is on `PATH`. If `bloodshot` is missing, records `bloodshot_qa` as `skipped` unless `--require-bloodshot` is set.
 - `--bloodshot-qa-json PATH`: ingest a pre-captured `bloodshot qa --json` output file.
 - `--json`: emit a single RFC 8259 JSON object on stdout.
 
@@ -77,7 +81,7 @@ sm-qa [verify] [OPTIONS]
       "name": "timings:simple:auto",
       "status": "passed",
       "passed": true,
-      "detail": "all 9 required metrics valid"
+      "detail": "all 10 required metrics valid"
     }
   ],
   "summary": {
@@ -91,4 +95,4 @@ sm-qa [verify] [OPTIONS]
 }
 ```
 
-`bench/run.py --qa` invokes `sm_qa` (or `sm-qa` on `PATH` / `tools/sm-qa/sm_qa`) with `--bench-report ... --json` when present, and calls `bloodshot qa --json` when `bloodshot` is on `PATH`, while keeping default `bench/run.py` runs and `cargo test --workspace` completely free of Blood dependencies.
+`bench/run.py --qa` invokes `sm_qa` (or `sm-qa` on `PATH` / `tools/sm-qa/sm_qa`) with `--bench-report ... --json` and calls `bloodshot qa --frames ... --strict-health --flicker [--audio ...] --json` at full frame rate, failing explicitly if either binary is missing, while keeping default `bench/run.py` runs and `cargo test --workspace` completely free of Blood dependencies.

@@ -52,7 +52,7 @@ pub(crate) fn installed(binary: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(&name).is_file()))
 }
 
-fn ffmpeg_encoders() -> Option<&'static HashSet<String>> {
+pub(crate) fn ffmpeg_encoders() -> Option<&'static HashSet<String>> {
     static ENCODERS: OnceLock<Option<HashSet<String>>> = OnceLock::new();
     ENCODERS
         .get_or_init(|| {
@@ -1096,8 +1096,88 @@ impl EncoderConfig {
         requested_hardware(self.codec, self.hardware_request()?)
     }
 
+    fn choose_auto_hardware_candidates(
+        &self,
+        candidates: &[Hardware],
+        listed: Option<&HashSet<String>>,
+        mut usable: impl FnMut(Hardware, &'static str, &'static str) -> bool,
+    ) -> Hardware {
+        let Some(listed) = listed else {
+            return Hardware::Software;
+        };
+        for &candidate in candidates {
+            match candidate {
+                Hardware::Nvenc => {
+                    if self.nvenc_incompatible_option().is_some() {
+                        continue;
+                    }
+                    let Some(encoder) = nvenc_encoder(self.codec) else {
+                        continue;
+                    };
+                    if !listed.contains(encoder) {
+                        continue;
+                    }
+                    if !nvenc_supports_size(self.codec, self.size) {
+                        if usable(Hardware::Nvenc, encoder, "nv12") {
+                            log::warn!(
+                                target: USER_LOG_TARGET,
+                                "NVENC skipped for {encoder}: frame size {} is outside hardware limits; using fallback encoder",
+                                self.size
+                            );
+                        }
+                        continue;
+                    }
+                    let pix_fmt = out_pix_fmt(self.codec, self.resolved_pix_fmt(), self.input, Hardware::Nvenc);
+                    if usable(Hardware::Nvenc, encoder, pix_fmt) {
+                        return Hardware::Nvenc;
+                    }
+                }
+                Hardware::Vaapi | Hardware::Qsv | Hardware::Amf => {
+                    if self.qsv_amf_vaapi_incompatible_option(candidate).is_some() {
+                        continue;
+                    }
+                    let Some(encoder) = hw_encoder_for(self.codec, candidate) else {
+                        continue;
+                    };
+                    if !listed.contains(encoder) {
+                        continue;
+                    }
+                    let pix_fmt = out_pix_fmt(self.codec, self.resolved_pix_fmt(), self.input, candidate);
+                    if usable(candidate, encoder, pix_fmt) {
+                        return candidate;
+                    }
+                }
+                Hardware::Auto | Hardware::Software | Hardware::VideoToolbox => {}
+            }
+        }
+        Hardware::Software
+    }
+
     fn resolved_hardware(&self) -> Result<Hardware, MediaError> {
-        let hardware = resolve_hardware(self.codec, self.hardware_request()?)?;
+        let request = self.hardware_request()?;
+        if self.hardware == Hardware::Auto && request == Hardware::Auto {
+            let candidates: &[Hardware] = if cfg!(target_os = "linux") {
+                &[Hardware::Nvenc, Hardware::Vaapi, Hardware::Qsv]
+            } else if cfg!(target_os = "windows") {
+                &[Hardware::Nvenc, Hardware::Qsv, Hardware::Amf]
+            } else {
+                &[]
+            };
+            if !candidates.is_empty() {
+                return Ok(self.choose_auto_hardware_candidates(
+                    candidates,
+                    ffmpeg_encoders(),
+                    |candidate, encoder, pix_fmt| {
+                        if candidate == Hardware::Nvenc {
+                            nvenc_usable(encoder, pix_fmt)
+                        } else {
+                            hw_encoder_usable(candidate, encoder, pix_fmt)
+                        }
+                    },
+                ));
+            }
+        }
+        let hardware = resolve_hardware(self.codec, request)?;
         if self.hardware == Hardware::Auto {
             match hardware {
                 Hardware::Nvenc if self.nvenc_incompatible_option().is_some() => return Ok(Hardware::Software),
@@ -2831,6 +2911,7 @@ fn out_pix_fmt(codec: Codec, pix_fmt: PixelFormat, input: FrameLayout, hardware:
         // why: hardware encoders take nv12 for 8-bit 4:2:0 and p010le for 10-bit 4:2:0 without extra swscale conversion.
         match (input, pix_fmt) {
             (FrameLayout::Nv12 | FrameLayout::Rgba, PixelFormat::Yuv420p) => return "nv12",
+            (FrameLayout::Yuv420p, PixelFormat::Yuv420p) if hardware == Hardware::Vaapi => return "nv12",
             (_, PixelFormat::Yuv420p10le) => return "p010le",
             _ => {}
         }
@@ -2848,7 +2929,12 @@ fn video_filter(codec: Codec, out_pix_fmt: &str, input: FrameLayout, hardware: H
     const TAGS: &str = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
     let vaapi_suffix = if hardware == Hardware::Vaapi { ",hwupload" } else { "" };
     match input {
-        FrameLayout::Yuv420p => return format!("{TAGS}{vaapi_suffix}"),
+        FrameLayout::Yuv420p if hardware == Hardware::Vaapi => {
+            // why: VAAPI hwupload rejects planar yuv420p surfaces on Intel/AMD drivers and requires nv12 or p010le.
+            let upload_fmt = if out_pix_fmt == "yuv420p" { "nv12" } else { out_pix_fmt };
+            return format!("{TAGS},format={upload_fmt},hwupload");
+        }
+        FrameLayout::Yuv420p => return TAGS.to_owned(),
         FrameLayout::Nv12
             if matches!(hardware, Hardware::VideoToolbox | Hardware::Nvenc | Hardware::Qsv | Hardware::Amf)
                 && out_pix_fmt == "nv12" =>
@@ -5194,6 +5280,40 @@ mod tests {
         assert!(has_pair(&vaapi_args, "-c:v", "h264_vaapi"));
         assert!(has_pair(&vaapi_args, "-qp", "22"));
         assert!(video_filter(Codec::H264, "nv12", FrameLayout::Rgba, Hardware::Vaapi).ends_with(",hwupload"));
+        assert!(
+            video_filter(Codec::H264, "yuv420p", FrameLayout::Yuv420p, Hardware::Vaapi)
+                .ends_with(",format=nv12,hwupload")
+        );
+        assert!(
+            video_filter(Codec::H264, "nv12", FrameLayout::Yuv420p, Hardware::Vaapi).ends_with(",format=nv12,hwupload")
+        );
+        assert!(
+            video_filter(Codec::Hevc, "p010le", FrameLayout::Yuv420p, Hardware::Vaapi)
+                .ends_with(",format=p010le,hwupload")
+        );
+        assert_eq!(out_pix_fmt(Codec::H264, PixelFormat::Yuv420p, FrameLayout::Yuv420p, Hardware::Vaapi), "nv12");
+
+        let listed: HashSet<String> = ["h264_vaapi", "h264_qsv"].into_iter().map(str::to_owned).collect();
+        let linux_candidates = [Hardware::Nvenc, Hardware::Vaapi, Hardware::Qsv];
+        let mut preset_auto = config(Codec::H264, "out.mp4");
+        preset_auto.hardware = Hardware::Auto;
+        preset_auto.preset = Some(Preset::Fast);
+        assert_eq!(
+            preset_auto.choose_auto_hardware_candidates(&linux_candidates, Some(&listed), |_, _, _| true),
+            Hardware::Qsv
+        );
+        assert_eq!(
+            preset_auto.choose_auto_hardware_candidates(&linux_candidates, Some(&listed), |hw, _, _| {
+                hw == Hardware::Vaapi
+            }),
+            Hardware::Software
+        );
+        let mut plain_auto = config(Codec::H264, "out.mp4");
+        plain_auto.hardware = Hardware::Auto;
+        assert_eq!(
+            plain_auto.choose_auto_hardware_candidates(&linux_candidates, Some(&listed), |_, _, _| true),
+            Hardware::Vaapi
+        );
 
         let qsv_probe = strings(hw_probe_args(Hardware::Qsv, "h264_qsv", "nv12"));
         assert!(has_pair(&qsv_probe, "-s", "256x256"));

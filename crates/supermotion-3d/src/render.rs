@@ -77,7 +77,7 @@ fn render_bent(scenes: &[&Scene], bend: LensBend, (width, height): (u32, u32), t
     let wide: Vec<&Scene> = wide.iter().collect();
     let image = render_scenes(&wide, bent.wide.0, bent.wide.1, threads)?;
     let image = bent.remap(&image, (width, height), threads);
-    Ok(match center.post.as_ref().filter(|post| post.is_active() && center.output == Output::Color) {
+    Ok(match center.post.as_ref().filter(|post| post.is_post_pass_active() && center.output == Output::Color) {
         Some(post) => apply_post(&image, post, threads),
         None => image,
     })
@@ -190,7 +190,7 @@ pub fn render_window(
         background: center.background,
         sky: None,
     };
-    let active_post = center.post.as_ref().filter(|post| post.is_active());
+    let active_post = center.post.as_ref().filter(|post| post.is_post_pass_active());
     let image = finish(&accum, (width, height), final_look, center.bloom, threads);
     Ok(match active_post {
         Some(post) => apply_post(&image, post, threads),
@@ -261,9 +261,15 @@ fn render_radiance(
     if let Some(blur) = scene.motion_blur {
         blur.check()?;
     }
-    let active_ssao = scene.ssao.filter(|ssao| ssao.intensity > 0.0);
+    let gtao = scene.post.as_ref().is_some_and(|post| post.gtao);
+    let active_ssao = scene.ssao.or_else(|| gtao.then(Ssao::default)).filter(|ssao| ssao.intensity > 0.0);
+    let active_ssr = scene
+        .post
+        .as_ref()
+        .filter(|post| post.ssr_strength > 0.0)
+        .map(|post| (post.ssr_strength, post.ssr_max_distance));
     let active_dof = scene.dof.filter(Dof::is_active);
-    let active_post = scene.post.as_ref().filter(|post| post.is_active());
+    let active_post = scene.post.as_ref().filter(|post| post.is_post_pass_active());
     check_lights(&scene.lights)?;
     let look = Look {
         tone: scene.tone_mapping,
@@ -425,7 +431,7 @@ fn render_radiance(
         focus: None,
     };
     let volumes = volume::prepare(scene, aspect)?;
-    let capture_depth = active_ssao.is_some() || active_dof.is_some() || !volumes.1.is_empty();
+    let capture_depth = active_ssao.is_some() || active_ssr.is_some() || active_dof.is_some() || !volumes.1.is_empty();
     let ortho = camera.ortho_height.is_some();
     let lens = active_dof.map(|dof| FocusLens { dof, near: camera.near, far: camera.far, ortho });
     let layered = lens.filter(|_| screen.is_layered());
@@ -452,10 +458,31 @@ fn render_radiance(
     let mut radiance = compose_tiles(&painted.pixels, (width, height));
     let depth = capture_depth.then(|| compose_tiles(&painted.depths, (width, height)));
     if let (Some(ssao), Some(depth)) = (active_ssao, depth.as_deref()) {
-        apply_ssao(&mut radiance, depth, (width, height), projection, ssao, camera.ortho_height.is_some(), threads);
+        apply_ssao(
+            &mut radiance,
+            depth,
+            (width, height),
+            projection,
+            ssao,
+            gtao,
+            camera.ortho_height.is_some(),
+            threads,
+        );
     }
     if let Some(depth) = depth.as_deref().filter(|_| !volumes.1.is_empty()) {
         volume::draw(&mut radiance, depth, (width, height), &volumes, threads);
+    }
+    if let (Some((ssr_strength, ssr_max_distance)), Some(depth)) = (active_ssr, depth.as_deref()) {
+        radiance = apply_ssr(
+            &radiance,
+            depth,
+            (width, height),
+            projection,
+            ssr_strength,
+            ssr_max_distance,
+            camera.ortho_height.is_some(),
+            threads,
+        );
     }
     if let (Some(lens), Some(depth)) = (lens, depth.as_deref()) {
         let layers = layered.map_or_else(Vec::new, |_| compose_tiles(&painted.focus, (width, height)));
@@ -755,7 +782,6 @@ pub(crate) fn points_material(color: Vec4, blending: Blending, texture: &Option<
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn point_quads(
     camera: &Camera,
     layout_height: f32,
@@ -780,7 +806,6 @@ pub(crate) fn point_quads(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn point_quads_indexed(
     camera: &Camera,
     layout_height: f32,
@@ -852,7 +877,6 @@ pub(crate) fn sprite_material(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn sprite_quad(
     camera: &Camera,
     layout_height: f32,
@@ -1533,16 +1557,160 @@ pub(crate) fn halation_steps((width, height): (u32, u32)) -> (i32, i32) {
 
 fn apply_post(image: &Image, post: &PostFx, threads: usize) -> Image {
     let (width, height) = (image.width as usize, image.height as usize);
-    let src = &image.rgba;
-    let mut out = vec![0u8; src.len()];
-    let rows = height.div_ceil(threads.clamp(1, height));
+    let max_x = width as i32 - 1;
+    let max_y = height as i32 - 1;
     let inv_size = Vec2::new(1.0 / width as f32, 1.0 / height as f32);
+    let rows = height.div_ceil(threads.clamp(1, height));
+    let has_pre = post.glitch > 0.0 || post.fxaa || post.smaa || post.sharpen > 0.0;
+    let pre_buf: Option<Vec<u8>> = has_pre.then(|| {
+        let raw = &image.rgba;
+        let mut mid = vec![0u8; raw.len()];
+        std::thread::scope(|scope| {
+            for (band, chunk) in mid.chunks_mut(rows * width * 4).enumerate() {
+                scope.spawn(move || {
+                    let start_y = band * rows;
+                    let load_rgb = |x: i32, y: i32| {
+                        let cx = x.clamp(0, max_x) as usize;
+                        let cy = y.clamp(0, max_y) as usize;
+                        let si = (cy * width + cx) * 4;
+                        Vec3::new(
+                            f32::from(raw[si]) / 255.0,
+                            f32::from(raw[si + 1]) / 255.0,
+                            f32::from(raw[si + 2]) / 255.0,
+                        )
+                    };
+                    let luma = |c: Vec3| c.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+                    for (row_offset, dst_row) in chunk.chunks_exact_mut(width * 4).enumerate() {
+                        let py = start_y + row_offset;
+                        for (px, dst) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                            let idx = (py * width + px) * 4;
+                            let uv = Vec2::new(px as f32 + 0.5, py as f32 + 0.5) * inv_size;
+                            let mut rgb = load_rgb(px as i32, py as i32);
+                            if post.glitch > 0.0 {
+                                let slice = (uv.y * 24.0).floor();
+                                let h = ((slice + post.glitch_seed * 17.0) * 127.1 + 311.7).sin() * 43_758.547;
+                                let h = h.fract().rem_euclid(1.0);
+                                let shift = if (h - 0.5).abs() > (0.5 - 0.35 * post.glitch.min(1.0)) {
+                                    (h - 0.5) * 0.08 * post.glitch
+                                } else {
+                                    0.0
+                                };
+                                let split = post.glitch * 0.015;
+                                let uv_r = Vec2::new((uv.x + shift + split).clamp(0.0, 1.0), uv.y);
+                                let uv_g = Vec2::new((uv.x + shift).clamp(0.0, 1.0), uv.y);
+                                let uv_b = Vec2::new((uv.x + shift - split).clamp(0.0, 1.0), uv.y);
+                                rgb = Vec3::new(
+                                    sample_post_channel(raw, width, height, uv_r, 0),
+                                    sample_post_channel(raw, width, height, uv_g, 1),
+                                    sample_post_channel(raw, width, height, uv_b, 2),
+                                );
+                            }
+                            if post.fxaa {
+                                let n = load_rgb(px as i32, py as i32 - 1);
+                                let s = load_rgb(px as i32, py as i32 + 1);
+                                let e = load_rgb(px as i32 + 1, py as i32);
+                                let w = load_rgb(px as i32 - 1, py as i32);
+                                let (lc, ln, ls, le, lw) = (luma(rgb), luma(n), luma(s), luma(e), luma(w));
+                                let l_min = lc.min(ln.min(ls).min(le.min(lw)));
+                                let l_max = lc.max(ln.max(ls).max(le.max(lw)));
+                                if l_max - l_min > 0.0312f32.max(l_max * 0.125) {
+                                    let dir = Vec2::new(-(ln - ls), le - lw);
+                                    let dir_len = (dir.x.abs() + dir.y.abs()).max(1e-4);
+                                    let off = (dir / dir_len).clamp(Vec2::splat(-1.0), Vec2::splat(1.0)) * inv_size;
+                                    let a_uv = (uv - off * 0.5).clamp(Vec2::ZERO, Vec2::ONE);
+                                    let b_uv = (uv + off * 0.5).clamp(Vec2::ZERO, Vec2::ONE);
+                                    let a = Vec3::new(
+                                        sample_post_channel(raw, width, height, a_uv, 0),
+                                        sample_post_channel(raw, width, height, a_uv, 1),
+                                        sample_post_channel(raw, width, height, a_uv, 2),
+                                    );
+                                    let b = Vec3::new(
+                                        sample_post_channel(raw, width, height, b_uv, 0),
+                                        sample_post_channel(raw, width, height, b_uv, 1),
+                                        sample_post_channel(raw, width, height, b_uv, 2),
+                                    );
+                                    rgb = rgb.lerp((a + b) * 0.5, 0.75);
+                                }
+                            }
+                            if post.smaa {
+                                let threshold = 0.05f32;
+                                let n = load_rgb(px as i32, py as i32 - 1);
+                                let s = load_rgb(px as i32, py as i32 + 1);
+                                let e = load_rgb(px as i32 + 1, py as i32);
+                                let w = load_rgb(px as i32 - 1, py as i32);
+                                let lc = luma(rgb);
+                                let (top, bottom) = ((lc - luma(n)).abs(), (lc - luma(s)).abs());
+                                let (left, right) = ((lc - luma(w)).abs(), (lc - luma(e)).abs());
+                                let (max_h, max_v) = (top.max(bottom), left.max(right));
+                                if max_h.max(max_v) >= threshold {
+                                    let (step_along, step_across, neighbor) = if max_h >= max_v {
+                                        if top >= bottom { ((1, 0), (0, -1), n) } else { ((1, 0), (0, 1), s) }
+                                    } else if left >= right {
+                                        ((0, 1), (-1, 0), w)
+                                    } else {
+                                        ((0, 1), (1, 0), e)
+                                    };
+                                    let (mut d_neg, mut end_neg) = (0.0f32, 0.0f32);
+                                    for i in 1..=8 {
+                                        let (qx, qy) = (px as i32 - step_along.0 * i, py as i32 - step_along.1 * i);
+                                        let la = luma(load_rgb(qx, qy));
+                                        let lb = luma(load_rgb(qx + step_across.0, qy + step_across.1));
+                                        if (la - lb).abs() < threshold {
+                                            let lc_end = luma(load_rgb(qx + step_along.0, qy + step_along.1));
+                                            if (lc_end - la).abs() >= threshold {
+                                                end_neg = 1.0;
+                                            }
+                                            break;
+                                        }
+                                        d_neg = i as f32;
+                                    }
+                                    let (mut d_pos, mut end_pos) = (0.0f32, 0.0f32);
+                                    for i in 1..=8 {
+                                        let (qx, qy) = (px as i32 + step_along.0 * i, py as i32 + step_along.1 * i);
+                                        let la = luma(load_rgb(qx, qy));
+                                        let lb = luma(load_rgb(qx + step_across.0, qy + step_across.1));
+                                        if (la - lb).abs() < threshold {
+                                            let lc_end = luma(load_rgb(qx - step_along.0, qy - step_along.1));
+                                            if (lc_end - la).abs() >= threshold {
+                                                end_pos = 1.0;
+                                            }
+                                            break;
+                                        }
+                                        d_pos = i as f32;
+                                    }
+                                    let span = d_neg + d_pos + 1.0;
+                                    let dist_nearest = d_neg.min(d_pos);
+                                    let near_cross = if d_neg <= d_pos { end_neg } else { end_pos };
+                                    let area = (0.5 - (dist_nearest + 0.5) / span.max(1.0)).clamp(0.0, 0.5);
+                                    let weight = area * (0.5 + 0.5 * near_cross);
+                                    rgb = rgb.lerp(neighbor, weight);
+                                }
+                            }
+                            if post.sharpen > 0.0 {
+                                let blur = (load_rgb(px as i32, py as i32 - 1)
+                                    + load_rgb(px as i32, py as i32 + 1)
+                                    + load_rgb(px as i32 + 1, py as i32)
+                                    + load_rgb(px as i32 - 1, py as i32))
+                                    * 0.25;
+                                rgb = (rgb + (rgb - blur) * post.sharpen).clamp(Vec3::ZERO, Vec3::ONE);
+                            }
+                            dst[0] = (rgb.x * 255.0).round() as u8;
+                            dst[1] = (rgb.y * 255.0).round() as u8;
+                            dst[2] = (rgb.z * 255.0).round() as u8;
+                            dst[3] = raw[idx + 3];
+                        }
+                    }
+                });
+            }
+        });
+        mid
+    });
+    let src = pre_buf.as_deref().unwrap_or(&image.rgba);
+    let mut out = vec![0u8; src.len()];
     let sqrt2 = std::f32::consts::SQRT_2;
     let (s, d) = halation_steps((image.width, image.height));
     let halation_taps = [(s, 0), (d, d), (0, s), (-d, d), (-s, 0), (-d, -d), (0, -s), (d, -d)];
     let srgb_lut = crate::scene::srgb_u8_to_linear_lut();
-    let max_x = width as i32 - 1;
-    let max_y = height as i32 - 1;
     let lut = post.lut.as_deref().filter(|_| post.lut_intensity > 0.0);
     std::thread::scope(|scope| {
         for (band, chunk) in out.chunks_mut(rows * width * 4).enumerate() {
@@ -1586,64 +1754,27 @@ fn apply_post(image: &Image, post: &PostFx, threads: usize) -> Image {
                             rgb = (rgb + Vec3::new(1.0, 0.35, 0.12) * (avg_excess * post.halation))
                                 .clamp(Vec3::ZERO, Vec3::ONE);
                         }
-                        if post.contrast != 1.0 {
-                            rgb = ((rgb - Vec3::splat(0.5)) * post.contrast + Vec3::splat(0.5))
-                                .clamp(Vec3::ZERO, Vec3::ONE);
-                        }
-                        if post.saturation != 1.0 {
-                            let luma = rgb.dot(Vec3::new(0.2126, 0.7152, 0.0722));
-                            rgb = (Vec3::splat(luma) + (rgb - Vec3::splat(luma)) * post.saturation)
-                                .clamp(Vec3::ZERO, Vec3::ONE);
-                        }
-                        if let Some(lut) = lut {
-                            let graded = lut.sample(rgb).clamp(Vec3::ZERO, Vec3::ONE);
-                            rgb = rgb.lerp(graded, post.lut_intensity);
-                        }
-                        if post.vignette > 0.0 {
-                            let radius = (uv * 2.0 - Vec2::ONE).length() / sqrt2;
-                            let factor = 1.0 - post.vignette * smoothstep(0.35, 1.0, radius);
-                            rgb *= factor;
-                        }
-                        if post.grain > 0.0 {
-                            let noise = grain_hash(px as u32, py as u32, post.grain_seed) * post.grain;
-                            rgb = (rgb + Vec3::splat(noise)).clamp(Vec3::ZERO, Vec3::ONE);
-                        }
-                        if post.sharpen > 0.0 {
-                            let load_rgb = |x: i32, y: i32| {
-                                let cx = x.clamp(0, max_x) as usize;
-                                let cy = y.clamp(0, max_y) as usize;
-                                let si = (cy * width + cx) * 4;
-                                Vec3::new(
-                                    f32::from(src[si]) / 255.0,
-                                    f32::from(src[si + 1]) / 255.0,
-                                    f32::from(src[si + 2]) / 255.0,
-                                )
-                            };
-                            let c = load_rgb(px as i32, py as i32);
-                            let neighbors = load_rgb(px as i32 - 1, py as i32)
-                                + load_rgb(px as i32 + 1, py as i32)
-                                + load_rgb(px as i32, py as i32 - 1)
-                                + load_rgb(px as i32, py as i32 + 1);
-                            let detail = c * 4.0 - neighbors;
-                            rgb = (rgb + detail * post.sharpen).clamp(Vec3::ZERO, Vec3::ONE);
-                        }
-                        if post.anamorphic_intensity > 0.0 {
-                            let mut streak = Vec3::ZERO;
-                            let span = ((width as f32 * post.anamorphic_length).round() as i32).clamp(2, 32);
-                            for step in -span..=span {
-                                let sx = (px as i32 + step).clamp(0, max_x) as usize;
-                                let si = (py * width + sx) * 4;
-                                let c = Vec3::new(
-                                    srgb_lut[usize::from(src[si])],
-                                    srgb_lut[usize::from(src[si + 1])],
-                                    srgb_lut[usize::from(src[si + 2])],
+                        if post.anamorphic_intensity > 0.0 && post.anamorphic_length > 0.0 {
+                            let raw_t = post.anamorphic_threshold.max(0.0);
+                            let ldr_t = raw_t / (1.0 + raw_t);
+                            let inv_headroom = 1.0 / (1.0 - ldr_t).max(0.1);
+                            let mut streak = 0.0f32;
+                            let mut weight_sum = 0.0f32;
+                            for i in -8..=8 {
+                                let t = i as f32 * 0.125;
+                                let w = 1.0 - t.abs() * 0.75;
+                                let suv = Vec2::new((uv.x + t * post.anamorphic_length).clamp(0.0, 1.0), uv.y);
+                                let s = Vec3::new(
+                                    crate::scene::srgb_to_linear(sample_post_channel(src, width, height, suv, 0)),
+                                    crate::scene::srgb_to_linear(sample_post_channel(src, width, height, suv, 1)),
+                                    crate::scene::srgb_to_linear(sample_post_channel(src, width, height, suv, 2)),
                                 );
-                                let lum = c.dot(Vec3::new(0.2126, 0.7152, 0.0722));
-                                let excess = (lum - post.anamorphic_threshold).max(0.0);
-                                let w = 1.0 - (step.abs() as f32 / (span as f32 + 1.0));
-                                streak += c * (excess * w);
+                                let lum = s.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+                                streak += (lum - ldr_t).max(0.0) * inv_headroom * w;
+                                weight_sum += w;
                             }
-                            rgb = (rgb + streak * post.anamorphic_color * (post.anamorphic_intensity / span as f32))
+                            streak /= weight_sum.max(1e-4);
+                            rgb = (rgb + post.anamorphic_color * (streak * post.anamorphic_intensity))
                                 .clamp(Vec3::ZERO, Vec3::ONE);
                         }
                         if post.tilt_shift_blur > 0.0 {
@@ -1671,6 +1802,19 @@ fn apply_post(image: &Image, post: &PostFx, threads: usize) -> Image {
                                     rgb = rgb.lerp(sum / count, blend);
                                 }
                             }
+                        }
+                        if post.contrast != 1.0 {
+                            rgb = ((rgb - Vec3::splat(0.5)) * post.contrast + Vec3::splat(0.5))
+                                .clamp(Vec3::ZERO, Vec3::ONE);
+                        }
+                        if post.saturation != 1.0 {
+                            let luma = rgb.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+                            rgb = (Vec3::splat(luma) + (rgb - Vec3::splat(luma)) * post.saturation)
+                                .clamp(Vec3::ZERO, Vec3::ONE);
+                        }
+                        if let Some(lut) = lut {
+                            let graded = lut.sample(rgb).clamp(Vec3::ZERO, Vec3::ONE);
+                            rgb = rgb.lerp(graded, post.lut_intensity);
                         }
                         if post.outline_thickness > 0.0 {
                             let r = post.outline_thickness.round().max(1.0) as i32;
@@ -1702,17 +1846,14 @@ fn apply_post(image: &Image, post: &PostFx, threads: usize) -> Image {
                             let dot = smoothstep(radius - 0.1, radius + 0.1, dist);
                             rgb = rgb.lerp(rgb * dot, 0.5);
                         }
-                        if post.glitch > 0.0 {
-                            let band_y = (py / 8) as u32;
-                            let seed = post.grain_seed.wrapping_add(post.glitch_seed.to_bits());
-                            let n = grain_hash(band_y, 0, seed);
-                            if n.abs() > 1.0 - post.glitch * 0.5 {
-                                let shift = n * post.glitch * 0.04;
-                                let uv_r = Vec2::new((uv.x + shift).clamp(0.0, 1.0), uv.y);
-                                let uv_b = Vec2::new((uv.x - shift).clamp(0.0, 1.0), uv.y);
-                                rgb.x = sample_post_channel(src, width, height, uv_r, 0);
-                                rgb.z = sample_post_channel(src, width, height, uv_b, 2);
-                            }
+                        if post.vignette > 0.0 {
+                            let radius = (uv * 2.0 - Vec2::ONE).length() / sqrt2;
+                            let factor = 1.0 - post.vignette * smoothstep(0.35, 1.0, radius);
+                            rgb *= factor;
+                        }
+                        if post.grain > 0.0 {
+                            let noise = grain_hash(px as u32, py as u32, post.grain_seed) * post.grain;
+                            rgb = (rgb + Vec3::splat(noise)).clamp(Vec3::ZERO, Vec3::ONE);
                         }
                         dst[0] = (rgb.x * 255.0).round() as u8;
                         dst[1] = (rgb.y * 255.0).round() as u8;
@@ -1821,6 +1962,7 @@ fn apply_ssao(
     size: (u32, u32),
     projection: Mat4,
     ssao: Ssao,
+    gtao: bool,
     ortho: bool,
     threads: usize,
 ) {
@@ -1901,6 +2043,64 @@ fn apply_ssao(
 
                     let normal = dp_dx.cross(dp_dy).normalize_or(Vec3::Z);
                     let noise = (52.982918 * (0.06711056 * px as f32 + 0.00583715 * py as f32).fract()).fract();
+                    if gtao {
+                        let view_dir = if ortho { Vec3::Z } else { (-p).normalize_or(Vec3::Z) };
+                        let proj_scale = if ortho {
+                            p11 * height as f32 * 0.5
+                        } else {
+                            p11 * height as f32 * 0.5 / (-p.z).max(1e-4)
+                        };
+                        let screen_radius = (ssao.radius * proj_scale).clamp(2.0, 64.0);
+                        let max_dist = (ssao.radius * 2.0).max(1e-4);
+                        let mut vis_sum = 0.0f32;
+                        for s in 0..4u32 {
+                            let phi = (noise + s as f32 * 0.25) * std::f32::consts::PI;
+                            let (sin_p, cos_p) = phi.sin_cos();
+                            let slice_n = Vec3::new(cos_p, -sin_p, 0.0).cross(view_dir).normalize_or(Vec3::Y);
+                            let proj_n = normal - slice_n * normal.dot(slice_n);
+                            let proj_n_len = proj_n.length();
+                            if proj_n_len < 1e-5 {
+                                vis_sum += 1.0;
+                                continue;
+                            }
+                            let ortho_dir = view_dir.cross(slice_n).normalize_or(Vec3::X);
+                            let cos_n = (proj_n.dot(view_dir) / proj_n_len).clamp(-1.0, 1.0);
+                            let sign = if proj_n.dot(ortho_dir) >= 0.0 { 1.0 } else { -1.0 };
+                            let n_angle = sign * cos_n.acos();
+                            let (mut h1, mut h2) = (-1.0f32, -1.0f32);
+                            for step in 1..=4u32 {
+                                let step_px = (step as f32 * (screen_radius * 0.25)).max(1.0);
+                                let ox = (cos_p * step_px).round() as isize;
+                                let oy = (sin_p * step_px).round() as isize;
+                                for (dx, dy, slot) in [(ox, oy, &mut h1), (-ox, -oy, &mut h2)] {
+                                    let sx = px as isize + dx;
+                                    let sy = py as isize + dy;
+                                    if sx >= 0 && sx < width as isize && sy >= 0 && sy < height as isize {
+                                        let sd = load(sx as usize, sy as usize);
+                                        if sd < 1.0 {
+                                            let v = view_pos(sx as usize, sy as usize, sd) - p;
+                                            let dist = v.length();
+                                            if dist > 1e-4 && dist < max_dist {
+                                                let ratio = dist / max_dist;
+                                                let falloff = (1.0 - ratio * ratio).clamp(0.0, 1.0);
+                                                let hcos = (v / dist).dot(view_dir) - ssao.bias;
+                                                *slot = (*slot).max(-1.0 + (hcos + 1.0) * falloff);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let a1 =
+                                n_angle + (-h2.clamp(-1.0, 1.0).acos() - n_angle).max(-std::f32::consts::FRAC_PI_2);
+                            let a2 = n_angle + (h1.clamp(-1.0, 1.0).acos() - n_angle).min(std::f32::consts::FRAC_PI_2);
+                            let sin_n = n_angle.sin();
+                            let vis1 = 0.25 * (-(2.0 * a1 - n_angle).cos() + cos_n + 2.0 * a1 * sin_n);
+                            let vis2 = 0.25 * (-(2.0 * a2 - n_angle).cos() + cos_n + 2.0 * a2 * sin_n);
+                            vis_sum += proj_n_len * (vis1 + vis2).clamp(0.0, 1.0);
+                        }
+                        *cell = (1.0 - (vis_sum * 0.25).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                        continue;
+                    }
                     let (sin_a, cos_a) = (noise * TAU).sin_cos();
                     let rvec = Vec3::new(cos_a, sin_a, 0.0);
                     let mut tangent = rvec - normal * normal.dot(rvec);
@@ -1977,6 +2177,171 @@ fn apply_ssao(
             });
         }
     });
+}
+
+fn apply_ssr(
+    radiance: &[[f32; 4]],
+    depth: &[f32],
+    size: (u32, u32),
+    projection: Mat4,
+    strength: f32,
+    max_distance: f32,
+    ortho: bool,
+    threads: usize,
+) -> Vec<[f32; 4]> {
+    let strength = strength.clamp(0.0, 1.0);
+    if strength <= 0.0 {
+        return radiance.to_vec();
+    }
+    let (width, height) = (size.0 as usize, size.1 as usize);
+    let p00 = projection.col(0).x;
+    let p11 = projection.col(1).y;
+    let p22 = projection.col(2).z;
+    let p32 = projection.col(3).z;
+    let inv_p00 = 1.0 / p00;
+    let inv_p11 = 1.0 / p11;
+    let view_z = |d: f32| if ortho { (d - p32) / p22 } else { -p32 / (d + p22) };
+    let view_pos = |px: usize, py: usize, d: f32| {
+        let u = (px as f32 + 0.5) / width as f32;
+        let v = (py as f32 + 0.5) / height as f32;
+        let ndc_x = u * 2.0 - 1.0;
+        let ndc_y = 1.0 - v * 2.0;
+        let vz = view_z(d);
+        if ortho {
+            Vec3::new(ndc_x * inv_p00, ndc_y * inv_p11, vz)
+        } else {
+            Vec3::new(ndc_x * inv_p00 * (-vz), ndc_y * inv_p11 * (-vz), vz)
+        }
+    };
+    let project_uv = |p: Vec3| {
+        let (ndc_x, ndc_y) = if ortho { (p.x * p00, p.y * p11) } else { (p.x * p00 / (-p.z), p.y * p11 / (-p.z)) };
+        Vec2::new(ndc_x * 0.5 + 0.5, 0.5 - ndc_y * 0.5)
+    };
+    let load = |px: usize, py: usize| depth[py * width + px];
+    let max_dist = max_distance.max(0.1);
+    let step_len = max_dist / 32.0;
+    let rows = height.div_ceil(threads.clamp(1, height));
+    let mut out = radiance.to_vec();
+    std::thread::scope(|scope| {
+        for (band, chunk) in out.chunks_mut(rows * width).enumerate() {
+            scope.spawn(move || {
+                for (offset, cell) in chunk.iter_mut().enumerate() {
+                    let index = band * rows * width + offset;
+                    let (px, py) = (index % width, index / width);
+                    let center = radiance[index];
+                    let dc = load(px, py);
+                    if dc >= 1.0 || center[3] <= 0.0 {
+                        continue;
+                    }
+                    let p = view_pos(px, py, dc);
+                    let ok_l = px > 0 && load(px - 1, py) < 1.0;
+                    let ok_r = px + 1 < width && load(px + 1, py) < 1.0;
+                    let dp_dx = match (ok_l, ok_r) {
+                        (true, true) => {
+                            let dl = load(px - 1, py);
+                            let dr = load(px + 1, py);
+                            if (dr - dc).abs() < (dc - dl).abs() {
+                                view_pos(px + 1, py, dr) - p
+                            } else {
+                                p - view_pos(px - 1, py, dl)
+                            }
+                        }
+                        (false, true) => view_pos(px + 1, py, load(px + 1, py)) - p,
+                        (true, false) => p - view_pos(px - 1, py, load(px - 1, py)),
+                        (false, false) => Vec3::new(1e-4, 0.0, 0.0),
+                    };
+                    let ok_u = py > 0 && load(px, py - 1) < 1.0;
+                    let ok_d = py + 1 < height && load(px, py + 1) < 1.0;
+                    let dp_dy = match (ok_u, ok_d) {
+                        (true, true) => {
+                            let du = load(px, py - 1);
+                            let dd = load(px, py + 1);
+                            if (du - dc).abs() < (dc - dd).abs() {
+                                view_pos(px, py - 1, du) - p
+                            } else {
+                                p - view_pos(px, py + 1, dd)
+                            }
+                        }
+                        (false, true) => p - view_pos(px, py + 1, load(px, py + 1)),
+                        (true, false) => view_pos(px, py - 1, load(px, py - 1)) - p,
+                        (false, false) => Vec3::new(0.0, 1e-4, 0.0),
+                    };
+                    let view_dir = if ortho { Vec3::Z } else { (-p).normalize_or(Vec3::Z) };
+                    let raw_n = dp_dx.cross(dp_dy).normalize_or(Vec3::Z);
+                    let n = if raw_n.dot(view_dir) < 0.0 { -raw_n } else { raw_n };
+                    let refl = (-view_dir - 2.0 * (-view_dir).dot(n) * n).normalize_or(n);
+                    let thickness = (step_len * 1.5).max(p.z.abs() * 0.03);
+                    let origin = p + n * (p.z.abs() * 0.01).max(0.01);
+                    let jitter = (52.982918 * (0.06711056 * px as f32 + 0.00583715 * py as f32).fract()).fract();
+                    let mut prev_p = origin;
+                    let mut hit = None;
+                    for i in 1..=32u32 {
+                        let dist = step_len * (i as f32 - 0.5 + 0.5 * jitter);
+                        let ray_p = origin + refl * dist;
+                        if !ortho && ray_p.z >= -0.01 {
+                            break;
+                        }
+                        let suv = project_uv(ray_p);
+                        if suv.x < 0.0 || suv.x >= 1.0 || suv.y < 0.0 || suv.y >= 1.0 {
+                            break;
+                        }
+                        let sx = (suv.x * width as f32).floor().clamp(0.0, (width - 1) as f32) as usize;
+                        let sy = (suv.y * height as f32).floor().clamp(0.0, (height - 1) as f32) as usize;
+                        if sx != px || sy != py {
+                            let sd = load(sx, sy);
+                            if sd < 1.0 {
+                                let diff = view_z(sd) - ray_p.z;
+                                if diff > 0.0 && diff < thickness {
+                                    let (mut lo, mut hi) = (prev_p, ray_p);
+                                    let (mut hx, mut hy, mut huv, mut hdist) = (sx, sy, suv, dist);
+                                    for _ in 0..4 {
+                                        let mid = (lo + hi) * 0.5;
+                                        let muv = project_uv(mid);
+                                        if muv.x >= 0.0 && muv.x < 1.0 && muv.y >= 0.0 && muv.y < 1.0 {
+                                            let mx =
+                                                (muv.x * width as f32).floor().clamp(0.0, (width - 1) as f32) as usize;
+                                            let my = (muv.y * height as f32).floor().clamp(0.0, (height - 1) as f32)
+                                                as usize;
+                                            let md = load(mx, my);
+                                            if md < 1.0 && view_z(md) > mid.z {
+                                                hi = mid;
+                                                hx = mx;
+                                                hy = my;
+                                                huv = muv;
+                                                hdist = (mid - origin).length();
+                                            } else {
+                                                lo = mid;
+                                            }
+                                        } else {
+                                            lo = mid;
+                                        }
+                                    }
+                                    hit = Some((hx, hy, huv, hdist));
+                                    break;
+                                }
+                            }
+                        }
+                        prev_p = ray_p;
+                    }
+                    if let Some((hx, hy, huv, hdist)) = hit {
+                        let hit_rad = radiance[hy * width + hx];
+                        if hit_rad[3] > 0.0 {
+                            let edge = huv.x.min(1.0 - huv.x).min(huv.y.min(1.0 - huv.y));
+                            let edge_fade = smoothstep(0.0, 0.1, edge);
+                            let dist_fade = 1.0 - (hdist / max_dist).clamp(0.0, 1.0);
+                            let fresnel = 0.35 + 0.65 * (1.0 - n.dot(view_dir).clamp(0.0, 1.0)).powi(3);
+                            let weight = (strength * fresnel * edge_fade * dist_fade).clamp(0.0, 1.0);
+                            let base_col = Vec3::new(center[0], center[1], center[2]) / center[3];
+                            let hit_col = Vec3::new(hit_rad[0], hit_rad[1], hit_rad[2]) / hit_rad[3];
+                            let blended = base_col.lerp(hit_col, weight) * center[3];
+                            *cell = [blended.x, blended.y, blended.z, center[3]];
+                        }
+                    }
+                }
+            });
+        }
+    });
+    out
 }
 
 fn aces(color: Vec3) -> Vec3 {

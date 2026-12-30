@@ -523,7 +523,7 @@ impl SceneAssets {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn canvas_paint_count(&self) -> usize {
         self.canvas_paint_count.load(Ordering::Relaxed)
     }
@@ -784,7 +784,7 @@ impl ThreeScenes {
         self.lock().descriptions.len()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn canvas_paint_count(&self) -> usize {
         self.scene_assets.canvas_paint_count()
     }

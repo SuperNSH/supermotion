@@ -1165,6 +1165,25 @@ pub(crate) struct MaterialExtras {
     pub(crate) data: Option<Box<crate::data::DataShade>>,
 }
 
+impl MaterialExtras {
+    fn is_default(&self) -> bool {
+        self.clip_planes.is_empty()
+            && self.depth_write.is_none()
+            && !self.polygon_offset
+            && self.polygon_offset_factor == 0.0
+            && self.polygon_offset_units == 0.0
+            && self.color_write
+            && !self.dithering
+            && self.alpha_map.is_none()
+            && self.light_map.is_none()
+            && self.light_map_intensity == 1.0
+            && self.gradient_map.is_none()
+            && self.render_order == 0
+            && self.stencil.is_none()
+            && self.data.is_none()
+    }
+}
+
 impl Default for MaterialExtras {
     fn default() -> Self {
         Self {
@@ -1323,7 +1342,11 @@ impl Material {
         match self.alpha_mode {
             AlphaMode::Opaque | AlphaMode::Mask { .. } => false,
             AlphaMode::Blend => true,
-            AlphaMode::Auto => self.color.w < 1.0 || self.texture.as_ref().is_some_and(|texture| texture.has_alpha),
+            AlphaMode::Auto => {
+                self.color.w < 1.0
+                    || self.texture.as_ref().is_some_and(|texture| texture.has_alpha)
+                    || self.alpha_map().is_some()
+            }
         }
     }
 
@@ -1341,12 +1364,22 @@ impl Material {
         self.extras.get_or_insert_with(Default::default)
     }
 
+    fn compact_extras(&mut self) {
+        if self.extras.as_deref().is_some_and(MaterialExtras::is_default) {
+            self.extras = None;
+        }
+    }
+
     pub fn clip_planes(&self) -> &[Vec4] {
         self.extras.as_deref().map_or(&[], |e| &e.clip_planes)
     }
 
     pub fn set_clip_planes(&mut self, planes: Vec<Vec4>) {
+        if planes.is_empty() && self.extras.is_none() {
+            return;
+        }
         self.extras_mut().clip_planes = planes;
+        self.compact_extras();
     }
 
     pub fn depth_write(&self) -> Option<bool> {
@@ -1354,7 +1387,11 @@ impl Material {
     }
 
     pub fn set_depth_write(&mut self, depth_write: Option<bool>) {
+        if depth_write.is_none() && self.extras.is_none() {
+            return;
+        }
         self.extras_mut().depth_write = depth_write;
+        self.compact_extras();
     }
 
     pub fn polygon_offset(&self) -> bool {
@@ -1362,7 +1399,11 @@ impl Material {
     }
 
     pub fn set_polygon_offset(&mut self, polygon_offset: bool) {
+        if !polygon_offset && self.extras.is_none() {
+            return;
+        }
         self.extras_mut().polygon_offset = polygon_offset;
+        self.compact_extras();
     }
 
     pub fn polygon_offset_factor(&self) -> f32 {
@@ -1370,7 +1411,11 @@ impl Material {
     }
 
     pub fn set_polygon_offset_factor(&mut self, factor: f32) {
+        if factor == 0.0 && self.extras.is_none() {
+            return;
+        }
         self.extras_mut().polygon_offset_factor = factor;
+        self.compact_extras();
     }
 
     pub fn polygon_offset_units(&self) -> f32 {
@@ -1378,7 +1423,11 @@ impl Material {
     }
 
     pub fn set_polygon_offset_units(&mut self, units: f32) {
+        if units == 0.0 && self.extras.is_none() {
+            return;
+        }
         self.extras_mut().polygon_offset_units = units;
+        self.compact_extras();
     }
 
     pub fn color_write(&self) -> bool {
@@ -1386,7 +1435,11 @@ impl Material {
     }
 
     pub fn set_color_write(&mut self, color_write: bool) {
+        if color_write && self.extras.is_none() {
+            return;
+        }
         self.extras_mut().color_write = color_write;
+        self.compact_extras();
     }
 
     pub fn dithering(&self) -> bool {
@@ -1394,7 +1447,11 @@ impl Material {
     }
 
     pub fn set_dithering(&mut self, dithering: bool) {
+        if !dithering && self.extras.is_none() {
+            return;
+        }
         self.extras_mut().dithering = dithering;
+        self.compact_extras();
     }
 
     pub fn alpha_map(&self) -> Option<&Arc<Texture>> {
@@ -1402,7 +1459,11 @@ impl Material {
     }
 
     pub fn set_alpha_map(&mut self, map: Option<Arc<Texture>>) {
+        if map.is_none() && self.extras.is_none() {
+            return;
+        }
         self.extras_mut().alpha_map = map;
+        self.compact_extras();
     }
 
     pub fn light_map(&self) -> Option<&Arc<Texture>> {
@@ -1410,7 +1471,11 @@ impl Material {
     }
 
     pub fn set_light_map(&mut self, map: Option<Arc<Texture>>) {
+        if map.is_none() && self.extras.is_none() {
+            return;
+        }
         self.extras_mut().light_map = map;
+        self.compact_extras();
     }
 
     pub fn light_map_intensity(&self) -> f32 {
@@ -1418,7 +1483,11 @@ impl Material {
     }
 
     pub fn set_light_map_intensity(&mut self, intensity: f32) {
+        if intensity == 1.0 && self.extras.is_none() {
+            return;
+        }
         self.extras_mut().light_map_intensity = intensity;
+        self.compact_extras();
     }
 
     pub fn gradient_map(&self) -> Option<&Arc<Texture>> {
@@ -1426,7 +1495,11 @@ impl Material {
     }
 
     pub fn set_gradient_map(&mut self, map: Option<Arc<Texture>>) {
+        if map.is_none() && self.extras.is_none() {
+            return;
+        }
         self.extras_mut().gradient_map = map;
+        self.compact_extras();
     }
 
     pub fn render_order(&self) -> i32 {
@@ -1434,7 +1507,11 @@ impl Material {
     }
 
     pub fn set_render_order(&mut self, order: i32) {
+        if order == 0 && self.extras.is_none() {
+            return;
+        }
         self.extras_mut().render_order = order;
+        self.compact_extras();
     }
 
     pub fn stencil(&self) -> Option<StencilState> {
@@ -1442,7 +1519,11 @@ impl Material {
     }
 
     pub fn set_stencil(&mut self, stencil: Option<StencilState>) {
+        if stencil.is_none() && self.extras.is_none() {
+            return;
+        }
         self.extras_mut().stencil = stencil;
+        self.compact_extras();
     }
 
     pub(crate) fn data(&self) -> Option<&crate::data::DataShade> {
@@ -1450,7 +1531,11 @@ impl Material {
     }
 
     pub(crate) fn set_data(&mut self, data: Option<Box<crate::data::DataShade>>) {
+        if data.is_none() && self.extras.is_none() {
+            return;
+        }
         self.extras_mut().data = data;
+        self.compact_extras();
     }
 
     pub fn has_extra_maps(&self) -> bool {
@@ -1673,7 +1758,6 @@ pub fn check_transform(matrix: &Mat4) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_points(
     positions: &[Vec3],
     colors: &[Vec4],
@@ -1751,7 +1835,6 @@ pub(crate) fn check_points(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_sprite(
     position: Vec3,
     size: Vec2,
@@ -2422,7 +2505,7 @@ impl PostFx {
         Ok(())
     }
 
-    pub(crate) fn is_active(&self) -> bool {
+    pub(crate) fn is_post_pass_active(&self) -> bool {
         self.vignette > 0.0
             || self.chromatic_aberration > 0.0
             || self.saturation != 1.0
@@ -2438,8 +2521,10 @@ impl PostFx {
             || self.glitch > 0.0
             || self.tilt_shift_blur > 0.0
             || self.anamorphic_intensity > 0.0
-            || self.ssr_strength > 0.0
-            || self.gtao
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.is_post_pass_active() || self.ssr_strength > 0.0 || self.gtao
     }
 }
 
@@ -2724,5 +2809,43 @@ mod tests {
     #[test]
     fn material_stays_compact() {
         assert!(std::mem::size_of::<Material>() <= 320, "Material grew to {} bytes", std::mem::size_of::<Material>());
+    }
+
+    #[test]
+    fn material_alpha_map_is_transparent_under_auto_and_default_setters_do_not_allocate_extras() {
+        let mut mat = Material::default();
+        assert!(!mat.is_transparent());
+        assert!(mat.extras.is_none());
+
+        mat.set_clip_planes(Vec::new());
+        mat.set_depth_write(None);
+        mat.set_polygon_offset(false);
+        mat.set_polygon_offset_factor(0.0);
+        mat.set_polygon_offset_units(0.0);
+        mat.set_color_write(true);
+        mat.set_dithering(false);
+        mat.set_alpha_map(None);
+        mat.set_light_map(None);
+        mat.set_light_map_intensity(1.0);
+        mat.set_gradient_map(None);
+        mat.set_render_order(0);
+        mat.set_stencil(None);
+        mat.set_data(None);
+        assert!(mat.extras.is_none(), "writing default/empty values must not allocate MaterialExtras");
+
+        let alpha = Arc::new(Texture::from_linear_rgba8(1, 1, &[255, 128, 255, 255]).unwrap());
+        mat.set_alpha_map(Some(alpha));
+        assert!(mat.extras.is_some());
+        assert!(mat.is_transparent(), "AlphaMode::Auto with alpha_map must be transparent");
+
+        mat.alpha_mode = AlphaMode::Opaque;
+        assert!(!mat.is_transparent());
+        mat.alpha_mode = AlphaMode::Mask { cutoff: 0.5 };
+        assert!(!mat.is_transparent());
+        mat.alpha_mode = AlphaMode::Auto;
+
+        mat.set_alpha_map(None);
+        assert!(mat.extras.is_none(), "clearing back to defaults should compact MaterialExtras");
+        assert!(!mat.is_transparent());
     }
 }

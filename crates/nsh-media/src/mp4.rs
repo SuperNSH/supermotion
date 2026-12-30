@@ -157,13 +157,20 @@ fn body_of<'a>(children: &[([u8; 4], &'a [u8])], kind: &[u8; 4]) -> Option<&'a [
     children.iter().find(|(name, _)| name == kind).map(|(_, body)| *body)
 }
 
-fn boxes(data: &[u8]) -> Vec<([u8; 4], &[u8])> {
+type Mp4Box<'a> = ([u8; 4], &'a [u8]);
+
+fn boxes(data: &[u8]) -> Vec<Mp4Box<'_>> {
+    boxes_with_trailer(data).0
+}
+
+fn boxes_with_trailer(data: &[u8]) -> (Vec<Mp4Box<'_>>, &[u8]) {
     let mut found = Vec::new();
     let mut position = 0usize;
     while position + 8 <= data.len() {
         let kind: [u8; 4] = [data[position + 4], data[position + 5], data[position + 6], data[position + 7]];
         let remaining = data.len() - position;
         let (size, header_len) = match be_u32(data, position) {
+            Some(0) if kind == [0; 4] => break,
             Some(0) => (remaining, 8),
             Some(1) => match be_u64(data, position + 8).and_then(|large| usize::try_from(large).ok()) {
                 Some(large) => (large, 16),
@@ -178,7 +185,7 @@ fn boxes(data: &[u8]) -> Vec<([u8; 4], &[u8])> {
         found.push((kind, &data[position + header_len..position + size]));
         position += size;
     }
-    found
+    (found, &data[position..])
 }
 
 fn be_u16(data: &[u8], at: usize) -> Option<u16> {
@@ -481,12 +488,15 @@ fn rebuild_spherical(
                     .split_at_checked(VISUAL_SAMPLE_ENTRY_HEADER_LEN)
                     .ok_or_else(|| invalid("truncated MP4 visual sample entry"))?;
                 let mut rebuilt = fields.to_vec();
-                for (child_kind, child_body) in boxes(inner) {
+                let (children, trailer) = boxes_with_trailer(inner);
+                for (child_kind, child_body) in children {
                     if &child_kind != b"st3d" && &child_kind != b"sv3d" {
                         write_box(&mut rebuilt, &child_kind, child_body)?;
                     }
                 }
                 rebuilt.extend_from_slice(spherical);
+                // why: QuickTime/AVFoundation sample entries may end with non-box terminator/padding bytes that must follow child boxes.
+                rebuilt.extend_from_slice(trailer);
                 *injected = true;
                 rebuilt
             }
@@ -2481,5 +2491,61 @@ mod tests {
         let fast_children = boxes(&fast_stsd[0].1[VISUAL_SAMPLE_ENTRY_HEADER_LEN..]);
         assert_eq!(body_of(&fast_children, b"st3d").unwrap(), &[0, 0, 0, 0, 2]);
         assert_eq!(read_samples_from_file(&fast_path, &parsed_fast), vec![b"fast-0".to_vec(), b"fast-1".to_vec()]);
+    }
+
+    #[test]
+    fn spherical_injection_preserves_trailing_non_box_padding_in_avc1_and_hvc1() {
+        let dir = tempfile::tempdir().unwrap();
+        for (codec, cfg_kind, cfg_body, trailer) in [
+            (b"avc1", b"avcC", default_avcc(), &[0u8, 0, 0, 0][..]),
+            (b"hvc1", b"hvcC", default_hvcc(), &[0u8; 8][..]),
+            (b"avc1", b"avcC", default_avcc(), &[0xde, 0xad, 0xbe][..]),
+        ] {
+            let mut stsd_body = vec![0u8; 8];
+            stsd_body[7] = 1;
+            let mut entry_body = vec![0u8; VISUAL_SAMPLE_ENTRY_HEADER_LEN];
+            entry_body[24..26].copy_from_slice(&1920u16.to_be_bytes());
+            entry_body[26..28].copy_from_slice(&960u16.to_be_bytes());
+            entry_body.extend_from_slice(&boxed(cfg_kind, &cfg_body));
+            entry_body.extend_from_slice(trailer);
+            stsd_body.extend_from_slice(&boxed(codec, &entry_body));
+
+            let ftyp = boxed(b"ftyp", b"isom\0\0\x02\0isomiso2avc1mp41");
+            let mdat = boxed(b"mdat", b"frame0");
+            let mut stbl = Vec::new();
+            stbl.extend_from_slice(&boxed(b"stsd", &stsd_body));
+            stbl.extend_from_slice(&boxed(b"stts", &build_stts(&[(1, 1000)]).unwrap()));
+            stbl.extend_from_slice(&boxed(
+                b"stsc",
+                &build_stsc(&[StscEntry { first_chunk: 1, samples_per_chunk: 1, sample_desc_index: 1 }]).unwrap(),
+            ));
+            stbl.extend_from_slice(&boxed(b"stsz", &build_stsz(&[6]).unwrap()));
+            let (_, stco_body) = build_chunk_offsets(false, &[(ftyp.len() + 8) as u64]).unwrap();
+            stbl.extend_from_slice(&boxed(b"stco", &stco_body));
+            let minf = [boxed(b"vmhd", &[0u8; 12]), boxed(b"stbl", &stbl)].concat();
+            let mdia = [
+                boxed(b"mdhd", &make_mdhd_v0(30_000, 1000)),
+                boxed(b"hdlr", &make_hdlr(b"vide")),
+                boxed(b"minf", &minf),
+            ]
+            .concat();
+            let trak = boxed(b"trak", &[boxed(b"tkhd", &make_tkhd_v0(1, 1000)), boxed(b"mdia", &mdia)].concat());
+            let moov = boxed(b"moov", &[boxed(b"mvhd", &make_mvhd_v0(30_000, 1000)), trak].concat());
+
+            let path = dir.path().join(format!("pad-{}-{}.mp4", std::str::from_utf8(codec).unwrap(), trailer.len()));
+            fs::write(&path, [&ftyp[..], &mdat, &moov].concat()).unwrap();
+
+            inject_spherical_metadata(&path, SphericalProjection::Mono).unwrap();
+            inject_spherical_metadata(&path, SphericalProjection::TopBottom).unwrap();
+
+            let parsed = parse_segment(&path, 0).unwrap();
+            let stsd = boxes(&parsed.format.stsd_body[8..]);
+            assert_eq!(&stsd[0].0, codec);
+            let (children, kept_trailer) = boxes_with_trailer(&stsd[0].1[VISUAL_SAMPLE_ENTRY_HEADER_LEN..]);
+            assert_eq!(kept_trailer, trailer);
+            assert_eq!(body_of(&children, b"st3d").unwrap(), &[0, 0, 0, 0, 1]);
+            assert!(body_of(&children, b"sv3d").is_some());
+            assert!(body_of(&children, cfg_kind).is_some());
+        }
     }
 }

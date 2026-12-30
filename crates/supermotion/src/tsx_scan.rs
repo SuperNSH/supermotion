@@ -4,17 +4,17 @@ use nsh_core::js::host::style_patch_prop;
 use oxc::{
     allocator::Allocator,
     ast::ast::{
-        AssignmentExpression, AssignmentTarget, BinaryOperator, BindingPattern, CallExpression, Declaration,
-        ExportAllDeclaration, ExportFromDeclaration, Expression, IdentifierReference, ImportDeclaration,
-        ImportDeclarationSpecifier, ImportExpression, JSXAttribute, JSXAttributeItem, JSXAttributeName,
-        JSXClosingElement, JSXElementName, JSXMemberExpressionObject, JSXOpeningElement, ModuleExportName,
-        NewExpression, ObjectProperty, Program, Statement, StaticMemberExpression, StringLiteral,
-        TSExternalModuleReference, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
+        AssignmentExpression, AssignmentTarget, BinaryOperator, BindingPattern, BlockStatement, CallExpression,
+        Declaration, ExportAllDeclaration, ExportFromDeclaration, Expression, FormalParameters, Function,
+        IdentifierReference, ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, JSXAttribute,
+        JSXAttributeItem, JSXAttributeName, JSXClosingElement, JSXElementName, JSXMemberExpressionObject,
+        JSXOpeningElement, ModuleExportName, NewExpression, ObjectProperty, Program, Statement, StaticMemberExpression,
+        TSExternalModuleReference, VariableDeclaration, VariableDeclarator,
     },
     ast_visit::{Visit, walk},
     parser::Parser,
     span::{GetSpan, SourceType, Span},
-    syntax::module_record::ExportExportName,
+    syntax::{module_record::ExportExportName, scope::ScopeFlags},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -555,35 +555,77 @@ const THREE_NAMESPACE_SYMBOLS: &[&str] = &[
 pub(crate) struct LegacyThreeJsScan {
     pub(crate) error: Option<String>,
     pub(crate) specifiers: Vec<String>,
-    pub(crate) has_dynamic_import_or_require: bool,
-    pub(crate) has_three_literal: bool,
+    pub(crate) exported_strings: FxHashMap<String, Vec<String>>,
+    pub(crate) imported_bindings: Vec<(String, String, String)>,
+    pub(crate) has_unresolved_dynamic_import: bool,
+}
+
+fn first_diagnostic_line_start(text: &str, diagnostics: &[oxc::diagnostics::OxcDiagnostic]) -> Option<usize> {
+    let offset = diagnostics.iter().filter_map(|diag| diag.labels.first().map(|label| label.offset())).min()?;
+    let clamped = (offset as usize).min(text.len());
+    let mut safe = clamped;
+    while safe > 0 && !text.is_char_boundary(safe) {
+        safe -= 1;
+    }
+    let line_start = text[..safe].rfind('\n').map_or(0, |at| at + 1);
+    (line_start > 0).then_some(line_start)
+}
+
+fn parse_and_scan_legacy_threejs(
+    file: &SourceFile,
+    external_strings: &FxHashMap<String, Vec<String>>,
+) -> LegacyThreeJsScan {
+    let run_kind = |kind: SourceType| -> (bool, usize, LegacyThreeJsScan) {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, &file.text, kind).parse();
+        let diag_count = parsed.diagnostics.len();
+        if !parsed.diagnostics.is_empty()
+            && parsed.program.body.is_empty()
+            && let Some(prefix_end) = first_diagnostic_line_start(&file.text, &parsed.diagnostics)
+        {
+            let prefix_alloc = Allocator::default();
+            let prefix_parsed = Parser::new(&prefix_alloc, &file.text[..prefix_end], kind).parse();
+            if !prefix_parsed.program.body.is_empty() {
+                let mut scan = LegacyThreeJs::new(&prefix_parsed.program, external_strings);
+                scan.visit_program(&prefix_parsed.program);
+                return (false, diag_count, scan.into_result(file));
+            }
+        }
+        let empty = parsed.program.body.is_empty() && !file.text.trim().is_empty();
+        let mut scan = LegacyThreeJs::new(&parsed.program, external_strings);
+        scan.visit_program(&parsed.program);
+        (empty, diag_count, scan.into_result(file))
+    };
+
+    let (primary_empty, primary_diags, primary_result) = run_kind(file.kind);
+    if !primary_empty && primary_diags == 0 {
+        return primary_result;
+    }
+    let fallback_kind = if file.kind.is_javascript() && !file.kind.is_jsx() {
+        Some(file.kind.with_jsx(true))
+    } else if file.kind.is_typescript() && !file.kind.is_jsx() {
+        Some(SourceType::tsx())
+    } else {
+        None
+    };
+    if let Some(kind) = fallback_kind {
+        let (fallback_empty, fallback_diags, fallback_result) = run_kind(kind);
+        if (!fallback_empty && primary_empty) || fallback_diags < primary_diags {
+            return fallback_result;
+        }
+    }
+    primary_result
 }
 
 pub(crate) fn scan_legacy_threejs(file: &SourceFile) -> LegacyThreeJsScan {
-    let parse_with = |kind: SourceType| -> Option<LegacyThreeJsScan> {
-        let allocator = Allocator::default();
-        let parsed = Parser::new(&allocator, &file.text, kind).parse();
-        parsed.diagnostics.is_empty().then(|| {
-            let mut scan = LegacyThreeJs::new(&parsed.program);
-            scan.visit_program(&parsed.program);
-            scan.into_result(file)
-        })
-    };
-    if let Some(result) = parse_with(file.kind) {
-        return result;
-    }
-    if file.kind.is_javascript()
-        && !file.kind.is_jsx()
-        && let Some(result) = parse_with(SourceType::jsx())
-    {
-        return result;
-    }
-    LegacyThreeJsScan {
-        error: None,
-        specifiers: Vec::new(),
-        has_dynamic_import_or_require: false,
-        has_three_literal: false,
-    }
+    parse_and_scan_legacy_threejs(file, &FxHashMap::default())
+}
+
+pub(crate) fn scan_legacy_threejs_with_imports(
+    file: &SourceFile,
+    external_strings: &FxHashMap<String, Vec<String>>,
+) -> LegacyThreeJsScan {
+    parse_and_scan_legacy_threejs(file, external_strings)
 }
 
 pub(crate) fn scan_legacy_threejs_bundle(text: &str) -> LegacyThreeJsScan {
@@ -647,71 +689,142 @@ fn legacy_threejs_message(detail: &str, framed: Option<&str>) -> String {
     }
 }
 
-fn eval_string_expr(expr: &Expression<'_>, consts: &FxHashMap<String, String>) -> Option<String> {
-    match expr {
-        Expression::StringLiteral(literal) => Some(literal.value.as_str().to_owned()),
-        Expression::ParenthesizedExpression(paren) => eval_string_expr(&paren.expression, consts),
-        Expression::Identifier(id) => consts.get(id.name.as_str()).cloned(),
+const MAX_STRING_VALUES: usize = 16;
+
+fn push_unique_strings(out: &mut Vec<String>, values: impl IntoIterator<Item = String>) -> bool {
+    let mut changed = false;
+    for value in values {
+        if out.len() >= MAX_STRING_VALUES {
+            break;
+        }
+        if !out.contains(&value) {
+            out.push(value);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn unwrap_ts_and_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
+    loop {
+        match expr {
+            Expression::ParenthesizedExpression(p) => expr = &p.expression,
+            Expression::TSAsExpression(e) => expr = &e.expression,
+            Expression::TSSatisfiesExpression(e) => expr = &e.expression,
+            Expression::TSNonNullExpression(e) => expr = &e.expression,
+            Expression::TSTypeAssertion(e) => expr = &e.expression,
+            _ => return expr,
+        }
+    }
+}
+
+fn possible_string_values(expr: &Expression<'_>, bindings: &FxHashMap<String, Vec<String>>) -> Vec<String> {
+    match unwrap_ts_and_parens(expr) {
+        Expression::StringLiteral(literal) => vec![literal.value.as_str().to_owned()],
+        Expression::Identifier(id) => bindings.get(id.name.as_str()).cloned().unwrap_or_default(),
+        Expression::ConditionalExpression(cond) => {
+            let mut out = Vec::new();
+            push_unique_strings(&mut out, possible_string_values(&cond.consequent, bindings));
+            push_unique_strings(&mut out, possible_string_values(&cond.alternate, bindings));
+            out
+        }
+        Expression::LogicalExpression(logical) => {
+            let mut out = Vec::new();
+            push_unique_strings(&mut out, possible_string_values(&logical.left, bindings));
+            push_unique_strings(&mut out, possible_string_values(&logical.right, bindings));
+            out
+        }
         Expression::TemplateLiteral(template) => {
             if template.quasis.len() != template.expressions.len() + 1 {
-                return None;
+                return Vec::new();
             }
-            let mut out = String::new();
+            let mut acc = vec![String::new()];
             for (index, quasi) in template.quasis.iter().enumerate() {
                 let value = &quasi.value;
-                out.push_str(value.cooked.as_ref().map_or(value.raw.as_str(), |cooked| cooked.as_str()));
-                if let Some(expr) = template.expressions.get(index) {
-                    out.push_str(&eval_string_expr(expr, consts)?);
+                let part = value.cooked.as_ref().map_or(value.raw.as_str(), |cooked| cooked.as_str());
+                for item in &mut acc {
+                    item.push_str(part);
+                }
+                if let Some(sub) = template.expressions.get(index) {
+                    let sub_vals = possible_string_values(sub, bindings);
+                    if sub_vals.is_empty() {
+                        return Vec::new();
+                    }
+                    let mut next = Vec::new();
+                    for prefix in &acc {
+                        for suffix in &sub_vals {
+                            if next.len() >= MAX_STRING_VALUES {
+                                break;
+                            }
+                            let mut combined = String::with_capacity(prefix.len() + suffix.len());
+                            combined.push_str(prefix);
+                            combined.push_str(suffix);
+                            if !next.contains(&combined) {
+                                next.push(combined);
+                            }
+                        }
+                    }
+                    acc = next;
                 }
             }
-            Some(out)
+            acc
         }
         Expression::BinaryExpression(bin) if bin.operator == BinaryOperator::Addition => {
-            let mut left = eval_string_expr(&bin.left, consts)?;
-            let right = eval_string_expr(&bin.right, consts)?;
-            left.push_str(&right);
-            Some(left)
-        }
-        _ => None,
-    }
-}
-
-struct ConstCountCollector {
-    counts: FxHashMap<String, usize>,
-}
-
-impl<'a> Visit<'a> for ConstCountCollector {
-    fn visit_variable_declaration(&mut self, decl: &VariableDeclaration<'a>) {
-        if decl.kind == VariableDeclarationKind::Const {
-            for declarator in &decl.declarations {
-                if let Some(id) = declarator.id.get_binding_identifier() {
-                    *self.counts.entry(id.name.to_string()).or_insert(0) += 1;
+            let lefts = possible_string_values(&bin.left, bindings);
+            let rights = possible_string_values(&bin.right, bindings);
+            if lefts.is_empty() || rights.is_empty() {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            for left in &lefts {
+                for right in &rights {
+                    if out.len() >= MAX_STRING_VALUES {
+                        return out;
+                    }
+                    let mut combined = String::with_capacity(left.len() + right.len());
+                    combined.push_str(left);
+                    combined.push_str(right);
+                    if !out.contains(&combined) {
+                        out.push(combined);
+                    }
                 }
             }
+            out
         }
-        walk::walk_variable_declaration(self, decl);
+        Expression::ArrayExpression(arr) => {
+            let mut out = Vec::new();
+            for el in &arr.elements {
+                if let Some(el_expr) = el.as_expression() {
+                    push_unique_strings(&mut out, possible_string_values(el_expr, bindings));
+                }
+            }
+            out
+        }
+        Expression::ComputedMemberExpression(member) => possible_string_values(&member.object, bindings),
+        _ => Vec::new(),
     }
 }
 
-struct ConstPass<'c> {
-    counts: &'c FxHashMap<String, usize>,
-    resolved: &'c mut FxHashMap<String, String>,
+fn exact_string_expr(expr: &Expression<'_>, bindings: &FxHashMap<String, Vec<String>>) -> Option<String> {
+    let values = possible_string_values(expr, bindings);
+    if values.len() == 1 { values.into_iter().next() } else { None }
+}
+
+struct StringBindingPass<'c> {
+    resolved: &'c mut FxHashMap<String, Vec<String>>,
     changed: bool,
 }
 
-impl<'a> Visit<'a> for ConstPass<'_> {
+impl<'a> Visit<'a> for StringBindingPass<'_> {
     fn visit_variable_declaration(&mut self, decl: &VariableDeclaration<'a>) {
-        if decl.kind == VariableDeclarationKind::Const {
-            for declarator in &decl.declarations {
-                if let Some(id) = declarator.id.get_binding_identifier()
-                    && let Some(init) = &declarator.init
-                {
-                    let name = id.name.as_str();
-                    if self.counts.get(name).copied().unwrap_or(0) == 1
-                        && !self.resolved.contains_key(name)
-                        && let Some(value) = eval_string_expr(init, self.resolved)
-                    {
-                        self.resolved.insert(name.to_owned(), value);
+        for declarator in &decl.declarations {
+            if let Some(id) = declarator.id.get_binding_identifier()
+                && let Some(init) = &declarator.init
+            {
+                let values = possible_string_values(init, self.resolved);
+                if !values.is_empty() {
+                    let entry = self.resolved.entry(id.name.to_string()).or_default();
+                    if push_unique_strings(entry, values) {
                         self.changed = true;
                     }
                 }
@@ -719,14 +832,28 @@ impl<'a> Visit<'a> for ConstPass<'_> {
         }
         walk::walk_variable_declaration(self, decl);
     }
+
+    fn visit_assignment_expression(&mut self, assign: &AssignmentExpression<'a>) {
+        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &assign.left {
+            let values = possible_string_values(&assign.right, self.resolved);
+            if !values.is_empty() {
+                let entry = self.resolved.entry(id.name.to_string()).or_default();
+                if push_unique_strings(entry, values) {
+                    self.changed = true;
+                }
+            }
+        }
+        walk::walk_assignment_expression(self, assign);
+    }
 }
 
-fn collect_const_strings(program: &Program<'_>) -> FxHashMap<String, String> {
-    let mut counter = ConstCountCollector { counts: FxHashMap::default() };
-    counter.visit_program(program);
-    let mut resolved = FxHashMap::default();
+fn collect_string_bindings(
+    program: &Program<'_>,
+    external: &FxHashMap<String, Vec<String>>,
+) -> FxHashMap<String, Vec<String>> {
+    let mut resolved = external.clone();
     for _ in 0..4 {
-        let mut pass = ConstPass { counts: &counter.counts, resolved: &mut resolved, changed: false };
+        let mut pass = StringBindingPass { resolved: &mut resolved, changed: false };
         pass.visit_program(program);
         if !pass.changed {
             break;
@@ -735,11 +862,51 @@ fn collect_const_strings(program: &Program<'_>) -> FxHashMap<String, String> {
     resolved
 }
 
+fn collect_exported_strings(
+    program: &Program<'_>,
+    bindings: &FxHashMap<String, Vec<String>>,
+) -> FxHashMap<String, Vec<String>> {
+    let mut exported = FxHashMap::default();
+    for statement in &program.body {
+        match statement {
+            Statement::ExportDeclaration(export) => {
+                if let Declaration::VariableDeclaration(vars) = &export.declaration {
+                    for declarator in &vars.declarations {
+                        if let Some(id) = declarator.id.get_binding_identifier()
+                            && let Some(values) = bindings.get(id.name.as_str())
+                        {
+                            exported.insert(id.name.to_string(), values.clone());
+                        }
+                    }
+                }
+            }
+            Statement::ExportNamedDeclaration(export) => {
+                for spec in &export.specifiers {
+                    let local = export_name(&spec.local);
+                    if let Some(values) = bindings.get(local) {
+                        exported.insert(export_name(&spec.exported).to_owned(), values.clone());
+                    }
+                }
+            }
+            Statement::ExportDefaultDeclaration(export) => {
+                if let Some(expr) = export.declaration.as_expression() {
+                    let values = possible_string_values(expr, bindings);
+                    if !values.is_empty() {
+                        exported.insert("default".to_owned(), values);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    exported
+}
+
 fn is_global_object(expr: &Expression<'_>) -> bool {
     matches!(expr, Expression::Identifier(id) if matches!(id.name.as_str(), "window" | "globalThis" | "self"))
 }
 
-fn is_three_namespace(expr: &Expression<'_>) -> bool {
+fn is_raw_three_namespace(expr: &Expression<'_>) -> bool {
     match expr {
         Expression::Identifier(id) => id.name == "THREE",
         Expression::StaticMemberExpression(member) => {
@@ -759,7 +926,61 @@ fn is_require_callee(expr: &Expression<'_>) -> bool {
     }
 }
 
-fn collect_local_declarations(program: &Program<'_>) -> FxHashSet<String> {
+fn is_threejs_loader_expr(expr: &Expression<'_>, bindings: &FxHashMap<String, Vec<String>>) -> bool {
+    match unwrap_ts_and_parens(expr) {
+        Expression::CallExpression(call) if is_require_callee(&call.callee) => call
+            .arguments
+            .first()
+            .and_then(|arg| arg.as_expression())
+            .is_some_and(|arg| possible_string_values(arg, bindings).iter().any(|s| is_threejs_specifier(s))),
+        Expression::ImportExpression(import) => {
+            possible_string_values(&import.source, bindings).iter().any(|s| is_threejs_specifier(s))
+        }
+        Expression::AwaitExpression(await_expr) => is_threejs_loader_expr(&await_expr.argument, bindings),
+        _ => false,
+    }
+}
+
+fn record_declaration_names(
+    declaration: &Declaration<'_>,
+    bindings: &FxHashMap<String, Vec<String>>,
+    names: &mut FxHashSet<String>,
+) {
+    match declaration {
+        Declaration::FunctionDeclaration(function) => {
+            if let Some(id) = &function.id {
+                names.insert(id.name.to_string());
+            }
+        }
+        Declaration::ClassDeclaration(class) => {
+            if let Some(id) = &class.id {
+                names.insert(id.name.to_string());
+            }
+        }
+        Declaration::TSTypeAliasDeclaration(alias) => {
+            names.insert(alias.id.name.to_string());
+        }
+        Declaration::TSInterfaceDeclaration(interface) => {
+            names.insert(interface.id.name.to_string());
+        }
+        Declaration::VariableDeclaration(variables) => {
+            for declarator in &variables.declarations {
+                let from_three = declarator
+                    .init
+                    .as_ref()
+                    .is_some_and(|init| is_raw_three_namespace(init) || is_threejs_loader_expr(init, bindings));
+                if !from_three {
+                    for ident in declarator.id.get_binding_identifiers() {
+                        names.insert(ident.name.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_local_declarations(program: &Program<'_>, bindings: &FxHashMap<String, Vec<String>>) -> FxHashSet<String> {
     let mut names = FxHashSet::default();
     for statement in &program.body {
         match statement {
@@ -776,33 +997,7 @@ fn collect_local_declarations(program: &Program<'_>) -> FxHashSet<String> {
                     other => other.as_declaration(),
                 };
                 if let Some(declaration) = declaration {
-                    match declaration {
-                        Declaration::FunctionDeclaration(function) => {
-                            if let Some(id) = &function.id {
-                                names.insert(id.name.to_string());
-                            }
-                        }
-                        Declaration::ClassDeclaration(class) => {
-                            if let Some(id) = &class.id {
-                                names.insert(id.name.to_string());
-                            }
-                        }
-                        Declaration::TSTypeAliasDeclaration(alias) => {
-                            names.insert(alias.id.name.to_string());
-                        }
-                        Declaration::TSInterfaceDeclaration(interface) => {
-                            names.insert(interface.id.name.to_string());
-                        }
-                        Declaration::VariableDeclaration(variables) => {
-                            for declarator in &variables.declarations {
-                                let from_three = declarator.init.as_ref().is_some_and(is_three_namespace);
-                                if !from_three && let Some(id) = declarator.id.get_binding_identifier() {
-                                    names.insert(id.name.to_string());
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                    record_declaration_names(declaration, bindings, &mut names);
                 }
             }
         }
@@ -811,32 +1006,66 @@ fn collect_local_declarations(program: &Program<'_>) -> FxHashSet<String> {
 }
 
 struct LegacyThreeJs {
-    local_decls: FxHashSet<String>,
-    const_strings: FxHashMap<String, String>,
+    scopes: Vec<FxHashSet<String>>,
+    string_bindings: FxHashMap<String, Vec<String>>,
+    exported_strings: FxHashMap<String, Vec<String>>,
+    imported_bindings: Vec<(String, String, String)>,
     skip_ident_spans: FxHashSet<Span>,
     specifiers: Vec<String>,
     findings: Vec<(String, Span)>,
     paired_candidates: Vec<(String, Span)>,
     has_three_import: bool,
     has_three_namespace: bool,
-    has_dynamic_import_or_require: bool,
-    has_three_literal: bool,
+    has_unresolved_dynamic_import: bool,
 }
 
 impl LegacyThreeJs {
-    fn new(program: &Program<'_>) -> Self {
+    fn new(program: &Program<'_>, external_strings: &FxHashMap<String, Vec<String>>) -> Self {
+        let string_bindings = collect_string_bindings(program, external_strings);
+        let exported_strings = collect_exported_strings(program, &string_bindings);
+        let top_decls = collect_local_declarations(program, &string_bindings);
         Self {
-            local_decls: collect_local_declarations(program),
-            const_strings: collect_const_strings(program),
+            scopes: vec![top_decls],
+            string_bindings,
+            exported_strings,
+            imported_bindings: Vec::new(),
             skip_ident_spans: FxHashSet::default(),
             specifiers: Vec::new(),
             findings: Vec::new(),
             paired_candidates: Vec::new(),
             has_three_import: false,
             has_three_namespace: false,
-            has_dynamic_import_or_require: false,
-            has_three_literal: false,
+            has_unresolved_dynamic_import: false,
         }
+    }
+
+    fn is_locally_declared(&self, name: &str) -> bool {
+        self.scopes.iter().rev().any(|scope| scope.contains(name))
+    }
+
+    fn is_three_namespace(&self, expr: &Expression<'_>) -> bool {
+        match expr {
+            Expression::Identifier(id) => id.name == "THREE" && !self.is_locally_declared("THREE"),
+            Expression::StaticMemberExpression(member) => {
+                member.property.name == "THREE" && is_global_object(&member.object)
+            }
+            _ => false,
+        }
+    }
+
+    fn push_params_scope(&mut self, params: &FormalParameters<'_>) {
+        let mut scope = FxHashSet::default();
+        for item in &params.items {
+            for ident in item.pattern.get_binding_identifiers() {
+                scope.insert(ident.name.to_string());
+            }
+        }
+        if let Some(rest) = &params.rest {
+            for ident in rest.rest.argument.get_binding_identifiers() {
+                scope.insert(ident.name.to_string());
+            }
+        }
+        self.scopes.push(scope);
     }
 
     fn into_result(mut self, file: &SourceFile) -> LegacyThreeJsScan {
@@ -853,19 +1082,69 @@ impl LegacyThreeJs {
         LegacyThreeJsScan {
             error,
             specifiers: self.specifiers,
-            has_dynamic_import_or_require: self.has_dynamic_import_or_require,
-            has_three_literal: self.has_three_literal,
+            exported_strings: self.exported_strings,
+            imported_bindings: self.imported_bindings,
+            has_unresolved_dynamic_import: self.has_unresolved_dynamic_import,
         }
     }
 }
 
 impl<'a> Visit<'a> for LegacyThreeJs {
+    fn visit_function(&mut self, func: &Function<'a>, flags: ScopeFlags) {
+        self.push_params_scope(&func.params);
+        if let Some(id) = &func.id
+            && let Some(scope) = self.scopes.last_mut()
+        {
+            scope.insert(id.name.to_string());
+        }
+        walk::walk_function(self, func, flags);
+        self.scopes.pop();
+    }
+
+    fn visit_arrow_function_expression(&mut self, arrow: &oxc::ast::ast::ArrowFunctionExpression<'a>) {
+        self.push_params_scope(&arrow.params);
+        walk::walk_arrow_function_expression(self, arrow);
+        self.scopes.pop();
+    }
+
+    fn visit_block_statement(&mut self, block: &BlockStatement<'a>) {
+        let mut scope = FxHashSet::default();
+        for statement in &block.body {
+            if let Some(decl) = statement.as_declaration() {
+                record_declaration_names(decl, &self.string_bindings, &mut scope);
+            }
+        }
+        self.scopes.push(scope);
+        walk::walk_block_statement(self, block);
+        self.scopes.pop();
+    }
+
     fn visit_import_declaration(&mut self, import: &ImportDeclaration<'a>) {
         let spec = import.source.value.as_str();
         self.specifiers.push(spec.to_owned());
         if is_threejs_specifier(spec) {
             self.has_three_import = true;
             self.findings.push((format!("imports \"{spec}\""), import.source.span));
+            return;
+        }
+        for specifier in import.specifiers.iter().flatten() {
+            match specifier {
+                ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                    self.imported_bindings.push((
+                        named.local.name.to_string(),
+                        spec.to_owned(),
+                        export_name(&named.imported).to_owned(),
+                    ));
+                }
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(default) => {
+                    self.imported_bindings.push((
+                        default.local.name.to_string(),
+                        spec.to_owned(),
+                        "default".to_owned(),
+                    ));
+                }
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => {}
+            }
         }
     }
 
@@ -887,22 +1166,16 @@ impl<'a> Visit<'a> for LegacyThreeJs {
         }
     }
 
-    fn visit_string_literal(&mut self, lit: &StringLiteral<'a>) {
-        if is_threejs_specifier(lit.value.as_str()) {
-            self.has_three_literal = true;
-        }
-    }
-
     fn visit_import_expression(&mut self, import: &ImportExpression<'a>) {
-        if let Some(spec) = eval_string_expr(&import.source, &self.const_strings) {
-            if is_threejs_specifier(&spec) {
-                self.has_three_import = true;
-                self.has_three_literal = true;
-                self.findings.push((format!("dynamically imports \"{spec}\""), import.span));
-            }
+        let possible = possible_string_values(&import.source, &self.string_bindings);
+        if let Some(three_spec) = possible.iter().find(|spec| is_threejs_specifier(spec)) {
+            self.has_three_import = true;
+            self.findings.push((format!("dynamically imports \"{three_spec}\""), import.span));
+        } else if possible.is_empty() {
+            self.has_unresolved_dynamic_import = true;
+        }
+        if let Some(spec) = exact_string_expr(&import.source, &self.string_bindings) {
             self.specifiers.push(spec);
-        } else {
-            self.has_dynamic_import_or_require = true;
         }
         walk::walk_import_expression(self, import);
     }
@@ -918,25 +1191,25 @@ impl<'a> Visit<'a> for LegacyThreeJs {
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if is_require_callee(&call.callee)
-            && !self.local_decls.contains("require")
+            && !self.is_locally_declared("require")
             && let Some(arg) = call.arguments.first().and_then(|arg| arg.as_expression())
         {
-            if let Some(spec) = eval_string_expr(arg, &self.const_strings) {
-                if is_threejs_specifier(&spec) {
-                    self.has_three_import = true;
-                    self.has_three_literal = true;
-                    self.findings.push((format!("requires \"{spec}\""), call.span));
-                }
+            let possible = possible_string_values(arg, &self.string_bindings);
+            if let Some(three_spec) = possible.iter().find(|spec| is_threejs_specifier(spec)) {
+                self.has_three_import = true;
+                self.findings.push((format!("requires \"{three_spec}\""), call.span));
+            } else if possible.is_empty() {
+                self.has_unresolved_dynamic_import = true;
+            }
+            if let Some(spec) = exact_string_expr(arg, &self.string_bindings) {
                 self.specifiers.push(spec);
-            } else {
-                self.has_dynamic_import_or_require = true;
             }
         }
         walk::walk_call_expression(self, call);
     }
 
     fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
-        if declarator.init.as_ref().is_some_and(is_three_namespace) {
+        if declarator.init.as_ref().is_some_and(|init| self.is_three_namespace(init)) {
             self.has_three_namespace = true;
             if let BindingPattern::ObjectPattern(pattern) = &declarator.id {
                 for property in &pattern.properties {
@@ -955,7 +1228,7 @@ impl<'a> Visit<'a> for LegacyThreeJs {
     }
 
     fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
-        if is_three_namespace(&member.object) {
+        if self.is_three_namespace(&member.object) {
             self.has_three_namespace = true;
             let prop = member.property.name.as_str();
             if is_three_namespace_symbol(prop) {
@@ -970,7 +1243,9 @@ impl<'a> Visit<'a> for LegacyThreeJs {
     }
 
     fn visit_new_expression(&mut self, new_expr: &NewExpression<'a>) {
-        if let Expression::Identifier(id) = &new_expr.callee {
+        if let Expression::Identifier(id) = &new_expr.callee
+            && !self.is_locally_declared(id.name.as_str())
+        {
             match id.name.as_str() {
                 "WebGLRenderer" | "EffectComposer" | "OrbitControls" => {
                     self.findings.push((format!("uses imperative Three.js `new {}(...)`", id.name), new_expr.span));
@@ -995,6 +1270,7 @@ impl<'a> Visit<'a> for LegacyThreeJs {
             JSXElementName::MemberExpression(member) => {
                 if let JSXMemberExpressionObject::IdentifierReference(obj) = &member.object
                     && obj.name == "THREE"
+                    && !self.is_locally_declared("THREE")
                     && is_three_namespace_symbol(member.property.name.as_str())
                 {
                     self.has_three_namespace = true;
@@ -1019,7 +1295,7 @@ impl<'a> Visit<'a> for LegacyThreeJs {
     fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
         if matches!(id.name.as_str(), "EffectComposer" | "OrbitControls")
             && !self.skip_ident_spans.contains(&id.span)
-            && !self.local_decls.contains(id.name.as_str())
+            && !self.is_locally_declared(id.name.as_str())
         {
             self.findings.push((format!("uses imperative Three.js symbol `{}`", id.name), id.span));
         }
@@ -1152,5 +1428,74 @@ mount(() => <Composition id="c" width={100} height={100} fps={30} durationInFram
 
         let local_raw = r#"[UNRESOLVED_IMPORT] "./three" is imported by "video.tsx", but could not be resolved"#;
         assert!(map_unresolved_threejs_bundle_error(local_raw).is_none());
+    }
+
+    #[test]
+    fn legacy_threejs_respects_local_decls_in_new_expressions_and_three_namespace() {
+        let local_classes = r#"
+class WebGLRenderer {}
+class OrbitControls {}
+class EffectComposer {}
+const THREE = { Scene: class MyScene {}, Mesh: () => null, PerspectiveCamera: 1 };
+const r = new WebGLRenderer();
+const c = new OrbitControls();
+const e = new EffectComposer();
+const s = new THREE.Scene();
+const { Mesh } = THREE;
+const jsx = <THREE.Mesh />;
+export { r, c, e, s, Mesh, jsx };
+"#;
+        let scan = scan_legacy_threejs(&file(local_classes));
+        assert!(scan.error.is_none(), "local declarations must not trigger false positive: {:?}", scan.error);
+
+        let scoped = r#"
+export function run(WebGLRenderer: new () => unknown, THREE: { Scene: new () => unknown }) {
+  return [new WebGLRenderer(), new THREE.Scene()];
+}
+"#;
+        let scan = scan_legacy_threejs(&file(scoped));
+        assert!(scan.error.is_none(), "parameter shadowing must not trigger false positive: {:?}", scan.error);
+
+        let global_three = r#"
+const THREE = { Scene: 1 };
+const real = new globalThis.THREE.Scene();
+export { THREE, real };
+"#;
+        let scan = scan_legacy_threejs(&file(global_three));
+        assert!(scan.error.is_some(), "explicit globalThis.THREE must still be rejected");
+    }
+
+    #[test]
+    fn legacy_threejs_handles_parse_diagnostics_and_branching_dynamic_imports() {
+        let broken_with_three = SourceFile {
+            name: "broken.tsx".to_owned(),
+            text: "import * as THREE from \"three\";\nconst x = ;\n".to_owned(),
+            kind: SourceType::tsx(),
+        };
+        let scan = scan_legacy_threejs(&broken_with_three);
+        assert!(
+            scan.error.as_deref().is_some_and(|e| e.contains(ERR_LEGACY_THREEJS_UNSUPPORTED)),
+            "parse diagnostics must not bypass legacy Three.js rejection: {:?}",
+            scan.error
+        );
+
+        let conditional = r#"
+export async function load(flag: boolean) {
+  const pkg = flag ? "three" : "./ok";
+  return import(pkg);
+}
+"#;
+        let scan = scan_legacy_threejs(&file(conditional));
+        assert!(scan.error.is_some(), "conditional three import must be rejected");
+
+        let unrelated = r#"
+const word = "three";
+export async function load(plugin: string) {
+  void word;
+  return import(plugin);
+}
+"#;
+        let scan = scan_legacy_threejs(&file(unrelated));
+        assert!(scan.error.is_none(), "unrelated string literal \"three\" + import(plugin) must not reject");
     }
 }

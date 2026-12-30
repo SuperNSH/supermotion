@@ -17,6 +17,7 @@ fn full_help() -> str {
     b.push_str("  --min-psnr DB               Minimum GPU/CPU PSNR in dB (default: 40.0)\n")
     b.push_str("  --min-ssim VAL              Minimum GPU/CPU SSIM (default: 0.995)\n")
     b.push_str("  --strict-warnings           Fail if warnings array is non-empty\n")
+    b.push_str("  --allow-empty-parity        Allow empty parity[] on single-renderer reports\n")
     b.push_str("  --beat-bpm BPM              BeatGrid tempo in BPM\n")
     b.push_str("  --beat-offset-ms MS         BeatGrid phase offset in ms (default: 0.0)\n")
     b.push_str("  --beat-tol-ms MS            BeatGrid cue tolerance in ms (default: 35.0)\n")
@@ -71,6 +72,9 @@ pub fn parse_cli_args(args: [str]) -> QaConfig fails { CliError } {
             i = i + 1
         } else if arg == "--strict-warnings" {
             cfg.strict_warnings = true
+            i = i + 1
+        } else if arg == "--allow-empty-parity" {
+            cfg.allow_empty_parity = true
             i = i + 1
         } else if arg == "--require-bloodshot" {
             cfg.require_bloodshot = true

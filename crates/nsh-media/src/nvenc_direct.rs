@@ -710,17 +710,11 @@ fn apply_encode_config(
         cfg.write_u32(rc + RC_AVERAGE_BIT_RATE_OFFSET, 0);
         cfg.write_u8(rc + RC_TARGET_QUALITY_OFFSET, 0);
         cfg.write_u8(rc + RC_TARGET_QUALITY_LSB_OFFSET, 0);
-    } else if let Some(crf) = config.crf {
-        let cq = nvenc_cq(config.codec, Some(crf));
+    } else {
+        let cq = nvenc_cq(config.codec, config.crf);
         cfg.write_u32(rc + RC_RATE_CONTROL_MODE_OFFSET, NV_ENC_PARAMS_RC_VBR);
         cfg.write_u32(rc + RC_AVERAGE_BIT_RATE_OFFSET, 0);
         cfg.write_u8(rc + RC_TARGET_QUALITY_OFFSET, cq);
-        cfg.write_u8(rc + RC_TARGET_QUALITY_LSB_OFFSET, 0);
-    } else {
-        let default_bps = crate::default_bitrate_bps(config.size.width, config.size.height, config.fps, config.codec);
-        cfg.write_u32(rc + RC_RATE_CONTROL_MODE_OFFSET, NV_ENC_PARAMS_RC_VBR);
-        cfg.write_u32(rc + RC_AVERAGE_BIT_RATE_OFFSET, default_bps.min(u64::from(u32::MAX)) as u32);
-        cfg.write_u8(rc + RC_TARGET_QUALITY_OFFSET, 0);
         cfg.write_u8(rc + RC_TARGET_QUALITY_LSB_OFFSET, 0);
     }
 
@@ -730,7 +724,12 @@ fn apply_encode_config(
         cfg.write_u32(rc + RC_MAX_BIT_RATE_OFFSET, max_u32);
         cfg.write_u32(rc + RC_VBV_BUFFER_SIZE_OFFSET, vbv);
         cfg.write_u32(rc + RC_VBV_INITIAL_DELAY_OFFSET, 0);
-    } else if config.bitrate.is_none() {
+    } else if let Some(bitrate) = config.bitrate {
+        let bitrate_u32 = bitrate.min(u64::from(u32::MAX)) as u32;
+        if cfg.read_u32(rc + RC_MAX_BIT_RATE_OFFSET) < bitrate_u32 {
+            cfg.write_u32(rc + RC_MAX_BIT_RATE_OFFSET, bitrate_u32);
+        }
+    } else {
         cfg.write_u32(rc + RC_MAX_BIT_RATE_OFFSET, 0);
         cfg.write_u32(rc + RC_VBV_BUFFER_SIZE_OFFSET, 0);
         cfg.write_u32(rc + RC_VBV_INITIAL_DELAY_OFFSET, 0);
@@ -1664,43 +1663,110 @@ fn create_nvenc_fns(lib: &NvencLib) -> Result<NvencFns, MediaError> {
     })
 }
 
+#[cfg(any(target_os = "linux", test))]
+type NvencProbeCache = Mutex<Vec<([u8; 16], Result<i32, String>)>>;
+
+#[cfg(any(target_os = "linux", test))]
+fn probe_cached_with(
+    cache: &NvencProbeCache,
+    vulkan_device_uuid: [u8; 16],
+    probe: impl FnOnce([u8; 16]) -> Result<i32, String>,
+) -> Result<i32, String> {
+    let mut entries = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, cached)) = entries.iter().find(|(uuid, _)| *uuid == vulkan_device_uuid) {
+        return cached.clone();
+    }
+    let result = probe(vulkan_device_uuid);
+    entries.push((vulkan_device_uuid, result.clone()));
+    result
+}
+
+#[cfg(target_os = "linux")]
+struct ProbeCudaCtx {
+    cuda: &'static CudaApi,
+    ctx: *mut c_void,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ProbeCudaCtx {
+    fn drop(&mut self) {
+        if !self.ctx.is_null() {
+            // SAFETY: `self.ctx` was created by `cuCtxCreate_v2` and popped from the thread stack before drop.
+            let _ = unsafe { (self.cuda.ctx_destroy)(self.ctx) };
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_nvenc_session_support(cuda: &'static CudaApi, nvenc: &'static NvencLib, dev: i32) -> Result<(), String> {
+    let fns = create_nvenc_fns(nvenc).map_err(|err| err.to_string())?;
+    let mut cuda_ctx: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `cuInit` succeeded before this call and `dev` is a valid CUDA device handle.
+    let ctx_res = unsafe { (cuda.ctx_create)(&raw mut cuda_ctx, 0, dev) };
+    if ctx_res != CUDA_SUCCESS || cuda_ctx.is_null() {
+        return Err(format!("cuCtxCreate_v2 failed during NVENC probe with CUDA error {ctx_res}"));
+    }
+    let mut popped: *mut c_void = std::ptr::null_mut();
+    // SAFETY: pops the context that `cuCtxCreate_v2` pushed onto the current thread.
+    let _ = unsafe { (cuda.ctx_pop_current)(&raw mut popped) };
+    let owned_ctx = ProbeCudaCtx { cuda, ctx: cuda_ctx };
+
+    let _guard = CudaCtxGuard::push(cuda, owned_ctx.ctx).map_err(|err| err.to_string())?;
+    let mut open_params = build_open_session_params(owned_ctx.ctx);
+    let mut encoder: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `open_params` is versioned with a live CUDA context; `encoder` is a valid out-parameter.
+    let open_status = unsafe { (fns.open_session_ex)(open_params.as_mut_ptr(), &raw mut encoder) };
+    if open_status != NV_ENC_SUCCESS || encoder.is_null() {
+        return Err(format!("NVENC encode session unsupported on CUDA device {dev} (status {open_status})"));
+    }
+    // SAFETY: `encoder` was just opened by `nvEncOpenEncodeSessionEx` under the active CUDA context.
+    let _ = unsafe { (fns.destroy_enc)(encoder) };
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 pub fn nvenc_direct_probe(vulkan_device_uuid: [u8; 16]) -> Result<i32, String> {
-    let cuda = load_cuda_api()?;
-    let nvenc = load_nvenc_lib()?;
-    let mut max_ver = 0u32;
-    // SAFETY: `max_ver` is a live stack u32 out-parameter.
-    let ver_status = unsafe { (nvenc.get_max_supported_version)(&raw mut max_ver) };
-    if ver_status != NV_ENC_SUCCESS || max_ver < NVENC_MIN_SUPPORTED_VERSION {
-        return Err(format!("NVENC API version check failed (status {ver_status}, version {max_ver:#x})"));
-    }
-    // SAFETY: `cuInit(0)` is safe to invoke on any thread and idempotent in the CUDA driver.
-    let init_res = unsafe { (cuda.init)(0) };
-    if init_res != CUDA_SUCCESS {
-        return Err(format!("cuInit failed with CUDA error {init_res}"));
-    }
-    let mut count = 0i32;
-    // SAFETY: `count` is a live stack i32 out-parameter.
-    let count_res = unsafe { (cuda.device_get_count)(&raw mut count) };
-    if count_res != CUDA_SUCCESS {
-        return Err(format!("cuDeviceGetCount failed with CUDA error {count_res}"));
-    }
-    if count <= 0 {
-        return Err("no CUDA devices available".to_owned());
-    }
-    for ordinal in 0..count {
-        let mut dev = 0i32;
-        // SAFETY: `dev` is a live stack i32 out-parameter and `ordinal < count`.
-        if unsafe { (cuda.device_get)(&raw mut dev, ordinal) } != CUDA_SUCCESS {
-            continue;
+    // why: compute-only GPUs (A100/H100) ship libnvidia-encode without NVENC silicon and only reject on nvEncOpenEncodeSessionEx.
+    static PROBE_CACHE: OnceLock<NvencProbeCache> = OnceLock::new();
+    let cache = PROBE_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    probe_cached_with(cache, vulkan_device_uuid, |uuid_target| {
+        let cuda = load_cuda_api()?;
+        let nvenc = load_nvenc_lib()?;
+        let mut max_ver = 0u32;
+        // SAFETY: `max_ver` is a live stack u32 out-parameter.
+        let ver_status = unsafe { (nvenc.get_max_supported_version)(&raw mut max_ver) };
+        if ver_status != NV_ENC_SUCCESS || max_ver < NVENC_MIN_SUPPORTED_VERSION {
+            return Err(format!("NVENC API version check failed (status {ver_status}, version {max_ver:#x})"));
         }
-        let mut uuid = [0u8; 16];
-        // SAFETY: `uuid` is a 16-byte stack buffer for `CUuuid`.
-        if unsafe { (cuda.device_get_uuid)(&raw mut uuid, dev) } == CUDA_SUCCESS && uuid == vulkan_device_uuid {
-            return Ok(dev);
+        // SAFETY: `cuInit(0)` is safe to invoke on any thread and idempotent in the CUDA driver.
+        let init_res = unsafe { (cuda.init)(0) };
+        if init_res != CUDA_SUCCESS {
+            return Err(format!("cuInit failed with CUDA error {init_res}"));
         }
-    }
-    Err("no CUDA device matches the Vulkan device UUID".to_owned())
+        let mut count = 0i32;
+        // SAFETY: `count` is a live stack i32 out-parameter.
+        let count_res = unsafe { (cuda.device_get_count)(&raw mut count) };
+        if count_res != CUDA_SUCCESS {
+            return Err(format!("cuDeviceGetCount failed with CUDA error {count_res}"));
+        }
+        if count <= 0 {
+            return Err("no CUDA devices available".to_owned());
+        }
+        for ordinal in 0..count {
+            let mut dev = 0i32;
+            // SAFETY: `dev` is a live stack i32 out-parameter and `ordinal < count`.
+            if unsafe { (cuda.device_get)(&raw mut dev, ordinal) } != CUDA_SUCCESS {
+                continue;
+            }
+            let mut uuid = [0u8; 16];
+            // SAFETY: `uuid` is a 16-byte stack buffer for `CUuuid`.
+            if unsafe { (cuda.device_get_uuid)(&raw mut uuid, dev) } == CUDA_SUCCESS && uuid == uuid_target {
+                probe_nvenc_session_support(cuda, nvenc, dev)?;
+                return Ok(dev);
+            }
+        }
+        Err("no CUDA device matches the Vulkan device UUID".to_owned())
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -2853,15 +2919,53 @@ mod tests {
         assert_eq!(bcfg.read_u32(168 + 200), 0);
         assert_eq!(bcfg.read_u16(40 + 90), 0);
 
-        let mut scaled_default = test_config("out.mp4", Codec::H264, 30);
-        scaled_default.size = FrameSize::new(3840, 2160);
-        scaled_default.fps = Fps::new(60, 1);
-        scaled_default.crf = None;
-        scaled_default.bitrate = None;
+        let mut default_vbr_cq = test_config("out.mp4", Codec::H264, 30);
+        default_vbr_cq.size = FrameSize::new(3840, 2160);
+        default_vbr_cq.fps = Fps::new(60, 1);
+        default_vbr_cq.crf = None;
+        default_vbr_cq.bitrate = None;
         let mut scfg = EncodeConfigBuf::new_versioned(NV_ENC_CONFIG_VER);
-        apply_encode_config(&mut scfg, &scaled_default, 1).unwrap();
-        assert_eq!(scfg.read_u32(40 + 20), crate::default_bitrate_bps(3840, 2160, Fps::new(60, 1), Codec::H264) as u32);
-        assert_eq!(scfg.read_u8(40 + 88), 0);
+        apply_encode_config(&mut scfg, &default_vbr_cq, 1).unwrap();
+        assert_eq!(scfg.read_u32(40 + 4), NV_ENC_PARAMS_RC_VBR);
+        assert_eq!(scfg.read_u32(40 + 20), 0);
+        assert_eq!(scfg.read_u32(40 + 24), 0);
+        assert_eq!(scfg.read_u8(40 + 88), nvenc_cq(Codec::H264, None));
+
+        let mut bitrate_only = test_config("out.mp4", Codec::H264, 30);
+        bitrate_only.bitrate = Some(15_000_000);
+        bitrate_only.max_rate = None;
+        let mut bocfg = EncodeConfigBuf::new_versioned(NV_ENC_CONFIG_VER);
+        apply_encode_config(&mut bocfg, &bitrate_only, 1).unwrap();
+        assert_eq!(bocfg.read_u32(40 + 20), 15_000_000);
+        assert_eq!(bocfg.read_u32(40 + 24), 15_000_000);
+
+        let probe_cache = Mutex::new(Vec::new());
+        let calls = AtomicUsize::new(0);
+        let a100_uuid = [0xA1; 16];
+        let rtx_uuid = [0x40; 16];
+        let first_err = probe_cached_with(&probe_cache, a100_uuid, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err("no NVENC silicon".to_owned())
+        });
+        assert!(first_err.is_err());
+        let second_err = probe_cached_with(&probe_cache, a100_uuid, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(0)
+        });
+        assert_eq!(second_err, first_err);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let first_ok = probe_cached_with(&probe_cache, rtx_uuid, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(1)
+        });
+        assert_eq!(first_ok, Ok(1));
+        let second_ok = probe_cached_with(&probe_cache, rtx_uuid, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err("should not run".to_owned())
+        });
+        assert_eq!(second_ok, Ok(1));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         let mut draft = test_config("out.mp4", Codec::H264, 120);
         draft.draft = true;

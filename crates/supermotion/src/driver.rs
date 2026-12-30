@@ -857,6 +857,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.viewport = meta.size();
         }
         if lock(&self.shared).declares_bakes.contains(&meta.id) {
+            self.timeline_state = timeline::TimelineState::Disabled;
             self.bake(&meta)?;
         }
         self.host.send(SELECT_EVENT, Value::String(meta.id.clone())).map_err(Error::engine)?;
@@ -951,6 +952,12 @@ impl<M: TextEngine + 'static> Driver<M> {
         let time = position / meta.fps;
         if !self.kit.is_audio_pass()
             && self.pending.is_empty()
+            && self.live_texts.is_empty()
+            && !self.events_queued.load(Ordering::Acquire)
+            && !self.has_delays.load(Ordering::Acquire)
+            && !self.animated_inline_svg.load(Ordering::Acquire)
+            && self.ready_hook.is_none()
+            && self.next_due.is_none()
             && let Some(batches) = self.timeline_state.synthesize_if_verified(position, &meta)
         {
             self.frame_now = position;
@@ -1893,13 +1900,246 @@ fn positive_f64(data: &Value, key: &str) -> Result<f64, String> {
 
 pub(crate) mod timeline {
     use nsh_core::{Color, MountBatch, MountItem, NodeId, Points, Transform, TransformKind, ViewStyle};
-    use rustc_hash::FxHashMap;
+    use rustc_hash::{FxHashMap, FxHashSet};
 
     use crate::{bundle::Bundle, driver::CompositionMeta};
 
     const SETTLE_THRESHOLD: f64 = 0.001;
     const SETTLE_LIMIT_SECONDS: f64 = 60.0;
     const SETTLE_STEP: f64 = 1.0 / 240.0;
+    const SETTLE_CACHE_CAP: usize = 256;
+
+    #[cfg(test)]
+    pub(super) static SPRING_SETTLE_COMPUTATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    #[derive(Default)]
+    struct BundleImports {
+        rt_helpers: FxHashMap<String, String>,
+        nsh_imports: FxHashMap<String, String>,
+    }
+
+    impl BundleImports {
+        fn from_code(code: &str) -> Self {
+            let mut imports = Self::default();
+            let mut snippet = String::new();
+            let mut in_import = false;
+            for line in code.lines() {
+                let trimmed = line.trim_start();
+                if !in_import && (trimmed.starts_with("import ") || trimmed.starts_with("import{")) {
+                    in_import = true;
+                }
+                if in_import {
+                    let take = if let Some(semi) = trimmed.find(';') {
+                        in_import = false;
+                        &trimmed[..=semi]
+                    } else {
+                        trimmed
+                    };
+                    snippet.push_str(take);
+                    snippet.push('\n');
+                }
+            }
+            if !snippet.is_empty() {
+                let allocator = oxc::allocator::Allocator::default();
+                let parsed = oxc::parser::Parser::new(&allocator, &snippet, oxc::span::SourceType::mjs()).parse();
+                if parsed.diagnostics.is_empty() {
+                    imports.record_program(&parsed.program);
+                }
+            }
+            imports
+        }
+
+        fn record_program(&mut self, program: &oxc::ast::ast::Program<'_>) {
+            for stmt in &program.body {
+                if let oxc::ast::ast::Statement::ImportDeclaration(decl) = stmt {
+                    self.record_import(decl);
+                }
+            }
+        }
+
+        fn record_import(&mut self, decl: &oxc::ast::ast::ImportDeclaration<'_>) {
+            let source = decl.source.value.as_str();
+            let target = if source == "nsh:rt" {
+                &mut self.rt_helpers
+            } else if source == "nsh" {
+                &mut self.nsh_imports
+            } else {
+                return;
+            };
+            for spec in decl.specifiers.iter().flatten() {
+                if let oxc::ast::ast::ImportDeclarationSpecifier::ImportSpecifier(named) = spec {
+                    target.insert(named.local.name.as_str().to_owned(), named.imported.name().as_str().to_owned());
+                }
+            }
+        }
+
+        fn rt_helper<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+            if let Some(imported) = self.rt_helpers.get(name) {
+                return Some(imported.as_str());
+            }
+            let base = base_ident(name);
+            let stripped = base.strip_prefix("_$").unwrap_or(base);
+            matches!(
+                stripped,
+                "element"
+                    | "template"
+                    | "clone"
+                    | "prop"
+                    | "bindProp"
+                    | "append"
+                    | "insert"
+                    | "component"
+                    | "spread"
+                    | "merge"
+                    | "cond"
+                    | "each"
+                    | "list"
+                    | "text"
+                    | "ref"
+                    | "metaUrl"
+                    | "setup"
+                    | "i18n"
+            )
+            .then_some(stripped)
+        }
+
+        fn is_nsh_mount(&self, name: &str) -> bool {
+            self.nsh_imports.get(name).is_some_and(|imported| imported == "mount") || base_ident(name) == "mount"
+        }
+    }
+
+    fn collect_top_level_decls(program: &oxc::ast::ast::Program<'_>, out: &mut FxHashSet<String>) {
+        use oxc::ast::ast::{Declaration, Statement};
+        for stmt in &program.body {
+            let decl = match stmt {
+                Statement::ExportDeclaration(export) => Some(&export.declaration),
+                Statement::ExportDefaultDeclaration(export) => match &export.declaration {
+                    oxc::ast::ast::ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                        if let Some(id) = &f.id {
+                            out.insert(id.name.as_str().to_owned());
+                        }
+                        None
+                    }
+                    oxc::ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                        if let Some(id) = &c.id {
+                            out.insert(id.name.as_str().to_owned());
+                        }
+                        None
+                    }
+                    _ => None,
+                },
+                other => other.as_declaration(),
+            };
+            if let Some(decl) = decl {
+                match decl {
+                    Declaration::FunctionDeclaration(f) => {
+                        if let Some(id) = &f.id {
+                            out.insert(id.name.as_str().to_owned());
+                        }
+                    }
+                    Declaration::ClassDeclaration(c) => {
+                        if let Some(id) = &c.id {
+                            out.insert(id.name.as_str().to_owned());
+                        }
+                    }
+                    Declaration::VariableDeclaration(vars) => {
+                        for declarator in &vars.declarations {
+                            for ident in declarator.id.get_binding_identifiers() {
+                                out.insert(ident.name.as_str().to_owned());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn returns_inline_object(expr: &oxc::ast::ast::Expression<'_>) -> bool {
+        use oxc::ast::ast::{Expression, Statement};
+        match expr {
+            Expression::ObjectExpression(_) | Expression::NullLiteral(_) => true,
+            Expression::Identifier(id) if id.name == "undefined" => true,
+            Expression::ParenthesizedExpression(p) => returns_inline_object(&p.expression),
+            Expression::ArrowFunctionExpression(arrow) => {
+                if let Some(inner) = arrow.get_expression() {
+                    return returns_inline_object(inner);
+                }
+                if let Some(body) = arrow.get_function_body()
+                    && body.statements.len() == 1
+                    && let Statement::ReturnStatement(ret) = &body.statements[0]
+                    && let Some(arg) = &ret.argument
+                {
+                    return returns_inline_object(arg);
+                }
+                false
+            }
+            Expression::FunctionExpression(func) => {
+                if let Some(body) = &func.body
+                    && body.statements.len() == 1
+                    && let Statement::ReturnStatement(ret) = &body.statements[0]
+                    && let Some(arg) = &ret.argument
+                {
+                    return returns_inline_object(arg);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn is_nsh_bootstrap_stmt(stmt: &oxc::ast::ast::Statement<'_>, imports: &BundleImports) -> bool {
+        use oxc::ast::ast::{ChainElement, Expression, Statement};
+        let Statement::ExpressionStatement(expr_stmt) = stmt else {
+            return false;
+        };
+        match &expr_stmt.expression {
+            Expression::ChainExpression(chain) => {
+                let ChainElement::CallExpression(call) = &chain.expression else {
+                    return false;
+                };
+                let mut callee = &call.callee;
+                while let Expression::ParenthesizedExpression(p) = callee {
+                    callee = &p.expression;
+                }
+                if let Expression::SequenceExpression(seq) = callee
+                    && let Some(Expression::StaticMemberExpression(member)) = seq.expressions.last()
+                    && member.property.name.as_str() == "target"
+                {
+                    return true;
+                }
+                false
+            }
+            Expression::CallExpression(call) => {
+                if let Expression::Identifier(id) = &call.callee {
+                    matches!(imports.rt_helper(id.name.as_str()), Some("setup" | "i18n"))
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn is_nsh_bootstrap_region(program: &oxc::ast::ast::Program<'_>, imports: &BundleImports) -> bool {
+        !program.body.is_empty() && program.body.iter().all(|stmt| is_nsh_bootstrap_stmt(stmt, imports))
+    }
+
+    fn is_zero_arg_iife(call: &oxc::ast::ast::CallExpression<'_>) -> bool {
+        use oxc::ast::ast::Expression;
+        if !call.arguments.is_empty() {
+            return false;
+        }
+        let mut callee = &call.callee;
+        while let Expression::ParenthesizedExpression(p) = callee {
+            callee = &p.expression;
+        }
+        match callee {
+            Expression::ArrowFunctionExpression(a) => a.params.items.is_empty() && a.params.rest.is_none(),
+            Expression::FunctionExpression(f) => f.params.items.is_empty() && f.params.rest.is_none(),
+            _ => false,
+        }
+    }
 
     fn is_layout_prop_key(name: &str) -> bool {
         matches!(
@@ -1971,13 +2211,108 @@ pub(crate) mod timeline {
         }
     }
 
-    struct DynamicLayoutScan {
+    struct DynamicLayoutScan<'b> {
+        imports: &'b BundleImports,
+        scopes: Vec<FxHashSet<String>>,
         dynamic: bool,
     }
 
-    impl<'a> oxc::ast_visit::Visit<'a> for DynamicLayoutScan {
+    impl DynamicLayoutScan<'_> {
+        fn is_local(&self, name: &str) -> bool {
+            self.scopes.iter().rev().any(|scope| scope.contains(name))
+        }
+
+        fn declare(&mut self, name: &str) {
+            if let Some(top) = self.scopes.last_mut() {
+                top.insert(name.to_owned());
+            }
+        }
+
+        fn declare_params(&mut self, params: &oxc::ast::ast::FormalParameters<'_>) {
+            for item in &params.items {
+                for ident in item.pattern.get_binding_identifiers() {
+                    self.declare(ident.name.as_str());
+                }
+            }
+            if let Some(rest) = &params.rest {
+                for ident in rest.rest.argument.get_binding_identifiers() {
+                    self.declare(ident.name.as_str());
+                }
+            }
+        }
+
+        fn is_allowed_callee(&self, call: &oxc::ast::ast::CallExpression<'_>) -> bool {
+            use oxc::ast::ast::Expression;
+            if is_zero_arg_iife(call) {
+                return true;
+            }
+            match &call.callee {
+                Expression::Identifier(id) => {
+                    let name = id.name.as_str();
+                    if self.imports.rt_helper(name).is_some() || self.imports.is_nsh_mount(name) || self.is_local(name)
+                    {
+                        return true;
+                    }
+                    matches!(
+                        base_ident(name),
+                        "useCurrentFrame" | "useVideoConfig" | "interpolate" | "interpolateColors" | "spring"
+                    )
+                }
+                Expression::StaticMemberExpression(member) => {
+                    if let Expression::Identifier(obj) = &member.object {
+                        matches!(base_ident(obj.name.as_str()), "Math" | "Easing")
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        }
+    }
+
+    impl<'a> oxc::ast_visit::Visit<'a> for DynamicLayoutScan<'_> {
+        fn visit_function(&mut self, it: &oxc::ast::ast::Function<'a>, flags: oxc::syntax::scope::ScopeFlags) {
+            if let Some(id) = &it.id {
+                self.declare(id.name.as_str());
+            }
+            self.scopes.push(FxHashSet::default());
+            self.declare_params(&it.params);
+            oxc::ast_visit::walk::walk_function(self, it, flags);
+            self.scopes.pop();
+        }
+
+        fn visit_arrow_function_expression(&mut self, it: &oxc::ast::ast::ArrowFunctionExpression<'a>) {
+            self.scopes.push(FxHashSet::default());
+            self.declare_params(&it.params);
+            oxc::ast_visit::walk::walk_arrow_function_expression(self, it);
+            self.scopes.pop();
+        }
+
+        fn visit_block_statement(&mut self, it: &oxc::ast::ast::BlockStatement<'a>) {
+            self.scopes.push(FxHashSet::default());
+            oxc::ast_visit::walk::walk_block_statement(self, it);
+            self.scopes.pop();
+        }
+
+        fn visit_variable_declaration(&mut self, it: &oxc::ast::ast::VariableDeclaration<'a>) {
+            for declarator in &it.declarations {
+                for ident in declarator.id.get_binding_identifiers() {
+                    self.declare(ident.name.as_str());
+                }
+            }
+            oxc::ast_visit::walk::walk_variable_declaration(self, it);
+        }
+
+        fn visit_spread_element(&mut self, _it: &oxc::ast::ast::SpreadElement<'a>) {
+            self.dynamic = true;
+        }
+
         fn visit_object_property(&mut self, it: &oxc::ast::ast::ObjectProperty<'a>) {
             if self.dynamic {
+                return;
+            }
+            if it.computed {
+                self.dynamic = true;
                 return;
             }
             let key_name = match &it.key {
@@ -1985,14 +2320,91 @@ pub(crate) mod timeline {
                 oxc::ast::ast::PropertyKey::StringLiteral(lit) => Some(lit.value.as_str()),
                 _ => None,
             };
-            if let Some(name) = key_name
-                && is_layout_prop_key(name)
-                && !expr_is_static_literal(&it.value)
-            {
+            match key_name {
+                Some("style") if !returns_inline_object(&it.value) => {
+                    self.dynamic = true;
+                    return;
+                }
+                Some("class") if !expr_is_static_literal(&it.value) => {
+                    self.dynamic = true;
+                    return;
+                }
+                Some(name) if is_layout_prop_key(name) && !expr_is_static_literal(&it.value) => {
+                    self.dynamic = true;
+                    return;
+                }
+                _ => {}
+            }
+            oxc::ast_visit::walk::walk_object_property(self, it);
+        }
+
+        fn visit_call_expression(&mut self, it: &oxc::ast::ast::CallExpression<'a>) {
+            use oxc::ast::ast::Expression;
+            if self.dynamic {
+                return;
+            }
+            if let Expression::Identifier(callee) = &it.callee {
+                let name = callee.name.as_str();
+                if let Some(helper) = self.imports.rt_helper(name) {
+                    match helper {
+                        "spread" | "merge" | "list" => {
+                            self.dynamic = true;
+                            return;
+                        }
+                        "component" => {
+                            let allowed = it.arguments.first().and_then(|arg| arg.as_expression()).is_some_and(
+                                |expr| match expr {
+                                    Expression::Identifier(comp) => {
+                                        let cname = comp.name.as_str();
+                                        matches!(base_ident(cname), "AbsoluteFill" | "Composition")
+                                            || self.is_local(cname)
+                                    }
+                                    _ => false,
+                                },
+                            );
+                            if !allowed {
+                                self.dynamic = true;
+                                return;
+                            }
+                        }
+                        "bindProp" | "prop" => {
+                            if let Some(Expression::StringLiteral(prop)) =
+                                it.arguments.get(1).and_then(|arg| arg.as_expression())
+                            {
+                                let prop_name = prop.value.as_str();
+                                let val = it.arguments.get(2).and_then(|arg| arg.as_expression());
+                                if prop_name == "class"
+                                    && (helper == "bindProp" || val.is_none_or(|e| !expr_is_static_literal(e)))
+                                {
+                                    self.dynamic = true;
+                                    return;
+                                }
+                                if prop_name == "style" && val.is_none_or(|e| !returns_inline_object(e)) {
+                                    self.dynamic = true;
+                                    return;
+                                }
+                                if is_layout_prop_key(prop_name)
+                                    && (helper == "bindProp" || val.is_none_or(|e| !expr_is_static_literal(e)))
+                                {
+                                    self.dynamic = true;
+                                    return;
+                                }
+                            } else {
+                                self.dynamic = true;
+                                return;
+                            }
+                        }
+                        _ => {}
+                    }
+                    oxc::ast_visit::walk::walk_call_expression(self, it);
+                    return;
+                }
+            }
+            if !self.is_allowed_callee(it) {
                 self.dynamic = true;
                 return;
             }
-            oxc::ast_visit::walk::walk_object_property(self, it);
+            oxc::ast_visit::walk::walk_call_expression(self, it);
         }
 
         fn visit_assignment_expression(&mut self, it: &oxc::ast::ast::AssignmentExpression<'a>) {
@@ -2017,13 +2429,31 @@ pub(crate) mod timeline {
     }
 
     pub(crate) fn bundle_has_dynamic_layout(bundle: &Bundle) -> bool {
-        for region in crate::render::user_code_regions(bundle) {
+        let regions = crate::render::user_code_regions(bundle);
+        if regions.is_empty() {
+            return true;
+        }
+        let mut imports = BundleImports::from_code(bundle.code());
+        let mut local_decls = FxHashSet::default();
+        for region in &regions {
             let allocator = oxc::allocator::Allocator::default();
-            let parsed = oxc::parser::Parser::new(&allocator, &region, oxc::span::SourceType::mjs()).parse();
+            let parsed = oxc::parser::Parser::new(&allocator, region, oxc::span::SourceType::mjs()).parse();
             if !parsed.diagnostics.is_empty() {
                 return true;
             }
-            let mut scan = DynamicLayoutScan { dynamic: false };
+            imports.record_program(&parsed.program);
+            collect_top_level_decls(&parsed.program, &mut local_decls);
+        }
+        for region in &regions {
+            let allocator = oxc::allocator::Allocator::default();
+            let parsed = oxc::parser::Parser::new(&allocator, region, oxc::span::SourceType::mjs()).parse();
+            if !parsed.diagnostics.is_empty() {
+                return true;
+            }
+            if is_nsh_bootstrap_region(&parsed.program, &imports) {
+                continue;
+            }
+            let mut scan = DynamicLayoutScan { imports: &imports, scopes: vec![local_decls.clone()], dynamic: false };
             oxc::ast_visit::Visit::visit_program(&mut scan, &parsed.program);
             if scan.dynamic {
                 return true;
@@ -2251,6 +2681,7 @@ pub(crate) mod timeline {
         pub duration_in_frames: Option<f64>,
         pub reverse: bool,
         pub rest_threshold: f64,
+        pub settle_seconds: Option<f64>,
     }
 
     impl Default for SpringParams {
@@ -2267,6 +2698,25 @@ pub(crate) mod timeline {
                 duration_in_frames: None,
                 reverse: false,
                 rest_threshold: SETTLE_THRESHOLD,
+                settle_seconds: None,
+            }
+        }
+    }
+
+    impl SpringParams {
+        fn rate(&self) -> (f64, f64) {
+            if (self.mass - 1.0).abs() == 0.0 {
+                let omega = self.stiffness.sqrt();
+                (omega, self.damping / (2.0 * omega))
+            } else {
+                ((self.stiffness / self.mass).sqrt(), self.damping / (2.0 * (self.stiffness * self.mass).sqrt()))
+            }
+        }
+
+        fn precompute_settle(&mut self) {
+            if self.reverse || self.duration_in_frames.is_some() {
+                let (omega, zeta) = self.rate();
+                self.settle_seconds = Some(spring_settle_seconds(omega, zeta, self.rest_threshold, self.velocity));
             }
         }
     }
@@ -2287,35 +2737,45 @@ pub(crate) mod timeline {
         1.0 - (-(velocity + r2) * (r1 * seconds).exp() + (r1 + velocity) * (r2 * seconds).exp()) / (r1 - r2)
     }
 
+    type SettleKey = (u64, u64, u64, u64);
+    type SettleCache = std::sync::Mutex<FxHashMap<SettleKey, f64>>;
+
     fn spring_settle_seconds(omega: f64, zeta: f64, threshold: f64, velocity: f64) -> f64 {
+        static CACHE: std::sync::OnceLock<SettleCache> = std::sync::OnceLock::new();
+        let key = (omega.to_bits(), zeta.to_bits(), threshold.to_bits(), velocity.to_bits());
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(FxHashMap::default()));
+        if let Some(&hit) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+            return hit;
+        }
+        #[cfg(test)]
+        SPRING_SETTLE_COMPUTATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut settle = 0.0;
         let mut t = 0.0;
         while t < SETTLE_LIMIT_SECONDS {
-            if (1.0 - spring_value(zeta, omega, t, velocity)).abs().partial_cmp(&threshold)
-                == Some(std::cmp::Ordering::Greater)
-                || (1.0 - spring_value(zeta, omega, t, velocity)).abs().is_nan()
-            {
+            let diff = (1.0 - spring_value(zeta, omega, t, velocity)).abs();
+            if diff > threshold || diff.is_nan() {
                 settle = t + SETTLE_STEP;
             }
             t += SETTLE_STEP;
         }
+        let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= SETTLE_CACHE_CAP {
+            guard.clear();
+        }
+        guard.insert(key, settle);
         settle
     }
 
     pub fn eval_spring(frame: f64, fps: f64, p: &SpringParams) -> f64 {
-        let (omega, zeta) = if (p.mass - 1.0).abs() == 0.0 {
-            let omega = p.stiffness.sqrt();
-            (omega, p.damping / (2.0 * omega))
-        } else {
-            ((p.stiffness / p.mass).sqrt(), p.damping / (2.0 * (p.stiffness * p.mass).sqrt()))
-        };
+        let (omega, zeta) = p.rate();
         let forward = frame - p.delay;
-        let mut settle_seconds = None;
+        let mut settle_seconds = p.settle_seconds;
         let local = if p.reverse {
             if let Some(duration) = p.duration_in_frames {
                 duration - forward
             } else {
-                let s = spring_settle_seconds(omega, zeta, p.rest_threshold, p.velocity);
+                let s =
+                    settle_seconds.unwrap_or_else(|| spring_settle_seconds(omega, zeta, p.rest_threshold, p.velocity));
                 settle_seconds = Some(s);
                 (s * fps).ceil() - forward
             }
@@ -2485,6 +2945,15 @@ pub(crate) mod timeline {
         (start, sweep)
     }
 
+    pub(super) fn color_from_rgb_alpha(r: u8, g: u8, b: u8, alpha: f64) -> Color {
+        if !alpha.is_finite() {
+            return Color::TRANSPARENT;
+        }
+        let quantized = ((alpha.clamp(0.0, 1.0) * 10000.0).round() / 10000.0) as f32;
+        let a = (quantized.clamp(0.0, 1.0) * 255.0).round() as u8;
+        Color::rgba(r, g, b, a)
+    }
+
     pub fn eval_color_spec(input: f64, spec: &ColorSpec) -> Color {
         let alphas: Vec<f64> = spec.rgba_stops.iter().map(|c| c[3]).collect();
         let all_opaque = alphas.iter().all(|a| (*a - 1.0).abs() == 0.0);
@@ -2507,8 +2976,7 @@ pub(crate) mod timeline {
             let r = (eval_interpolate(input, &alpha_spec(rs)) / alpha).clamp(0.0, 255.0).round() as u8;
             let g = (eval_interpolate(input, &alpha_spec(gs)) / alpha).clamp(0.0, 255.0).round() as u8;
             let b = (eval_interpolate(input, &alpha_spec(bs)) / alpha).clamp(0.0, 255.0).round() as u8;
-            let formatted = format!("rgba({r}, {g}, {b}, {})", (alpha * 10000.0).round() / 10000.0);
-            return Color::parse(&formatted).unwrap_or(Color::TRANSPARENT);
+            return color_from_rgb_alpha(r, g, b, alpha);
         }
 
         let filled: Vec<[f64; 4]> = spec
@@ -2588,11 +3056,10 @@ pub(crate) mod timeline {
             ColorSpace::Rgb => unreachable!(),
         };
         let rgb = from_space([v0, v1, v2], spec.space);
-        let r = (rgb[0] * 255.0).round() as i64;
-        let g = (rgb[1] * 255.0).round() as i64;
-        let b = (rgb[2] * 255.0).round() as i64;
-        let formatted = format!("rgba({r}, {g}, {b}, {})", (alpha * 10000.0).round() / 10000.0);
-        Color::parse(&formatted).unwrap_or(Color::TRANSPARENT)
+        let r = (rgb[0] * 255.0).clamp(0.0, 255.0).round() as u8;
+        let g = (rgb[1] * 255.0).clamp(0.0, 255.0).round() as u8;
+        let b = (rgb[2] * 255.0).clamp(0.0, 255.0).round() as u8;
+        color_from_rgb_alpha(r, g, b, alpha)
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2772,15 +3239,23 @@ pub(crate) mod timeline {
         space: Option<ColorSpace>,
     }
 
-    struct Extractor {
+    struct Extractor<'b> {
+        imports: &'b BundleImports,
+        local_decls: &'b FxHashSet<String>,
         scopes: Vec<FxHashMap<String, VarBinding>>,
         tracks: Vec<ElementTrack>,
         unhandled_dynamic: bool,
     }
 
-    impl Extractor {
-        fn new() -> Self {
-            Self { scopes: vec![FxHashMap::default()], tracks: Vec::new(), unhandled_dynamic: false }
+    impl<'b> Extractor<'b> {
+        fn new(imports: &'b BundleImports, local_decls: &'b FxHashSet<String>) -> Self {
+            Self {
+                imports,
+                local_decls,
+                scopes: vec![FxHashMap::default()],
+                tracks: Vec::new(),
+                unhandled_dynamic: false,
+            }
         }
 
         fn lookup(&self, name: &str) -> Option<&VarBinding> {
@@ -3238,6 +3713,7 @@ pub(crate) mod timeline {
                                     _ => return None,
                                 }
                             }
+                            params.precompute_settle();
                             Some(ScalarExpr::Spring { frame: Box::new(frame_expr?), fps: fps_expr, params })
                         }
                         _ => None,
@@ -3535,7 +4011,7 @@ pub(crate) mod timeline {
         }
     }
 
-    impl<'a> oxc::ast_visit::Visit<'a> for Extractor {
+    impl<'a> oxc::ast_visit::Visit<'a> for Extractor<'_> {
         fn visit_if_statement(&mut self, _it: &oxc::ast::ast::IfStatement<'a>) {
             self.unhandled_dynamic = true;
         }
@@ -3557,6 +4033,30 @@ pub(crate) mod timeline {
         }
 
         fn visit_do_while_statement(&mut self, _it: &oxc::ast::ast::DoWhileStatement<'a>) {
+            self.unhandled_dynamic = true;
+        }
+
+        fn visit_spread_element(&mut self, _it: &oxc::ast::ast::SpreadElement<'a>) {
+            self.unhandled_dynamic = true;
+        }
+
+        fn visit_new_expression(&mut self, _it: &oxc::ast::ast::NewExpression<'a>) {
+            self.unhandled_dynamic = true;
+        }
+
+        fn visit_await_expression(&mut self, _it: &oxc::ast::ast::AwaitExpression<'a>) {
+            self.unhandled_dynamic = true;
+        }
+
+        fn visit_yield_expression(&mut self, _it: &oxc::ast::ast::YieldExpression<'a>) {
+            self.unhandled_dynamic = true;
+        }
+
+        fn visit_try_statement(&mut self, _it: &oxc::ast::ast::TryStatement<'a>) {
+            self.unhandled_dynamic = true;
+        }
+
+        fn visit_throw_statement(&mut self, _it: &oxc::ast::ast::ThrowStatement<'a>) {
             self.unhandled_dynamic = true;
         }
 
@@ -3582,45 +4082,137 @@ pub(crate) mod timeline {
             if self.unhandled_dynamic {
                 return;
             }
-            let key = if it.computed {
-                None
-            } else {
-                match &it.key {
-                    oxc::ast::ast::PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
-                    oxc::ast::ast::PropertyKey::StringLiteral(lit) => Some(lit.value.as_str()),
-                    _ => None,
-                }
-            };
-            if key == Some("style")
-                && let Some(track) = self.extract_return_style_object(&it.value)
-            {
-                self.tracks.push(track);
+            if it.computed {
+                self.unhandled_dynamic = true;
                 return;
             }
             oxc::ast_visit::walk::walk_object_property(self, it);
         }
 
         fn visit_call_expression(&mut self, it: &oxc::ast::ast::CallExpression<'a>) {
+            use oxc::ast::ast::Expression;
             if self.unhandled_dynamic {
                 return;
             }
-            if let oxc::ast::ast::Expression::Identifier(callee) = &it.callee
-                && base_ident(callee.name.as_str()) == "bindProp"
-                && it.arguments.len() == 3
-                && let Some(oxc::ast::ast::Expression::StringLiteral(prop)) = it.arguments[1].as_expression()
-                && prop.value.as_str() == "style"
-                && let Some(expr) = it.arguments[2].as_expression()
-                && let Some(track) = self.extract_return_style_object(expr)
-            {
-                self.tracks.push(track);
-                oxc::ast_visit::walk::walk_argument(self, &it.arguments[0]);
+            if is_zero_arg_iife(it) {
+                oxc::ast_visit::walk::walk_expression(self, &it.callee);
                 return;
             }
-            if Self::is_frame_expr_call(it, self) {
+            let Expression::Identifier(callee) = &it.callee else {
                 self.unhandled_dynamic = true;
                 return;
+            };
+            let name = callee.name.as_str();
+            if self.imports.is_nsh_mount(name) {
+                for arg in &it.arguments {
+                    oxc::ast_visit::walk::walk_argument(self, arg);
+                }
+                return;
             }
-            oxc::ast_visit::walk::walk_call_expression(self, it);
+            let Some(helper) = self.imports.rt_helper(name) else {
+                self.unhandled_dynamic = true;
+                return;
+            };
+            match helper {
+                "element" => {
+                    let is_view = it.arguments.len() == 1
+                        && matches!(
+                            it.arguments[0].as_expression(),
+                            Some(Expression::StringLiteral(tag)) if tag.value.as_str() == "view"
+                        );
+                    if !is_view {
+                        self.unhandled_dynamic = true;
+                    }
+                }
+                "template" => {
+                    let is_pure_view =
+                        it.arguments.len() == 1 && it.arguments[0].as_expression().is_some_and(is_pure_view_template);
+                    if !is_pure_view {
+                        self.unhandled_dynamic = true;
+                    }
+                }
+                "clone" => {
+                    if it.arguments.len() != 1
+                        || !matches!(it.arguments[0].as_expression(), Some(Expression::Identifier(_)))
+                    {
+                        self.unhandled_dynamic = true;
+                    }
+                }
+                "append" => {
+                    if it.arguments.len() != 2 {
+                        self.unhandled_dynamic = true;
+                        return;
+                    }
+                    for arg in &it.arguments {
+                        oxc::ast_visit::walk::walk_argument(self, arg);
+                    }
+                }
+                "insert" => {
+                    if !(2..=3).contains(&it.arguments.len()) {
+                        self.unhandled_dynamic = true;
+                        return;
+                    }
+                    if matches!(
+                        it.arguments[1].as_expression(),
+                        Some(Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))
+                    ) {
+                        self.unhandled_dynamic = true;
+                        return;
+                    }
+                    for arg in &it.arguments {
+                        oxc::ast_visit::walk::walk_argument(self, arg);
+                    }
+                }
+                "prop" => {
+                    if it.arguments.len() != 3 {
+                        self.unhandled_dynamic = true;
+                        return;
+                    }
+                    let Some(Expression::StringLiteral(prop)) = it.arguments[1].as_expression() else {
+                        self.unhandled_dynamic = true;
+                        return;
+                    };
+                    let Some(val) = it.arguments[2].as_expression() else {
+                        self.unhandled_dynamic = true;
+                        return;
+                    };
+                    match prop.value.as_str() {
+                        "style" => {
+                            if let Some(track) = self.extract_return_style_object(val) {
+                                self.tracks.push(track);
+                            } else if !is_static_style_expr(val) {
+                                self.unhandled_dynamic = true;
+                                return;
+                            }
+                        }
+                        "id" | "key" | "testID" if expr_is_static_literal(val) => {}
+                        _ => {
+                            self.unhandled_dynamic = true;
+                            return;
+                        }
+                    }
+                    oxc::ast_visit::walk::walk_argument(self, &it.arguments[0]);
+                }
+                "bindProp" => {
+                    if it.arguments.len() == 3
+                        && let Some(Expression::StringLiteral(prop)) = it.arguments[1].as_expression()
+                        && prop.value.as_str() == "style"
+                        && let Some(expr) = it.arguments[2].as_expression()
+                        && let Some(track) = self.extract_return_style_object(expr)
+                    {
+                        self.tracks.push(track);
+                        oxc::ast_visit::walk::walk_argument(self, &it.arguments[0]);
+                        return;
+                    }
+                    self.unhandled_dynamic = true;
+                }
+                "component" => {
+                    self.visit_component_call(it);
+                }
+                _ => {
+                    self.unhandled_dynamic = true;
+                }
+            }
         }
 
         fn visit_assignment_expression(&mut self, it: &oxc::ast::ast::AssignmentExpression<'a>) {
@@ -3657,22 +4249,221 @@ pub(crate) mod timeline {
         }
     }
 
-    impl Extractor {
-        fn is_frame_expr_call(call: &oxc::ast::ast::CallExpression<'_>, env: &Self) -> bool {
-            use oxc::ast::ast::Expression;
-            if let Expression::Identifier(id) = &call.callee {
-                let name = id.name.as_str();
-                if base_ident(name) == "useCurrentFrame" || matches!(env.lookup(name), Some(VarBinding::FrameFn)) {
-                    return true;
+    fn is_static_json_expr(expr: &oxc::ast::ast::Expression<'_>) -> bool {
+        use oxc::ast::ast::{ArrayExpressionElement, Expression, ObjectPropertyKind};
+        if expr_is_static_literal(expr) {
+            return true;
+        }
+        match expr {
+            Expression::ParenthesizedExpression(p) => is_static_json_expr(&p.expression),
+            Expression::ArrayExpression(arr) => arr.elements.iter().all(|el| match el {
+                ArrayExpressionElement::SpreadElement(_) | ArrayExpressionElement::Elision(_) => false,
+                other => other.as_expression().is_some_and(is_static_json_expr),
+            }),
+            Expression::ObjectExpression(obj) => obj.properties.iter().all(|prop| {
+                let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                    return false;
+                };
+                !p.computed && is_static_json_expr(&p.value)
+            }),
+            _ => false,
+        }
+    }
+
+    fn is_static_style_expr(expr: &oxc::ast::ast::Expression<'_>) -> bool {
+        use oxc::ast::ast::{Expression, Statement};
+        match expr {
+            Expression::ObjectExpression(_) | Expression::NullLiteral(_) => is_static_json_expr(expr),
+            Expression::ParenthesizedExpression(p) => is_static_style_expr(&p.expression),
+            Expression::ArrowFunctionExpression(arrow) => {
+                if !arrow.params.items.is_empty() {
+                    return false;
+                }
+                if let Some(inner) = arrow.get_expression() {
+                    return is_static_style_expr(inner);
+                }
+                if let Some(body) = arrow.get_function_body()
+                    && body.statements.len() == 1
+                    && let Statement::ReturnStatement(ret) = &body.statements[0]
+                    && let Some(arg) = &ret.argument
+                {
+                    return is_static_style_expr(arg);
+                }
+                false
+            }
+            Expression::FunctionExpression(func) => {
+                if !func.params.items.is_empty() {
+                    return false;
+                }
+                if let Some(body) = &func.body
+                    && body.statements.len() == 1
+                    && let Statement::ReturnStatement(ret) = &body.statements[0]
+                    && let Some(arg) = &ret.argument
+                {
+                    return is_static_style_expr(arg);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn is_pure_view_template(expr: &oxc::ast::ast::Expression<'_>) -> bool {
+        use oxc::ast::ast::{Expression, ObjectPropertyKind, PropertyKey};
+        let Expression::ArrayExpression(arr) = expr else {
+            return false;
+        };
+        if arr.elements.len() < 2 {
+            return false;
+        }
+        let Some(Expression::StringLiteral(tag)) = arr.elements[0].as_expression() else {
+            return false;
+        };
+        if tag.value.as_str() != "view" {
+            return false;
+        }
+        match arr.elements[1].as_expression() {
+            Some(Expression::NullLiteral(_)) => {}
+            Some(Expression::ObjectExpression(props)) => {
+                for prop in &props.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                        return false;
+                    };
+                    if p.computed {
+                        return false;
+                    }
+                    let key = match &p.key {
+                        PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                        PropertyKey::StringLiteral(s) => s.value.as_str(),
+                        _ => return false,
+                    };
+                    if !matches!(key, "style" | "id" | "key" | "testID") || !is_static_json_expr(&p.value) {
+                        return false;
+                    }
                 }
             }
-            if let Expression::CallExpression(inner) = &call.callee
-                && let Expression::Identifier(id) = &inner.callee
-                && base_ident(id.name.as_str()) == "useCurrentFrame"
-            {
-                return true;
+            _ => return false,
+        }
+        for child in &arr.elements[2..] {
+            if !child.as_expression().is_some_and(is_pure_view_template) {
+                return false;
             }
-            false
+        }
+        true
+    }
+
+    impl Extractor<'_> {
+        fn visit_component_call<'a>(&mut self, call: &oxc::ast::ast::CallExpression<'a>) {
+            use oxc::ast::ast::{Expression, ObjectPropertyKind, PropertyKey};
+            if call.arguments.len() != 2 {
+                self.unhandled_dynamic = true;
+                return;
+            }
+            let Some(Expression::Identifier(comp)) = call.arguments[0].as_expression() else {
+                self.unhandled_dynamic = true;
+                return;
+            };
+            let comp_raw = comp.name.as_str();
+            if self.local_decls.contains(comp_raw) {
+                self.unhandled_dynamic = true;
+                return;
+            }
+            let comp_base = base_ident(comp_raw);
+            let Some(Expression::ObjectExpression(props)) = call.arguments[1].as_expression() else {
+                self.unhandled_dynamic = true;
+                return;
+            };
+            match comp_base {
+                "AbsoluteFill" => {
+                    for prop in &props.properties {
+                        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                            self.unhandled_dynamic = true;
+                            return;
+                        };
+                        if p.computed {
+                            self.unhandled_dynamic = true;
+                            return;
+                        }
+                        let key = match &p.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                            PropertyKey::StringLiteral(s) => s.value.as_str(),
+                            _ => {
+                                self.unhandled_dynamic = true;
+                                return;
+                            }
+                        };
+                        match key {
+                            "style" => {
+                                if let Some(track) = self.extract_return_style_object(&p.value) {
+                                    self.tracks.push(track);
+                                } else if !is_static_style_expr(&p.value) {
+                                    self.unhandled_dynamic = true;
+                                    return;
+                                }
+                            }
+                            "children" => {
+                                oxc::ast_visit::walk::walk_expression(self, &p.value);
+                                if self.unhandled_dynamic {
+                                    return;
+                                }
+                            }
+                            _ => {
+                                self.unhandled_dynamic = true;
+                                return;
+                            }
+                        }
+                    }
+                }
+                "Composition" => {
+                    for prop in &props.properties {
+                        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                            self.unhandled_dynamic = true;
+                            return;
+                        };
+                        if p.computed {
+                            self.unhandled_dynamic = true;
+                            return;
+                        }
+                        let key = match &p.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                            PropertyKey::StringLiteral(s) => s.value.as_str(),
+                            _ => {
+                                self.unhandled_dynamic = true;
+                                return;
+                            }
+                        };
+                        match key {
+                            "id" | "width" | "height" | "fps" | "durationInFrames" | "background" | "seed"
+                            | "defaultProps" | "motionBlur" => {
+                                if !is_static_json_expr(&p.value) {
+                                    self.unhandled_dynamic = true;
+                                    return;
+                                }
+                            }
+                            "component" => match &p.value {
+                                Expression::Identifier(id) if self.local_decls.contains(id.name.as_str()) => {}
+                                Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+                                    oxc::ast_visit::walk::walk_expression(self, &p.value);
+                                    if self.unhandled_dynamic {
+                                        return;
+                                    }
+                                }
+                                _ => {
+                                    self.unhandled_dynamic = true;
+                                    return;
+                                }
+                            },
+                            _ => {
+                                self.unhandled_dynamic = true;
+                                return;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    self.unhandled_dynamic = true;
+                }
+            }
         }
     }
 
@@ -3697,24 +4488,39 @@ pub(crate) mod timeline {
             if code.contains(crate::video::CARRIER) {
                 return None;
             }
-            let mut candidates = Vec::new();
-            for region in crate::render::user_code_regions(bundle) {
-                if region.contains("Scene3D") || region.contains("RuntimeShader") || region.contains("Lottie") {
-                    return None;
-                }
+            let regions = crate::render::user_code_regions(bundle);
+            if regions.is_empty() {
+                return None;
+            }
+            let mut imports = BundleImports::from_code(code);
+            let mut local_decls = FxHashSet::default();
+            for region in &regions {
                 let allocator = oxc::allocator::Allocator::default();
-                let parsed = oxc::parser::Parser::new(&allocator, &region, oxc::span::SourceType::mjs()).parse();
+                let parsed = oxc::parser::Parser::new(&allocator, region, oxc::span::SourceType::mjs()).parse();
                 if !parsed.diagnostics.is_empty() {
                     return None;
                 }
-                let mut ext = Extractor::new();
+                imports.record_program(&parsed.program);
+                collect_top_level_decls(&parsed.program, &mut local_decls);
+            }
+            let mut candidates = Vec::new();
+            for region in &regions {
+                let allocator = oxc::allocator::Allocator::default();
+                let parsed = oxc::parser::Parser::new(&allocator, region, oxc::span::SourceType::mjs()).parse();
+                if !parsed.diagnostics.is_empty() {
+                    return None;
+                }
+                if is_nsh_bootstrap_region(&parsed.program, &imports) {
+                    continue;
+                }
+                let mut ext = Extractor::new(&imports, &local_decls);
                 oxc::ast_visit::Visit::visit_program(&mut ext, &parsed.program);
                 if ext.unhandled_dynamic {
                     return None;
                 }
                 candidates.extend(ext.tracks);
             }
-            Some(Self { candidates })
+            (!candidates.is_empty()).then_some(Self { candidates })
         }
     }
 
@@ -3817,10 +4623,7 @@ pub(crate) mod timeline {
         meta: &CompositionMeta,
     ) -> Option<BoundTimeline> {
         let first_updates = &probes[0].updates;
-        if first_updates.is_empty() {
-            if plan.candidates.is_empty() && probes.iter().all(|probe| probe.updates.is_empty()) {
-                return Some(BoundTimeline { tracks: Vec::new() });
-            }
+        if first_updates.is_empty() || plan.candidates.is_empty() {
             return None;
         }
         let mut node_ids = Vec::with_capacity(first_updates.len());
@@ -4274,5 +5077,303 @@ mount(() => <Composition id="timeline" width={200} height={200} fps={30} duratio
             fast.timeline_fast_path_steps()
         );
         assert_eq!(slow.timeline_fast_path_steps(), 0);
+    }
+
+    #[test]
+    fn timeline_plan_rejects_opaque_library_components_and_never_locks_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("nsh.json"), "{}").unwrap();
+        let cases: [(&str, &str); 7] = [
+            (
+                "series",
+                r##"
+import { mount, View } from "nsh";
+import { AbsoluteFill, Composition, series } from "supermotion";
+function Scene() {
+  return (
+    <AbsoluteFill>
+      {series([
+        { durationInFrames: 5, component: () => <View style={{ width: 64, height: 64, backgroundColor: "#ff0000" }} /> },
+        { durationInFrames: 5, component: () => <View style={{ width: 64, height: 64, backgroundColor: "#00ff00" }} /> },
+      ])}
+    </AbsoluteFill>
+  );
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={10} component={Scene} />);
+"##,
+            ),
+            (
+                "effects",
+                r##"
+import { mount, View } from "nsh";
+import { AbsoluteFill, Composition, Effects, Fx, useCurrentFrame } from "supermotion";
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill>
+      <Effects chain={[Fx.bloom({ intensity: 0.4 })]}>
+        <View style={{ width: 64, height: 64, opacity: 0.2 + frame() * 0.05, backgroundColor: "#38bdf8" }} />
+      </Effects>
+    </AbsoluteFill>
+  );
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={10} component={Scene} />);
+"##,
+            ),
+            (
+                "clipto",
+                r##"
+import { mount, View } from "nsh";
+import { AbsoluteFill, ClipTo, Composition, useCurrentFrame } from "supermotion";
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill>
+      <ClipTo path="M 0 0 L 64 0 L 64 64 Z" box={[64, 64]}>
+        <View style={{ width: 64, height: 64, opacity: 0.2 + frame() * 0.05, backgroundColor: "#22c55e" }} />
+      </ClipTo>
+    </AbsoluteFill>
+  );
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={10} component={Scene} />);
+"##,
+            ),
+            (
+                "plasma",
+                r##"
+import { mount } from "nsh";
+import { AbsoluteFill, Composition, Plasma } from "supermotion";
+function Scene() {
+  return (
+    <AbsoluteFill>
+      <Plasma colors={["#111827", "#38bdf8"]} />
+    </AbsoluteFill>
+  );
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={10} component={Scene} />);
+"##,
+            ),
+            (
+                "sakura",
+                r##"
+import { mount } from "nsh";
+import { AbsoluteFill, Composition, SakuraFall } from "supermotion";
+function Scene() {
+  return (
+    <AbsoluteFill>
+      <SakuraFall count={8} />
+    </AbsoluteFill>
+  );
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={10} component={Scene} />);
+"##,
+            ),
+            (
+                "ripple",
+                r##"
+import { mount } from "nsh";
+import { AbsoluteFill, Composition, RippleSurface } from "supermotion";
+function Scene() {
+  return (
+    <AbsoluteFill>
+      <RippleSurface />
+    </AbsoluteFill>
+  );
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={10} component={Scene} />);
+"##,
+            ),
+            (
+                "emitter",
+                r##"
+import { mount } from "nsh";
+import { AbsoluteFill, Composition, Emitter } from "supermotion";
+function Scene() {
+  return (
+    <AbsoluteFill>
+      <Emitter count={8} origin={{ x: 32, y: 32 }} />
+    </AbsoluteFill>
+  );
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={10} component={Scene} />);
+"##,
+            ),
+        ];
+        for (name, source) in cases {
+            let entry = dir.path().join(format!("{name}.tsx"));
+            std::fs::write(&entry, source).unwrap();
+            let bundle = crate::bundle::compile(&entry).unwrap();
+            assert!(
+                timeline::TimelinePlan::compile_from_bundle(&bundle).is_none(),
+                "{name} must not compile a TimelinePlan"
+            );
+            let mut driver =
+                Driver::start(&bundle, Size::new(Points(64.0), Points(64.0)), 1.0, nsh_core::ApproxTextEngine).unwrap();
+            for frame in 0..8 {
+                driver.step(frame).unwrap();
+            }
+            assert_eq!(driver.timeline_fast_path_steps(), 0, "{name} must never bypass QuickJS");
+        }
+    }
+
+    #[test]
+    fn bundle_has_dynamic_layout_detects_spreads_and_library_components() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("nsh.json"), "{}").unwrap();
+        let cases: [(&str, &str, bool); 5] = [
+            (
+                "static-text-view",
+                r##"
+import { mount, Text, View } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "supermotion";
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill>
+      <Text style={{ fontSize: 18, width: 120 }}>Title</Text>
+      <View style={{ width: 64, height: 64, opacity: 0.2 + frame() * 0.05 }} />
+    </AbsoluteFill>
+  );
+}
+mount(() => <Composition id="c" width={160} height={120} fps={30} durationInFrames={10} component={Scene} />);
+"##,
+                false,
+            ),
+            (
+                "style-spread",
+                r##"
+import { mount, Text, View } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "supermotion";
+function Scene() {
+  const frame = useCurrentFrame();
+  const extra = () => ({ width: 50 + frame() });
+  return (
+    <AbsoluteFill>
+      <Text style={{ fontSize: 18, ...extra() }}>Title</Text>
+      <View style={{ width: 64, height: 64 }} />
+    </AbsoluteFill>
+  );
+}
+mount(() => <Composition id="c" width={160} height={120} fps={30} durationInFrames={10} component={Scene} />);
+"##,
+                true,
+            ),
+            (
+                "jsx-spread",
+                r##"
+import { mount, Text, View } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "supermotion";
+function Scene() {
+  const frame = useCurrentFrame();
+  const props = () => ({ style: { width: 50 + frame() } });
+  return (
+    <AbsoluteFill>
+      <View {...props()}><Text>Title</Text></View>
+    </AbsoluteFill>
+  );
+}
+mount(() => <Composition id="c" width={160} height={120} fps={30} durationInFrames={10} component={Scene} />);
+"##,
+                true,
+            ),
+            (
+                "library-component",
+                r##"
+import { mount, Text } from "nsh";
+import { AbsoluteFill, Composition, Effects, Fx } from "supermotion";
+function Scene() {
+  return (
+    <AbsoluteFill>
+      <Effects chain={[Fx.bloom({ intensity: 0.3 })]}>
+        <Text style={{ fontSize: 18 }}>Title</Text>
+      </Effects>
+    </AbsoluteFill>
+  );
+}
+mount(() => <Composition id="c" width={160} height={120} fps={30} durationInFrames={10} component={Scene} />);
+"##,
+                true,
+            ),
+            (
+                "series-helper",
+                r##"
+import { mount, Text } from "nsh";
+import { AbsoluteFill, Composition, series } from "supermotion";
+function Scene() {
+  return (
+    <AbsoluteFill>
+      {series([{ durationInFrames: 10, component: () => <Text style={{ fontSize: 18 }}>Title</Text> }])}
+    </AbsoluteFill>
+  );
+}
+mount(() => <Composition id="c" width={160} height={120} fps={30} durationInFrames={10} component={Scene} />);
+"##,
+                true,
+            ),
+        ];
+        for (name, source, expected) in cases {
+            let entry = dir.path().join(format!("{name}.tsx"));
+            std::fs::write(&entry, source).unwrap();
+            let bundle = crate::bundle::compile(&entry).unwrap();
+            assert_eq!(
+                timeline::bundle_has_dynamic_layout(&bundle),
+                expected,
+                "unexpected dynamic layout classification for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn spring_settle_seconds_is_cached_across_evaluations() {
+        let params = timeline::SpringParams {
+            mass: 1.37,
+            stiffness: 193.0,
+            damping: 17.25,
+            duration_in_frames: Some(30.0),
+            reverse: true,
+            ..timeline::SpringParams::default()
+        };
+        let before = timeline::SPRING_SETTLE_COMPUTATIONS.load(Ordering::Relaxed);
+        let first = timeline::eval_spring(5.0, 30.0, &params);
+        let after_first = timeline::SPRING_SETTLE_COMPUTATIONS.load(Ordering::Relaxed);
+        for frame in 0..100 {
+            let val = timeline::eval_spring(f64::from(frame), 30.0, &params);
+            assert!(val.is_finite());
+        }
+        assert_eq!(timeline::eval_spring(5.0, 30.0, &params), first);
+        let after_many = timeline::SPRING_SETTLE_COMPUTATIONS.load(Ordering::Relaxed);
+        assert_eq!(after_first - before, 1, "first evaluation computes settle seconds once");
+        assert_eq!(after_many, after_first, "subsequent evaluations reuse cached settle seconds");
+    }
+
+    #[test]
+    fn eval_color_spec_direct_color_matches_css_rgba_parsing_bit_for_bit() {
+        for step in 0..=10_000u32 {
+            let alpha = f64::from(step) / 10_000.0;
+            let r = (step % 256) as u8;
+            let g = ((step * 7) % 256) as u8;
+            let b = ((step * 13) % 256) as u8;
+            let expected =
+                Color::parse(&format!("rgba({r}, {g}, {b}, {})", (alpha * 10000.0).round() / 10000.0)).unwrap();
+            assert_eq!(timeline::color_from_rgb_alpha(r, g, b, alpha), expected, "step {step}");
+        }
+        for space in [
+            timeline::ColorSpace::Rgb,
+            timeline::ColorSpace::Oklab,
+            timeline::ColorSpace::Oklch,
+            timeline::ColorSpace::Hsl,
+        ] {
+            let spec = timeline::ColorSpec {
+                input_range: vec![0.0, 10.0],
+                rgba_stops: vec![[255.0, 40.0, 10.0, 0.25], [20.0, 180.0, 250.0, 0.9]],
+                space,
+                easing: None,
+                extrapolate_left: timeline::Extrapolate::Clamp,
+                extrapolate_right: timeline::Extrapolate::Clamp,
+                posterize: None,
+            };
+            let color = timeline::eval_color_spec(5.0, &spec);
+            assert_ne!(color, Color::TRANSPARENT);
+        }
     }
 }

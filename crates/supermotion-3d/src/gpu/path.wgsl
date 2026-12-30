@@ -4,7 +4,8 @@ const EDGE: f32 = 1e-6;
 const SMOOTH_GLASS: f32 = 0.05;
 const ATTENUATION_FLOOR: f32 = 1e-4;
 const MAX_PATH_BOUNCES: u32 = 16u;
-const BVH_STACK_CAP: u32 = 128u;
+// why: 64 entries halve per-thread local stack on GPU SMs and exceed the SAH+median BVH depth ceiling.
+const BVH_STACK_CAP: u32 = 64u;
 
 const ENV_NONE: u32 = 0u;
 const ENV_STUDIO: u32 = 1u;
@@ -544,29 +545,70 @@ fn perturb_normal_tri(
     return safe_normalize(t * ts.x + b * ts.y + normal * ts.z, normal);
 }
 
-fn sample_env_map(direction: vec3<f32>) -> vec3<f32> {
-    let u = atan2(direction.z, direction.x) / TAU + 0.5;
-    let v = acos(clamp(direction.y, -1.0, 1.0)) / PI;
-    let w = params.env_meta.x;
-    let h = params.env_meta.y;
-    let wx = wrap_linear_coord(u, w, WRAP_REPEAT);
-    let wy = wrap_linear_coord(v, h, WRAP_CLAMP);
+fn sample_env_map_mip(u: f32, v: f32, mip: i32) -> vec3<f32> {
+    let dims = textureDimensions(env_tex, mip);
+    let wx = wrap_linear_coord(u, dims.x, WRAP_REPEAT);
+    let wy = wrap_linear_coord(v, dims.y, WRAP_CLAMP);
     let x0 = i32(wx.x);
     let x1 = i32(wx.y);
     let y0 = i32(wy.x);
     let y1 = i32(wy.y);
-    let c00 = textureLoad(env_tex, vec2<i32>(x0, y0), 0).xyz;
-    let c10 = textureLoad(env_tex, vec2<i32>(x1, y0), 0).xyz;
-    let c01 = textureLoad(env_tex, vec2<i32>(x0, y1), 0).xyz;
-    let c11 = textureLoad(env_tex, vec2<i32>(x1, y1), 0).xyz;
+    let c00 = textureLoad(env_tex, vec2<i32>(x0, y0), mip).xyz;
+    let c10 = textureLoad(env_tex, vec2<i32>(x1, y0), mip).xyz;
+    let c01 = textureLoad(env_tex, vec2<i32>(x0, y1), mip).xyz;
+    let c11 = textureLoad(env_tex, vec2<i32>(x1, y1), mip).xyz;
     return mix(mix(c00, c10, wx.z), mix(c01, c11, wx.z), wy.z);
 }
 
-fn sun_disc_radiance(direction: vec3<f32>) -> vec3<f32> {
-    if (params.sun_dir.w <= params.sun_disc.w) {
+fn sample_env_map(direction: vec3<f32>) -> vec3<f32> {
+    let u = atan2(direction.z, direction.x) / TAU + 0.5;
+    let v = acos(clamp(direction.y, -1.0, 1.0)) / PI;
+    return sample_env_map_mip(u, v, 0);
+}
+
+fn sample_env_map_level(direction: vec3<f32>, level_in: f32) -> vec3<f32> {
+    let u = atan2(direction.z, direction.x) / TAU + 0.5;
+    let v = acos(clamp(direction.y, -1.0, 1.0)) / PI;
+    let max_level = params.bg_params.w;
+    let level = clamp(level_in, 0.0, max_level);
+    let low = floor(level);
+    let mip_low = i32(low);
+    let color = sample_env_map_mip(u, v, mip_low);
+    if (low >= max_level) {
+        return color;
+    }
+    let frac = level - low;
+    if (frac <= 0.0) {
+        return color;
+    }
+    return mix(color, sample_env_map_mip(u, v, mip_low + 1), frac);
+}
+
+fn sun_disc_radiance_rough(direction: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let inner_cos = params.sun_dir.w;
+    let outer_cos = params.sun_disc.w;
+    if (inner_cos <= outer_cos) {
         return vec3<f32>(0.0);
     }
-    return params.sun_disc.xyz * smoothstep_range(params.sun_disc.w, params.sun_dir.w, dot(direction, params.sun_dir.xyz));
+    let r = clamp(roughness, 0.0, 1.0);
+    let r2 = r * r;
+    if (r2 <= 1.0e-4) {
+        return params.sun_disc.xyz * smoothstep_range(outer_cos, inner_cos, dot(direction, params.sun_dir.xyz));
+    }
+    let outer_angle = acos(clamp(outer_cos, -1.0, 1.0));
+    let inner_angle = acos(clamp(inner_cos, -1.0, 1.0));
+    let spread = r2 * 0.65;
+    let wide_outer = min(outer_angle + spread, PI);
+    let wide_inner = max(inner_angle - spread * 0.25, 0.0);
+    let e0 = cos(wide_outer);
+    let e1 = cos(wide_inner);
+    let lobe = smoothstep_range(e0, e1, dot(direction, params.sun_dir.xyz));
+    let energy = (1.0 - outer_cos) / max(1.0 - e0, 1.0e-6);
+    return params.sun_disc.xyz * lobe * min(energy, 1.0);
+}
+
+fn sun_disc_radiance(direction: vec3<f32>) -> vec3<f32> {
+    return sun_disc_radiance_rough(direction, 0.0);
 }
 
 fn rotate_env(d: vec3<f32>) -> vec3<f32> {
@@ -1363,7 +1405,10 @@ fn lens_legs(ndc: vec2<f32>, state: ptr<function, vec2<u32>>) -> array<Leg, 3> {
 
 fn bg_sky_radiance(direction_in: vec3<f32>) -> vec3<f32> {
     let dir = rotate_bg(direction_in);
-    return (sample_env_map(dir) + sun_disc_radiance(dir)) * params.env_intensity;
+    let level = params.bg_params.z;
+    let max_level = params.bg_params.w;
+    let roughness = select(0.0, clamp(level / max_level, 0.0, 1.0), max_level > 0.0);
+    return (sample_env_map_level(dir, level) + sun_disc_radiance_rough(dir, roughness)) * params.env_intensity;
 }
 
 fn trace_path(
@@ -1531,6 +1576,7 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sum_depth = select(0.0, accum[pixel_count + pixel].w, denoise && params.start_sample > 0u);
     var sum_normal = select(vec3<f32>(0.0), accum[2u * pixel_count + pixel].xyz, denoise && params.start_sample > 0u);
     var sum_luma_sq = select(0.0, accum[2u * pixel_count + pixel].w, denoise && params.start_sample > 0u);
+    var sum_guide_count = select(0.0, accum[3u * pixel_count + pixel].x, denoise && params.start_sample > 0u);
     let inv_w = 1.0 / f32(params.width);
     let inv_h = 1.0 / f32(params.height);
     for (var s = 0u; s < params.sample_count; s++) {
@@ -1543,17 +1589,23 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         var guide = GuideSample(vec3<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0);
         let traced = trace_path(legs, params.bounces, &state, &guide);
         sum += traced;
-        if (denoise && traced.w > 0.0 && guide.has_surface > 0.0) {
-            sum_albedo += guide.albedo * traced.w;
-            sum_depth += guide.depth * traced.w;
-            sum_normal += guide.normal * traced.w;
-            let lum = luminance(traced.xyz);
-            sum_luma_sq += lum * lum / traced.w;
+        if (denoise) {
+            if (traced.w > 0.0) {
+                let lum = luminance(traced.xyz);
+                sum_luma_sq += lum * lum / traced.w;
+            }
+            if (guide.has_surface > 0.0) {
+                sum_albedo += guide.albedo;
+                sum_depth += guide.depth;
+                sum_normal += guide.normal;
+                sum_guide_count += 1.0;
+            }
         }
     }
     accum[pixel] = sum;
     if (denoise) {
         accum[pixel_count + pixel] = vec4<f32>(sum_albedo, sum_depth);
         accum[2u * pixel_count + pixel] = vec4<f32>(sum_normal, sum_luma_sq);
+        accum[3u * pixel_count + pixel] = vec4<f32>(sum_guide_count, 0.0, 0.0, 0.0);
     }
 }

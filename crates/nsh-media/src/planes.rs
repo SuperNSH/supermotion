@@ -215,6 +215,10 @@ impl Converter {
         Self::new_packed(planes, tone, PlanePacking::Planar)
     }
 
+    pub(crate) fn with_packing(&self, packing: PlanePacking) -> Self {
+        Self { packing, ..self.clone() }
+    }
+
     pub(crate) fn new_packed(planes: Planes, tone: ToneMapping, packing: PlanePacking) -> Self {
         let colour = planes.colour;
         let curve = (tone != ToneMapping::None && planes.is_tone_mapped())

@@ -30,6 +30,7 @@ const HELD_ENGINES: usize = 4;
 
 enum Raw {
     Numbers(Track<Vec<f64>>),
+    Orientation(Track<Vec<f64>>),
     Path(Track<PathValue>),
     Text,
 }
@@ -65,7 +66,7 @@ fn has_expression(value: &Value) -> bool {
     }
 }
 
-fn raw_of(prop: &Object, label: &str) -> Result<Option<Raw>, String> {
+fn raw_of(prop: &Object, label: &str, is_orientation: bool) -> Result<Option<Raw>, String> {
     let Some(k) = prop.get("k") else {
         return Ok(None);
     };
@@ -73,7 +74,10 @@ fn raw_of(prop: &Object, label: &str) -> Result<Option<Raw>, String> {
     let value = first.map(|first| first.get("s").or_else(|| first.get("e")).unwrap_or(first));
     let shape = value.map(|value| value.as_array().and_then(|list| list.first()).unwrap_or(value));
     Ok(match shape {
-        Some(Value::Number(_)) => Some(Raw::Numbers(vec_track_of(prop, label)?)),
+        Some(Value::Number(_)) => {
+            let track = vec_track_of(prop, label)?;
+            Some(if is_orientation { Raw::Orientation(track) } else { Raw::Numbers(track) })
+        }
         Some(Value::Object(shape)) if shape.contains_key("v") => Some(Raw::Path(path_track_of(prop, label)?)),
         Some(Value::Object(shape)) if shape.contains_key("t") => Some(Raw::Text),
         _ => None,
@@ -105,21 +109,21 @@ struct Numbering {
 }
 
 impl Numbering {
-    fn visit(&mut self, value: &mut Value, label: &str, key: &str) -> Result<(), String> {
+    fn visit(&mut self, value: &mut Value, label: &str, key: &str, in_transform: bool) -> Result<(), String> {
         match value {
             Value::Array(items) => {
                 for item in items {
-                    self.visit(item, label, key)?;
+                    self.visit(item, label, key, false)?;
                 }
             }
             Value::Object(object) => {
                 let named = name_of(object, "");
                 let own = if named.is_empty() { label.to_owned() } else { format!("{label} {named:?}") };
                 let what = format!("{own} {}", property_name(key));
-                if let Some(raw) = raw_of(object, &what)? {
+                if let Some(raw) = raw_of(object, &what, in_transform && key == "or")? {
                     let id = self.entries.len() as u32;
                     let kind = match raw {
-                        Raw::Numbers(_) => "numbers",
+                        Raw::Numbers(_) | Raw::Orientation(_) => "numbers",
                         Raw::Path(_) => "path",
                         Raw::Text => "text",
                     };
@@ -128,8 +132,9 @@ impl Numbering {
                     object.insert(PROPERTY_KIND.to_owned(), json!(kind));
                     return Ok(());
                 }
-                for (key, child) in object.iter_mut() {
-                    self.visit(child, &own, key)?;
+                let child_in_transform = key == "ks";
+                for (child_key, child) in object.iter_mut() {
+                    self.visit(child, &own, child_key, child_in_transform)?;
                 }
             }
             _ => {}
@@ -163,7 +168,7 @@ impl Program {
         let mut numbering = Numbering { entries: BTreeMap::new() };
         let mut number = |list: &mut Value| -> Result<(), String> {
             for layer in list.as_array_mut().into_iter().flatten() {
-                numbering.visit(layer, "layer", "")?;
+                numbering.visit(layer, "layer", "", false)?;
             }
             Ok(())
         };
@@ -248,6 +253,7 @@ impl Program {
     fn sample(&self, id: u32, time: f64) -> Vec<f64> {
         match self.entries.get(&id).map(|entry| &entry.raw) {
             Some(Raw::Numbers(track)) => track.sample(time),
+            Some(Raw::Orientation(track)) => track.sample_orientation(time),
             _ => Vec::new(),
         }
     }
@@ -263,7 +269,9 @@ impl Program {
 
     fn key_times(&self, id: u32) -> Vec<f64> {
         match self.entries.get(&id).map(|entry| &entry.raw) {
-            Some(Raw::Numbers(track)) => track.keys().iter().map(|key| key.time).collect(),
+            Some(Raw::Numbers(track)) | Some(Raw::Orientation(track)) => {
+                track.keys().iter().map(|key| key.time).collect()
+            }
             Some(Raw::Path(track)) => track.keys().iter().map(|key| key.time).collect(),
             _ => Vec::new(),
         }

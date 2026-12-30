@@ -1133,13 +1133,120 @@ fn check_subtitles(job: &RenderJob) -> Result<(), Error> {
     }
 }
 
+fn check_hardware_preflight(backend: Backend, hardware: Hardware, codec: Codec, target_os: &str) -> Result<(), Error> {
+    // why: ffmpeg has no software encoder for HEVC with alpha, so this is refused before the engine starts.
+    if codec == Codec::HevcAlpha && !matches!(hardware, Hardware::Auto | Hardware::VideoToolbox) {
+        return Err(Error::invalid("HEVC with alpha needs VideoToolbox; use --hardware auto"));
+    }
+    if backend == Backend::Native {
+        match target_os {
+            // why: AVFoundation ignores the hardware choice.
+            "macos" if hardware != Hardware::Auto => {
+                return Err(Error::invalid(
+                    "--hardware selects the ffmpeg encoder's VideoToolbox or software path; drop it with --encoder native",
+                ));
+            }
+            "windows" => match hardware {
+                Hardware::VideoToolbox => {
+                    return Err(Error::invalid("--hardware videotoolbox is only available on macOS"));
+                }
+                Hardware::Vaapi => return Err(Error::invalid("--hardware vaapi is only available on Linux")),
+                Hardware::Auto | Hardware::Software | Hardware::Nvenc | Hardware::Qsv | Hardware::Amf => {}
+            },
+            "linux" => match hardware {
+                Hardware::VideoToolbox => {
+                    return Err(Error::invalid("--hardware videotoolbox is only available on macOS"));
+                }
+                Hardware::Qsv => {
+                    return Err(Error::invalid(
+                        "--hardware qsv is not supported by the Linux native encoder; use --encoder ffmpeg or --hardware auto",
+                    ));
+                }
+                Hardware::Amf => {
+                    return Err(Error::invalid(
+                        "--hardware amf is not supported by the Linux native encoder; use --encoder ffmpeg or --hardware auto",
+                    ));
+                }
+                Hardware::Auto | Hardware::Software | Hardware::Nvenc | Hardware::Vaapi => {}
+            },
+            _ => match hardware {
+                Hardware::VideoToolbox => {
+                    return Err(Error::invalid("--hardware videotoolbox is only available on macOS"));
+                }
+                Hardware::Vaapi => return Err(Error::invalid("--hardware vaapi is only available on Linux")),
+                Hardware::Nvenc => {
+                    return Err(Error::invalid("--hardware nvenc is only available on Linux and Windows"));
+                }
+                Hardware::Qsv => return Err(Error::invalid("--hardware qsv is only available on Linux and Windows")),
+                Hardware::Amf => return Err(Error::invalid("--hardware amf is only available on Windows and Linux")),
+                Hardware::Auto | Hardware::Software => {}
+            },
+        }
+        return Ok(());
+    }
+    match hardware {
+        Hardware::Auto | Hardware::Software => Ok(()),
+        Hardware::VideoToolbox => {
+            if target_os != "macos" {
+                return Err(Error::invalid("--hardware videotoolbox is only available on macOS"));
+            }
+            if !matches!(
+                codec,
+                Codec::H264
+                    | Codec::Hevc
+                    | Codec::HevcAlpha
+                    | Codec::ProRes422
+                    | Codec::ProRes422Standard
+                    | Codec::ProResLt
+                    | Codec::ProResProxy
+                    | Codec::ProRes4444
+            ) {
+                return Err(Error::invalid(format!("VideoToolbox cannot encode {codec}; use --hardware software")));
+            }
+            Ok(())
+        }
+        Hardware::Nvenc => {
+            if !matches!(target_os, "linux" | "windows") {
+                return Err(Error::invalid("--hardware nvenc is only available on Linux and Windows"));
+            }
+            if !matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1) {
+                return Err(Error::invalid(format!("NVENC cannot encode {codec}; use --hardware software")));
+            }
+            Ok(())
+        }
+        Hardware::Qsv => {
+            if !matches!(target_os, "linux" | "windows") {
+                return Err(Error::invalid("--hardware qsv is only available on Linux and Windows"));
+            }
+            if !matches!(codec, Codec::H264 | Codec::Hevc) {
+                return Err(Error::invalid(format!("QSV cannot encode {codec}; use --hardware software")));
+            }
+            Ok(())
+        }
+        Hardware::Amf => {
+            if !matches!(target_os, "linux" | "windows") {
+                return Err(Error::invalid("--hardware amf is only available on Windows and Linux"));
+            }
+            if !matches!(codec, Codec::H264 | Codec::Hevc) {
+                return Err(Error::invalid(format!("AMF cannot encode {codec}; use --hardware software")));
+            }
+            Ok(())
+        }
+        Hardware::Vaapi => {
+            if target_os != "linux" {
+                return Err(Error::invalid("--hardware vaapi is only available on Linux"));
+            }
+            if !matches!(codec, Codec::H264 | Codec::Hevc) {
+                return Err(Error::invalid(format!("VAAPI cannot encode {codec}; use --hardware software")));
+            }
+            Ok(())
+        }
+    }
+}
+
 fn check_job(job: &RenderJob) -> Result<(), Error> {
     check_subtitles(job)?;
     nsh_media::check_backend(job.backend, job.codec).map_err(Error::Media)?;
-    // why: ffmpeg has no software encoder for HEVC with alpha, so this is refused before the engine starts.
-    if job.codec == Codec::HevcAlpha && job.hardware == Hardware::Software {
-        return Err(Error::invalid("HEVC with alpha needs VideoToolbox; use --hardware auto"));
-    }
     // why: AVAssetWriter writes HEVC with alpha to .mov only.
     if job.codec == Codec::HevcAlpha
         && job.backend == Backend::Native
@@ -1149,17 +1256,7 @@ fn check_job(job: &RenderJob) -> Result<(), Error> {
             "the native encoder writes HEVC with alpha to .mov only; use .mov or --encoder ffmpeg",
         ));
     }
-    // why: VideoToolbox exists only on macOS; the native backend would otherwise read it as auto on Windows and Linux.
-    if job.backend == Backend::Native && job.hardware == Hardware::VideoToolbox && !cfg!(target_os = "macos") {
-        return Err(Error::invalid("--hardware videotoolbox is only available on macOS"));
-    }
-    // why: AVFoundation ignores the hardware choice; the Windows and Linux native encoders honour software and auto.
-    if job.backend == Backend::Native && job.hardware != Hardware::Auto && cfg!(target_os = "macos") {
-        return Err(Error::invalid(
-            "--hardware selects the ffmpeg encoder's VideoToolbox or software path; drop it with --encoder native",
-        ));
-    }
-    Ok(())
+    check_hardware_preflight(job.backend, job.hardware, job.codec, std::env::consts::OS)
 }
 
 fn spawn(
@@ -1372,7 +1469,9 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     };
 
     let gpu = config.shared_setup.as_ref().map_or_else(nsh_render::Gpu::lazy, |s| s.gpu.clone());
-    let gpu_active_for_bake = config.renderer != Renderer::Cpu && (config.renderer == Renderer::Gpu || gpu.available());
+    let gpu_active_for_bake = gpu_active_for_bake(config.renderer, allow_software_gpu, || {
+        gpu.available().then(|| nsh_render::SharedGpuContext::get().ok().map(|s| s.adapter_info())).flatten()
+    });
     let images = ImageStore::default();
     let decoders_killer = DecoderKill::default();
     let _ = events.send(Event::Decoders(decoders_killer.clone()));
@@ -1394,12 +1493,14 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             delay_timeout: config.delay_timeout,
             images: images.clone(),
         },
-        answers.clone(),
-        Some(shared_fonts_arc.clone()),
-        false,
-        config.frames,
-        gpu_active_for_bake,
-        Some(shared_bakes.clone()),
+        StepRuntime {
+            answers: answers.clone(),
+            shared_fonts: Some(shared_fonts_arc.clone()),
+            audio_pass: false,
+            frames: config.frames,
+            gpu_active: gpu_active_for_bake,
+            shared_bakes: Some(shared_bakes.clone()),
+        },
         move || cancel.is_cancelled(),
     )?;
     if let Mode::Still { crop, .. } = &config.mode {
@@ -1464,9 +1565,12 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     let audio_left_out = silent && !audio.is_empty();
     let counts = match &config.mode {
         Mode::Video { codec, backend, hardware, null_encoder, cache, .. } => {
-            let is_nvenc =
-                !*null_encoder && matches!(nsh_media::resolve_hardware(*codec, *hardware), Ok(Hardware::Nvenc));
-            let chosen = effective_segments(config.segments, range.count(), cache.is_some(), is_nvenc);
+            let is_hw_encoder = !*null_encoder
+                && matches!(
+                    nsh_media::resolve_hardware(*codec, *hardware),
+                    Ok(Hardware::Nvenc | Hardware::Qsv | Hardware::Amf | Hardware::Vaapi)
+                );
+            let chosen = effective_segments(config.segments, range.count(), cache.is_some(), is_hw_encoder);
             let counts = segment_frame_counts(chosen, range.count(), meta.fps, size)?;
             if !*null_encoder && !matches!(config.segments, Segments::Off) {
                 check_segmenting(*codec, *backend, *hardware)?;
@@ -2653,7 +2757,11 @@ fn is_pinned_gpu_slot(frame: &Frame) -> bool {
     {
         frame.nvenc_buffer().is_some()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        frame.apple_pixel_buffer().is_some()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = frame;
         false
@@ -3404,7 +3512,7 @@ fn segments_exceed_cores_warning(segments: Segments, lane_count: usize, window: 
 
 const AUTO_SEGMENT_PIXEL_BUDGET: u64 = 300_000_000;
 
-fn auto_nvenc_segments(total: u32) -> u32 {
+fn auto_hw_segments(total: u32) -> u32 {
     if total < 90 {
         1
     } else if total < 240 {
@@ -3414,9 +3522,9 @@ fn auto_nvenc_segments(total: u32) -> u32 {
     }
 }
 
-fn effective_segments(segments: Segments, total: u32, cached: bool, is_nvenc: bool) -> Segments {
-    if segments == Segments::Auto && !cached && is_nvenc {
-        Segments::Count(auto_nvenc_segments(total))
+fn effective_segments(segments: Segments, total: u32, cached: bool, is_hw_encoder: bool) -> Segments {
+    if segments == Segments::Auto && !cached && is_hw_encoder {
+        Segments::Count(auto_hw_segments(total))
     } else {
         segments
     }
@@ -3478,8 +3586,23 @@ fn check_segmenting(codec: Codec, backend: Backend, hardware: Hardware) -> Resul
     if backend == Backend::Native {
         return Err(Error::invalid("--segments needs the ffmpeg encoder; use --encoder ffmpeg or drop --segments"));
     }
-    if hardware == Hardware::VideoToolbox && !matches!(codec, Codec::H264 | Codec::Hevc) {
-        return Err(Error::invalid(format!("VideoToolbox cannot encode {codec}; use --hardware software")));
+    match hardware {
+        Hardware::VideoToolbox if !matches!(codec, Codec::H264 | Codec::Hevc) => {
+            return Err(Error::invalid(format!("VideoToolbox cannot encode {codec}; use --hardware software")));
+        }
+        Hardware::Nvenc if !matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1) => {
+            return Err(Error::invalid(format!("NVENC cannot encode {codec}; use --hardware software")));
+        }
+        Hardware::Qsv if !matches!(codec, Codec::H264 | Codec::Hevc) => {
+            return Err(Error::invalid(format!("QSV cannot encode {codec}; use --hardware software")));
+        }
+        Hardware::Amf if !matches!(codec, Codec::H264 | Codec::Hevc) => {
+            return Err(Error::invalid(format!("AMF cannot encode {codec}; use --hardware software")));
+        }
+        Hardware::Vaapi if !matches!(codec, Codec::H264 | Codec::Hevc) => {
+            return Err(Error::invalid(format!("VAAPI cannot encode {codec}; use --hardware software")));
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -3730,41 +3853,33 @@ pub(crate) struct Stepper {
     strict_gpu: bool,
 }
 
+#[derive(Default)]
+struct StepRuntime {
+    answers: KitAnswers,
+    shared_fonts: Option<Arc<FontRegistry>>,
+    audio_pass: bool,
+    frames: Option<FrameSpan>,
+    gpu_active: bool,
+    shared_bakes: Option<crate::driver::SharedBakes>,
+}
+
 impl Stepper {
     pub(crate) fn start(
         bundle: &Bundle,
         setup: StepSetup<'_>,
         cancel: impl Fn() -> bool + Send + 'static,
     ) -> Result<Self, Error> {
-        Self::start_sharing(bundle, setup, KitAnswers::default(), None, false, None, cancel)
+        Self::start_with_runtime(bundle, setup, StepRuntime::default(), cancel)
     }
 
-    fn start_sharing(
-        bundle: &Bundle,
-        setup: StepSetup<'_>,
-        answers: KitAnswers,
-        shared_fonts: Option<Arc<FontRegistry>>,
-        audio_pass: bool,
-        frames: Option<FrameSpan>,
-        cancel: impl Fn() -> bool + Send + 'static,
-    ) -> Result<Self, Error> {
-        Self::start_with_runtime(bundle, setup, answers, shared_fonts, audio_pass, frames, false, None, cancel)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn start_with_runtime(
         bundle: &Bundle,
         setup: StepSetup<'_>,
-        answers: KitAnswers,
-        shared_fonts: Option<Arc<FontRegistry>>,
-        audio_pass: bool,
-        frames: Option<FrameSpan>,
-        gpu_active: bool,
-        shared_bakes: Option<crate::driver::SharedBakes>,
+        runtime: StepRuntime,
         cancel: impl Fn() -> bool + Send + 'static,
     ) -> Result<Self, Error> {
         let viewport = Size::new(Points(1920.0), Points(1080.0));
-        let fonts = shared_fonts.unwrap_or_else(|| Arc::new(FontRegistry::new(setup.system_fonts)));
+        let fonts = runtime.shared_fonts.unwrap_or_else(|| Arc::new(FontRegistry::new(setup.system_fonts)));
         let mut driver = Driver::start_with(
             bundle,
             viewport,
@@ -3774,25 +3889,25 @@ impl Stepper {
         )?;
         let assets = driver.assets();
         driver.set_fonts(fonts.clone());
-        driver.share_kit_answers(answers);
-        driver.set_gpu_active(gpu_active);
-        if let Some(bakes) = shared_bakes {
+        driver.share_kit_answers(runtime.answers);
+        driver.set_gpu_active(runtime.gpu_active);
+        if let Some(bakes) = runtime.shared_bakes {
             driver.share_bakes(bakes);
         }
         driver.set_cancel_check(cancel);
-        if audio_pass {
+        if runtime.audio_pass {
             driver.set_audio_pass(true)?;
         }
         if let Some(props) = setup.props {
             driver.set_props(props.clone())?;
         }
         let meta = driver.select(setup.composition)?;
-        let start_frame = if !audio_pass && bundle.studio && bundle_can_direct_seek(bundle) {
-            resolve_range(frames, &meta)?.start
+        let start_frame = if !runtime.audio_pass && bundle.studio && bundle_can_direct_seek(bundle) {
+            resolve_range(runtime.frames, &meta)?.start
         } else {
             0
         };
-        let blur = (!audio_pass).then(|| setup.motion_blur.or(meta.motion_blur)).flatten();
+        let blur = (!runtime.audio_pass).then(|| setup.motion_blur.or(meta.motion_blur)).flatten();
         let samples = blur.map_or(1, |blur| blur.samples);
         let shutter = blur.map_or(0.0, |blur| blur.shutter_angle / 360.0);
         let offsets = (0..samples).map(|index| f64::from(index) / f64::from(samples) * shutter).collect();
@@ -4238,6 +4353,18 @@ fn check_gpu_adapter(
         ))));
     }
     Ok(info)
+}
+
+fn gpu_active_for_bake(
+    renderer: Renderer,
+    allow_software_gpu: bool,
+    probe: impl FnOnce() -> Option<nsh_render::GpuAdapterInfo>,
+) -> bool {
+    match renderer {
+        Renderer::Cpu => false,
+        Renderer::Gpu => true,
+        Renderer::Auto => probe().is_some_and(|info| !info.is_cpu || allow_software_gpu),
+    }
 }
 
 fn gpu_ready_checked(allow_software_gpu: bool) -> Result<nsh_render::GpuAdapterInfo, Error> {
@@ -4997,7 +5124,7 @@ fn parallel_driver_count(
         return 1;
     }
     let max_drivers = (cores / 4).clamp(MULTI_DRIVER_MAX, MULTI_DRIVER_HIGH_CORE_MAX);
-    ((total_steps / 24) as usize).min((cores / 2).max(1)).clamp(1, max_drivers)
+    ((total_steps / 24) as usize).min((cores / 2).max(1)).min((total_frames / 2).max(1) as usize).clamp(1, max_drivers)
 }
 
 pub(crate) fn bundle_can_parallel_step(bundle: &Bundle) -> bool {
@@ -5284,6 +5411,33 @@ impl StepWindow {
         }
     }
 
+    fn try_claim_chunk(
+        &self,
+        end: u32,
+        chunk_size: u32,
+        max_step_ahead: u32,
+        aborted: &dyn Fn() -> bool,
+    ) -> Option<(u32, u32)> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.abort || aborted() {
+            state.abort = true;
+            self.cv.notify_all();
+            return None;
+        }
+        if state.next_chunk > end || state.ready.contains_key(&state.oldest_unemitted) {
+            return None;
+        }
+        if state.next_chunk == state.oldest_unemitted
+            || state.next_chunk < state.oldest_unemitted.saturating_add(max_step_ahead)
+        {
+            let chunk_start = state.next_chunk;
+            let chunk_end = chunk_start.saturating_add(chunk_size.saturating_sub(1)).min(end);
+            state.next_chunk = chunk_end.saturating_add(1);
+            return Some((chunk_start, chunk_end));
+        }
+        None
+    }
+
     fn claim_chunk(
         &self,
         end: u32,
@@ -5364,6 +5518,12 @@ impl StepWindow {
     }
 }
 
+fn parallel_step_chunk(total: u32, driver_count: usize, base_chunk: u32) -> u32 {
+    let drivers = driver_count.max(1) as u32;
+    let max_chunk = base_chunk.max(1).saturating_mul(4).clamp(16, 32);
+    (total / drivers.saturating_mul(3)).clamp(1, max_chunk)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_parallel_stepping(
     driver_count: usize,
@@ -5381,16 +5541,31 @@ fn run_parallel_stepping(
         return Ok(());
     }
     let total = end - start + 1;
-    let primary_count = (total / (driver_count.max(1) as u32)).max(1);
-    let primary_end = start.saturating_add(primary_count - 1).min(end);
-    let worker_start = primary_end.saturating_add(1);
-    let remaining = end.saturating_sub(primary_end);
-    let workers = driver_count.saturating_sub(1).max(1) as u32;
-    let worker_chunk =
-        if remaining == 0 { chunk_size.max(1) } else { (remaining / (workers * 2)).clamp(chunk_size.max(1), 32) };
-    let max_step_ahead = workers.saturating_mul(worker_chunk).saturating_mul(2).max(32);
+    let effective_drivers = driver_count.min(total as usize).max(1);
+    if effective_drivers == 1 {
+        let primary_cursor = primary.start_frame();
+        primary.seek_for_parallel(primary_cursor, start)?;
+        for frame in start..=end {
+            if aborted() {
+                return Err(if extra.cancel.is_cancelled() {
+                    Error::Cancelled
+                } else {
+                    Error::engine(PAINTERS_STOPPED)
+                });
+            }
+            let step_started = Instant::now();
+            let stepped = primary.step(frame, should_paint(frame))?;
+            profiler.add_step(step_started.elapsed());
+            emit(frame, stepped)?;
+        }
+        return Ok(());
+    }
+    let step_chunk = parallel_step_chunk(total, effective_drivers, chunk_size);
+    let primary_first_end = start.saturating_add(step_chunk - 1).min(end);
+    let worker_start = primary_first_end.saturating_add(1);
+    let max_step_ahead = (effective_drivers as u32).saturating_mul(step_chunk).saturating_mul(2).max(32);
     let window = StepWindow::new(worker_start, start);
-    let primary_cursor = primary.start_frame();
+    let mut primary_cursor = primary.start_frame();
     let mut next_emit = start;
 
     let drain_ready = |next_emit: &mut u32, emit: &mut dyn FnMut(u32, Option<Stepped>) -> Result<(), Error>| {
@@ -5407,7 +5582,7 @@ fn run_parallel_stepping(
     };
 
     thread::scope(|scope| {
-        for index in 1..driver_count {
+        for index in 1..effective_drivers {
             let extra = extra.clone();
             let window = &window;
             let spawn = thread::Builder::new()
@@ -5430,12 +5605,14 @@ fn run_parallel_stepping(
                             delay_timeout: extra.delay_timeout,
                             images: extra.images.clone(),
                         },
-                        extra.answers.clone(),
-                        Some(extra.shared_fonts.clone()),
-                        false,
-                        extra.frames,
-                        extra.gpu_active,
-                        extra.shared_bakes.clone(),
+                        StepRuntime {
+                            answers: extra.answers.clone(),
+                            shared_fonts: Some(extra.shared_fonts.clone()),
+                            audio_pass: false,
+                            frames: extra.frames,
+                            gpu_active: extra.gpu_active,
+                            shared_bakes: extra.shared_bakes.clone(),
+                        },
                         move || cancel.is_cancelled(),
                     ) {
                         Ok(mut stepper) => {
@@ -5449,7 +5626,7 @@ fn run_parallel_stepping(
                     };
                     let mut cursor = stepper.start_frame();
                     while let Some((chunk_start, chunk_end)) =
-                        window.claim_chunk(end, worker_chunk, max_step_ahead, aborted)
+                        window.claim_chunk(end, step_chunk, max_step_ahead, aborted)
                     {
                         if let Err(error) = stepper.seek_for_parallel(cursor, chunk_start) {
                             window.fail(error);
@@ -5482,7 +5659,7 @@ fn run_parallel_stepping(
         if let Err(error) = primary.seek_for_parallel(primary_cursor, start) {
             window.fail(error);
         } else {
-            for frame in start..=primary_end {
+            for frame in start..=primary_first_end {
                 if window.is_aborted() || aborted() {
                     if !window.is_aborted() {
                         window.fail(if extra.cancel.is_cancelled() {
@@ -5509,6 +5686,7 @@ fn run_parallel_stepping(
                 next_emit = next_emit.saturating_add(1);
                 window.set_oldest(next_emit);
             }
+            primary_cursor = primary_first_end;
         }
 
         while next_emit <= end && !window.is_aborted() {
@@ -5521,6 +5699,61 @@ fn run_parallel_stepping(
                 } else {
                     Error::engine(PAINTERS_STOPPED)
                 });
+                break;
+            }
+            if let Some((chunk_start, chunk_end)) = window.try_claim_chunk(end, step_chunk, max_step_ahead, aborted) {
+                if let Err(error) = primary.seek_for_parallel(primary_cursor, chunk_start) {
+                    window.fail(error);
+                    break;
+                }
+                for frame in chunk_start..=chunk_end {
+                    if window.is_aborted() || aborted() {
+                        if !window.is_aborted() {
+                            window.fail(if extra.cancel.is_cancelled() {
+                                Error::Cancelled
+                            } else {
+                                Error::engine(PAINTERS_STOPPED)
+                            });
+                        }
+                        break;
+                    }
+                    let step_started = Instant::now();
+                    let stepped = match primary.step(frame, should_paint(frame)) {
+                        Ok(stepped) => stepped,
+                        Err(error) => {
+                            window.fail(error);
+                            break;
+                        }
+                    };
+                    profiler.add_step(step_started.elapsed());
+                    if frame == next_emit {
+                        if let Err(error) = emit(frame, stepped) {
+                            window.fail(error);
+                            break;
+                        }
+                        next_emit = next_emit.saturating_add(1);
+                        window.set_oldest(next_emit);
+                        if !drain_ready(&mut next_emit, emit) {
+                            break;
+                        }
+                    } else {
+                        window.publish(frame, stepped);
+                        if !drain_ready(&mut next_emit, emit) {
+                            break;
+                        }
+                    }
+                }
+                primary_cursor = chunk_end;
+                continue;
+            }
+            if window.is_aborted() || aborted() {
+                if !window.is_aborted() {
+                    window.fail(if extra.cancel.is_cancelled() {
+                        Error::Cancelled
+                    } else {
+                        Error::engine(PAINTERS_STOPPED)
+                    });
+                }
                 break;
             }
             let Some(stepped) = window.wait_for_ready(next_emit, aborted) else { break };
@@ -6428,7 +6661,10 @@ fn default_concurrency_for(renderer: Renderer, mode: &Mode, cores: usize, is_dis
             Mode::Still { .. } => 1,
             Mode::Sequence { .. } => cores.saturating_sub(2).clamp(1, MAX_CPU_LIGHT_CONCURRENCY),
             Mode::Video { null_encoder: true, .. } => cores.saturating_sub(2).clamp(1, MAX_CPU_LIGHT_CONCURRENCY),
-            Mode::Video { hardware: Hardware::VideoToolbox | Hardware::Nvenc, .. }
+            Mode::Video {
+                hardware: Hardware::VideoToolbox | Hardware::Nvenc | Hardware::Qsv | Hardware::Amf | Hardware::Vaapi,
+                ..
+            }
             | Mode::Video { backend: Backend::Native, .. } => {
                 cores.saturating_sub(2).clamp(1, MAX_CPU_LIGHT_CONCURRENCY)
             }
@@ -8075,13 +8311,13 @@ mod plane_tests {
     #[test]
     fn auto_nvenc_segments_caps_uncached_auto_runs_at_three_engines() {
         let hd = FrameSize::new(1920, 1080);
-        assert_eq!(auto_nvenc_segments(0), 1);
-        assert_eq!(auto_nvenc_segments(60), 1);
-        assert_eq!(auto_nvenc_segments(89), 1);
-        assert_eq!(auto_nvenc_segments(90), 2);
-        assert_eq!(auto_nvenc_segments(239), 2);
-        assert_eq!(auto_nvenc_segments(240), 3);
-        assert_eq!(auto_nvenc_segments(1753), 3);
+        assert_eq!(auto_hw_segments(0), 1);
+        assert_eq!(auto_hw_segments(60), 1);
+        assert_eq!(auto_hw_segments(89), 1);
+        assert_eq!(auto_hw_segments(90), 2);
+        assert_eq!(auto_hw_segments(239), 2);
+        assert_eq!(auto_hw_segments(240), 3);
+        assert_eq!(auto_hw_segments(1753), 3);
 
         let ep02 = effective_segments(Segments::Auto, 1753, false, true);
         assert_eq!(ep02, Segments::Count(3));
@@ -8112,6 +8348,14 @@ mod plane_tests {
         assert!(check_segmenting(Codec::H264, Backend::Auto, Hardware::VideoToolbox).is_ok());
         assert!(check_segmenting(Codec::Hevc, Backend::Ffmpeg, Hardware::VideoToolbox).is_ok());
         assert!(check_segmenting(Codec::Av1, Backend::Ffmpeg, Hardware::Auto).is_ok());
+        assert!(check_segmenting(Codec::Av1, Backend::Ffmpeg, Hardware::Nvenc).is_ok());
+        assert!(check_segmenting(Codec::Vp9, Backend::Ffmpeg, Hardware::Nvenc).is_err());
+        for hw in [Hardware::Qsv, Hardware::Amf, Hardware::Vaapi] {
+            assert!(check_segmenting(Codec::H264, Backend::Ffmpeg, hw).is_ok(), "{hw:?} H264");
+            assert!(check_segmenting(Codec::Hevc, Backend::Ffmpeg, hw).is_ok(), "{hw:?} Hevc");
+            assert!(check_segmenting(Codec::Av1, Backend::Ffmpeg, hw).is_err(), "{hw:?} Av1");
+            assert!(check_segmenting(Codec::Vp9, Backend::Ffmpeg, hw).is_err(), "{hw:?} Vp9");
+        }
         assert!(check_segmenting(Codec::Av1, Backend::Auto, Hardware::VideoToolbox).is_err());
         assert!(check_segmenting(Codec::ProRes422, Backend::Auto, Hardware::Software).is_err());
         assert!(check_segmenting(Codec::Gif, Backend::Auto, Hardware::Software).is_err());
@@ -8273,6 +8517,9 @@ mod plane_tests {
         let auto_video = video_mode(Hardware::Auto, Backend::Auto, false);
         let vt_video = video_mode(Hardware::VideoToolbox, Backend::Ffmpeg, false);
         let nvenc_video = video_mode(Hardware::Nvenc, Backend::Ffmpeg, false);
+        let qsv_video = video_mode(Hardware::Qsv, Backend::Ffmpeg, false);
+        let amf_video = video_mode(Hardware::Amf, Backend::Ffmpeg, false);
+        let vaapi_video = video_mode(Hardware::Vaapi, Backend::Ffmpeg, false);
         let native_video = video_mode(Hardware::Auto, Backend::Native, false);
         let null_video = video_mode(Hardware::Software, Backend::Ffmpeg, true);
         let sequence =
@@ -8297,7 +8544,9 @@ mod plane_tests {
         }
 
         for (cores, expected) in [(1, 1), (2, 1), (4, 2), (8, 6), (16, 14), (18, 16), (32, 16)] {
-            for mode in [&vt_video, &nvenc_video, &native_video, &null_video, &sequence] {
+            for mode in
+                [&vt_video, &nvenc_video, &qsv_video, &amf_video, &vaapi_video, &native_video, &null_video, &sequence]
+            {
                 assert_eq!(default_concurrency_for(Renderer::Cpu, mode, cores, false), expected);
                 assert_eq!(default_concurrency_for(Renderer::Auto, mode, cores, false), expected);
             }
@@ -8305,6 +8554,117 @@ mod plane_tests {
 
         assert_eq!(default_concurrency_for(Renderer::Cpu, &still, 16, false), 1);
         assert_eq!(default_concurrency_for(Renderer::Auto, &still, 16, false), 1);
+    }
+
+    #[test]
+    fn hardware_preflight_validates_qsv_amf_vaapi_across_platforms_and_backends() {
+        assert!(check_hardware_preflight(Backend::Ffmpeg, Hardware::Qsv, Codec::H264, "linux").is_ok());
+        assert!(check_hardware_preflight(Backend::Ffmpeg, Hardware::Qsv, Codec::Hevc, "windows").is_ok());
+        assert!(check_hardware_preflight(Backend::Ffmpeg, Hardware::Qsv, Codec::H264, "macos").is_err());
+        assert!(check_hardware_preflight(Backend::Ffmpeg, Hardware::Qsv, Codec::Vp9, "linux").is_err());
+
+        assert!(check_hardware_preflight(Backend::Ffmpeg, Hardware::Amf, Codec::H264, "windows").is_ok());
+        assert!(check_hardware_preflight(Backend::Ffmpeg, Hardware::Amf, Codec::Hevc, "linux").is_ok());
+        assert!(check_hardware_preflight(Backend::Ffmpeg, Hardware::Amf, Codec::H264, "macos").is_err());
+        assert!(check_hardware_preflight(Backend::Ffmpeg, Hardware::Amf, Codec::Av1, "windows").is_err());
+
+        assert!(check_hardware_preflight(Backend::Ffmpeg, Hardware::Vaapi, Codec::H264, "linux").is_ok());
+        assert!(check_hardware_preflight(Backend::Ffmpeg, Hardware::Vaapi, Codec::H264, "windows").is_err());
+        assert!(check_hardware_preflight(Backend::Ffmpeg, Hardware::Vaapi, Codec::H264, "macos").is_err());
+        assert!(check_hardware_preflight(Backend::Ffmpeg, Hardware::Vaapi, Codec::Av1, "linux").is_err());
+
+        assert!(check_hardware_preflight(Backend::Native, Hardware::Qsv, Codec::H264, "windows").is_ok());
+        assert!(check_hardware_preflight(Backend::Native, Hardware::Amf, Codec::H264, "windows").is_ok());
+        assert!(check_hardware_preflight(Backend::Native, Hardware::Vaapi, Codec::H264, "windows").is_err());
+        assert!(check_hardware_preflight(Backend::Native, Hardware::Vaapi, Codec::H264, "linux").is_ok());
+        assert!(check_hardware_preflight(Backend::Native, Hardware::Qsv, Codec::H264, "linux").is_err());
+        assert!(check_hardware_preflight(Backend::Native, Hardware::Amf, Codec::H264, "linux").is_err());
+        assert!(check_hardware_preflight(Backend::Native, Hardware::Qsv, Codec::H264, "macos").is_err());
+
+        for hw in [Hardware::Software, Hardware::Nvenc, Hardware::Qsv, Hardware::Amf, Hardware::Vaapi] {
+            assert!(check_hardware_preflight(Backend::Ffmpeg, hw, Codec::HevcAlpha, "macos").is_err());
+        }
+    }
+
+    #[test]
+    fn gpu_active_for_bake_refuses_cpu_software_vulkan_under_auto_unless_allowed() {
+        let llvmpipe = nsh_render::GpuAdapterInfo {
+            name: "llvmpipe (LLVM 18.1.3, 256 bits)".to_owned(),
+            device_type: "cpu",
+            backend: "vulkan",
+            is_cpu: true,
+        };
+        let swiftshader = nsh_render::GpuAdapterInfo {
+            name: "SwiftShader Device (Subzero)".to_owned(),
+            device_type: "cpu",
+            backend: "vulkan",
+            is_cpu: true,
+        };
+        let discrete = nsh_render::GpuAdapterInfo {
+            name: "NVIDIA GeForce RTX 4090".to_owned(),
+            device_type: "discrete",
+            backend: "vulkan",
+            is_cpu: false,
+        };
+
+        assert!(!gpu_active_for_bake(Renderer::Cpu, true, || Some(discrete.clone())));
+        assert!(gpu_active_for_bake(Renderer::Gpu, false, || Some(discrete.clone())));
+        assert!(gpu_active_for_bake(Renderer::Auto, false, || Some(discrete.clone())));
+        assert!(!gpu_active_for_bake(Renderer::Auto, false, || Some(llvmpipe.clone())));
+        assert!(!gpu_active_for_bake(Renderer::Auto, false, || Some(swiftshader.clone())));
+        assert!(gpu_active_for_bake(Renderer::Auto, true, || Some(llvmpipe)));
+        assert!(gpu_active_for_bake(Renderer::Auto, true, || Some(swiftshader)));
+        assert!(!gpu_active_for_bake(Renderer::Auto, true, || None));
+    }
+
+    #[test]
+    fn parallel_step_chunk_prevents_short_render_worker_starvation_and_step_window_lets_primary_claim() {
+        for (total, drivers, base_chunk) in
+            [(24, 4, 4), (48, 2, 8), (48, 4, 8), (64, 4, 8), (72, 3, 8), (96, 4, 8), (96, 8, 6), (300, 4, 8)]
+        {
+            let chunk = parallel_step_chunk(total, drivers, base_chunk);
+            assert!((1..=32).contains(&chunk), "total={total} drivers={drivers} chunk={chunk}");
+            let chunks = total.div_ceil(chunk);
+            assert!(
+                chunks >= (drivers as u32) * 2,
+                "total={total} drivers={drivers} chunk={chunk} only gives {chunks} chunks"
+            );
+        }
+
+        let window = StepWindow::new(8, 0);
+        assert_eq!(window.try_claim_chunk(95, 8, 64, &|| false), Some((8, 15)));
+        assert_eq!(window.try_claim_chunk(95, 8, 64, &|| false), Some((16, 23)));
+        window.publish(0, None);
+        assert_eq!(window.try_claim_chunk(95, 8, 64, &|| false), None);
+        assert!(window.try_take(0).is_some());
+        window.set_oldest(1);
+        assert_eq!(window.try_claim_chunk(95, 8, 64, &|| false), Some((24, 31)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_apple_pixel_buffer_is_pinned_gpu_slot_and_skipped_by_frame_cache() {
+        let size = FrameSize::new(64, 64);
+        let pool = nsh_media::ApplePixelPool::new(size).expect("pixel pool");
+        let buffer = pool.checkout().expect("checkout");
+        let gpu_frame = Frame::from_apple_pixel_buffer(buffer);
+        assert!(is_pinned_gpu_slot(&gpu_frame));
+
+        let cpu_frame = Frame::filled(size, [10, 20, 30, 255]);
+        assert!(!is_pinned_gpu_slot(&cpu_frame));
+
+        let cache = Arc::new(Mutex::new(FrameCache::default()));
+        let mut output = FrameOutput::rgba();
+        output.cache = Some(cache.clone());
+        let key_gpu = [7u8; 32];
+        let _ = cached_frame(&output, key_gpu, || Ok(gpu_frame.clone())).unwrap();
+        let _ = cached_frame(&output, key_gpu, || Ok(gpu_frame.clone())).unwrap();
+        assert!(lock_cache(&cache).get(&key_gpu).is_none(), "ApplePixelBuffer must not be pinned in FrameCache");
+
+        let key_cpu = [9u8; 32];
+        let _ = cached_frame(&output, key_cpu, || Ok(cpu_frame.clone())).unwrap();
+        let _ = cached_frame(&output, key_cpu, || Ok(cpu_frame)).unwrap();
+        assert!(lock_cache(&cache).get(&key_cpu).is_some(), "regular CPU Frame is cached after repeat");
     }
 
     #[test]
@@ -9363,7 +9723,7 @@ mount(() => <Composition id="det" width={128} height={64} fps={30} durationInFra
             let decoders = DecoderKill::default();
             let cancel = Cancel::new();
             let frames = Some(FrameRange::new(0, 23).unwrap().into());
-            let mut primary = Stepper::start_sharing(
+            let mut primary = Stepper::start_with_runtime(
                 &bundle,
                 StepSetup {
                     scale: 1.0,
@@ -9378,10 +9738,14 @@ mount(() => <Composition id="det" width={128} height={64} fps={30} durationInFra
                     delay_timeout: Duration::from_secs(10),
                     images: images.clone(),
                 },
-                answers.clone(),
-                Some(shared_fonts.clone()),
-                false,
-                frames,
+                StepRuntime {
+                    answers: answers.clone(),
+                    shared_fonts: Some(shared_fonts.clone()),
+                    audio_pass: false,
+                    frames,
+                    gpu_active: false,
+                    shared_bakes: None,
+                },
                 || false,
             )
             .unwrap();

@@ -28,7 +28,9 @@ use objc2_av_foundation::{
     AVVideoTransferFunction_ITU_R_709_2, AVVideoTransferFunctionKey, AVVideoWidthKey, AVVideoYCbCrMatrix_ITU_R_709_2,
     AVVideoYCbCrMatrixKey,
 };
-use objc2_core_foundation::{CFBoolean, CFDictionary, CFMutableDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFDictionary, CFMutableDictionary, CFNumber, CFRetained, CFString, CFType,
+};
 use objc2_core_media::{
     CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime, CMTimeFlags, CMVideoCodecType,
     CMVideoFormatDescription, CMVideoFormatDescriptionCreate, CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
@@ -53,7 +55,8 @@ use objc2_io_surface::IOSurfaceRef;
 use objc2_video_toolbox::{
     VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty, kVTCompressionPropertyKey_AllowFrameReordering,
     kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_ColorPrimaries,
-    kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+    kVTCompressionPropertyKey_DataRateLimits, kVTCompressionPropertyKey_ExpectedFrameRate,
+    kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
     kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_Quality, kVTCompressionPropertyKey_RealTime,
     kVTCompressionPropertyKey_TransferFunction, kVTCompressionPropertyKey_YCbCrMatrix,
     kVTEncodeFrameOptionKey_ForceKeyFrame, kVTProfileLevel_H264_High_AutoLevel, kVTProfileLevel_HEVC_Main_AutoLevel,
@@ -1195,6 +1198,30 @@ impl VtSession {
                 kCVImageBufferYCbCrMatrix_ITU_R_709_2.as_ref(),
                 "YCbCrMatrix",
             )?;
+            if let Some(max_rate) = config.max_rate {
+                let bytes_per_sec = i64::try_from((max_rate / 8).max(1))
+                    .map_err(|_| MediaError::invalid_config(format!("max rate {max_rate} is too large")))?;
+                let limits =
+                    CFArray::from_retained_objects(&[CFNumber::new_i64(bytes_per_sec), CFNumber::new_f64(1.0)]);
+                let status = set_vt_property(session, kVTCompressionPropertyKey_DataRateLimits, limits.as_ref());
+                if status != 0 && status != kVTPropertyNotSupportedErr {
+                    return Err(MediaError::native(format!(
+                        "VTSessionSetProperty(DataRateLimits) returned OSStatus {status}"
+                    )));
+                }
+            }
+            if config.draft {
+                let status = set_vt_property(
+                    session,
+                    kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                    CFBoolean::new(true).as_ref(),
+                );
+                if status != 0 && status != kVTPropertyNotSupportedErr {
+                    return Err(MediaError::native(format!(
+                        "VTSessionSetProperty(PrioritizeEncodingSpeedOverQuality) returned OSStatus {status}"
+                    )));
+                }
+            }
             if let Some(interval) = max_keyframe_interval {
                 let value = CFNumber::new_i32(interval);
                 set_vt_property_checked(
@@ -1332,6 +1359,7 @@ pub struct VtPassthroughEncoder {
     active_chunk: u64,
     next_chunk_to_open: u64,
     last_params: Option<VtEncodedParams>,
+    last_sample: Option<CFRetained<CMSampleBuffer>>,
     pskip_state: Option<H264PskipState>,
     finished: bool,
     video_finished: bool,
@@ -1425,8 +1453,9 @@ impl VtPassthroughEncoder {
 
         let audio = audio::prepare(&writer, &config)?;
         // why: dual-session GOP chunks require DTS == PTS at chunk boundaries so muxed DTS never steps backward.
-        let allow_reordering = session_count == 1;
-        let max_keyframe_interval = gop_frames.and_then(|n| i32::try_from(n).ok());
+        let allow_reordering = session_count == 1 && !config.draft && config.gop != Some(1);
+        let max_keyframe_interval =
+            gop_frames.or_else(|| config.gop.map(u64::from)).map(|n| n.min(i32::MAX as u64) as i32);
         let pixel_format = if config.size.width.is_multiple_of(2) && config.size.height.is_multiple_of(2) {
             ApplePixelFormat::Nv12
         } else {
@@ -1473,6 +1502,7 @@ impl VtPassthroughEncoder {
             active_chunk: 0,
             next_chunk_to_open: 0,
             last_params: None,
+            last_sample: None,
             pskip_state: None,
             finished: false,
             video_finished: false,
@@ -1551,6 +1581,13 @@ impl VtPassthroughEncoder {
                 return Ok(false);
             }
         }
+        if self.pskip_state.is_none() {
+            self.pskip_state = self
+                .last_sample
+                .as_deref()
+                .and_then(read_sample_buffer_bytes)
+                .and_then(|bytes| parse_avcc_slice_header(&bytes, &slice_params));
+        }
         let Some(state) = self.pskip_state else {
             return Ok(false);
         };
@@ -1611,13 +1648,9 @@ impl VtPassthroughEncoder {
                     }
                 }
                 if track_slice && self.codec_type == kCMVideoCodecType_H264 {
-                    self.pskip_state = self
-                        .last_params
-                        .as_ref()
-                        .and_then(|p| extract_h264_slice_params(&p.format_description))
-                        .and_then(|sp| {
-                            read_sample_buffer_bytes(sample).and_then(|bytes| parse_avcc_slice_header(&bytes, &sp))
-                        });
+                    self.pskip_state = None;
+                    // SAFETY: `sample` is a live CMSampleBuffer retained lazily so normal encodes skip H.264 bitstream copies.
+                    self.last_sample = Some(unsafe { CFRetained::retain(NonNull::from(sample)) });
                 }
                 self.samples_appended += 1;
                 return Ok(());
@@ -1743,6 +1776,7 @@ impl VtPassthroughEncoder {
         for session in &mut self.sessions {
             session.invalidate();
         }
+        self.last_sample = None;
         self.mark_video_finished()?;
         self.drain_audio()?;
         self.finished = true;
@@ -1797,6 +1831,7 @@ impl VtPassthroughEncoder {
         for session in &mut self.sessions {
             session.invalidate();
         }
+        self.last_sample = None;
         // SAFETY: reads writer state and cancels only while writing.
         if unsafe { self.writer.status() } == AVAssetWriterStatus::Writing {
             unsafe { self.writer.cancelWriting() };
@@ -2854,6 +2889,31 @@ mod tests {
         let info = crate::probe(&output).unwrap();
         assert_eq!(info.codec, "h264");
         assert_eq!(info.frames, 10);
+    }
+
+    #[test]
+    fn vt_passthrough_wires_gop_max_rate_and_draft_settings() {
+        if !crate::ffmpeg_installed() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let size = FrameSize::new(64, 48);
+        let output = dir.path().join("vt-draft-gop-maxrate.mp4");
+        let mut config = EncoderConfig::new(&output, size, Fps::new(30, 1), 8, Codec::H264);
+        config.gop = Some(4);
+        config.max_rate = Some(4_000_000);
+        config.draft = true;
+        let mut encoder = VtPassthroughEncoder::new(config).unwrap();
+        let pool = encoder.zero_copy_420v_pool().unwrap();
+        for index in 0..8u8 {
+            let buffer = fill_nv12_solid(&pool, size, 30u8.saturating_add(index * 20), 128, 128);
+            encoder.write_frame(&Frame::from_apple_pixel_buffer(buffer)).unwrap();
+        }
+        let summary = encoder.finish().unwrap();
+        assert_eq!(summary.frames, 8);
+        let info = crate::probe(&output).unwrap();
+        assert_eq!(info.codec, "h264");
+        assert_eq!(info.frames, 8);
     }
 
     #[test]

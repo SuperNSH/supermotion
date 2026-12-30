@@ -7,13 +7,13 @@ fn sample_timings_json() -> str {
 fn sample_bench_report_json(psnr_json: str, ssim: str, wall_s: str, fps_med: str) -> str fails { std.Malformed } {
     let t = sample_timings_json()
     let b = std.bytes.Bytes.new()
-    b.push_str(r#"{"schema":3,"scenes":[{"scene":"simple","renderer":"auto","default":{"wall_median_s":"#)
+    b.push_str(r#"{"schema":3,"scenes":[{"scene":"simple","renderer":"auto","status":"ok","default":{"wall_median_s":"#)
     b.push_str(wall_s)
     b.push_str(r#","fps_median":"#)
     b.push_str(fps_med)
     b.push_str(r#"},"timings":"#)
     b.push_str(t)
-    b.push_str(r#","determinism":{"checked":true,"passed":true},"ffprobe":{"valid":true,"streams":[{"codec_name":"h264"}]},"warnings":[]}],"parity":[{"scene":"simple","frames":8,"psnr_min_db":"#)
+    b.push_str(r#","determinism":{"checked":true,"passed":true},"ffprobe":{"valid":true,"streams":[{"codec_name":"h264"}]},"fallback_check":{"passed":true,"failures":[]},"warnings":[]}],"skipped_scenes":[],"parity":[{"scene":"simple","frames":8,"psnr_min_db":"#)
     b.push_str(psnr_json)
     b.push_str(r#","ssim_min":"#)
     b.push_str(ssim)
@@ -21,7 +21,7 @@ fn sample_bench_report_json(psnr_json: str, ssim: str, wall_s: str, fps_med: str
     b.to_str()?
 }
 
-test "timings accepts all 9 required metrics" {
+test "timings accepts all 10 required metrics" {
     let v = std.json.Value.parse(sample_timings_json())?
     let r = QaReport.new()
     validate_timings_value(mut r, "sample", v, true)
@@ -31,7 +31,7 @@ test "timings accepts all 9 required metrics" {
 }
 
 test "timings rejects missing required metric" {
-    let missing_vram = r#"{"bundle_ms":10.0,"audio_ms":1.0,"step_ms":5.0,"paint_ms":10.0,"encode_ms":4.0,"fps":60.0,"zero_copy_frames":10,"size_bytes":1024}"#
+    let missing_vram = r#"{"bundle_ms":10.0,"audio_ms":1.0,"step_ms":5.0,"paint_ms":10.0,"encode_ms":4.0,"total_ms":30.0,"fps":60.0,"zero_copy_frames":10,"size_bytes":1024}"#
     let v = std.json.Value.parse(missing_vram)?
     let r = QaReport.new()
     validate_timings_value(mut r, "missing_vram", v, false)
@@ -40,8 +40,21 @@ test "timings rejects missing required metric" {
     assert r.checks[0].detail.contains("vram_bytes")
 }
 
+test "timings rejects zero required timings and size" {
+    let zero_fields = r#"{"bundle_ms":0.0,"audio_ms":0.0,"step_ms":0.0,"paint_ms":0.0,"encode_ms":0.0,"total_ms":0.0,"fps":60.0,"zero_copy_frames":0,"vram_bytes":0,"size_bytes":0}"#
+    let v = std.json.Value.parse(zero_fields)?
+    let r = QaReport.new()
+    validate_timings_value(mut r, "zeros", v, false)
+    assert !r.passed
+    assert r.checks[0].detail.contains("bundle_ms")
+    assert r.checks[0].detail.contains("paint_ms")
+    assert r.checks[0].detail.contains("encode_ms")
+    assert r.checks[0].detail.contains("total_ms")
+    assert r.checks[0].detail.contains("size_bytes")
+}
+
 test "timings rejects non-positive fps and strict warnings" {
-    let bad = r#"{"bundle_ms":10.0,"audio_ms":1.0,"step_ms":5.0,"paint_ms":10.0,"encode_ms":4.0,"fps":0.0,"zero_copy_frames":0,"vram_bytes":0,"size_bytes":1024,"warnings":["fallback"]}"#
+    let bad = r#"{"bundle_ms":10.0,"audio_ms":1.0,"step_ms":5.0,"paint_ms":10.0,"encode_ms":4.0,"total_ms":30.0,"fps":0.0,"zero_copy_frames":0,"vram_bytes":0,"size_bytes":1024,"warnings":["fallback"]}"#
     let v = std.json.Value.parse(bad)?
     let r = QaReport.new()
     validate_timings_value(mut r, "bad", v, true)
@@ -50,18 +63,27 @@ test "timings rejects non-positive fps and strict warnings" {
     assert r.checks[0].detail.contains("warnings")
 }
 
+priv fn bench_opts(strict_warnings: bool, allow_empty_parity: bool) -> BenchReportOptions {
+    BenchReportOptions {
+        min_psnr_db: 40.0,
+        min_ssim: 0.995,
+        strict_warnings,
+        allow_empty_parity,
+    }
+}
+
 test "bench report validates parity psnr inf and ssim thresholds" {
     let json_inf = sample_bench_report_json("null", "1.0", "0.50", "300.0")?
     let v_inf = std.json.Value.parse(json_inf)?
     let r_inf = QaReport.new()
-    validate_bench_report_value(mut r_inf, v_inf, 40.0, 0.995, true)
+    validate_bench_report_value(mut r_inf, v_inf, bench_opts(true, false))
     assert r_inf.passed
-    assert r_inf.summary.passed == 5
+    assert r_inf.summary.passed == 7
 
     let json_low = sample_bench_report_json("38.5", "0.992", "0.50", "300.0")?
     let v_low = std.json.Value.parse(json_low)?
     let r_low = QaReport.new()
-    validate_bench_report_value(mut r_low, v_low, 40.0, 0.995, false)
+    validate_bench_report_value(mut r_low, v_low, bench_opts(false, false))
     assert !r_low.passed
     assert r_low.summary.failed == 1
 }
@@ -122,7 +144,12 @@ test "json output round-trips cleanly through std.json.Value.parse" {
     assert parsed.get("summary")?.get("skipped")?.as_u64() == .Some(1)
 }
 
-fn sample_schema3_bench_report_json(ffprobe_passed: str, fallback_passed: str, fallback_failures: str) -> str fails { std.Malformed } {
+fn sample_schema3_bench_report_json(
+    ffprobe_passed: str,
+    fallback_passed: str,
+    fallback_failures: str,
+    parity_json: str,
+) -> str fails { std.Malformed } {
     let b = std.bytes.Bytes.new()
     b.push_str(r#"{"schema":3,"scenes":[{"scene":"simple","renderer":"gpu","status":"ok","composition":"Simple","file":"bench/scenes/simple.tsx","width":1920,"height":1080,"fps":60,"frames":150,"default":{"runs":1,"wall_median_s":0.5,"wall_min_s":0.5,"wall_max_s":0.5,"fps_median":300.0,"cpu_median_s":0.4,"max_rss_mb":120.0,"frames":150,"painted":150,"held":0,"report_fps":300.0},"concurrency_1":{"runs":1,"wall_median_s":1.0,"wall_min_s":1.0,"wall_max_s":1.0,"fps_median":150.0,"cpu_median_s":0.9,"max_rss_mb":110.0,"frames":150,"painted":150,"held":0,"report_fps":150.0},"speedup_vs_1t":2.0,"null_encoder":null,"timings":{"bundle_ms":12.4,"audio_ms":4.2,"audio_prepass_ms":4.2,"step_ms":38.5,"paint_ms":120.1,"encode_ms":44.0,"total_ms":219.2,"fps":136.8,"frames":150,"held_frames":0,"cache_hits":0,"zero_copy_frames":148,"vram_bytes":67108864,"size_bytes":2451200,"renderer_used":"gpu","gpu_adapter":"Apple M3","gpu_device_type":"IntegratedGpu","gpu_backend":"Metal","encoder_used":"h264_videotoolbox","warnings":[]},"ffprobe":{"passed":"#)
     b.push_str(ffprobe_passed)
@@ -130,49 +157,94 @@ fn sample_schema3_bench_report_json(ffprobe_passed: str, fallback_passed: str, f
     b.push_str(fallback_passed)
     b.push_str(r#","failures":"#)
     b.push_str(fallback_failures)
-    b.push_str(r#"},"determinism":{"checked":true,"passed":true,"frames_c1":150,"frames_c4":150,"frames_default":150,"expected_frames":150},"warnings":[]}],"skipped_scenes":[],"parity":[]}"#)
+    b.push_str(r#"},"determinism":{"checked":true,"passed":true,"frames_c1":150,"frames_c4":150,"frames_default":150,"expected_frames":150},"warnings":[]}],"skipped_scenes":[],"parity":"#)
+    b.push_str(parity_json)
+    b.push_str(r#"}"#)
     b.to_str()?
 }
 
 test "cli parser handles verify subcommand and options" {
-    let args = ["verify", "--bench-report", "bench.json", "--beat-bpm", "128", "--beat-cues", "0.5,1.0", "--strict-warnings", "--json"]
+    let args = ["verify", "--bench-report", "bench.json", "--beat-bpm", "128", "--beat-cues", "0.5,1.0", "--strict-warnings", "--allow-empty-parity", "--json"]
     let cfg = parse_cli_args(args)?
     assert cfg.bench_report_path == .Some("bench.json")
     assert cfg.beat_bpm == .Some(128.0)
     assert cfg.strict_warnings
+    assert cfg.allow_empty_parity
     assert cfg.emit_json
 }
 
-test "schema 3 bench report passes when ffprobe and fallback_check pass" {
-    let raw = sample_schema3_bench_report_json("true", "true", "[]")?
+test "schema 3 bench report fails when parity is empty by default" {
+    let raw = sample_schema3_bench_report_json("true", "true", "[]", "[]")?
     let v = std.json.Value.parse(raw)?
     let r = QaReport.new()
-    validate_bench_report_value(mut r, v, 40.0, 0.995, true)
+    validate_bench_report_value(mut r, v, bench_opts(true, false))
+    assert !r.passed
+    assert r.summary.failed == 1
+}
+
+test "schema 3 bench report passes when ffprobe, fallback_check, and parity pass" {
+    let raw = sample_schema3_bench_report_json(
+        "true",
+        "true",
+        "[]",
+        r#"[{"scene":"simple","frames":8,"psnr_min_db":52.0,"ssim_min":0.999,"passed":true}]"#,
+    )?
+    let v = std.json.Value.parse(raw)?
+    let r = QaReport.new()
+    validate_bench_report_value(mut r, v, bench_opts(true, false))
     assert r.passed
-    assert r.summary.passed == 5
+    assert r.summary.passed == 7
     assert r.summary.failed == 0
 }
 
+test "schema 3 bench report rejects unsupported schema version" {
+    let bad = r#"{"schema":99,"scenes":[],"parity":[]}"#
+    let v = std.json.Value.parse(bad)?
+    let r = QaReport.new()
+    validate_bench_report_value(mut r, v, bench_opts(false, false))
+    assert !r.passed
+    assert r.checks[0].name == "bench_report:schema"
+}
+
+test "schema 3 bench report checks scene status and skipped_scenes" {
+    let bad_status = r#"{"schema":3,"scenes":[{"scene":"simple","renderer":"gpu","status":"failed","timings":{"bundle_ms":12.4,"audio_ms":0.0,"step_ms":38.5,"paint_ms":120.1,"encode_ms":44.0,"total_ms":219.2,"fps":136.8,"zero_copy_frames":10,"vram_bytes":1024,"size_bytes":2451200},"ffprobe":{"passed":true},"fallback_check":{"passed":true,"failures":[]}}],"skipped_scenes":[{"scene":"ghost","renderer":"cpu","status":"skipped_gpu_only","reason":"requires gpu"}],"parity":[{"scene":"simple","frames":8,"psnr_min_db":50.0,"ssim_min":0.999,"passed":true}]}"#
+    let v = std.json.Value.parse(bad_status)?
+    let r = QaReport.new()
+    validate_bench_report_value(mut r, v, bench_opts(false, false))
+    assert !r.passed
+    assert r.summary.failed == 2
+}
+
 test "schema 3 bench report fails when ffprobe.passed is false" {
-    let raw = sample_schema3_bench_report_json("false", "true", "[]")?
+    let raw = sample_schema3_bench_report_json(
+        "false",
+        "true",
+        "[]",
+        r#"[{"scene":"simple","frames":8,"psnr_min_db":52.0,"ssim_min":0.999,"passed":true}]"#,
+    )?
     let v = std.json.Value.parse(raw)?
     let r = QaReport.new()
-    validate_bench_report_value(mut r, v, 40.0, 0.995, true)
+    validate_bench_report_value(mut r, v, bench_opts(true, false))
     assert !r.passed
     assert r.summary.failed == 1
-    assert r.checks[3].name == "ffprobe:simple:gpu"
-    assert !r.checks[3].passed
-    assert r.checks[3].detail.contains("passed=false")
+    assert r.checks[4].name == "ffprobe:simple:gpu"
+    assert !r.checks[4].passed
+    assert r.checks[4].detail.contains("passed=false")
 }
 
 test "schema 3 bench report fails when fallback_check.passed is false" {
-    let raw = sample_schema3_bench_report_json("true", "false", r#"["simple: --renderer gpu fell back to renderer_used='cpu'"]"#)?
+    let raw = sample_schema3_bench_report_json(
+        "true",
+        "false",
+        r#"["simple: --renderer gpu fell back to renderer_used='cpu'"]"#,
+        r#"[{"scene":"simple","frames":8,"psnr_min_db":52.0,"ssim_min":0.999,"passed":true}]"#,
+    )?
     let v = std.json.Value.parse(raw)?
     let r = QaReport.new()
-    validate_bench_report_value(mut r, v, 40.0, 0.995, false)
+    validate_bench_report_value(mut r, v, bench_opts(false, false))
     assert !r.passed
     assert r.summary.failed == 1
-    assert r.checks[3].name == "fallback_check:simple:gpu"
-    assert !r.checks[3].passed
-    assert r.checks[3].detail.contains("fell back to renderer_used")
+    assert r.checks[4].name == "fallback_check:simple:gpu"
+    assert !r.checks[4].passed
+    assert r.checks[4].detail.contains("fell back to renderer_used")
 }

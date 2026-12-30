@@ -664,7 +664,7 @@ impl Painter {
             let mut paint = SkPaint::default();
             paint.set_blend_mode(BlendMode::Src);
             target.surface.canvas().draw_image(&image, (0, 0), Some(&paint));
-            let Some(submission) = lane.finish_on_gpu_async() else {
+            let Some(submission) = lane.finish_on_gpu_async(target.texture, (width, height)) else {
                 return Err(RenderError::readback(width, height));
             };
             lane.return_io_surface_target(target.surface, target.key);
@@ -750,16 +750,8 @@ impl Painter {
         resolve: Resolve,
         finish: impl FnOnce(&mut GpuLane, wgpu::SubmissionIndex) -> Result<T, RenderError>,
     ) -> Result<T, RenderError> {
-        #[cfg(target_os = "macos")]
-        let _metal = if parts.iter().any(|(list, _)| has_dense_canvas(list)) {
-            self.lane.as_ref().and_then(GpuLane::lock_metal_canvas)
-        } else {
-            None
-        };
         let finished =
             self.blend_batches(parts, total, size, resolve).and_then(|submission| finish(self.lane_mut(), submission));
-        #[cfg(target_os = "macos")]
-        drop(_metal);
         self.end_lane_frame();
         if finished.is_err() {
             self.invalidate_prefix_cache();
@@ -791,6 +783,12 @@ impl Painter {
         let outcome = (|| -> Result<wgpu::SubmissionIndex, RenderError> {
             for (index, chunk) in parts.chunks(batch_limit).enumerate() {
                 let frames = &textures[..chunk.len()];
+                #[cfg(target_os = "macos")]
+                let _metal = if chunk.iter().any(|(list, _)| has_dense_canvas(list)) {
+                    self.lane.as_ref().and_then(GpuLane::lock_metal_canvas)
+                } else {
+                    None
+                };
                 let mut surfaces = Vec::with_capacity(chunk.len());
                 let mut drawn = Ok(());
                 for (local_i, ((list, _), texture)) in chunk.iter().zip(frames).enumerate() {
@@ -823,6 +821,8 @@ impl Painter {
                 let drawn_count = surfaces.len();
                 let handed_back = lane.hand_back_all(&mut surfaces, &frames[..drawn_count], index + 1 == batches);
                 drop(surfaces);
+                #[cfg(target_os = "macos")]
+                drop(_metal);
                 drawn?;
                 if !handed_back {
                     return Err(RenderError::readback(width, height));
@@ -864,30 +864,47 @@ impl Painter {
     ) -> Result<wgpu::SubmissionIndex, RenderError> {
         let width = list.size().width.round().max(1.0) as i32;
         let height = list.size().height.round().max(1.0) as i32;
-        let Some(lane) = self.lane.as_mut() else {
+        if self.lane.is_none() {
             return Err(RenderError::gpu_renderer("a CPU painter cannot draw into an IOSurface"));
-        };
-        #[cfg(target_os = "macos")]
-        let _metal = if has_dense_canvas(list) { lane.lock_metal_canvas() } else { None };
-        let target = lane
-            .io_surface_target(io_surface, (width, height), None)
-            .ok_or_else(|| RenderError::surface(width as u32, height as u32))?;
-        let finished = self.draw_list_on(list, true, Some(target.surface)).map(|surface| {
-            let lane = self.lane_mut();
-            let submission = lane.finish_on_gpu_async();
-            if submission.is_some() {
-                lane.return_io_surface_target(surface, target.key);
+        }
+        if let Err(error) = self.prepare_frame_inputs(list) {
+            self.end_lane_frame();
+            self.invalidate_prefix_cache();
+            return Err(error);
+        }
+        let finished = {
+            let _metal =
+                if has_dense_canvas(list) { self.lane.as_ref().and_then(GpuLane::lock_metal_canvas) } else { None };
+            let _queue = self.lane_mut().lock_ganesh_queue();
+            let target = self
+                .lane_mut()
+                .io_surface_target(io_surface, (width, height), None)
+                .ok_or_else(|| RenderError::surface(width as u32, height as u32));
+            match target {
+                Ok(target) => {
+                    let (surface, key, texture) = (target.surface, target.key, target.texture);
+                    self.draw_list_prepared(list, true, Some(surface)).map(|surface| {
+                        let lane = self.lane_mut();
+                        let submission = lane.finish_on_gpu_async(texture, (width as u32, height as u32));
+                        if submission.is_some() {
+                            lane.return_io_surface_target(surface, key);
+                        }
+                        submission
+                    })
+                }
+                Err(error) => Err(error),
             }
-            submission
-        });
-        drop(target._texture);
-        drop(_metal);
+        };
         self.end_lane_frame();
-        match finished? {
-            Some(submission) => Ok(submission),
-            None => {
+        match finished {
+            Ok(Some(submission)) => Ok(submission),
+            Ok(None) => {
                 self.invalidate_prefix_cache();
                 Err(RenderError::readback(width as u32, height as u32))
+            }
+            Err(error) => {
+                self.invalidate_prefix_cache();
+                Err(error)
             }
         }
     }
@@ -916,24 +933,40 @@ impl Painter {
     ) -> Result<Option<wgpu::SubmissionIndex>, RenderError> {
         let width = list.size().width.round().max(1.0) as u32;
         let height = list.size().height.round().max(1.0) as u32;
-        let Some(lane) =
-            self.lane.as_mut().filter(|lane| lane.biplanar_supported() && gpu_yuv::fits_biplanar(width, height))
-        else {
+        if !self.lane.as_ref().is_some_and(|lane| lane.biplanar_supported() && gpu_yuv::fits_biplanar(width, height)) {
             return Ok(None);
+        }
+        if let Err(error) = self.prepare_frame_inputs(list) {
+            self.end_lane_frame();
+            self.invalidate_prefix_cache();
+            return Err(error);
+        }
+        let drawn_texture = {
+            let _metal =
+                if has_dense_canvas(list) { self.lane.as_ref().and_then(GpuLane::lock_metal_canvas) } else { None };
+            let _queue = self.lane_mut().lock_ganesh_queue();
+            let texture = self.lane_mut().shared_texture((width, height));
+            let Some(target) = self.lane_mut().texture_surface(&texture) else {
+                drop(_queue);
+                drop(_metal);
+                self.end_lane_frame();
+                self.invalidate_prefix_cache();
+                return Err(RenderError::surface(width, height));
+            };
+            self.draw_list_prepared(list, true, Some(target)).and_then(|mut surface| {
+                let lane = self.lane_mut();
+                if !lane.hand_back_final(&mut surface, &texture) {
+                    return Err(RenderError::readback(width, height));
+                }
+                drop(surface);
+                Ok(texture)
+            })
         };
-        #[cfg(target_os = "macos")]
-        let _metal = if has_dense_canvas(list) { lane.lock_metal_canvas() } else { None };
-        let texture = lane.shared_texture((width, height));
-        let target = lane.texture_surface(&texture).ok_or_else(|| RenderError::surface(width, height))?;
-        let written = self.draw_list_on(list, true, Some(target)).and_then(|mut surface| {
-            let lane = self.lane_mut();
-            if !lane.hand_back_final(&mut surface, &texture) {
-                return Err(RenderError::readback(width, height));
-            }
-            drop(surface);
-            lane.write_biplanar_io_surface_async(&texture, y_surface, uv_surface).map_err(RenderError::gpu_renderer)
+        let written = drawn_texture.and_then(|texture| {
+            self.lane_mut()
+                .write_biplanar_io_surface_async(&texture, y_surface, uv_surface)
+                .map_err(RenderError::gpu_renderer)
         });
-        drop(_metal);
         self.end_lane_frame();
         if written.is_err() {
             self.invalidate_prefix_cache();
@@ -956,10 +989,10 @@ impl Painter {
             self.invalidate_prefix_cache();
             return Err(error);
         }
-        #[cfg(target_os = "macos")]
-        let _metal =
-            if has_dense_canvas(list) { self.lane.as_ref().and_then(GpuLane::lock_metal_canvas) } else { None };
         let texture = {
+            #[cfg(target_os = "macos")]
+            let _metal =
+                if has_dense_canvas(list) { self.lane.as_ref().and_then(GpuLane::lock_metal_canvas) } else { None };
             let _queue = self.lane_mut().lock_ganesh_queue();
             let texture = self.lane_mut().shared_texture((width, height));
             let Some(target) = self.lane_mut().texture_surface(&texture) else {
@@ -979,9 +1012,9 @@ impl Painter {
                 Ok(())
             });
             drop(_queue);
+            #[cfg(target_os = "macos")]
+            drop(_metal);
             if let Err(error) = drawn {
-                #[cfg(target_os = "macos")]
-                drop(_metal);
                 self.end_lane_frame();
                 self.invalidate_prefix_cache();
                 return Err(error);
@@ -989,8 +1022,6 @@ impl Painter {
             texture
         };
         let converted = self.lane_mut().read_yuv(&texture, planar, out).map_err(RenderError::gpu_renderer);
-        #[cfg(target_os = "macos")]
-        drop(_metal);
         self.end_lane_frame();
         if converted.is_err() {
             self.invalidate_prefix_cache();
@@ -1162,14 +1193,22 @@ impl Painter {
             self.invalidate_prefix_cache();
             return Err(error);
         }
-        let _queue = self.lane.as_ref().map(GpuLane::lock_ganesh_queue);
         #[cfg(target_os = "macos")]
-        let _metal =
-            if has_dense_canvas(list) { self.lane.as_ref().and_then(GpuLane::lock_metal_canvas) } else { None };
-        let read = self.draw_list_prepared(list, alpha == AlphaType::Premul, None).map(|mut surface| {
+        let metal = if has_dense_canvas(list) { self.lane.as_ref().and_then(GpuLane::lock_metal_canvas) } else { None };
+        let _queue = self.lane.as_ref().map(GpuLane::lock_ganesh_queue);
+        let drawn = self.draw_list_prepared(list, alpha == AlphaType::Premul, None).map(|mut surface| {
             if let Some(lane) = &mut self.lane {
                 lane.prepare_for_read_pixels(&mut surface);
+                #[cfg(target_os = "macos")]
+                if metal.is_some() {
+                    lane.flush_surface_submit(&mut surface);
+                }
             }
+            surface
+        });
+        #[cfg(target_os = "macos")]
+        drop(metal);
+        let read = drawn.map(|mut surface| {
             let read = read_surface_rgba(&mut surface, width, height, alpha, out, is_cpu);
             if let Some(lane) = &mut self.lane {
                 lane.mark_gpu_idle();
@@ -1177,8 +1216,6 @@ impl Painter {
             self.surface = Some(surface);
             read
         });
-        #[cfg(target_os = "macos")]
-        drop(_metal);
         drop(_queue);
         self.end_lane_frame();
         if !read? {
@@ -1190,18 +1227,8 @@ impl Painter {
 
     #[cfg(test)]
     fn draw_list(&mut self, list: &DisplayList, alpha_premul: bool) -> Result<Surface, RenderError> {
-        self.draw_list_on(list, alpha_premul, None)
-    }
-
-    #[cfg(any(target_os = "macos", test))]
-    fn draw_list_on(
-        &mut self,
-        list: &DisplayList,
-        alpha_premul: bool,
-        target: Option<Surface>,
-    ) -> Result<Surface, RenderError> {
         self.prepare_frame_inputs(list)?;
-        self.draw_list_prepared(list, alpha_premul, target)
+        self.draw_list_prepared(list, alpha_premul, None)
     }
 
     fn draw_list_prepared(
@@ -7303,5 +7330,61 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_async_io_surface_and_420v_keep_in_flight_textures_and_render_distinct_frames() {
+        let Ok(mut painter) = Painter::with_gpu() else {
+            return;
+        };
+        let shared = painter.gpu_context().expect("gpu context");
+        let (w, h) = (64u32, 48u32);
+        let size = nsh_media::FrameSize::new(w, h);
+        let colors = [
+            Rgba::new(220, 40, 30, 255),
+            Rgba::new(30, 210, 50, 255),
+            Rgba::new(40, 60, 230, 255),
+            Rgba::new(200, 180, 40, 255),
+        ];
+
+        let bgra_pool = nsh_media::ApplePixelPool::new(size).expect("bgra pool");
+        let mut bgra_pending = Vec::new();
+        for color in colors {
+            let list = DisplayList::new(SceneSize::new(w as f32, h as f32), 1.0, color);
+            let buf = bgra_pool.checkout().expect("bgra buf");
+            let surface = buf.io_surface().expect("io_surface");
+            let sub = painter.paint_into_io_surface_async(&list, &surface).expect("paint bgra async");
+            bgra_pending.push((buf, sub, color));
+        }
+        for (buf, sub, color) in bgra_pending {
+            shared.wait_submission(sub).expect("wait bgra");
+            let frame = nsh_media::Frame::from_apple_pixel_buffer(buf);
+            assert_eq!(&frame.data()[..4], &[color.r, color.g, color.b, 255]);
+        }
+
+        if painter.supports_biplanar_io_surface() {
+            let nv12_pool = nsh_media::ApplePixelPool::new_420v(size).expect("420v pool");
+            let mut nv12_pending = Vec::new();
+            for color in colors {
+                let list = DisplayList::new(SceneSize::new(w as f32, h as f32), 1.0, color);
+                let buf = nv12_pool.checkout().expect("420v buf");
+                let y = buf.plane_io_surface(0).expect("y plane");
+                let uv = buf.plane_io_surface(1).expect("uv plane");
+                let sub = painter
+                    .paint_into_420v_io_surface_async(&list, &y, &uv)
+                    .expect("paint 420v async")
+                    .expect("biplanar supported");
+                nv12_pending.push((buf, sub, color));
+            }
+            for (buf, sub, color) in nv12_pending {
+                shared.wait_submission(sub).expect("wait 420v");
+                let mut ref_yuv = vec![0u8; (w * h * 3 / 2) as usize];
+                let list = DisplayList::new(SceneSize::new(w as f32, h as f32), 1.0, color);
+                assert!(painter.paint_yuv(&list, false, &mut ref_yuv).expect("ref yuv"));
+                let frame = nsh_media::Frame::from_apple_pixel_buffer(buf);
+                assert_eq!(frame.data(), ref_yuv.as_slice());
+            }
+        }
     }
 }

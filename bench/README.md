@@ -53,12 +53,12 @@ cargo test -p supermotion --test golden_bench
 - `--scenes NAME,...`: subset of built-in scenes (`simple,kinetic,hold,blur16,4k,webgpu,three3d,stress`).
 - `--include-showcase`: append `examples/showcase/{ripples,sakura,mecha,oil-painting}.tsx` when present.
 - `--renderer LIST`: `auto`, `cpu`, `gpu`, or a comma-separated list such as `cpu,auto,gpu`.
-- `--hardware MODE`: `auto`, `software`, `videotoolbox`, or `nvenc`.
+- `--hardware MODE`: `auto`, `software`, `videotoolbox`, `nvenc`, `qsv`, `amf`, or `vaapi`.
 - `--encoder BACKEND`: `auto`, `native`, or `ffmpeg`.
 - `--runs N` / `--warmup N` / `--c1-runs N` / `--quick`: sample counts (`--quick` sets warmup=0, runs=1, c1_runs=1).
 - `--allow-software-gpu`: opt in to CPU/software GPU adapters (`SwiftShader`, `llvmpipe`, `VMware SVGA`) under `--renderer gpu`.
 - `--allow-fallback-warnings`: do not fail the run if a fallback warning appears in `warnings`.
-- `--qa`: run optional `bloodshot qa --frames ... --json` and `sm-qa` / `sm_qa` (`tools/sm-qa/`) verification when installed on `PATH` (no-op if absent).
+- `--qa`: run `bloodshot qa --frames ... --strict-health --flicker [--audio ...] --json` (full frame rate) and `sm-qa` / `sm_qa` (`tools/sm-qa/`) verification; fails if either binary is missing.
 - `--skip-parity` / `--skip-determinism` / `--skip-null` / `--skip-competitors`: skip optional passes.
 - `--out-json PATH` / `--out-md PATH`: write JSON (`schema: 3`) and Markdown reports.
 
@@ -87,11 +87,12 @@ Every scene entry in `bench-report.json` (`schema: 3`) and `--timings` records:
 ### Zero-silent-fallback contract
 
 `bench/run.py` fails a run if any of the following occur:
-1. `--renderer gpu` reports `renderer_used != "gpu"`.
+1. `--renderer gpu` reports `renderer_used != "gpu"`, or `--renderer cpu` reports `renderer_used != "cpu"`.
 2. `--renderer gpu` selects a software GPU adapter (`gpu_device_type == "cpu"` or `llvmpipe`/`SwiftShader`/`lavapipe`/`VMware SVGA`) without `--allow-software-gpu`.
-3. `--hardware videotoolbox` or `--hardware nvenc` silently falls back to a different encoder.
-4. Any unexpected fallback warning (`falling back`, `fallback`, `repeating whole frame`, `direct NVENC skipped`, `GPU path tracing fallback`) appears in `warnings` without `--allow-fallback-warnings`.
-5. `ffprobe` stream validation fails on any produced `.mp4`, or determinism frame hashes differ across `--concurrency 1`, `4`, and default.
+3. `--hardware videotoolbox`, `nvenc`, `qsv`, `amf`, `vaapi`, or `software`, or `--encoder native` / `ffmpeg`, silently falls back to a mismatched encoder.
+4. `--timings` JSON is missing, corrupt, or omits required fields (`renderer_used`, `encoder_used`, positive stage timings/size).
+5. Any unexpected fallback warning (`falling back`, `fallback`, `repeating whole frame`, `direct NVENC skipped`, `GPU path tracing fallback`) appears in `warnings` without `--allow-fallback-warnings`.
+6. `ffprobe` stream validation (dimensions, codec, `pix_fmt`, `nb_frames`, `fps`, duration, bitrate, size, and expected audio streams) fails on any produced `.mp4`, or determinism frame hashes differ across `--concurrency 1`, `4`, and default.
 
 ## Results: Apple M3 Max
 

@@ -82,6 +82,10 @@ fn luma709(c: vec3f) -> f32 {
     return dot(c, vec3f(0.2126, 0.7152, 0.0722));
 }
 
+fn srgb_to_linear(c: vec3f) -> vec3f {
+    return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
+}
+
 fn load_clamped(c: vec2i, last: vec2i) -> vec3f {
     return textureLoad(src, clamp(c, vec2i(0), last), 0).rgb;
 }
@@ -90,8 +94,76 @@ fn glitch_hash(n: f32) -> f32 {
     return fract(sin(n * 127.1 + 311.7) * 43758.5453123);
 }
 
+fn smaa_blend(coord: vec2i, last: vec2i, rgb: vec3f) -> vec3f {
+    let threshold = 0.05;
+    let n = load_clamped(coord + vec2i(0, -1), last);
+    let s = load_clamped(coord + vec2i(0, 1), last);
+    let e = load_clamped(coord + vec2i(1, 0), last);
+    let w = load_clamped(coord + vec2i(-1, 0), last);
+    let lc = luma709(rgb);
+    let ln = luma709(n);
+    let ls = luma709(s);
+    let le = luma709(e);
+    let lw = luma709(w);
+    let top = abs(lc - ln);
+    let bottom = abs(lc - ls);
+    let left = abs(lc - lw);
+    let right = abs(lc - le);
+    let max_h = max(top, bottom);
+    let max_v = max(left, right);
+    if max(max_h, max_v) < threshold {
+        return rgb;
+    }
+    let horiz = max_h >= max_v;
+    var step_along = vec2i(0, 1);
+    var step_across = vec2i(1, 0);
+    var neighbor = e;
+    if horiz {
+        step_along = vec2i(1, 0);
+        let use_top = top >= bottom;
+        step_across = select(vec2i(0, 1), vec2i(0, -1), use_top);
+        neighbor = select(s, n, use_top);
+    } else {
+        let use_left = left >= right;
+        step_across = select(vec2i(1, 0), vec2i(-1, 0), use_left);
+        neighbor = select(e, w, use_left);
+    }
+    var d_neg = 0.0;
+    var end_neg = 0.0;
+    for (var i = 1; i <= 8; i++) {
+        let p = coord - step_along * i;
+        let la = luma709(load_clamped(p, last));
+        let lb = luma709(load_clamped(p + step_across, last));
+        if abs(la - lb) < threshold {
+            let lc_end = luma709(load_clamped(p + step_along, last));
+            end_neg = select(0.0, 1.0, abs(lc_end - la) >= threshold);
+            break;
+        }
+        d_neg = f32(i);
+    }
+    var d_pos = 0.0;
+    var end_pos = 0.0;
+    for (var i = 1; i <= 8; i++) {
+        let p = coord + step_along * i;
+        let la = luma709(load_clamped(p, last));
+        let lb = luma709(load_clamped(p + step_across, last));
+        if abs(la - lb) < threshold {
+            let lc_end = luma709(load_clamped(p - step_along, last));
+            end_pos = select(0.0, 1.0, abs(lc_end - la) >= threshold);
+            break;
+        }
+        d_pos = f32(i);
+    }
+    let span = d_neg + d_pos + 1.0;
+    let dist_nearest = min(d_neg, d_pos);
+    let near_cross = select(end_pos, end_neg, d_neg <= d_pos);
+    let area = clamp(0.5 - (dist_nearest + 0.5) / max(span, 1.0), 0.0, 0.5);
+    let weight = area * mix(0.5, 1.0, near_cross);
+    return mix(rgb, neighbor, weight);
+}
+
 @fragment
-fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+fn fs_pre(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let size = vec2f(f32(post.width), f32(post.height));
     let px = min(u32(floor(position.x)), post.width - 1u);
     let py = min(u32(floor(position.y)), post.height - 1u);
@@ -141,25 +213,7 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     }
 
     if post.fx_extra.z > 0.5 {
-        let n1 = load_clamped(coord + vec2i(0, -1), last);
-        let s1 = load_clamped(coord + vec2i(0, 1), last);
-        let e1 = load_clamped(coord + vec2i(1, 0), last);
-        let w1 = load_clamped(coord + vec2i(-1, 0), last);
-        let n2 = load_clamped(coord + vec2i(0, -2), last);
-        let s2 = load_clamped(coord + vec2i(0, 2), last);
-        let e2 = load_clamped(coord + vec2i(2, 0), last);
-        let w2 = load_clamped(coord + vec2i(-2, 0), last);
-        let lc = luma709(rgb);
-        let gx = abs(luma709(e1) - luma709(w1));
-        let gy = abs(luma709(s1) - luma709(n1));
-        let edge = max(gx, gy);
-        if edge > max(0.025, lc * 0.1) {
-            let horiz = gx < gy;
-            let t1 = select((n1 + s1) * 0.5, (e1 + w1) * 0.5, horiz);
-            let t2 = select((n2 + s2) * 0.5, (e2 + w2) * 0.5, horiz);
-            let blend = clamp(edge * 3.0, 0.0, 0.85);
-            rgb = mix(rgb, t1 * 0.65 + t2 * 0.35, blend);
-        }
+        rgb = smaa_blend(coord, last, rgb);
     }
 
     let sharpen = post.fx_extra.x;
@@ -169,9 +223,23 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
         let e = load_clamped(coord + vec2i(1, 0), last);
         let w = load_clamped(coord + vec2i(-1, 0), last);
         let blur = (n + s + e + w) * 0.25;
-        rgb = clamp(rgb + (center.rgb - blur) * sharpen, vec3f(0.0), vec3f(1.0));
+        rgb = clamp(rgb + (rgb - blur) * sharpen, vec3f(0.0), vec3f(1.0));
     }
 
+    return vec4f(rgb, center.a);
+}
+
+@fragment
+fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let size = vec2f(f32(post.width), f32(post.height));
+    let px = min(u32(floor(position.x)), post.width - 1u);
+    let py = min(u32(floor(position.y)), post.height - 1u);
+    let coord = vec2i(i32(px), i32(py));
+    let last = vec2i(i32(post.width) - 1, i32(post.height) - 1);
+    let center = textureLoad(src, coord, 0);
+    let uv = (vec2f(f32(px), f32(py)) + 0.5) / size;
+
+    var rgb = center.rgb;
     let ca = post.grades.y;
     if ca > 0.0 {
         let dir = uv - 0.5;
@@ -179,7 +247,7 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
         let uv_b = clamp(uv - dir * ca, vec2f(0.0), vec2f(1.0));
         let r = textureSampleLevel(src, linear_sampler, uv_r, 0.0).r;
         let b = textureSampleLevel(src, linear_sampler, uv_b, 0.0).b;
-        rgb = vec3f(r, center.g, b);
+        rgb = vec3f(r, rgb.g, b);
     }
 
     let halation = post.halation.x;
@@ -200,8 +268,7 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
         var halo = 0.0;
         for (var i = 0u; i < 8u; i++) {
             let s = load_clamped(coord + taps[i], last);
-            let lin = select(pow((s + 0.055) / 1.055, vec3f(2.4)), s / 12.92, s <= vec3f(0.04045));
-            let lum = luma709(lin);
+            let lum = luma709(srgb_to_linear(s));
             halo += max(lum - threshold, 0.0);
         }
         halo *= 0.125;
@@ -211,16 +278,18 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let anamorphic_intensity = post.fx_outline_cfg.z;
     let anamorphic_length = post.fx_outline_cfg.w;
     if anamorphic_intensity > 0.0 && anamorphic_length > 0.0 {
-        let threshold = post.fx_outline_cfg.y;
+        let raw_threshold = max(post.fx_outline_cfg.y, 0.0);
+        let ldr_threshold = raw_threshold / (1.0 + raw_threshold);
+        let inv_headroom = 1.0 / max(1.0 - ldr_threshold, 0.1);
         var streak = 0.0;
         var weight_sum = 0.0;
-        for (var i = -4; i <= 4; i++) {
-            let t = f32(i) * 0.25;
+        for (var i = -8; i <= 8; i++) {
+            let t = f32(i) * 0.125;
             let w = 1.0 - abs(t) * 0.75;
             let sx = uv.x + t * anamorphic_length;
             let s = textureSampleLevel(src, linear_sampler, clamp(vec2f(sx, uv.y), vec2f(0.0), vec2f(1.0)), 0.0).rgb;
-            let lum = luma709(s);
-            streak += max(lum - threshold, 0.0) * w;
+            let lum = luma709(srgb_to_linear(s));
+            streak += max(lum - ldr_threshold, 0.0) * inv_headroom * w;
             weight_sum += w;
         }
         streak /= max(weight_sum, 1e-4);

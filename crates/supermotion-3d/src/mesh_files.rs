@@ -39,9 +39,8 @@ impl ExternalFormat {
 
     pub(crate) fn tool(self) -> &'static str {
         match self {
-            Self::Blend => "blender",
+            Self::Blend | Self::Usdz => "blender",
             Self::Fbx | Self::Dae => "assimp",
-            Self::Usdz => "usdcat",
         }
     }
 }
@@ -98,18 +97,19 @@ pub(crate) fn load_model_asset_with_options(
         ply::load(bytes, read)
     } else if stl::is_stl(bytes) {
         stl::load(bytes)
-    } else if !bytes.starts_with(b"glTF") && !starts_with_json(bytes) && obj::is_obj(bytes) {
-        obj::load(bytes, read)
     } else if let Some(format) = detect_external_format(bytes) {
         let glb = convert_to_glb_cached(bytes, format, options)?;
         gltf_model::load_asset_with(&glb, read)
+    } else if !bytes.starts_with(b"glTF") && !starts_with_json(bytes) && obj::is_obj(bytes) {
+        obj::load(bytes, read)
     } else {
         gltf_model::load_asset_with(bytes, read)
     }
 }
 
 pub(crate) fn detect_external_format(bytes: &[u8]) -> Option<ExternalFormat> {
-    if bytes.starts_with(b"BLENDER") {
+    if bytes.starts_with(b"BLENDER") || bytes.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) || bytes.starts_with(&[0x1F, 0x8B])
+    {
         return Some(ExternalFormat::Blend);
     }
     if bytes.starts_with(b"Kaydara FBX Binary  \x00") {
@@ -149,6 +149,19 @@ pub(crate) fn cache_key_for(format: ExternalFormat, bytes: &[u8]) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
+fn stage_ext(bytes: &[u8], format: ExternalFormat) -> &'static str {
+    if format == ExternalFormat::Usdz {
+        if bytes.starts_with(b"PXR-USDC") {
+            return "usdc";
+        }
+        let head = &bytes[..bytes.len().min(64)];
+        if text(head).trim_start().starts_with("#usda ") {
+            return "usda";
+        }
+    }
+    format.ext()
+}
+
 pub(crate) fn convert_to_glb_cached(bytes: &[u8], format: ExternalFormat, options: &ConvertOptions) -> Result<Vec<u8>> {
     let ext = format.ext();
     let tool = format.tool();
@@ -167,13 +180,15 @@ pub(crate) fn convert_to_glb_cached(bytes: &[u8], format: ExternalFormat, option
     }
 
     let binary = find_tool(tool, options.path_env.as_deref()).ok_or_else(|| {
+        let purpose = if format == ExternalFormat::Usdz { " for USD-to-GLB conversion" } else { "" };
         Error::new(format!(
-            "cannot convert .{ext} asset: required converter tool '{tool}' was not found on PATH; install '{tool}' or convert the asset to .glb"
+            "cannot convert .{ext} asset: required converter tool '{tool}'{purpose} was not found on PATH; install '{tool}' or convert the asset to .glb"
         ))
     })?;
 
     let temp_dir = TempDir::new(&format!("supermotion-convert-{key}"))?;
-    let input_path = temp_dir.path.join(format!("input.{ext}"));
+    let staged_ext = stage_ext(bytes, format);
+    let input_path = temp_dir.path.join(format!("input.{staged_ext}"));
     let output_path = temp_dir.path.join("output.glb");
     fs::write(&input_path, bytes)
         .map_err(|error| Error::new(format!("cannot stage .{ext} asset for '{tool}': {error}")))?;
@@ -240,25 +255,38 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-fn run_converter(binary: &Path, format: ExternalFormat, input: &Path, output: &Path) -> Result<()> {
-    let tool = format.tool();
+const BLENDER_BLEND_TO_GLB: &str = "import os, bpy; bpy.ops.wm.open_mainfile(filepath=os.environ['SM_IN']); bpy.ops.export_scene.gltf(filepath=os.environ['SM_OUT'], export_format='GLB')";
+const BLENDER_USD_TO_GLB: &str = "import os, bpy; bpy.ops.wm.read_factory_settings(use_empty=True); bpy.ops.wm.usd_import(filepath=os.environ['SM_IN']); bpy.ops.export_scene.gltf(filepath=os.environ['SM_OUT'], export_format='GLB')";
+
+fn converter_command(binary: &Path, format: ExternalFormat, input: &Path, output: &Path) -> Command {
     let mut cmd = Command::new(binary);
     match format {
         ExternalFormat::Blend => {
             cmd.arg("-b")
                 .arg("--factory-startup")
                 .arg("--python-expr")
-                .arg("import os, bpy; bpy.ops.wm.open_mainfile(filepath=os.environ['SM_IN']); bpy.ops.export_scene.gltf(filepath=os.environ['SM_OUT'], export_format='GLB')")
+                .arg(BLENDER_BLEND_TO_GLB)
+                .env("SM_IN", input)
+                .env("SM_OUT", output);
+        }
+        ExternalFormat::Usdz => {
+            cmd.arg("-b")
+                .arg("--factory-startup")
+                .arg("--python-expr")
+                .arg(BLENDER_USD_TO_GLB)
                 .env("SM_IN", input)
                 .env("SM_OUT", output);
         }
         ExternalFormat::Fbx | ExternalFormat::Dae => {
             cmd.arg("export").arg(input).arg(output).arg("-f").arg("glb2");
         }
-        ExternalFormat::Usdz => {
-            cmd.arg(input).arg("-o").arg(output);
-        }
     }
+    cmd
+}
+
+fn run_converter(binary: &Path, format: ExternalFormat, input: &Path, output: &Path) -> Result<()> {
+    let tool = format.tool();
+    let mut cmd = converter_command(binary, format, input, output);
     let out = cmd.output().map_err(|error| Error::new(format!("failed to launch '{tool}': {error}")))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -425,15 +453,34 @@ mod tests {
     #[test]
     fn detects_all_supported_external_formats() {
         assert_eq!(detect_external_format(b"BLENDER-v304"), Some(ExternalFormat::Blend));
+        assert_eq!(detect_external_format(&[0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x00]), Some(ExternalFormat::Blend));
+        assert_eq!(detect_external_format(&[0x1F, 0x8B, 0x08, 0x00]), Some(ExternalFormat::Blend));
         assert_eq!(detect_external_format(b"Kaydara FBX Binary  \x00\x1a\x00"), Some(ExternalFormat::Fbx));
         assert_eq!(detect_external_format(b"; FBX 7.4.0 project file"), Some(ExternalFormat::Fbx));
         assert_eq!(detect_external_format(b"PXR-USDC\x00\x08\x00"), Some(ExternalFormat::Usdz));
+        assert_eq!(detect_external_format(b"#usda 1.0\n"), Some(ExternalFormat::Usdz));
         assert_eq!(detect_external_format(b"PK\x03\x04\x14\x00asset.usdc"), Some(ExternalFormat::Usdz));
         assert_eq!(
             detect_external_format(b"<?xml version=\"1.0\"?><COLLADA xmlns=\"http://www.collada.org\"/>"),
             Some(ExternalFormat::Dae)
         );
         assert_eq!(detect_external_format(b"glTF\x02\x00\x00\x00"), None);
+    }
+
+    #[test]
+    fn external_format_detection_runs_before_obj_sniffing() {
+        let dir = TempDir::new("mesh-convert-precedence").unwrap();
+        let usda_with_obj_lines = b"#usda 1.0\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        let err = load_model_asset_with_options(
+            usda_with_obj_lines,
+            &mut |_| unreachable!(),
+            &ConvertOptions { enabled: false, cache_dir: Some(dir.path.clone()), path_env: None },
+        )
+        .err()
+        .expect("usda is routed to external converter, not obj")
+        .message()
+        .to_owned();
+        assert!(err.contains(".usdz") && err.contains("blender"), "{err}");
     }
 
     #[test]
@@ -451,11 +498,13 @@ mod tests {
         .to_owned();
         assert!(err.contains("blender") && err.contains(CONVERT_OPT_IN_ENV), "{err}");
 
-        for (bytes, expected_tool) in [
-            (&b"BLENDER-v304"[..], "blender"),
-            (&b"Kaydara FBX Binary  \x00\x1a"[..], "assimp"),
-            (&b"PXR-USDC\x00"[..], "usdcat"),
-            (&b"<COLLADA/>"[..], "assimp"),
+        for (bytes, expected_tool, extra) in [
+            (&b"BLENDER-v304"[..], "blender", ""),
+            (&[0x28, 0xB5, 0x2F, 0xFD, 0x20][..], "blender", ""),
+            (&[0x1F, 0x8B, 0x08, 0x00][..], "blender", ""),
+            (&b"Kaydara FBX Binary  \x00\x1a"[..], "assimp", ""),
+            (&b"PXR-USDC\x00"[..], "blender", "USD-to-GLB"),
+            (&b"<COLLADA/>"[..], "assimp", ""),
         ] {
             let err = load_model_asset_with_options(
                 bytes,
@@ -471,12 +520,34 @@ mod tests {
             .message()
             .to_owned();
             assert!(err.contains(expected_tool), "expected {expected_tool} in: {err}");
+            if !extra.is_empty() {
+                assert!(err.contains(extra), "expected {extra} in: {err}");
+            }
         }
+    }
+
+    #[test]
+    fn converter_command_builds_valid_tool_arguments() {
+        let inp = Path::new("/tmp/in.usdc");
+        let out = Path::new("/tmp/out.glb");
+        let usd_cmd = converter_command(Path::new("/usr/bin/blender"), ExternalFormat::Usdz, inp, out);
+        let usd_args: Vec<&std::ffi::OsStr> = usd_cmd.get_args().collect();
+        assert_eq!(usd_args, ["-b", "--factory-startup", "--python-expr", BLENDER_USD_TO_GLB]);
+
+        let blend_cmd =
+            converter_command(Path::new("/usr/bin/blender"), ExternalFormat::Blend, Path::new("/tmp/a.blend"), out);
+        let blend_args: Vec<&std::ffi::OsStr> = blend_cmd.get_args().collect();
+        assert_eq!(blend_args, ["-b", "--factory-startup", "--python-expr", BLENDER_BLEND_TO_GLB]);
+
+        let fbx_cmd =
+            converter_command(Path::new("/usr/bin/assimp"), ExternalFormat::Fbx, Path::new("/tmp/a.fbx"), out);
+        let fbx_args: Vec<&std::ffi::OsStr> = fbx_cmd.get_args().collect();
+        assert_eq!(fbx_args, ["export", "/tmp/a.fbx", "/tmp/out.glb", "-f", "glb2"]);
     }
 
     #[cfg(unix)]
     #[test]
-    fn mock_converter_caches_by_blake3_hash_and_skips_reinvocation() {
+    fn mock_converter_verifies_argument_grammar_and_caches_by_blake3_hash() {
         use std::os::unix::fs::PermissionsExt;
 
         let tools = TempDir::new("mesh-convert-tools").unwrap();
@@ -486,22 +557,33 @@ mod tests {
         let count_path = tools.path.join("invocations.txt");
         fs::write(&glb_path, &glb).unwrap();
 
-        for tool in ["blender", "assimp", "usdcat"] {
-            let script = tools.path.join(tool);
-            let body = if tool == "blender" {
-                format!(
-                    "#!/bin/sh\necho x >> \"{}\"\ncp \"{}\" \"$SM_OUT\"\n",
-                    count_path.display(),
-                    glb_path.display()
-                )
-            } else {
-                format!("#!/bin/sh\necho x >> \"{}\"\ncp \"{}\" \"$3\"\n", count_path.display(), glb_path.display())
-            };
-            fs::write(&script, body).unwrap();
-            let mut perms = fs::metadata(&script).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&script, perms).unwrap();
-        }
+        let blender_script = tools.path.join("blender");
+        fs::write(
+            &blender_script,
+            format!(
+                "#!/bin/sh\nset -eu\n[ \"$#\" -eq 4 ] || exit 11\n[ \"$1\" = \"-b\" ] || exit 12\n[ \"$2\" = \"--factory-startup\" ] || exit 13\n[ \"$3\" = \"--python-expr\" ] || exit 14\n[ -f \"$SM_IN\" ] || exit 15\ncase \"$SM_OUT\" in *.glb) ;; *) exit 16 ;; esac\ncase \"$SM_IN\" in\n  *.blend) case \"$4\" in *open_mainfile*export_scene.gltf*) ;; *) exit 17 ;; esac ;;\n  *.usdz|*.usdc|*.usda) case \"$4\" in *usd_import*export_scene.gltf*) ;; *) exit 18 ;; esac ;;\n  *) exit 19 ;;\nesac\necho x >> \"{}\"\ncp \"{}\" \"$SM_OUT\"\n",
+                count_path.display(),
+                glb_path.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&blender_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&blender_script, perms).unwrap();
+
+        let assimp_script = tools.path.join("assimp");
+        fs::write(
+            &assimp_script,
+            format!(
+                "#!/bin/sh\nset -eu\n[ \"$#\" -eq 5 ] || exit 21\n[ \"$1\" = \"export\" ] || exit 22\n[ -f \"$2\" ] || exit 23\ncase \"$2\" in *.fbx|*.dae) ;; *) exit 24 ;; esac\ncase \"$3\" in *.glb) ;; *) exit 25 ;; esac\n[ \"$4\" = \"-f\" ] || exit 26\n[ \"$5\" = \"glb2\" ] || exit 27\necho x >> \"{}\"\ncp \"{}\" \"$3\"\n",
+                count_path.display(),
+                glb_path.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&assimp_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&assimp_script, perms).unwrap();
 
         let options = ConvertOptions {
             enabled: true,
@@ -509,30 +591,29 @@ mod tests {
             path_env: Some(tools.path.as_os_str().to_owned()),
         };
 
-        for (payload, fmt) in [
+        let payloads: [(&[u8], ExternalFormat); 6] = [
             (&b"BLENDER-v304-test"[..], ExternalFormat::Blend),
+            (&[0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x01][..], ExternalFormat::Blend),
             (&b"Kaydara FBX Binary  \x00test"[..], ExternalFormat::Fbx),
             (&b"PXR-USDC-test"[..], ExternalFormat::Usdz),
+            (&b"#usda 1.0\ndef Xform \"Root\" {}\n"[..], ExternalFormat::Usdz),
             (&b"<COLLADA>test</COLLADA>"[..], ExternalFormat::Dae),
-        ] {
+        ];
+
+        for &(payload, fmt) in &payloads {
             let asset = load_model_asset_with_options(payload, &mut |_| unreachable!(), &options).expect("converts");
             assert_eq!(asset.evaluate(None, 0.0, false).unwrap().len(), 1);
             let key = cache_key_for(fmt, payload);
             assert!(cache.path.join(format!("{key}.glb")).is_file());
         }
-        assert_eq!(fs::read_to_string(&count_path).unwrap().lines().count(), 4);
+        assert_eq!(fs::read_to_string(&count_path).unwrap().lines().count(), payloads.len());
 
         let no_tools =
             ConvertOptions { enabled: true, cache_dir: Some(cache.path.clone()), path_env: Some(OsString::new()) };
-        for payload in [
-            &b"BLENDER-v304-test"[..],
-            &b"Kaydara FBX Binary  \x00test"[..],
-            &b"PXR-USDC-test"[..],
-            &b"<COLLADA>test</COLLADA>"[..],
-        ] {
+        for &(payload, _) in &payloads {
             let asset = load_model_asset_with_options(payload, &mut |_| unreachable!(), &no_tools).expect("cache hit");
             assert_eq!(asset.evaluate(None, 0.0, false).unwrap()[0].mesh.positions.len(), 3);
         }
-        assert_eq!(fs::read_to_string(&count_path).unwrap().lines().count(), 4);
+        assert_eq!(fs::read_to_string(&count_path).unwrap().lines().count(), payloads.len());
     }
 }

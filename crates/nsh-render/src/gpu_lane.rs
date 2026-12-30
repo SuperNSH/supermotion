@@ -1,6 +1,6 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::collections::VecDeque;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::{
     Arc,
@@ -31,8 +31,8 @@ const RESOURCE_CACHE_BYTES: usize = 512 << 20;
 const POOLED_TEXTURES: usize = 16;
 const POOLED_SHADER_TARGETS: usize = 8;
 const DEFERRED_DROP_FRAMES: u64 = 2;
-#[cfg(target_os = "linux")]
-const MAX_EXT_IN_FLIGHT_FRAMES: usize = 4;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_ASYNC_IN_FLIGHT_FRAMES: usize = 4;
 pub(crate) const MAP_PENDING: u8 = 0;
 const MAP_READY: u8 = 1;
 const MAP_FAILED: u8 = 2;
@@ -72,6 +72,15 @@ pub(crate) fn read_mapped(
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct AsyncInFlight {
+    submission: wgpu::SubmissionIndex,
+    done: Arc<AtomicBool>,
+    pooled: Vec<wgpu::Texture>,
+    shader_targets: Vec<wgpu::Texture>,
+    _keep_alive: Vec<wgpu::Texture>,
+}
+
 pub(crate) struct GpuLane {
     shared: &'static SharedGpuContext,
     context: GaneshContext<'static>,
@@ -89,8 +98,10 @@ pub(crate) struct GpuLane {
     yuv: Option<YuvBuffers>,
     #[cfg(target_os = "linux")]
     ext_yuv: Option<ExternalYuv>,
-    #[cfg(target_os = "linux")]
-    ext_in_flight: VecDeque<(wgpu::SubmissionIndex, Arc<AtomicBool>, Vec<wgpu::Texture>)>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async_in_flight: VecDeque<AsyncInFlight>,
+    #[cfg(target_os = "macos")]
+    metal_fence_buf: Option<wgpu::Buffer>,
     blend: Option<BlendBuffers>,
     filter_atlas: Option<FilterAtlas>,
     #[cfg(target_os = "macos")]
@@ -149,7 +160,7 @@ struct IoSurfaceCache {
 pub(crate) struct IoSurfaceTarget {
     pub(crate) surface: Surface,
     pub(crate) key: IoSurfaceKey,
-    pub(crate) _texture: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>,
+    pub(crate) texture: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>,
 }
 
 // why: one BackendTexture per image keeps Skia's layout tracking in one MutableTextureState and restores it once.
@@ -191,8 +202,10 @@ impl GpuLane {
             yuv: None,
             #[cfg(target_os = "linux")]
             ext_yuv: None,
-            #[cfg(target_os = "linux")]
-            ext_in_flight: VecDeque::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            async_in_flight: VecDeque::new(),
+            #[cfg(target_os = "macos")]
+            metal_fence_buf: None,
             blend: None,
             filter_atlas: None,
             #[cfg(target_os = "macos")]
@@ -274,7 +287,7 @@ impl GpuLane {
             // why: replace_backend_texture_with_mode preserves canvas state from the previous frame.
             cached.surface.canvas().restore_to_count(1);
             cached.surface.canvas().reset_matrix();
-            return Some(IoSurfaceTarget { surface: cached.surface, key, _texture: texture });
+            return Some(IoSurfaceTarget { surface: cached.surface, key, texture });
         }
         let props = surface_props();
         let surface = gpu::surfaces::wrap_backend_texture(
@@ -286,7 +299,7 @@ impl GpuLane {
             color_space,
             Some(&props),
         )?;
-        Some(IoSurfaceTarget { surface, key, _texture: texture })
+        Some(IoSurfaceTarget { surface, key, texture })
     }
 
     #[cfg(target_os = "macos")]
@@ -359,7 +372,7 @@ impl GpuLane {
 
     #[cfg(target_os = "macos")]
     pub(crate) fn write_biplanar_io_surface_async(
-        &self,
+        &mut self,
         src: &wgpu::Texture,
         y_surface: &objc2_io_surface::IOSurfaceRef,
         uv_surface: &objc2_io_surface::IOSurfaceRef,
@@ -380,31 +393,107 @@ impl GpuLane {
         let mut encoder =
             self.shared.device().create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh 420v") });
         gpu_yuv::encode_biplanar(self.shared, &mut encoder, src, &plane_y, &plane_uv)?;
-        Ok(self.shared.queue().submit([encoder.finish()]))
+        let submission = self.shared.queue().submit([encoder.finish()]);
+        let done = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&done);
+        self.shared.queue().on_submitted_work_done(move || {
+            signal.store(true, Ordering::Release);
+        });
+        self.track_async_submission(submission.clone(), done, vec![src.clone(), plane_y, plane_uv]);
+        Ok(submission)
     }
 
     #[cfg(target_os = "macos")]
-    #[allow(dead_code)]
-    pub(crate) fn write_biplanar_io_surface(
+    pub(crate) fn finish_on_gpu_async(
         &mut self,
-        src: &wgpu::Texture,
-        y_surface: &objc2_io_surface::IOSurfaceRef,
-        uv_surface: &objc2_io_surface::IOSurfaceRef,
-    ) -> Result<(), String> {
-        let submission = self.write_biplanar_io_surface_async(src, y_surface, uv_surface)?;
-        self.shared.wait_submission(submission)
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn finish_on_gpu_async(&mut self) -> Option<wgpu::SubmissionIndex> {
+        target_texture: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>,
+        (width, height): (u32, u32),
+    ) -> Option<wgpu::SubmissionIndex> {
+        use objc2_metal::MTLTextureType;
         self.context.flush_and_submit().ok()?;
-        Some(self.shared.queue().submit([]))
+        self.unflushed = 0;
+        // why: an empty Metal command buffer has no resource dependency on Skia's render pass; a 1x1 blit from the same MTLTexture establishes a Metal hazard edge before wgpu's fence completes.
+        // SAFETY: target_texture is a live 2D BGRA8Unorm IOSurface-backed MTLTexture matching (width, height).
+        let hal_texture = unsafe {
+            wgpu::hal::metal::Device::texture_from_raw(
+                target_texture,
+                wgpu::TextureFormat::Bgra8Unorm,
+                MTLTextureType::Type2D,
+                1,
+                1,
+                wgpu::hal::CopyExtent { width, height, depth: 1 },
+                None,
+            )
+        };
+        let desc = wgpu::TextureDescriptor {
+            label: Some("nsh iosurface fence"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        };
+        // SAFETY: hal_texture wraps the IOSurface-backed MTLTexture rendered by Skia on this same Metal device.
+        let fence_tex = unsafe {
+            self.shared.device().create_texture_from_hal::<wgpu::hal::api::Metal>(
+                hal_texture,
+                &desc,
+                wgpu::TextureUses::COPY_SRC,
+            )
+        };
+        let fence_buf = self.metal_fence_buf.get_or_insert_with(|| {
+            self.shared.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nsh iosurface fence buf"),
+                size: u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+                usage: wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let mut encoder = self
+            .shared
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh iosurface fence") });
+        encoder.copy_texture_to_buffer(
+            fence_tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: fence_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        let submission = self.shared.queue().submit([encoder.finish()]);
+        let done = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&done);
+        self.shared.queue().on_submitted_work_done(move || {
+            signal.store(true, Ordering::Release);
+        });
+        self.track_async_submission(submission.clone(), done, vec![fence_tex]);
+        Some(submission)
     }
 
-    #[cfg(target_os = "macos")]
-    #[allow(dead_code)]
-    pub(crate) fn finish_on_gpu(&mut self) -> bool {
-        self.context.flush_submit_and_sync_cpu().is_ok()
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn track_async_submission(
+        &mut self,
+        submission: wgpu::SubmissionIndex,
+        done: Arc<AtomicBool>,
+        mut keep_alive: Vec<wgpu::Texture>,
+    ) {
+        let pooled = std::mem::take(&mut self.pooled);
+        let shader_targets = std::mem::take(&mut self.shader_targets_used);
+        keep_alive.append(&mut self.held);
+        self.async_in_flight.push_back(AsyncInFlight {
+            submission,
+            done,
+            pooled,
+            shader_targets,
+            _keep_alive: keep_alive,
+        });
     }
 
     pub(crate) fn shared_texture(&mut self, size: (u32, u32)) -> wgpu::Texture {
@@ -579,42 +668,46 @@ impl GpuLane {
         if !from_blend {
             self.set_texture_layout(texture, ImageLayout::ShaderReadOnly);
         }
-        let textures = std::mem::take(&mut self.pooled);
-        if !textures.is_empty() {
-            self.ext_in_flight.push_back((submission.clone(), done, textures));
-        }
+        self.track_async_submission(submission.clone(), done, vec![texture.clone()]);
         Ok(submission)
     }
 
-    #[cfg(target_os = "linux")]
-    fn reclaim_ext_in_flight(&mut self) {
-        if self.ext_in_flight.is_empty() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn reclaim_async_entry(&mut self, entry: AsyncInFlight) {
+        for texture in entry.pooled {
+            if self.pool.len() >= POOLED_TEXTURES {
+                self.pool.remove(0);
+            }
+            self.pool.push(texture);
+        }
+        for texture in entry.shader_targets {
+            if self.shader_target_pool.len() >= POOLED_SHADER_TARGETS {
+                self.shader_target_pool.remove(0);
+            }
+            self.shader_target_pool.push(texture);
+        }
+        drop(entry._keep_alive);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn reclaim_async_in_flight(&mut self) {
+        if self.async_in_flight.is_empty() {
             return;
         }
         let _ = self.shared.device().poll(wgpu::PollType::Poll);
-        while self.ext_in_flight.front().is_some_and(|(_, done, _)| done.load(Ordering::Acquire)) {
-            if let Some((_, _, textures)) = self.ext_in_flight.pop_front() {
-                for texture in textures {
-                    if self.pool.len() >= POOLED_TEXTURES {
-                        self.pool.remove(0);
-                    }
-                    self.pool.push(texture);
-                }
+        while self.async_in_flight.front().is_some_and(|entry| entry.done.load(Ordering::Acquire)) {
+            if let Some(entry) = self.async_in_flight.pop_front() {
+                self.reclaim_async_entry(entry);
             }
         }
-        while self.ext_in_flight.len() > MAX_EXT_IN_FLIGHT_FRAMES
-            || self.ext_in_flight.iter().map(|(_, _, textures)| textures.len()).sum::<usize>() > POOLED_TEXTURES
+        while self.async_in_flight.len() > MAX_ASYNC_IN_FLIGHT_FRAMES
+            || self.async_in_flight.iter().map(|entry| entry.pooled.len()).sum::<usize>() > POOLED_TEXTURES
         {
-            let Some((submission, _, textures)) = self.ext_in_flight.pop_front() else {
+            let Some(entry) = self.async_in_flight.pop_front() else {
                 break;
             };
-            let _ = self.shared.wait_submission(submission);
-            for texture in textures {
-                if self.pool.len() >= POOLED_TEXTURES {
-                    self.pool.remove(0);
-                }
-                self.pool.push(texture);
-            }
+            let _ = self.shared.wait_submission(entry.submission.clone());
+            self.reclaim_async_entry(entry);
         }
     }
 
@@ -717,6 +810,13 @@ impl GpuLane {
             let _ = self.context.flush_surface(surface);
             self.queue_borrowed_restores();
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn flush_surface_submit(&mut self, surface: &mut Surface) {
+        let _queue = self.context.lock_queue();
+        let _ = self.context.flush_surface(surface);
+        let _ = self.context.submit(None);
     }
 
     pub(crate) fn mark_gpu_idle(&mut self) {
@@ -862,8 +962,8 @@ impl GpuLane {
             }
             self.pool.push(texture);
         }
-        #[cfg(target_os = "linux")]
-        self.reclaim_ext_in_flight();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.reclaim_async_in_flight();
         for texture in self.shader_targets_used.drain(..) {
             if self.shader_target_pool.len() >= POOLED_SHADER_TARGETS {
                 self.shader_target_pool.remove(0);

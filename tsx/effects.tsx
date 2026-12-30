@@ -3010,30 +3010,40 @@ function pointCount(outlines: readonly number[][]): number {
 }
 
 function polygonClip(outlines: readonly (readonly number[])[], box: readonly [number, number]): string {
+  const fmtX = (x: number): string => `${(x / box[0]) * 100}%`;
+  const fmtY = (y: number): string => `${(y / box[1]) * 100}%`;
   const parts: string[] = [];
-  const pushPoint = (x: number, y: number): void => {
-    parts.push(`${(x / box[0]) * 100}% ${(y / box[1]) * 100}%`);
-  };
   if (outlines.length === 1) {
     const ring = outlines[0];
     for (let i = 0; i < ring.length; i += 2) {
-      pushPoint(ring[i], ring[i + 1]);
+      parts.push(`${fmtX(ring[i])} ${fmtY(ring[i + 1])}`);
     }
     return `polygon(evenodd, ${parts.join(", ")})`;
   }
-  const anchorX = outlines[0][0];
-  const anchorY = outlines[0][1];
-  for (let i = 0; i < outlines[0].length; i += 2) {
-    pushPoint(outlines[0][i], outlines[0][i + 1]);
-  }
-  pushPoint(anchorX, anchorY);
-  for (let r = 1; r < outlines.length; r++) {
-    const ring = outlines[r];
+  let minX = 0;
+  const entries = outlines.map((ring) => {
+    let best = 0;
     for (let i = 0; i < ring.length; i += 2) {
-      pushPoint(ring[i], ring[i + 1]);
+      if (ring[i] < minX) minX = ring[i];
+      if (ring[i] < ring[best] || (ring[i] === ring[best] && ring[i + 1] < ring[best + 1])) {
+        best = i;
+      }
     }
-    pushPoint(ring[0], ring[1]);
-    pushPoint(anchorX, anchorY);
+    return { ring, start: best, vx: ring[best], vy: ring[best + 1] };
+  });
+  entries.sort((a, b) => a.vy - b.vy);
+  const railX = fmtX(minX - box[0]);
+  for (const { ring, start, vx, vy } of entries) {
+    const yStr = fmtY(vy);
+    const xStr = fmtX(vx);
+    parts.push(`${railX} ${yStr}`);
+    parts.push(`${xStr} ${yStr}`);
+    for (let step = 2; step < ring.length; step += 2) {
+      const i = (start + step) % ring.length;
+      parts.push(`${fmtX(ring[i])} ${fmtY(ring[i + 1])}`);
+    }
+    parts.push(`${xStr} ${yStr}`);
+    parts.push(`${railX} ${yStr}`);
   }
   return `polygon(evenodd, ${parts.join(", ")})`;
 }
@@ -3149,6 +3159,9 @@ export function ClipTo(props: ClipToProps) {
   if (isAudioPass()) return <View>{props.children}</View>;
   const given = [props.circle, props.rounded, props.path].filter((value) => value !== undefined).length;
   if (given !== 1) throw new Error(`<ClipTo>: give exactly one of circle, rounded or path, got ${given}`);
+  if (props.circle === undefined && props.feather !== undefined) {
+    throw new Error("<ClipTo>: feather is only supported with circle");
+  }
   if (props.circle !== undefined) {
     return (
       <View style={{ ...FILL, ...props.style, maskImage: circleMask(props.circle, props.feather ?? 0.01) }}>
@@ -3174,33 +3187,45 @@ export function ClipTo(props: ClipToProps) {
     const box = boxOf(props.box);
     return ringsOf(props.path ?? "", Math.max(box[0], box[1]));
   };
-  const initial = rings();
-  if (pointCount(initial) > MAX_CLIP_POINTS) {
-    return (
-      <View style={{ ...FILL, ...props.style, clipPath: polygonClip(rings(), boxOf(props.box)) }}>
-        {props.children}
-      </View>
-    );
-  }
-  const isOneRing = (): boolean => rings().length === 1 && rings()[0].length <= 2 * RING_CLIP_POINTS;
+  const isLarge = (): boolean => pointCount(rings()) > MAX_CLIP_POINTS;
+  const isOneRing = (): boolean => {
+    const current = rings();
+    return current.length === 1 && current[0].length <= 2 * RING_CLIP_POINTS;
+  };
   const shape = (): Uniforms => {
-    const outline = rings().flat();
+    const current = rings();
+    const count = pointCount(current);
+    if (count > MAX_CLIP_POINTS) {
+      throw new Error(`<ClipTo>: path has ${count} points; shader clip supports at most ${MAX_CLIP_POINTS}`);
+    }
+    const outline = current.flat();
     const uniforms = {
       points: packCorners(outline),
       bbox: bboxOf(outline),
       box: boxOf(props.box),
-      count: outline.length / 2,
+      count,
     };
-    return isOneRing() ? uniforms : { ...uniforms, following: packCorners(followingCorners(rings())) };
+    return isOneRing() ? uniforms : { ...uniforms, following: packCorners(followingCorners(current)) };
   };
   return (
-    <ShaderEffect
-      source={isOneRing() ? CLIP_RING : CLIP_RINGS}
-      uniforms={shape()}
-      style={{ ...FILL, ...props.style }}
+    <If
+      when={isLarge()}
+      else={
+        <ShaderEffect
+          source={isOneRing() ? CLIP_RING : CLIP_RINGS}
+          uniforms={shape()}
+          style={{ ...FILL, ...props.style }}
+        >
+          {props.children}
+        </ShaderEffect>
+      }
     >
-      {props.children}
-    </ShaderEffect>
+      {() => (
+        <View style={{ ...FILL, ...props.style, clipPath: polygonClip(rings(), boxOf(props.box)) }}>
+          {props.children}
+        </View>
+      )}
+    </If>
   );
 }
 

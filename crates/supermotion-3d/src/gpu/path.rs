@@ -50,6 +50,7 @@ const PARAM_FLAG_DENOISE: u32 = 16;
 const WORKGROUP: u32 = 8;
 const STORAGE_BUFFERS: u32 = 8;
 const MAX_ATLAS_DIM: u32 = 4096;
+const GPU_BVH_STACK_CAP: usize = 64;
 // why: Windows TDR resets the GPU if a single compute submission runs past roughly 2 s.
 const MAX_SAMPLES_PER_SUBMIT_TDR: u32 = 16;
 const MAX_ROWS_PER_SUBMIT_TDR: u32 = 64;
@@ -119,25 +120,24 @@ fn cs_denoise_setup(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sum = accum[idx];
     let g0 = accum[count + idx];
     let g1 = accum[2u * count + idx];
-    if (sum.w <= 0.0 || g0.w <= 0.0 || dot(g1.xyz, g1.xyz) <= 1e-12) {
+    let guide_count = accum[3u * count + idx].x;
+    if (sum.w <= 0.0 || guide_count <= 0.0 || g0.w <= 0.0 || dot(g1.xyz, g1.xyz) <= 1e-12) {
         buf_a[idx] = vec4<f32>(0.0);
         guide_buf[idx] = vec4<f32>(0.0);
         meta_buf[idx] = vec4<f32>(0.0);
         return;
     }
-    let inv_s = 1.0 / f32(dparams.samples);
-    let mean = sum * inv_s;
-    let albedo = max(g0.xyz / sum.w, vec3<f32>(0.02));
-    let depth = g0.w / sum.w;
+    let albedo = max(g0.xyz / guide_count, vec3<f32>(0.02));
+    let depth = g0.w / guide_count;
     let normal = d_safe_norm(g1.xyz);
-    let lum_mean = d_luminance(mean.xyz) / mean.w;
+    let lum_mean = d_luminance(sum.xyz) / sum.w;
     let luma_var = select(
         max(g1.w / sum.w - lum_mean * lum_mean, 0.0) / max(sum.w - 1.0, 1.0),
         lum_mean * lum_mean,
         sum.w < 2.0,
     );
     let shade = max(d_luminance(albedo), 1e-4);
-    let demod = mean.xyz / (albedo * mean.w);
+    let demod = sum.xyz / (albedo * sum.w);
     buf_a[idx] = vec4<f32>(demod, luma_var / (shade * shade));
     guide_buf[idx] = vec4<f32>(normal, depth);
     meta_buf[idx] = vec4<f32>(albedo, 0.0);
@@ -261,8 +261,9 @@ fn cs_denoise_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
             let dist = sqrt(f32(dx * dx + dy * dy)) * f32(reach);
             let step_d = abs(other.w - surf.w) / (slope * dist + 0.005 * surf.w + 1e-6);
             let val = buf_a[near_idx];
+            let other_cov = clamp(accum[near_idx].w / f32(dparams.samples), 0.0, 1.0);
             let shade = abs(d_luminance(val.xyz) - center_luma) / tolerance;
-            let weight = nearness * exp(-step_d - shade);
+            let weight = nearness * exp(-step_d - shade) * other_cov;
             sum_light += val.xyz * weight;
             sum_var += val.w * weight * weight;
             sum_w += weight;
@@ -554,7 +555,7 @@ pub(crate) fn device_supports(device: &wgpu::Device) -> bool {
 }
 
 pub(crate) fn frame_fits_settings(device: &wgpu::Device, (width, height): (u32, u32), denoise: bool) -> bool {
-    let factor = if denoise { 3u64 } else { 1u64 };
+    let factor = if denoise { 4u64 } else { 1u64 };
     let Some(bytes) = u64::from(width)
         .checked_mul(u64::from(height))
         .and_then(|n| n.checked_mul(16))
@@ -583,8 +584,15 @@ pub(crate) fn explain_unsupported(
         if material.ao_map.is_some() {
             return Some(super::PathFallbackReason::AoMap);
         }
-        if material.surface_maps.is_some() {
+        if material.surface_maps.is_some() || material.alpha_map().is_some() {
             return Some(super::PathFallbackReason::MaterialTextures);
+        }
+        if material.anisotropy > 0.0
+            || material.iridescence > 0.0
+            || material.dispersion > 0.0
+            || material.smooth_clearcoat
+        {
+            return Some(super::PathFallbackReason::UnsupportedMaterial);
         }
     }
     None
@@ -915,30 +923,32 @@ fn upload_env_texture(device: &wgpu::Device, queue: &wgpu::Queue, env_map: Optio
         );
         return tex.create_view(&Default::default());
     };
-    let mut pixels = Vec::with_capacity(map.texels.len());
-    for &t in &map.texels {
-        pixels.push([t.x, t.y, t.z, 1.0f32]);
-    }
+    let mip_level_count = map.mips.len() as u32 + 1;
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("supermotion-3d path env"),
         size: wgpu::Extent3d { width: map.width, height: map.height, depth_or_array_layers: 1 },
-        mip_level_count: 1,
+        mip_level_count,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba32Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    queue.write_texture(
-        tex.as_image_copy(),
-        bytemuck::cast_slice(&pixels),
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(map.width * 16),
-            rows_per_image: Some(map.height),
-        },
-        wgpu::Extent3d { width: map.width, height: map.height, depth_or_array_layers: 1 },
-    );
+    let mut pixels = Vec::with_capacity(map.texels.len());
+    for (level, (width, height, texels)) in map.levels().enumerate() {
+        pixels.clear();
+        for &t in texels {
+            pixels.push([t.x, t.y, t.z, 1.0f32]);
+        }
+        let mut copy = tex.as_image_copy();
+        copy.mip_level = level as u32;
+        queue.write_texture(
+            copy,
+            bytemuck::cast_slice(&pixels),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 16), rows_per_image: Some(height) },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+    }
     tex.create_view(&Default::default())
 }
 
@@ -1435,7 +1445,7 @@ impl GpuPathTracer {
             .checked_mul(height as usize)
             .ok_or_else(|| Error::new("Scene3D: path trace frame size overflow"))?;
         let single_bytes = (pixel_count * std::mem::size_of::<[f32; 4]>()) as u64;
-        let accum_bytes = if settings.denoise { single_bytes * 3 } else { single_bytes };
+        let accum_bytes = if settings.denoise { single_bytes * 4 } else { single_bytes };
         let max_storage = device.limits().max_storage_buffer_binding_size;
         let max_buffer = device.limits().max_buffer_size;
 
@@ -1618,6 +1628,12 @@ impl GpuPathTracer {
                     })
                     .collect(),
             );
+            let depth = bvh.max_depth();
+            if depth > GPU_BVH_STACK_CAP {
+                return Err(Error::new(format!(
+                    "Scene3D: BVH depth {depth} exceeds GPU traversal stack capacity {GPU_BVH_STACK_CAP}"
+                )));
+            }
             has_bvh = !bvh.nodes().is_empty();
             let bvh_nodes: Vec<GpuBvhNode> = bvh
                 .nodes()
@@ -1768,7 +1784,8 @@ impl GpuPathTracer {
             None => [1, 1, 0, 0],
         };
         let (bg_sin, bg_cos) = scene.sky_rotation().sin_cos();
-        let bg_params = [bg_cos, bg_sin, scene.sky_level(), 0.0];
+        let bg_max_level = scene.env_map.as_ref().map_or(0.0, |map| map.max_level());
+        let bg_params = [bg_cos, bg_sin, scene.sky_level(), bg_max_level];
         let (sun_dir, sun_disc) = match scene.env_map.as_ref().and_then(|map| map.sun_disc()) {
             Some(disc) => {
                 (disc.direction.extend(disc.inner_cos).to_array(), disc.radiance.extend(disc.outer_cos).to_array())
@@ -1835,13 +1852,12 @@ impl GpuPathTracer {
                 };
                 queue.write_buffer(&pool.params_buf, 0, bytemuck::bytes_of(&params));
 
-                let mut temp_encoder = None;
-                let encoder: &mut wgpu::CommandEncoder = if is_last_chunk && final_encoder.is_some() {
-                    final_encoder.as_deref_mut().expect("final encoder")
-                } else {
-                    temp_encoder.insert(device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                let mut owned_encoder = None;
+                let encoder: &mut wgpu::CommandEncoder = match final_encoder.as_deref_mut() {
+                    Some(enc) => enc,
+                    None => owned_encoder.insert(device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("supermotion-3d path tracer"),
-                    }))
+                    })),
                 };
                 if rt_build_needed {
                     let size_desc = rt_size_desc.as_ref().expect("rt size desc");
@@ -1875,8 +1891,16 @@ impl GpuPathTracer {
                 if is_last_chunk && settings.denoise {
                     self.encode_denoise(pool, device, queue, encoder, width, height, settings.samples);
                 }
-                if let Some(encoder) = temp_encoder {
+                if let Some(encoder) = owned_encoder {
                     queue.submit([encoder.finish()]);
+                } else if !is_last_chunk && let Some(enc) = final_encoder.as_deref_mut() {
+                    let finished = std::mem::replace(
+                        enc,
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("supermotion-3d path tracer"),
+                        }),
+                    );
+                    queue.submit([finished.finish()]);
                 }
                 row_offset += row_count;
             }
@@ -2189,6 +2213,40 @@ mod tests {
             ..Material::default()
         };
         assert_eq!(explain_unsupported(&scene, &[with_ao], base), Some(crate::gpu::PathFallbackReason::AoMap));
+        let mut with_alpha = Material::default();
+        with_alpha.set_alpha_map(Some(Arc::new(Texture::from_linear_rgba8(1, 1, &[255; 4]).expect("alpha"))));
+        assert_eq!(
+            explain_unsupported(&scene, &[with_alpha], base),
+            Some(crate::gpu::PathFallbackReason::MaterialTextures)
+        );
+        for mat in [
+            Material { anisotropy: 0.5, ..Material::default() },
+            Material { iridescence: 0.5, ..Material::default() },
+            Material { dispersion: 0.5, ..Material::default() },
+            Material { smooth_clearcoat: true, ..Material::default() },
+        ] {
+            assert_eq!(
+                explain_unsupported(&scene, &[mat], base),
+                Some(crate::gpu::PathFallbackReason::UnsupportedMaterial)
+            );
+        }
+    }
+
+    #[test]
+    fn large_skewed_bvh_fits_within_gpu_stack_cap() {
+        let mut triangles = Vec::with_capacity(40_000);
+        for i in 0..40_000u32 {
+            let x = (i as f32) * 0.01 + ((i % 97) as f32) * 1e-4;
+            let y = ((i * 37) % 1000) as f32 * 0.01;
+            let z = ((i * 73) % 1000) as f32 * 0.01;
+            triangles.push([Vec3::new(x, y, z), Vec3::new(x + 0.005, y, z), Vec3::new(x, y + 0.005, z + 0.002)]);
+        }
+        let bvh = Bvh::new(triangles);
+        let depth = bvh.max_depth();
+        assert!(
+            depth <= GPU_BVH_STACK_CAP,
+            "40k-triangle BVH depth {depth} exceeds GPU_BVH_STACK_CAP {GPU_BVH_STACK_CAP}"
+        );
     }
 
     #[test]

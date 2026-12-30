@@ -1,13 +1,11 @@
 #[cfg(target_os = "linux")]
 use std::os::fd::{FromRawFd, OwnedFd};
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
-use std::sync::atomic::AtomicBool;
 use std::{
     cell::Cell,
     ops::{Deref, DerefMut},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -80,7 +78,29 @@ pub struct SharedGpuContext {
     #[cfg(target_os = "macos")]
     metal_canvas_lock: Mutex<()>,
     peak_vram_bytes: AtomicU64,
-    tracked_vram_bytes: AtomicU64,
+    tracked_vram_bytes: Arc<AtomicU64>,
+}
+
+pub struct TrackedVram {
+    tracked: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl Drop for TrackedVram {
+    fn drop(&mut self) {
+        decrement_tracked_vram(&self.tracked, self.bytes);
+    }
+}
+
+fn decrement_tracked_vram(tracked: &AtomicU64, bytes: u64) {
+    let mut current = tracked.load(Ordering::Relaxed);
+    loop {
+        let next = current.saturating_sub(bytes);
+        match tracked.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -218,26 +238,21 @@ impl SharedGpuContext {
 
     fn open() -> Result<Self, String> {
         let ray_query_env = std::env::var_os("SUPERMOTION_RAY_QUERY");
-        let (adapter, device, queue, queue_count) = open_shared_device(NO_ADAPTER, |adapter| {
-            let mut required_features = adapter.features() - wgpu::Features::all_experimental_mask();
-            let enable_ray_query =
-                should_enable_ray_query(adapter.get_info().backend, adapter.features(), ray_query_env.as_deref());
-            let experimental_features = if enable_ray_query {
-                required_features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
-                // SAFETY: EXPERIMENTAL_RAY_QUERY is enabled on supported Vulkan adapters (opt-out via SUPERMOTION_RAY_QUERY=0).
-                unsafe { wgpu::ExperimentalFeatures::enabled() }
-            } else {
-                wgpu::ExperimentalFeatures::disabled()
-            };
-            wgpu::DeviceDescriptor {
-                label: Some("nsh-render shared"),
-                // why: GPU views share this device, and NSH's renderers expect every stable feature; experimental ones are explicitly gated.
-                required_features,
-                required_limits: device_limits(adapter.limits()),
-                experimental_features,
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-                ..Default::default()
-            }
+        let (adapter, device, queue, queue_count) = open_with_ray_query_fallback(|allow_ray_query| {
+            let attempted_ray_query = AtomicBool::new(false);
+            let result = open_shared_device(NO_ADAPTER, |adapter| {
+                let enable_ray_query = allow_ray_query
+                    && should_enable_ray_query(
+                        adapter.get_info().backend,
+                        adapter.features(),
+                        ray_query_env.as_deref(),
+                    );
+                if enable_ray_query {
+                    attempted_ray_query.store(true, Ordering::Relaxed);
+                }
+                shared_device_descriptor(adapter, enable_ray_query)
+            });
+            (result, attempted_ray_query.load(Ordering::Relaxed))
         })?;
         // why: wgpu panics on an error no scope catches; each user of the device reads its own errors from its scope.
         device.on_uncaptured_error(Arc::new(|error: wgpu::Error| log::warn!("wgpu uncaptured error: {error}")));
@@ -258,7 +273,7 @@ impl SharedGpuContext {
             #[cfg(target_os = "macos")]
             metal_canvas_lock: Mutex::new(()),
             peak_vram_bytes: AtomicU64::new(0),
-            tracked_vram_bytes: AtomicU64::new(0),
+            tracked_vram_bytes: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -293,8 +308,17 @@ impl SharedGpuContext {
     }
 
     pub fn record_vram_allocation(&self, bytes: u64) {
-        let total = self.tracked_vram_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        self.peak_vram_bytes.fetch_max(total, Ordering::Relaxed);
+        let prev = self.tracked_vram_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.peak_vram_bytes.fetch_max(prev.saturating_add(bytes), Ordering::Relaxed);
+    }
+
+    pub fn record_vram_deallocation(&self, bytes: u64) {
+        decrement_tracked_vram(&self.tracked_vram_bytes, bytes);
+    }
+
+    pub fn track_vram(&self, bytes: u64) -> TrackedVram {
+        self.record_vram_allocation(bytes);
+        TrackedVram { tracked: Arc::clone(&self.tracked_vram_bytes), bytes }
     }
 
     pub fn record_vram_peak(&self, bytes: u64) {
@@ -750,7 +774,11 @@ impl SharedGpuContext {
         // SAFETY: `vkGetMemoryFdKHR` returned a freshly owned non-negative POSIX fd.
         let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
         let drop_device = native.device.clone();
+        let tracked = Arc::clone(&self.tracked_vram_bytes);
+        let alloc_bytes = req.size;
+        self.record_vram_allocation(alloc_bytes);
         let drop_callback: wgpu::hal::DropCallback = Box::new(move || {
+            decrement_tracked_vram(&tracked, alloc_bytes);
             // SAFETY: runs only after wgpu finishes using the buffer and releases the HAL wrapper.
             unsafe {
                 drop_device.destroy_buffer(vk_buffer, None);
@@ -1020,6 +1048,40 @@ impl Native {
     }
 }
 
+fn shared_device_descriptor(adapter: &wgpu::Adapter, enable_ray_query: bool) -> wgpu::DeviceDescriptor<'static> {
+    let mut required_features = adapter.features() - wgpu::Features::all_experimental_mask();
+    let experimental_features = if enable_ray_query {
+        required_features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+        // SAFETY: EXPERIMENTAL_RAY_QUERY is enabled on supported Vulkan adapters (opt-out via SUPERMOTION_RAY_QUERY=0).
+        unsafe { wgpu::ExperimentalFeatures::enabled() }
+    } else {
+        wgpu::ExperimentalFeatures::disabled()
+    };
+    wgpu::DeviceDescriptor {
+        label: Some("nsh-render shared"),
+        // why: GPU views share this device, and NSH's renderers expect every stable feature; experimental ones are explicitly gated.
+        required_features,
+        required_limits: device_limits(adapter.limits()),
+        experimental_features,
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..Default::default()
+    }
+}
+
+fn open_with_ray_query_fallback<T>(mut attempt: impl FnMut(bool) -> (Result<T, String>, bool)) -> Result<T, String> {
+    let (first, tried_ray_query) = attempt(true);
+    match first {
+        Ok(value) => Ok(value),
+        Err(first_error) if tried_ray_query => {
+            log::warn!(
+                "opening shared GPU device with EXPERIMENTAL_RAY_QUERY failed ({first_error}); retrying without ray query"
+            );
+            attempt(false).0
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn should_enable_ray_query(backend: wgpu::Backend, features: wgpu::Features, env: Option<&std::ffi::OsStr>) -> bool {
     if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
         return false;
@@ -1076,7 +1138,8 @@ mod tests {
     fn the_shared_device_has_the_adapters_stable_features_and_limits_for_gpu_views() {
         let shared = shared();
         let adapter = shared.adapter();
-        let mut expected = adapter.features() - wgpu::Features::all_experimental_mask();
+        let stable_expected = adapter.features() - wgpu::Features::all_experimental_mask();
+        let mut expected = stable_expected;
         if should_enable_ray_query(
             shared.backend(),
             adapter.features(),
@@ -1084,7 +1147,8 @@ mod tests {
         ) {
             expected |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
         }
-        assert_eq!(shared.device().features(), expected);
+        let actual = shared.device().features();
+        assert!(actual == expected || actual == stable_expected, "unexpected features: {actual:?}");
         let (device, wanted) = (shared.device().limits(), adapter.limits());
         assert_eq!(device.max_storage_buffers_per_shader_stage, wanted.max_storage_buffers_per_shader_stage);
         assert_eq!(device.max_compute_workgroup_size_x, wanted.max_compute_workgroup_size_x);
@@ -1251,5 +1315,39 @@ mod tests {
         assert!(!should_enable_ray_query(wgpu::Backend::Vulkan, wgpu::Features::empty(), None));
         assert!(!should_enable_ray_query(wgpu::Backend::Metal, has_rq, None));
         assert!(should_enable_ray_query(wgpu::Backend::Metal, has_rq, Some(OsStr::new("1"))));
+
+        let mut calls = Vec::new();
+        let recovered = open_with_ray_query_fallback(|allow_rq| {
+            calls.push(allow_rq);
+            if allow_rq { (Err("driver rejected ray query".to_owned()), true) } else { (Ok("fallback-device"), false) }
+        });
+        assert_eq!(recovered.as_deref(), Ok("fallback-device"));
+        assert_eq!(calls, vec![true, false]);
+
+        let mut no_retry_calls = Vec::new();
+        let failed: Result<&str, String> = open_with_ray_query_fallback(|allow_rq| {
+            no_retry_calls.push(allow_rq);
+            (Err("no adapter".to_owned()), false)
+        });
+        assert!(failed.is_err());
+        assert_eq!(no_retry_calls, vec![true]);
+    }
+
+    #[test]
+    fn tracked_vram_decrements_on_deallocation_and_guard_drop_without_underflow() {
+        let shared = shared();
+        let bump = 16 * 1024 * 1024 * 1024u64;
+        let lease = shared.track_vram(bump);
+        assert!(shared.current_vram_bytes() >= bump);
+        drop(lease);
+        assert!(shared.tracked_vram_bytes.load(Ordering::Relaxed) < bump);
+
+        let before = shared.tracked_vram_bytes.load(Ordering::Relaxed);
+        shared.record_vram_allocation(4096);
+        assert_eq!(shared.tracked_vram_bytes.load(Ordering::Relaxed), before + 4096);
+        shared.record_vram_deallocation(4096);
+        assert_eq!(shared.tracked_vram_bytes.load(Ordering::Relaxed), before);
+        shared.record_vram_deallocation(u64::MAX);
+        assert_eq!(shared.tracked_vram_bytes.load(Ordering::Relaxed), 0);
     }
 }

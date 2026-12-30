@@ -623,6 +623,47 @@ mod tests {
     }
 
     #[test]
+    fn gpu_compute_grows_event_buffer_and_batches_multiple_chunks_cleanly() {
+        let Ok(shared) = nsh_render::SharedGpuContext::get() else {
+            return;
+        };
+        if !gpu::device_supports_compute(shared.device()) {
+            return;
+        }
+        let spec = json!({
+            "kind": "gridSim",
+            "rule": "ripple",
+            "width": 32,
+            "height": 24,
+            "seed": 42,
+            "stepsPerFrame": 4,
+            "drops": { "rate": 250.0, "strength": 0.6 },
+            "start": { "circles": [[16, 12, 4]] },
+            "obstacles": (0..20).map(|i| json!({
+                "radius": 2.0,
+                "path": [
+                    { "frame": 0, "position": [2 + (i % 10) * 3, 4 + (i / 10) * 10] },
+                    { "frame": 20, "position": [30 - (i % 10) * 3, 20 - (i / 10) * 10] }
+                ]
+            })).collect::<Vec<_>>(),
+        });
+        let job = Job { spec: &spec, fps: 30.0, frames: 20, files: &[], cancelled: &|| false, progress: &|_| {} };
+        let (parsed_scene, mut cpu_rule) = scene(&job).expect("scene");
+        let cpu = run_cpu(&parsed_scene, &mut cpu_rule, &job, 1 << 20).expect("cpu");
+        let (s, mut r) = scene(&job).expect("scene");
+        let sim = match &mut r {
+            ParsedRule::Ripple(v) => gpu::GpuSimInput::Ripple(v),
+            _ => unreachable!(),
+        };
+        let gpu =
+            gpu::run_with_device(shared.device(), shared.queue(), &s, sim, job.frames, job.cancelled, job.progress)
+                .expect("gpu grows event buffer dynamically");
+        assert_eq!(cpu.len(), gpu.len());
+        let db = psnr(&cpu, &gpu);
+        assert!(db >= 40.0, "batched high-event ripple PSNR too low ({db:.2} dB)");
+    }
+
+    #[test]
     fn backend_cache_key_is_none_for_cpu_and_life_and_some_for_gpu_rules() {
         let ripple = json!({ "kind": "gridSim", "rule": "ripple", "width": 32, "height": 24 });
         let life = json!({ "kind": "gridSim", "rule": "life", "width": 32, "height": 24 });

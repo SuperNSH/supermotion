@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use std::{
     collections::HashSet,
     fs,
@@ -8,7 +8,7 @@ use std::{
 #[cfg(target_os = "linux")]
 const DEV_DIR: &str = "/dev";
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const NVIDIA_EGL_LIB: &str = "libEGL_nvidia.so.0";
 
 #[cfg(target_os = "linux")]
@@ -17,7 +17,7 @@ const DEFAULT_VK_API_VERSION: &str = "1.0.0";
 #[cfg(target_os = "linux")]
 const MAX_SIBLING_PRELOADS: usize = 8;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const DEFAULT_NVIDIA_EGL_PATHS: &[&str] = &[
     "/usr/lib64-nvidia/libEGL_nvidia.so.0",
     "/usr/local/nvidia/lib64/libEGL_nvidia.so.0",
@@ -48,13 +48,25 @@ fn is_at_secure() -> bool {
     unsafe { libc::getauxval(libc::AT_SECURE) != 0 }
 }
 
-// why: Vulkan loader splits VK_DRIVER_FILES on ':', so a TMPDIR containing ':' breaks manifest discovery.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_status_threads(status: &str) -> Option<usize> {
+    status.lines().find_map(|line| line.strip_prefix("Threads:")).and_then(|value| value.trim().parse::<usize>().ok())
+}
+
 #[cfg(target_os = "linux")]
+fn process_thread_count() -> Result<usize, String> {
+    let status = fs::read_to_string("/proc/self/status")
+        .map_err(|error| format!("failed to read /proc/self/status: {error}"))?;
+    parse_proc_status_threads(&status).ok_or_else(|| "missing Threads: entry in /proc/self/status".to_owned())
+}
+
+// why: Vulkan loader splits VK_DRIVER_FILES on ':', so a TMPDIR containing ':' breaks manifest discovery.
+#[cfg(any(target_os = "linux", test))]
 fn safe_manifest_dir(temp_dir: &Path) -> PathBuf {
     if temp_dir.to_string_lossy().contains(':') { PathBuf::from("/tmp") } else { temp_dir.to_path_buf() }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, Default)]
 struct IcdEnv<'a> {
     vk_driver_files: Option<&'a str>,
@@ -102,14 +114,28 @@ fn probe_and_configure_linux_nvidia_icd() {
     ) else {
         return;
     };
-    // SAFETY: called once inside OnceLock before Vulkan instance creation.
-    unsafe {
-        std::env::set_var("VK_DRIVER_FILES", &driver_files);
-        std::env::set_var("VK_ICD_FILENAMES", &driver_files);
+    match process_thread_count() {
+        Ok(1) => {
+            // SAFETY: /proc/self/status confirmed Threads: 1, so no concurrent thread can read or mutate environ.
+            unsafe {
+                std::env::set_var("VK_DRIVER_FILES", &driver_files);
+                std::env::set_var("VK_ICD_FILENAMES", &driver_files);
+            }
+        }
+        Ok(count) => {
+            eprintln!(
+                "supermotion-3d: skipping VK_DRIVER_FILES mutation because process has {count} threads; set VK_DRIVER_FILES={driver_files} before spawning threads"
+            );
+        }
+        Err(reason) => {
+            eprintln!(
+                "supermotion-3d: skipping VK_DRIVER_FILES mutation ({reason}); set VK_DRIVER_FILES={driver_files} manually"
+            );
+        }
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn format_vk_api_version(version: u32) -> String {
     format!("{}.{}.{}", version >> 22, (version >> 12) & 0x3ff, version & 0xfff)
 }
@@ -151,6 +177,7 @@ fn probe_vk_driver_version(library: &str) -> Option<String> {
             .and_then(|dir| resolve_sibling_library(&message, dir))
             .filter(|path| attempted.insert(path.clone()));
         let Some(sibling_path) = sibling else {
+            eprintln!("supermotion-3d: Vulkan ICD probe failed to open {library}: {message}");
             for open in preloaded {
                 // SAFETY: each handle in preloaded was returned non-null by dlopen and is closed once.
                 unsafe { libc::dlclose(open) };
@@ -164,11 +191,18 @@ fn probe_vk_driver_version(library: &str) -> Option<String> {
         let sibling_handle = unsafe { libc::dlopen(sibling_cstr.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
         if !sibling_handle.is_null() {
             preloaded.push(sibling_handle);
+        } else {
+            eprintln!(
+                "supermotion-3d: Vulkan ICD probe failed to preload sibling {}: {}",
+                sibling_path.display(),
+                last_dlerror()
+            );
         }
     };
     // SAFETY: handle is a live dlopen handle and the symbol name is NUL-terminated.
     let sym = unsafe { libc::dlsym(handle, c"vk_icdGetInstanceProcAddr".as_ptr()) };
     let version = if sym.is_null() {
+        eprintln!("supermotion-3d: Vulkan ICD probe {library} missing vk_icdGetInstanceProcAddr");
         None
     } else {
         // SAFETY: Vulkan ICD ABI defines vk_icdGetInstanceProcAddr with this signature.
@@ -176,6 +210,7 @@ fn probe_vk_driver_version(library: &str) -> Option<String> {
         // SAFETY: querying vkCreateInstance with a NULL instance is valid per Vulkan ICD spec.
         let create_instance = unsafe { get_proc(std::ptr::null_mut(), c"vkCreateInstance".as_ptr()) };
         if create_instance.is_null() {
+            eprintln!("supermotion-3d: Vulkan ICD probe {library} returned NULL for vkCreateInstance");
             None
         } else {
             // SAFETY: querying vkEnumerateInstanceVersion with a NULL instance is valid per Vulkan 1.1+ spec.
@@ -207,12 +242,12 @@ fn probe_vk_driver_version(library: &str) -> Option<String> {
     version
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn is_nvidia_device_node_name(name: &str) -> bool {
     name.strip_prefix("nvidia").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn has_nvidia_device_node(dev_dir: &Path) -> bool {
     if let Ok(entries) = fs::read_dir(dev_dir) {
         let mut has_ctl = false;
@@ -238,7 +273,7 @@ fn has_nvidia_device_node(dev_dir: &Path) -> bool {
     dev_dir.join("nvidiactl").exists() && dev_dir.join("nvidia-caps").is_dir()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn missing_soname_from_dlerror(message: &str) -> Option<&str> {
     let (candidate, _) = message.split_once(": cannot open shared object file")?;
     let name = candidate.trim();
@@ -248,14 +283,14 @@ fn missing_soname_from_dlerror(message: &str) -> Option<&str> {
     (name.starts_with("lib") && name.contains(".so")).then_some(name)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn resolve_sibling_library(dlerror: &str, library_dir: &Path) -> Option<PathBuf> {
     let soname = missing_soname_from_dlerror(dlerror)?;
     let path = library_dir.join(soname);
     path.is_file().then_some(path)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IcdKind {
     Ignored,
@@ -264,7 +299,7 @@ enum IcdKind {
     NvidiaOther,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Default)]
 struct ScannedIcds {
     nvidia_other_libraries: Vec<String>,
@@ -272,7 +307,7 @@ struct ScannedIcds {
     fallback_manifests: Vec<PathBuf>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn split_env_paths(value: Option<&str>) -> Vec<PathBuf> {
     value
         .into_iter()
@@ -283,7 +318,7 @@ fn split_env_paths(value: Option<&str>) -> Vec<PathBuf> {
         .collect()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn effective_icd_override(vk_driver_files: Option<&str>, vk_icd_filenames: Option<&str>) -> Option<Vec<PathBuf>> {
     let driver_files = split_env_paths(vk_driver_files);
     if !driver_files.is_empty() {
@@ -293,7 +328,7 @@ fn effective_icd_override(vk_driver_files: Option<&str>, vk_icd_filenames: Optio
     (!icd_filenames.is_empty()).then_some(icd_filenames)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn resolve_manifest_library_path(manifest_path: &Path, library_path: &str) -> String {
     let path = Path::new(library_path);
     if path.is_absolute() || !library_path.contains('/') {
@@ -305,7 +340,7 @@ fn resolve_manifest_library_path(manifest_path: &Path, library_path: &str) -> St
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn broken_explicit_glx_override(paths: &[PathBuf], probe_library: &impl Fn(&str) -> Option<String>) -> bool {
     let mut libraries = Vec::with_capacity(paths.len());
     for path in paths {
@@ -324,14 +359,14 @@ fn broken_explicit_glx_override(paths: &[PathBuf], probe_library: &impl Fn(&str)
     !libraries.is_empty() && !libraries.iter().any(|library| probe_library(library).is_some())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn parse_icd_library_path(manifest_json: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(manifest_json).ok()?;
     let path = value.get("ICD")?.get("library_path")?.as_str()?.trim();
     (!path.is_empty()).then(|| path.to_owned())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn classify_icd_manifest(manifest_path: &Path, library_path: &str) -> IcdKind {
     let manifest_lower = manifest_path.to_string_lossy().to_ascii_lowercase();
     let lib_lower = library_path.to_ascii_lowercase();
@@ -347,14 +382,14 @@ fn classify_icd_manifest(manifest_path: &Path, library_path: &str) -> IcdKind {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn push_unique_path(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path: PathBuf) {
     if seen.insert(path.clone()) {
         out.push(path);
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn candidate_nvidia_egl_paths_from(ld_library_path: Option<&str>, base_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -377,7 +412,7 @@ fn candidate_nvidia_egl_paths_from(ld_library_path: Option<&str>, base_dir: Opti
     out
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn icd_search_dirs(
     home: Option<&str>,
     xdg_config_home: Option<&str>,
@@ -409,7 +444,7 @@ fn icd_search_dirs(
     out
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn scan_icd_dirs(dirs: &[PathBuf]) -> ScannedIcds {
     let mut scanned = ScannedIcds::default();
     let mut seen_manifests = HashSet::new();
@@ -427,10 +462,15 @@ fn scan_icd_dirs(dirs: &[PathBuf]) -> ScannedIcds {
             if !seen_manifests.insert(path.clone()) {
                 continue;
             }
-            let Ok(text) = fs::read_to_string(&path) else {
-                continue;
+            let text = match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(error) => {
+                    eprintln!("supermotion-3d: cannot read Vulkan ICD manifest {}: {error}", path.display());
+                    continue;
+                }
             };
             let Some(raw_library) = parse_icd_library_path(&text) else {
+                eprintln!("supermotion-3d: ignoring Vulkan ICD manifest {} without ICD.library_path", path.display());
                 continue;
             };
             let library = resolve_manifest_library_path(&path, &raw_library);
@@ -451,7 +491,7 @@ fn scan_icd_dirs(dirs: &[PathBuf]) -> ScannedIcds {
     scanned
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn render_nvidia_icd_manifest(library_path: &str, api_version: &str) -> String {
     let mut icd = serde_json::Map::new();
     icd.insert("library_path".to_owned(), serde_json::Value::String(library_path.to_owned()));
@@ -468,7 +508,7 @@ fn render_nvidia_icd_manifest(library_path: &str, api_version: &str) -> String {
     text
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn build_driver_files_env(
     nvidia_manifest: &Path,
     extra_manifests: &[PathBuf],
@@ -489,58 +529,90 @@ fn build_driver_files_env(
 }
 
 #[cfg(target_os = "linux")]
-fn current_uid() -> u32 {
+fn current_uid() -> Option<u32> {
     // SAFETY: geteuid has no preconditions and always succeeds.
-    unsafe { libc::geteuid() }
+    Some(unsafe { libc::geteuid() })
 }
 
-#[cfg(target_os = "linux")]
-fn is_reusable_manifest(path: &Path, manifest: &str, expected_uid: u32) -> bool {
-    use std::os::unix::fs::MetadataExt;
+#[cfg(all(test, not(target_os = "linux")))]
+fn current_uid() -> Option<u32> {
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_reusable_manifest(path: &Path, manifest: &str, expected_uid: Option<u32>) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    if !meta.file_type().is_file() || meta.uid() != expected_uid {
+    if !meta.file_type().is_file() {
         return false;
     }
+    #[cfg(unix)]
+    if let Some(uid) = expected_uid {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != uid {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_uid;
     fs::read_to_string(path).ok().as_deref() == Some(manifest)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn write_manifest_file(dir: &Path, manifest: &str) -> Option<PathBuf> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    let uid = current_uid();
+    let expected_uid = current_uid();
+    let uid_label = expected_uid.unwrap_or(0);
     let hash = blake3::hash(manifest.as_bytes()).to_hex();
-    let stem = format!("supermotion-nvidia-icd-{uid}-{}", &hash[..16]);
+    let stem = format!("supermotion-nvidia-icd-{uid_label}-{}", &hash[..16]);
     let target = dir.join(format!("{stem}.json"));
-    if is_reusable_manifest(&target, manifest, uid) {
+    if is_reusable_manifest(&target, manifest, expected_uid) {
         return Some(target);
     }
-    fs::create_dir_all(dir).ok()?;
+    if let Err(error) = fs::create_dir_all(dir) {
+        eprintln!("supermotion-3d: cannot create Vulkan ICD manifest directory {}: {error}", dir.display());
+        return None;
+    }
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!("{stem}-{}-{seq}.tmp", std::process::id()));
     let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true).mode(0o600);
-    let mut file = options.open(&tmp).ok()?;
-    if file.write_all(manifest.as_bytes()).is_err() || file.sync_all().is_err() {
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = match options.open(&tmp) {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!("supermotion-3d: cannot create Vulkan ICD manifest {}: {error}", tmp.display());
+            return None;
+        }
+    };
+    if let Err(error) = file.write_all(manifest.as_bytes()).and_then(|()| file.sync_all()) {
+        eprintln!("supermotion-3d: cannot write Vulkan ICD manifest {}: {error}", tmp.display());
         drop(file);
         let _ = fs::remove_file(&tmp);
         return None;
     }
     drop(file);
-    if fs::rename(&tmp, &target).is_err() {
+    if let Err(error) = fs::rename(&tmp, &target) {
         let _ = fs::remove_file(&tmp);
-        return is_reusable_manifest(&target, manifest, uid).then_some(target);
+        if is_reusable_manifest(&target, manifest, expected_uid) {
+            return Some(target);
+        }
+        eprintln!("supermotion-3d: cannot publish Vulkan ICD manifest {}: {error}", target.display());
+        return None;
     }
     Some(target)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn select_working_candidate(
     candidates: &[PathBuf],
     probe_library: &impl Fn(&str) -> Option<String>,
@@ -557,7 +629,7 @@ fn select_working_candidate(
     probe_library(NVIDIA_EGL_LIB).map(|api_version| (NVIDIA_EGL_LIB.to_owned(), api_version))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn resolve_headless_nvidia_icd_checked(
     at_secure: bool,
     nvidia_device_present: bool,
@@ -594,7 +666,7 @@ fn resolve_headless_nvidia_icd_checked(
     Some(build_driver_files_env(&manifest_path, &extra_manifests, &scanned.fallback_manifests))
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -617,6 +689,14 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn proc_status_thread_count_parses_single_and_multi_thread() {
+        assert_eq!(parse_proc_status_threads("Name:\tsupermotion\nThreads:\t1\nPid:\t42\n"), Some(1));
+        assert_eq!(parse_proc_status_threads("Name:\ttest\nThreads:\t16\n"), Some(16));
+        assert_eq!(parse_proc_status_threads("Name:\ttest\nPid:\t42\n"), None);
+        assert_eq!(parse_proc_status_threads("Threads:\tnot-a-number\n"), None);
     }
 
     #[test]
@@ -676,6 +756,32 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn broken_explicit_glx_override_synthesizes_egl_manifest() {
+        let dir = TempDir::new("broken-glx-override");
+        let icd_dir = dir.0.join("icd.d");
+        let out_dir = dir.0.join("tmp");
+        fs::create_dir_all(&icd_dir).unwrap();
+        let glx_manifest = icd_dir.join("nvidia_icd.json");
+        fs::write(&glx_manifest, r#"{"ICD":{"library_path":"libGLX_nvidia.so.0"}}"#).unwrap();
+        let egl_lib = dir.0.join("libEGL_nvidia.so.0");
+        fs::write(&egl_lib, b"fake-so").unwrap();
+
+        let result = resolve_headless_nvidia_icd_checked(
+            false,
+            true,
+            IcdEnv { vk_driver_files: Some(glx_manifest.to_str().unwrap()), ..IcdEnv::default() },
+            &[icd_dir],
+            std::slice::from_ref(&egl_lib),
+            &out_dir,
+            |library| (library == egl_lib.to_str().unwrap()).then(|| "1.3.277".to_owned()),
+        )
+        .expect("replaces broken GLX override with EGL manifest");
+        assert!(Path::new(&result).is_file(), "{result}");
+        let body = fs::read_to_string(&result).unwrap();
+        assert!(body.contains("libEGL_nvidia.so.0") && body.contains("1.3.277"), "{body}");
     }
 
     #[test]

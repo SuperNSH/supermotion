@@ -303,15 +303,17 @@ struct RenderArgs {
     /// apng or gif. The extension picks the default.
     #[arg(long, value_enum)]
     codec: Option<CodecArg>,
-    /// Quality for x264, x265, VP9 and AV1 (lower is better).
-    #[arg(long)]
+    #[arg(long, alias = "quality", help = "Quality for x264, x265, VP9 and AV1 (lower is better; alias: --quality).")]
     crf: Option<u8>,
     /// Video bitrate: 12M, 8000k or a raw bits-per-second number.
     #[arg(long)]
     bitrate: Option<String>,
-    /// Hardware: auto, software, videotoolbox (ffmpeg on macOS), nvenc, qsv, amf or vaapi (ffmpeg hardware encoders).
-    /// The native encoders take auto and software; hevc-alpha takes auto or videotoolbox only.
-    #[arg(long, value_enum, default_value = "auto")]
+    #[arg(
+        long,
+        value_enum,
+        default_value = "auto",
+        help = "Hardware: auto, software, videotoolbox (ffmpeg on macOS), nvenc, qsv, amf or vaapi (ffmpeg hardware encoders). Windows native takes auto, software, nvenc, qsv and amf; Linux native takes auto, software, nvenc and vaapi; macOS native takes auto; hevc-alpha takes auto or videotoolbox only."
+    )]
     hardware: HardwareArg,
     /// Encoder: auto uses ffmpeg when it is installed. native is the platform's own encoder: AVFoundation on macOS
     /// (H.264, HEVC, HEVC with alpha to .mov, ProRes 422 HQ and 4444), Media Foundation on Windows (H.264, HEVC) or GStreamer on Linux
@@ -333,8 +335,10 @@ struct RenderArgs {
     /// forces one, and gpu fails without a GPU.
     #[arg(long, value_enum, default_value = "auto")]
     renderer: RendererArg,
-    /// Allow --renderer gpu to use a CPU software GPU adapter (such as SwiftShader or llvmpipe).
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Allow --renderer gpu and --renderer auto to use a CPU software GPU adapter (such as SwiftShader or llvmpipe)."
+    )]
     allow_software_gpu: bool,
     /// Device pixels per point: 0.5 renders half resolution.
     #[arg(long, default_value_t = 1.0)]
@@ -711,8 +715,10 @@ struct StillArgs {
     /// forces one, and gpu fails without a GPU.
     #[arg(long, value_enum, default_value = "auto")]
     renderer: RendererArg,
-    /// Allow --renderer gpu to use a CPU software GPU adapter (such as SwiftShader or llvmpipe).
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Allow --renderer gpu and --renderer auto to use a CPU software GPU adapter (such as SwiftShader or llvmpipe)."
+    )]
     allow_software_gpu: bool,
     /// A Studio sidecar (<entry>.studio.json) whose layers for the still's composition paint over it.
     #[arg(long, value_name = "FILE")]
@@ -777,8 +783,10 @@ struct FramesArgs {
     /// forces one, and gpu fails without a GPU.
     #[arg(long, value_enum, default_value = "auto")]
     renderer: RendererArg,
-    /// Allow --renderer gpu to use a CPU software GPU adapter (such as SwiftShader or llvmpipe).
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Allow --renderer gpu and --renderer auto to use a CPU software GPU adapter (such as SwiftShader or llvmpipe)."
+    )]
     allow_software_gpu: bool,
     /// Device pixels per point.
     #[arg(long, default_value_t = 1.0)]
@@ -929,11 +937,15 @@ struct BatchArgs {
     studio: Option<PathBuf>,
     #[arg(long, default_value_t = 1.0, help = "Device pixels per point.")]
     scale: f32,
-    #[arg(long, alias = "crf", help = "Quality for x264, x265, VP9 and AV1 (lower is better).")]
-    quality: Option<u8>,
+    #[arg(
+        long = "crf",
+        alias = "quality",
+        help = "Quality for x264, x265, VP9 and AV1 (lower is better; alias: --quality)."
+    )]
+    crf: Option<u8>,
     #[arg(long, value_enum, help = "Video codec: h264, hevc, hevc-alpha, prores, vp9, av1, webp, apng or gif.")]
     codec: Option<CodecArg>,
-    #[arg(long, value_enum, default_value = "auto", help = "Encoder backend: auto, ffmpeg or native.")]
+    #[arg(long, value_enum, default_value = "auto", help = "Encoder backend: auto, ffmpeg, native or null.")]
     encoder: EncoderArg,
     #[arg(long, value_enum, default_value = "auto", help = "Painter backend: auto, cpu or gpu.")]
     renderer: RendererArg,
@@ -946,7 +958,7 @@ struct BatchArgs {
     hardware: HardwareArg,
     #[arg(long, help = "Painter threads, 1-256.")]
     concurrency: Option<usize>,
-    #[arg(long, help = "Allow --renderer gpu to use a CPU software GPU adapter.")]
+    #[arg(long, help = "Allow --renderer gpu and --renderer auto to use a CPU software GPU adapter.")]
     allow_software_gpu: bool,
     #[arg(
         long,
@@ -954,6 +966,8 @@ struct BatchArgs {
         help = "Write 360 spherical projection boxes (`sv3d`/`st3d`): equirectangular, mono, top-bottom or left-right."
     )]
     spherical: Option<SphericalArg>,
+    #[arg(long, help = "Fall back to the system's installed fonts after the registered and bundled ones.")]
+    system_fonts: bool,
     #[arg(long, help = "Leave out the rows whose video already exists.")]
     skip_existing: bool,
     #[arg(long, help = "Render the remaining rows after one fails; by default the batch stops at the first failure.")]
@@ -2091,17 +2105,13 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
             args.output.display()
         )));
     }
-    // why: VideoToolbox ignores a CRF and encodes at a fixed bitrate.
     if !audio_only
         && !null_encoder
         && args.crf.is_some()
         && args.bitrate.is_none()
-        && args.encoder != EncoderArg::Native
-        && matches!(resolve_hardware(codec, args.hardware.into()), Ok(Hardware::VideoToolbox))
+        && let Some(note) = videotoolbox_crf_warning(codec, args.hardware.into(), args.encoder, true)
     {
-        // why: hevc-alpha has no software encoder, so the bitrate is its only rate control.
-        let fix = if codec == Codec::HevcAlpha { "use --bitrate" } else { "use --bitrate or --hardware software" };
-        say!("note: --crf is ignored by VideoToolbox (fixed bitrate); {}", fix);
+        say!("{note}");
     }
     let scale = scale_of(&args.entry, args.composition.as_deref(), extensions, args.size, args.scale, args.draft)?;
     let encoding = encoding_of(&args)?;
@@ -3038,23 +3048,41 @@ fn run_capture(args: CaptureArgs) -> Result<(), Error> {
 }
 
 fn run_batch(args: BatchArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
+    let null_encoder = args.encoder == EncoderArg::Null;
+    let audio_only = !null_encoder && Container::from_path(&args.output).is_ok_and(Container::is_audio_only);
+    if audio_only && let Some(flag) = batch_video_only_flag(&args) {
+        return Err(Error::invalid(format!(
+            "{flag} applies to video, and {} is audio only; write a video file or drop {flag}",
+            args.output.display()
+        )));
+    }
+    let codec = args.codec.map_or_else(|| default_codec(&args.output), Codec::from);
+    if !audio_only
+        && !null_encoder
+        && args.crf.is_some()
+        && let Some(note) = videotoolbox_crf_warning(codec, args.hardware.into(), args.encoder, false)
+    {
+        say!("{note}");
+    }
     let mut job = BatchJob::new(&args.entry, &args.data, &args.output);
     job.studio = studio_document(args.studio.as_deref(), &args.entry, args.composition.as_deref(), extensions)?;
     job.composition = args.composition;
     job.scale = args.scale;
     job.codec = args.codec.map(Codec::from);
-    job.crf = args.quality;
+    job.crf = args.crf;
     job.hardware = args.hardware.into();
     job.backend = args.encoder.backend();
-    job.null_encoder = args.encoder == EncoderArg::Null;
+    job.null_encoder = null_encoder;
     job.renderer = args.renderer.into();
     job.allow_software_gpu = args.allow_software_gpu;
     job.concurrency = args.concurrency;
     job.spherical = args.spherical.map(Into::into);
+    job.system_fonts = args.system_fonts;
     job.skip_existing = args.skip_existing;
     job.keep_going = args.keep_going;
     job.cancel = cancel.clone();
     job.extensions = extensions.clone();
+    system_fonts_note(args.system_fonts);
     let json = args.json;
     let summary = batch::run(&job, |outcome| {
         if json {
@@ -3800,6 +3828,40 @@ fn scale_of(
     if draft { draft_scale(entry, composition, extensions, base * 0.5) } else { Ok(base) }
 }
 
+fn batch_video_only_flag(args: &BatchArgs) -> Option<&'static str> {
+    [(args.codec.is_some(), "--codec"), (args.crf.is_some(), "--crf"), (args.spherical.is_some(), "--spherical")]
+        .into_iter()
+        .find_map(|(given, flag)| given.then_some(flag))
+}
+
+fn videotoolbox_crf_note(codec: Codec, resolved: Hardware, supports_bitrate: bool) -> Option<String> {
+    if resolved != Hardware::VideoToolbox {
+        return None;
+    }
+    // why: hevc-alpha has no software encoder, so the bitrate is its only rate control.
+    let fix = match (codec == Codec::HevcAlpha, supports_bitrate) {
+        (true, true) => "use --bitrate",
+        (true, false) => "drop --crf",
+        (false, true) => "use --bitrate or --hardware software",
+        (false, false) => "use --hardware software",
+    };
+    Some(format!("note: --crf is ignored by VideoToolbox (fixed bitrate); {fix}"))
+}
+
+fn videotoolbox_crf_warning(
+    codec: Codec,
+    hardware: Hardware,
+    encoder: EncoderArg,
+    supports_bitrate: bool,
+) -> Option<String> {
+    // why: VideoToolbox ignores a CRF and encodes at a fixed bitrate.
+    if encoder == EncoderArg::Native {
+        return None;
+    }
+    let resolved = resolve_hardware(codec, hardware).ok()?;
+    videotoolbox_crf_note(codec, resolved, supports_bitrate)
+}
+
 fn video_only_flag(args: &RenderArgs) -> Option<&'static str> {
     [
         (args.codec.is_some(), "--codec"),
@@ -4283,5 +4345,60 @@ mod fast_exit_tests {
             assert_eq!(args.hardware, arg, "{flag}");
             assert_eq!(super::Hardware::from(args.hardware), expected, "{flag}");
         }
+    }
+
+    #[test]
+    fn batch_and_render_align_crf_quality_and_batch_help_mentions_null() {
+        let render_q =
+            Cli::try_parse_from(["supermotion", "render", "video.tsx", "-o", "out.mp4", "--quality", "22"]).unwrap();
+        let super::Cmd::Render(r_args) = render_q.command else { panic!("expected render") };
+        assert_eq!(r_args.crf, Some(22));
+
+        let batch_crf = Cli::try_parse_from([
+            "supermotion",
+            "batch",
+            "video.tsx",
+            "--data",
+            "rows.jsonl",
+            "-o",
+            "out/{id}.mp4",
+            "--crf",
+            "24",
+            "--encoder",
+            "null",
+            "--system-fonts",
+        ])
+        .unwrap();
+        let super::Cmd::Batch(b_args) = batch_crf.command else { panic!("expected batch") };
+        assert_eq!(b_args.crf, Some(24));
+        assert_eq!(b_args.encoder, super::EncoderArg::Null);
+        assert!(b_args.system_fonts);
+
+        let batch_q = Cli::try_parse_from([
+            "supermotion",
+            "batch",
+            "video.tsx",
+            "--data",
+            "rows.jsonl",
+            "-o",
+            "out/{id}.wav",
+            "--quality",
+            "20",
+        ])
+        .unwrap();
+        let super::Cmd::Batch(b_q) = batch_q.command else { panic!("expected batch") };
+        assert_eq!(b_q.crf, Some(20));
+        assert_eq!(super::batch_video_only_flag(&b_q), Some("--crf"));
+
+        let mut cmd = super::command();
+        let batch_sub = cmd.find_subcommand_mut("batch").expect("batch subcommand");
+        let help = batch_sub.render_long_help().to_string();
+        assert!(help.contains("null"), "batch --help must mention null encoder:\n{help}");
+        assert!(help.contains("--crf") && help.contains("--quality"), "batch --help:\n{help}");
+
+        let note = super::videotoolbox_crf_note(super::Codec::H264, super::Hardware::VideoToolbox, false)
+            .expect("VideoToolbox note");
+        assert!(note.contains("--crf is ignored by VideoToolbox"), "{note}");
+        assert!(super::videotoolbox_crf_note(super::Codec::H264, super::Hardware::Software, false).is_none());
     }
 }

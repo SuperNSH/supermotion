@@ -374,10 +374,7 @@ impl<'a> Reader<'a> {
             Ok([width?, height?])
         };
         let kind = integer_of(raw.get("ty"), &format!("{where_} type"), -1)?;
-        let is_adjustment = is_set(raw.get("adjustmentLayer"))
-            || is_set(raw.get("al"))
-            || is_set(raw.get("ad"))
-            || (kind == 5 && raw.get("t").is_none_or(Value::is_null));
+        let is_adjustment = is_set(raw.get("adjustmentLayer")) || is_set(raw.get("al")) || is_set(raw.get("ad"));
         if is_adjustment {
             let sw = size_of(raw, ["sw", "sh"])?;
             let wh = size_of(raw, ["w", "h"])?;

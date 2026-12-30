@@ -1,3 +1,5 @@
+const PI: f32 = 3.141592653589793;
+const HALF_PI: f32 = 1.5707963267948966;
 const TAU: f32 = 6.283185307179586;
 
 const KERNEL: array<vec3f, 16> = array<vec3f, 16>(
@@ -139,6 +141,76 @@ fn fs_ssao(@builtin(position) position: vec4f) -> @location(0) vec4f {
 
     let normal = normalize_or(cross(dp_dx, dp_dy), vec3f(0.0, 0.0, 1.0));
     let noise = fract(52.982918 * fract(0.06711056 * f32(px) + 0.00583715 * f32(py)));
+    let radius = params.settings.x;
+    let bias = params.settings.z;
+    let is_ortho = params.settings.w > 0.5;
+    if params.size.z != 0u {
+        let view_dir = select(normalize_or(-p, vec3f(0.0, 0.0, 1.0)), vec3f(0.0, 0.0, 1.0), is_ortho);
+        let proj_scale = select(params.proj.y * f32(h) * 0.5 / max(-p.z, 1e-4), params.proj.y * f32(h) * 0.5, is_ortho);
+        let screen_radius = clamp(radius * proj_scale, 2.0, 64.0);
+        let max_dist = max(radius * 2.0, 1e-4);
+        var vis_sum = 0.0;
+        for (var s = 0u; s < 4u; s++) {
+            let phi = (noise + f32(s) * 0.25) * PI;
+            let dir = vec2f(cos(phi), sin(phi));
+            let slice_n = normalize_or(cross(vec3f(dir.x, -dir.y, 0.0), view_dir), vec3f(0.0, 1.0, 0.0));
+            let proj_n = normal - slice_n * dot(normal, slice_n);
+            let proj_n_len = length(proj_n);
+            if proj_n_len < 1e-5 {
+                vis_sum += 1.0;
+                continue;
+            }
+            let ortho_dir = normalize_or(cross(view_dir, slice_n), vec3f(1.0, 0.0, 0.0));
+            let cos_n = clamp(dot(proj_n, view_dir) / proj_n_len, -1.0, 1.0);
+            let n_angle = select(-1.0, 1.0, dot(proj_n, ortho_dir) >= 0.0) * acos(cos_n);
+            var h1 = -1.0;
+            var h2 = -1.0;
+            for (var step = 1u; step <= 4u; step++) {
+                let step_px = max(f32(step) * (screen_radius * 0.25), 1.0);
+                let ox = i32(round(dir.x * step_px));
+                let oy = i32(round(dir.y * step_px));
+                let sx1 = px + ox;
+                let sy1 = py + oy;
+                if sx1 >= 0 && sx1 < w && sy1 >= 0 && sy1 < h {
+                    let sd = load_depth(sx1, sy1);
+                    if sd < 1.0 {
+                        let v = view_pos(sx1, sy1, sd) - p;
+                        let dist = length(v);
+                        if dist > 1e-4 && dist < max_dist {
+                            let ratio = dist / max_dist;
+                            let falloff = clamp(1.0 - ratio * ratio, 0.0, 1.0);
+                            let hcos = dot(v / dist, view_dir) - bias;
+                            h1 = max(h1, mix(-1.0, hcos, falloff));
+                        }
+                    }
+                }
+                let sx2 = px - ox;
+                let sy2 = py - oy;
+                if sx2 >= 0 && sx2 < w && sy2 >= 0 && sy2 < h {
+                    let sd = load_depth(sx2, sy2);
+                    if sd < 1.0 {
+                        let v = view_pos(sx2, sy2, sd) - p;
+                        let dist = length(v);
+                        if dist > 1e-4 && dist < max_dist {
+                            let ratio = dist / max_dist;
+                            let falloff = clamp(1.0 - ratio * ratio, 0.0, 1.0);
+                            let hcos = dot(v / dist, view_dir) - bias;
+                            h2 = max(h2, mix(-1.0, hcos, falloff));
+                        }
+                    }
+                }
+            }
+            let a1 = n_angle + max(-acos(clamp(h2, -1.0, 1.0)) - n_angle, -HALF_PI);
+            let a2 = n_angle + min(acos(clamp(h1, -1.0, 1.0)) - n_angle, HALF_PI);
+            let sin_n = sin(n_angle);
+            let vis1 = 0.25 * (-cos(2.0 * a1 - n_angle) + cos_n + 2.0 * a1 * sin_n);
+            let vis2 = 0.25 * (-cos(2.0 * a2 - n_angle) + cos_n + 2.0 * a2 * sin_n);
+            vis_sum += proj_n_len * clamp(vis1 + vis2, 0.0, 1.0);
+        }
+        let visibility = clamp(vis_sum * 0.25, 0.0, 1.0);
+        return vec4f(clamp(1.0 - visibility, 0.0, 1.0), 0.0, 0.0, 1.0);
+    }
+
     let angle = noise * TAU;
     let rvec = vec3f(cos(angle), sin(angle), 0.0);
     var tangent = rvec - normal * dot(normal, rvec);
@@ -149,9 +221,6 @@ fn fs_ssao(@builtin(position) position: vec4f) -> @location(0) vec4f {
     tangent = normalize_or(tangent, vec3f(1.0, 0.0, 0.0));
     let bitangent = cross(normal, tangent);
 
-    let radius = params.settings.x;
-    let bias = params.settings.z;
-    let is_ortho = params.settings.w > 0.5;
     var occlusion = 0.0;
     for (var i = 0u; i < 16u; i++) {
         let k = KERNEL[i];
@@ -209,4 +278,143 @@ fn fs_ssao_blur(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let occ = sum / max(wsum, 1e-4);
     let ao = clamp(1.0 - occ * params.settings.y, 0.0, 1.0);
     return vec4f(ao, ao, ao, 1.0);
+}
+
+fn ssr_normal(px: i32, py: i32, w: i32, h: i32, dc: f32, p: vec3f) -> vec3f {
+    let valid_l = px >= 1;
+    let valid_r = px + 1 < w;
+    let dl = select(1.0, load_depth(px - 1, py), valid_l);
+    let dr = select(1.0, load_depth(px + 1, py), valid_r);
+    let ok_l = valid_l && dl < 1.0;
+    let ok_r = valid_r && dr < 1.0;
+    var dp_dx = vec3f(1e-4, 0.0, 0.0);
+    if ok_l && ok_r {
+        if abs(dr - dc) < abs(dc - dl) {
+            dp_dx = view_pos(px + 1, py, dr) - p;
+        } else {
+            dp_dx = p - view_pos(px - 1, py, dl);
+        }
+    } else if ok_r {
+        dp_dx = view_pos(px + 1, py, dr) - p;
+    } else if ok_l {
+        dp_dx = p - view_pos(px - 1, py, dl);
+    }
+
+    let valid_u = py >= 1;
+    let valid_d = py + 1 < h;
+    let du = select(1.0, load_depth(px, py - 1), valid_u);
+    let dd = select(1.0, load_depth(px, py + 1), valid_d);
+    let ok_u = valid_u && du < 1.0;
+    let ok_d = valid_d && dd < 1.0;
+    var dp_dy = vec3f(0.0, 1e-4, 0.0);
+    if ok_u && ok_d {
+        if abs(du - dc) < abs(dc - dd) {
+            dp_dy = view_pos(px, py - 1, du) - p;
+        } else {
+            dp_dy = p - view_pos(px, py + 1, dd);
+        }
+    } else if ok_u {
+        dp_dy = view_pos(px, py - 1, du) - p;
+    } else if ok_d {
+        dp_dy = p - view_pos(px, py + 1, dd);
+    }
+    return normalize_or(cross(dp_dx, dp_dy), vec3f(0.0, 0.0, 1.0));
+}
+
+@fragment
+fn fs_ssr(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let px = i32(position.x);
+    let py = i32(position.y);
+    let w = i32(params.size.x);
+    let h = i32(params.size.y);
+    let center = textureLoad(occ_tex, vec2i(px, py), 0);
+    let strength = clamp(params.settings.x, 0.0, 1.0);
+    let dc = load_depth(px, py);
+    if dc >= 1.0 || center.w <= 0.0 || strength <= 0.0 {
+        return center;
+    }
+    let is_ortho = params.settings.w > 0.5;
+    let p = view_pos(px, py, dc);
+    let view_dir = select(normalize_or(-p, vec3f(0.0, 0.0, 1.0)), vec3f(0.0, 0.0, 1.0), is_ortho);
+    let raw_n = ssr_normal(px, py, w, h, dc, p);
+    let n = select(raw_n, -raw_n, dot(raw_n, view_dir) < 0.0);
+    let refl = normalize_or(reflect(-view_dir, n), n);
+    let max_dist = max(params.settings.y, 0.1);
+    let step_len = max_dist / 32.0;
+    let thickness = max(step_len * 1.5, abs(p.z) * 0.03);
+    let origin = p + n * max(abs(p.z) * 0.01, 0.01);
+    let jitter = fract(52.982918 * fract(0.06711056 * f32(px) + 0.00583715 * f32(py)));
+    var prev_p = origin;
+    var hit = false;
+    var hit_x = px;
+    var hit_y = py;
+    var hit_uv = vec2f(0.5);
+    var hit_dist = max_dist;
+    for (var i = 1u; i <= 32u; i++) {
+        let dist = step_len * (f32(i) - 0.5 + 0.5 * jitter);
+        let ray_p = origin + refl * dist;
+        if !is_ortho && ray_p.z >= -0.01 {
+            break;
+        }
+        let suv = project_uv(ray_p);
+        if suv.x < 0.0 || suv.x >= 1.0 || suv.y < 0.0 || suv.y >= 1.0 {
+            break;
+        }
+        let sx = clamp(i32(floor(suv.x * f32(w))), 0, w - 1);
+        let sy = clamp(i32(floor(suv.y * f32(h))), 0, h - 1);
+        if sx != px || sy != py {
+            let sd = load_depth(sx, sy);
+            if sd < 1.0 {
+                let scene_z = view_z(sd);
+                let diff = scene_z - ray_p.z;
+                if diff > 0.0 && diff < thickness {
+                    var lo = prev_p;
+                    var hi = ray_p;
+                    hit_x = sx;
+                    hit_y = sy;
+                    hit_uv = suv;
+                    hit_dist = dist;
+                    for (var b = 0u; b < 4u; b++) {
+                        let mid = (lo + hi) * 0.5;
+                        let muv = project_uv(mid);
+                        if muv.x >= 0.0 && muv.x < 1.0 && muv.y >= 0.0 && muv.y < 1.0 {
+                            let mx = clamp(i32(floor(muv.x * f32(w))), 0, w - 1);
+                            let my = clamp(i32(floor(muv.y * f32(h))), 0, h - 1);
+                            let md = load_depth(mx, my);
+                            if md < 1.0 && view_z(md) > mid.z {
+                                hi = mid;
+                                hit_x = mx;
+                                hit_y = my;
+                                hit_uv = muv;
+                                hit_dist = length(mid - origin);
+                            } else {
+                                lo = mid;
+                            }
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        prev_p = ray_p;
+    }
+    if !hit {
+        return center;
+    }
+    let hit_rad = textureLoad(occ_tex, vec2i(hit_x, hit_y), 0);
+    if hit_rad.w <= 0.0 {
+        return center;
+    }
+    let edge = min(min(hit_uv.x, 1.0 - hit_uv.x), min(hit_uv.y, 1.0 - hit_uv.y));
+    let edge_fade = smoothstep(0.0, 0.1, edge);
+    let dist_fade = 1.0 - clamp(hit_dist / max_dist, 0.0, 1.0);
+    let fresnel = mix(0.35, 1.0, pow(1.0 - clamp(dot(n, view_dir), 0.0, 1.0), 3.0));
+    let weight = clamp(strength * fresnel * edge_fade * dist_fade, 0.0, 1.0);
+    let base_col = center.xyz / center.w;
+    let hit_col = hit_rad.xyz / hit_rad.w;
+    let blended = mix(base_col, hit_col, weight);
+    return vec4f(blended * center.w, center.w);
 }

@@ -93,7 +93,7 @@ struct SurfaceMap {
 @group(1) @binding(9) var ao_map: texture_2d<f32>;
 @group(1) @binding(10) var ao_sampler: sampler;
 @group(1) @binding(11) var surface_textures: texture_2d_array<f32>;
-@group(1) @binding(12) var<uniform> surface_maps: array<SurfaceMap, 12>;
+@group(1) @binding(12) var<uniform> surface_maps: array<SurfaceMap, 15>;
 @group(2) @binding(0) var transmission_map: texture_2d<f32>;
 @group(2) @binding(1) var transmission_sampler: sampler;
 
@@ -939,6 +939,7 @@ fn shade_rect_area(
     irid_thickness: f32,
     f90: f32,
     coat_specular: f32,
+    has_gradient_map: bool,
 ) -> vec3f {
     let light_pos = light.vector.xyz;
     let right = light.axis.xyz;
@@ -1015,12 +1016,15 @@ fn shade_rect_area(
     let half_diff = normalize_or(to_diff + view, vec3f(0.0));
     let vh_diff = max(dot(view, half_diff), 0.0);
     let f_diff_pow5 = pow5(1.0 - vh_diff);
-    let is_toon = toon_steps >= 2u;
+    let is_toon = toon_steps >= 2u || has_gradient_map;
     let has_sheen = sheen > 0.0;
     let has_iridescence = iridescence > 0.0;
     var diffuse = vec3f(0.0);
     if is_toon {
-        let q_ff = quantize_toon(form_factor, f32(toon_steps));
+        var q_ff = quantize_toon(form_factor, f32(toon_steps));
+        if has_gradient_map {
+            q_ff = sample_placed(surface_textures, surface_maps[GRADIENT_MAP], vec2f(clamp(form_factor, 0.0, 1.0), 0.5)).x;
+        }
         diffuse = (vec3f(1.0) - f0) * diffuse_div_pi * q_ff;
     } else {
         var fresnel_diff = f0 + (vec3f(f90) - f0) * f_diff_pow5;
@@ -1181,6 +1185,8 @@ fn shade(
     receive: bool,
     transmission: f32,
     layers: Layers,
+    light_map_contrib: vec3f,
+    has_gradient_map: bool,
 ) -> vec3f {
     let view = normalize_or(frame.eye.xyz - position, vec3f(0.0, 0.0, 1.0));
     let nv = max(dot(normal, view), 1e-4);
@@ -1227,7 +1233,7 @@ fn shade(
         let max_sheen = min(max(sheen_color.x, max(sheen_color.y, sheen_color.z)), 1.0);
         sheen_atten = 1.0 - 0.15 * sheen * max_sheen * rim_factor;
     }
-    let is_toon = toon_steps >= 2u;
+    let is_toon = toon_steps >= 2u || has_gradient_map;
     let toon_f = f32(toon_steps);
     let anisotropy = clamp(anisotropy_raw, 0.0, 1.0);
     let has_aniso = anisotropy > 0.0;
@@ -1257,7 +1263,7 @@ fn shade(
     let irid_ior = clamp(irid_ior_raw, 1.0, 2.5);
     let irid_thickness = clamp(irid_thickness_raw, 0.0, 1200.0);
     var color = vec3f(0.0);
-    var indirect_diffuse = frame.ambient.xyz;
+    var indirect_diffuse = frame.ambient.xyz + light_map_contrib;
     for (var index = 0u; index < frame.info.x; index++) {
         let light = frame.lights[index];
         if light.kind.x > 2.5 {
@@ -1304,6 +1310,7 @@ fn shade(
                 irid_thickness,
                 f90,
                 coat_specular,
+                has_gradient_map,
             );
             continue;
         }
@@ -1373,7 +1380,10 @@ fn shade(
             }
             color += contrib * radiance * (nl * visibility);
         } else if is_toon {
-            let toon_nl = quantize_toon(nl, toon_f);
+            var toon_nl = quantize_toon(nl, toon_f);
+            if has_gradient_map {
+                toon_nl = sample_placed(surface_textures, surface_maps[GRADIENT_MAP], vec2f(clamp(nl, 0.0, 1.0), 0.5)).x;
+            }
             let diffuse = (vec3f(1.0) - f0) * diffuse_div_pi * diffuse_scale * toon_nl;
             let gloss = clamp((0.8 - roughness) / 0.8, 0.0, 1.0);
             let spec_edge = 1.0 - 0.04 - roughness * 0.08;
@@ -1635,6 +1645,8 @@ fn shade_opaque(input: VertexOut, normal: vec3f) -> vec4f {
         receive,
         0.0,
         dielectric_layers(draw.specular.xyz, draw.specular.w, normal),
+        vec3f(0.0),
+        false,
     );
     shaded += subsurface_light(input.world, normal, albedo, draw.surface.x, 0.0, draw.transmission.z);
     if frame.fog.w > 0.0 {
@@ -1713,6 +1725,7 @@ fn shade_no_coat(
                 380.0,
                 1.0,
                 1.0,
+                false,
             );
             continue;
         }
@@ -1866,6 +1879,8 @@ fn shade_plain(world: vec3f, normal: vec3f) -> vec4f {
         receive,
         0.0,
         dielectric_layers(draw.specular.xyz, draw.specular.w, normal),
+        vec3f(0.0),
+        false,
     );
     shaded += subsurface_light(world, normal, draw.color.xyz, draw.surface.x, 0.0, draw.transmission.z);
     if frame.fog.w > 0.0 {
@@ -1986,6 +2001,8 @@ fn shade_transparent(input: VertexOut, normal: vec3f) -> vec4f {
         receive,
         0.0,
         dielectric_layers(draw.specular.xyz, draw.specular.w, normal),
+        vec3f(0.0),
+        false,
     );
     shaded += subsurface_light(input.world, normal, albedo, draw.surface.x, 0.0, draw.transmission.z);
     if frame.fog.w > 0.0 {
@@ -2112,6 +2129,9 @@ const TRANSMISSION_MAP: u32 = 8u;
 const THICKNESS_MAP: u32 = 9u;
 const SPECULAR_MAP: u32 = 10u;
 const SPECULAR_COLOR_MAP: u32 = 11u;
+const ALPHA_MAP: u32 = 12u;
+const LIGHT_MAP: u32 = 13u;
+const GRADIENT_MAP: u32 = 14u;
 
 const MAP_PRESENT: u32 = 1u;
 const MAP_NEAREST: u32 = 2u;
@@ -2267,10 +2287,14 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
         let t = clamp((0.5 - d) / (0.5 - 0.32), 0.0, 1.0);
         alpha *= t * t * (3.0 - 2.0 * t);
     }
+    let mapped = (draw.flags.w & 0x200000u) != 0u;
     if (draw.flags.w & 1u) != 0u {
         let texel = projected_texel(albedo_map, albedo_sampler, input, safe_uv, draw.uv_repeat_0.xy, draw.uv_xform_albedo);
         albedo *= texel.xyz;
         alpha *= texel.w;
+    }
+    if mapped && surface_map_bits(ALPHA_MAP) != 0u {
+        alpha *= sample_surface(ALPHA_MAP, safe_uv, safe_uv1).y;
     }
     if draw.flags.x == 1u {
         alpha = 1.0;
@@ -2355,7 +2379,6 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
             ao = textureSampleLevel(ao_map, ao_sampler, uv, 0.0).x * strength + (1.0 - strength);
         }
         let receive = (draw.flags.w & 4u) == 0u;
-        let mapped = (draw.flags.w & 0x200000u) != 0u;
         var coat = draw.coat.x;
         var coat_roughness = draw.coat.y;
         var coat_normal = normal;
@@ -2370,6 +2393,8 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
         var anisotropy_direction = draw.aniso.yz;
         var tangent_uvs = 0u;
         var specular = draw.specular;
+        var light_map_contrib = vec3f(0.0);
+        var has_gradient_map = false;
         if mapped {
             if surface_map_bits(CLEARCOAT_MAP) != 0u {
                 coat *= sample_surface(CLEARCOAT_MAP, safe_uv, safe_uv1).x;
@@ -2426,6 +2451,10 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
             if surface_map_bits(SPECULAR_COLOR_MAP) != 0u {
                 specular = vec4f(specular.xyz * sample_surface(SPECULAR_COLOR_MAP, safe_uv, safe_uv1).xyz, specular.w);
             }
+            if surface_map_bits(LIGHT_MAP) != 0u {
+                light_map_contrib = sample_surface(LIGHT_MAP, safe_uv, safe_uv1).xyz * draw.extra_params.x;
+            }
+            has_gradient_map = surface_map_bits(GRADIENT_MAP) != 0u;
         }
         if SURFACE_HOOKED {
             let given = Surface(albedo, alpha, roughness, metalness, emissive, normal);
@@ -2486,6 +2515,8 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
             receive,
             transmission,
             layers,
+            light_map_contrib,
+            has_gradient_map,
         );
         if split_coat {
             shaded += shade(
@@ -2511,6 +2542,8 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
                 receive,
                 transmission,
                 dielectric_layers(vec3f(0.0), 0.0, coat_normal),
+                vec3f(0.0),
+                false,
             );
         }
         shaded += subsurface_light(input.world, normal, albedo, metalness, transmission, thickness);

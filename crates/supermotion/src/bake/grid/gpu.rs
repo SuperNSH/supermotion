@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::sync::OnceLock;
 
 use super::{Scene, reaction, ripple, smoke};
@@ -25,7 +26,7 @@ struct Params {
     channels: u32,
     frame_word_offset: u32,
     phase: u32,
-    pad0: u32,
+    event_offset: u32,
     low_color: vec4<f32>,
     diff_color: vec4<f32>,
 }
@@ -72,10 +73,10 @@ fn cs_ripple_spread(@builtin(global_invocation_id) gid: vec3<u32>) {
     let h = params.height;
     let x = gid.x;
     let y = gid.y;
-    let up = select(0u, y - 1u, y > 0u) * w;
+    let up = (max(y, 1u) - 1u) * w;
     let down = min(y + 1u, h - 1u) * w;
     let mid = y * w;
-    let left = select(0u, x - 1u, x > 0u);
+    let left = max(x, 1u) - 1u;
     let right = min(x + 1u, w - 1u);
     let at = mid + x;
     let sides = f_in_a[up + x] + f_in_a[down + x] + f_in_a[mid + left] + f_in_a[mid + right];
@@ -93,7 +94,7 @@ fn cs_ripple_events(@builtin(global_invocation_id) gid: vec3<u32>) {
     let at = gid.y * params.width + gid.x;
     var val = f_rw_a[at];
     for (var i = 0u; i < params.event_count; i++) {
-        let ev = events[i];
+        let ev = events[params.event_offset + i];
         if (col >= ev.x0 && col < ev.x1 && row >= ev.y0 && row < ev.y1) {
             let dx = f32(col) + 0.5 - ev.cx;
             let dy = f32(row) + 0.5 - ev.cy;
@@ -117,10 +118,10 @@ fn cs_reaction_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let h = params.height;
     let x = gid.x;
     let y = gid.y;
-    let up = select(0u, y - 1u, y > 0u) * w;
+    let up = (max(y, 1u) - 1u) * w;
     let down = min(y + 1u, h - 1u) * w;
     let mid = y * w;
-    let left = select(0u, x - 1u, x > 0u);
+    let left = max(x, 1u) - 1u;
     let right = min(x + 1u, w - 1u);
     let at = mid + x;
     let cu = f_in_a[at];
@@ -148,7 +149,7 @@ fn cs_reaction_events(@builtin(global_invocation_id) gid: vec3<u32>) {
     let at = gid.y * params.width + gid.x;
     var val = f_rw_b[at];
     for (var i = 0u; i < params.event_count; i++) {
-        let ev = events[i];
+        let ev = events[params.event_offset + i];
         if (col >= ev.x0 && col < ev.x1 && row >= ev.y0 && row < ev.y1) {
             let dx = f32(col) + 0.5 - ev.cx;
             let dy = f32(row) + 0.5 - ev.cy;
@@ -172,7 +173,7 @@ fn cs_smoke_obstacles_buoyancy(@builtin(global_invocation_id) gid: vec3<u32>) {
     var dens = f_rw_a[at];
     var vel = v_rw[at];
     for (var i = 0u; i < params.event_count; i++) {
-        let ev = events[i];
+        let ev = events[params.event_offset + i];
         if (col >= ev.x0 && col < ev.x1 && row >= ev.y0 && row < ev.y1) {
             let dx = f32(col) + 0.5 - ev.cx;
             let dy = f32(row) + 0.5 - ev.cy;
@@ -249,10 +250,22 @@ fn cs_smoke_divergence(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = gid.x;
     let y = gid.y;
     let at = y * w + x;
-    let left = select(0.0, v_in[at - 1u].x, x > 0u);
-    let right = select(0.0, v_in[at + 1u].x, x + 1u < w);
-    let up = select(0.0, v_in[at - w].y, y > 0u);
-    let down = select(0.0, v_in[at + w].y, y + 1u < h);
+    var left = 0.0;
+    if (x > 0u) {
+        left = v_in[at - 1u].x;
+    }
+    var right = 0.0;
+    if (x + 1u < w) {
+        right = v_in[at + 1u].x;
+    }
+    var up = 0.0;
+    if (y > 0u) {
+        up = v_in[at - w].y;
+    }
+    var down = 0.0;
+    if (y + 1u < h) {
+        down = v_in[at + w].y;
+    }
     f_rw_a[at] = 0.5 * (right - left + down - up);
 }
 
@@ -309,10 +322,22 @@ fn cs_smoke_vel_update(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let center_p = f_in_b[at];
-    let left_p = select(center_p, f_in_b[at - 1u], x > 0u && u_in[at - 1u] == 0u);
-    let right_p = select(center_p, f_in_b[at + 1u], x + 1u < w && u_in[at + 1u] == 0u);
-    let up_p = select(center_p, f_in_b[at - w], y > 0u && u_in[at - w] == 0u);
-    let down_p = select(center_p, f_in_b[at + w], y + 1u < h && u_in[at + w] == 0u);
+    var left_p = center_p;
+    if (x > 0u && u_in[at - 1u] == 0u) {
+        left_p = f_in_b[at - 1u];
+    }
+    var right_p = center_p;
+    if (x + 1u < w && u_in[at + 1u] == 0u) {
+        right_p = f_in_b[at + 1u];
+    }
+    var up_p = center_p;
+    if (y > 0u && u_in[at - w] == 0u) {
+        up_p = f_in_b[at - w];
+    }
+    var down_p = center_p;
+    if (y + 1u < h && u_in[at + w] == 0u) {
+        down_p = f_in_b[at + w];
+    }
     var vel = v_rw[at];
     vel.x -= 0.5 * (right_p - left_p);
     vel.y -= 0.5 * (down_p - up_p);
@@ -387,7 +412,7 @@ struct GridParams {
     channels: u32,
     frame_word_offset: u32,
     phase: u32,
-    pad0: u32,
+    event_offset: u32,
     low_color: [f32; 4],
     diff_color: [f32; 4],
 }
@@ -407,7 +432,7 @@ impl GridParams {
             self.channels,
             self.frame_word_offset,
             self.phase,
-            self.pad0,
+            self.event_offset,
             self.low_color[0].to_bits(),
             self.low_color[1].to_bits(),
             self.low_color[2].to_bits(),
@@ -480,7 +505,7 @@ pub(crate) fn device_supports_compute(device: &wgpu::Device) -> bool {
         && limits.max_compute_workgroup_size_x >= WORKGROUP
         && limits.max_compute_workgroup_size_y >= WORKGROUP
         && limits.max_compute_workgroup_size_x >= 64
-        && limits.max_storage_buffer_binding_size >= 16
+        && limits.max_storage_buffer_binding_size >= 64
 }
 
 pub(crate) fn backend_tag() -> Option<String> {
@@ -516,13 +541,14 @@ impl GridPipelines {
             label: Some("supermotion grid compute"),
             source: wgpu::ShaderSource::Wgsl(SHADER_WGSL.into()),
         });
+        let params_size = NonZeroU64::new(std::mem::size_of::<GridParams>() as u64);
         let uniform = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
+                has_dynamic_offset: true,
+                min_binding_size: params_size,
             },
             count: None,
         };
@@ -623,6 +649,114 @@ impl<'a> GpuTarget<'a> {
                 .map(|_| ())
                 .map_err(|e| Error::invalid(format!("gridSim GPU wait: {e}")))
         }
+    }
+}
+
+struct ChunkBuffers {
+    uniform_stride: u32,
+    max_buffer_size: u64,
+    max_storage_bytes: u64,
+    params_cap: u64,
+    params_buf: wgpu::Buffer,
+    events_cap: u64,
+    events_buf: wgpu::Buffer,
+    g0: wgpu::BindGroup,
+    params_data: Vec<u8>,
+    events: Vec<GridEvent>,
+}
+
+impl ChunkBuffers {
+    fn new(device: &wgpu::Device, pipelines: &GridPipelines, initial_slots: usize, initial_events: usize) -> Self {
+        let limits = device.limits();
+        let align = limits.min_uniform_buffer_offset_alignment.max(32);
+        let raw_size = std::mem::size_of::<GridParams>() as u32;
+        let uniform_stride = raw_size.div_ceil(align) * align;
+        let params_cap = (initial_slots.max(4) as u64 * u64::from(uniform_stride)).max(u64::from(uniform_stride));
+        let events_cap = (initial_events.max(64) * std::mem::size_of::<GridEvent>()) as u64;
+        let params_buf =
+            make_buffer(device, "grid params", params_cap, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        let events_buf =
+            make_buffer(device, "grid events", events_cap, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+        let g0 = make_g0(device, pipelines, &params_buf, &events_buf);
+        Self {
+            uniform_stride,
+            max_buffer_size: limits.max_buffer_size,
+            max_storage_bytes: limits.max_storage_buffer_binding_size,
+            params_cap,
+            params_buf,
+            events_cap,
+            events_buf,
+            g0,
+            params_data: Vec::with_capacity(params_cap as usize),
+            events: Vec::with_capacity(initial_events.max(64)),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.params_data.clear();
+        self.events.clear();
+    }
+
+    fn push_params(&mut self, params: GridParams) -> Result<u32, Error> {
+        let offset = self.params_data.len();
+        let next = offset + self.uniform_stride as usize;
+        if next as u64 > self.max_buffer_size || offset > u32::MAX as usize {
+            return Err(Error::invalid("gridSim GPU: uniform batch exceeds device buffer limit"));
+        }
+        self.params_data.extend_from_slice(&params.to_bytes());
+        self.params_data.resize(next, 0);
+        Ok(offset as u32)
+    }
+
+    fn push_events(&mut self, step_events: &[GridEvent]) -> Result<(u32, u32), Error> {
+        let start = self.events.len();
+        let next_bytes = ((start + step_events.len()) * std::mem::size_of::<GridEvent>()) as u64;
+        if next_bytes > self.max_storage_bytes || start + step_events.len() > u32::MAX as usize {
+            return Err(Error::invalid("gridSim GPU: event batch exceeds device storage limit"));
+        }
+        self.events.extend_from_slice(step_events);
+        Ok((start as u32, step_events.len() as u32))
+    }
+
+    fn events_would_fit(&self, additional: usize) -> bool {
+        let next_bytes = ((self.events.len() + additional) * std::mem::size_of::<GridEvent>()) as u64;
+        next_bytes <= self.max_storage_bytes
+    }
+
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pipelines: &GridPipelines) -> Result<(), Error> {
+        let mut rebind = false;
+        let params_needed = self.params_data.len() as u64;
+        if params_needed > self.params_cap {
+            if params_needed > self.max_buffer_size {
+                return Err(Error::invalid("gridSim GPU: uniform buffer exceeds device limit"));
+            }
+            let new_cap = (self.params_cap * 2).max(params_needed).min(self.max_buffer_size);
+            self.params_buf =
+                make_buffer(device, "grid params", new_cap, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+            self.params_cap = new_cap;
+            rebind = true;
+        }
+        let events_needed = (self.events.len() * std::mem::size_of::<GridEvent>()) as u64;
+        if events_needed > self.events_cap {
+            if events_needed > self.max_storage_bytes {
+                return Err(Error::invalid("gridSim GPU: event buffer exceeds device limit"));
+            }
+            let new_cap = (self.events_cap * 2).max(events_needed).min(self.max_storage_bytes);
+            self.events_buf =
+                make_buffer(device, "grid events", new_cap, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+            self.events_cap = new_cap;
+            rebind = true;
+        }
+        if rebind {
+            self.g0 = make_g0(device, pipelines, &self.params_buf, &self.events_buf);
+        }
+        if !self.params_data.is_empty() {
+            queue.write_buffer(&self.params_buf, 0, &self.params_data);
+        }
+        if !self.events.is_empty() {
+            queue.write_buffer(&self.events_buf, 0, &events_to_bytes(&self.events));
+        }
+        Ok(())
     }
 }
 
@@ -734,11 +868,19 @@ fn make_g0(
     params_buf: &wgpu::Buffer,
     events_buf: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
+    let params_size = NonZeroU64::new(std::mem::size_of::<GridParams>() as u64);
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("gridSim g0"),
         layout: &pipelines.g0_layout,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: params_buf,
+                    offset: 0,
+                    size: params_size,
+                }),
+            },
             wgpu::BindGroupEntry { binding: 1, resource: events_buf.as_entire_binding() },
         ],
     })
@@ -800,6 +942,7 @@ fn pack_into_slice(
     target: &GpuTarget<'_>,
     encoder: &mut wgpu::CommandEncoder,
     g0: &wgpu::BindGroup,
+    param_offset: u32,
     g1: &wgpu::BindGroup,
     g2: &wgpu::BindGroup,
     g3: &wgpu::BindGroup,
@@ -808,21 +951,20 @@ fn pack_into_slice(
     let mut pass = encoder
         .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gridSim pack"), timestamp_writes: None });
     pass.set_pipeline(&target.pipelines.pack_output);
-    pass.set_bind_group(0, g0, &[]);
+    pass.set_bind_group(0, g0, &[param_offset]);
     pass.set_bind_group(1, g1, &[]);
     pass.set_bind_group(2, g2, &[]);
     pass.set_bind_group(3, g3, &[]);
     pass.dispatch_workgroups(workgroups.div_ceil(64), 1, 1);
 }
 
-fn readback_bytes(
+fn submit_and_readback_chunk(
     target: &GpuTarget<'_>,
+    mut encoder: wgpu::CommandEncoder,
     src: &wgpu::Buffer,
     staging: &wgpu::Buffer,
     byte_len: u64,
 ) -> Result<Vec<u8>, Error> {
-    let mut encoder =
-        target.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gridSim readback") });
     encoder.copy_buffer_to_buffer(src, 0, staging, 0, byte_len);
     let sub = target.submit(encoder.finish());
     let slice = staging.slice(..byte_len);
@@ -928,6 +1070,11 @@ fn run_with_target(
     }
 }
 
+enum RippleOp {
+    Step { param_offset: u32, read_a: bool, has_events: bool },
+    Pack { param_offset: u32, read_a: bool },
+}
+
 fn run_ripple(
     target: &GpuTarget<'_>,
     scene: &Scene,
@@ -954,20 +1101,9 @@ fn run_ripple(
     let staging =
         make_buffer(device, "grid staging", out_bytes, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
 
-    let max_events = (scene.obstacles.len() * 2 + 64).max(128);
-    let params_buf = make_buffer(
-        device,
-        "grid params",
-        std::mem::size_of::<GridParams>() as u64,
-        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-    );
-    let events_buf = make_buffer(
-        device,
-        "grid events",
-        (max_events * std::mem::size_of::<GridEvent>()) as u64,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-    );
-    let g0 = make_g0(device, target.pipelines, &params_buf, &events_buf);
+    let initial_slots = (chunk_frames * (scene.steps + 1) + 1) as usize;
+    let initial_events = (scene.obstacles.len() * 2 + 64).max(128);
+    let mut chunk = ChunkBuffers::new(device, target.pipelines, initial_slots, initial_events);
 
     let g1_spread_a = make_g1(device, target.pipelines, &buf_a, &d.f_rw, &d.v_ro, &d.v_rw);
     let g2_spread_b = make_g2(device, target.pipelines, &d.f2_ro, &buf_b);
@@ -986,7 +1122,7 @@ fn run_ripple(
     let pack_count = if channels == 4 { cells } else { cells.div_ceil(4) };
 
     let mut now_is_a = true;
-    let mut base_params = GridParams {
+    let base_params = GridParams {
         width: w,
         height: h,
         cells,
@@ -998,29 +1134,90 @@ fn run_ripple(
         channels,
         frame_word_offset: 0,
         phase: 0,
-        pad0: 0,
+        event_offset: 0,
         low_color,
         diff_color,
     };
 
-    let mut frames_in_chunk;
-    let mut events = Vec::new();
+    let mut ops = Vec::with_capacity(initial_slots);
+    let mut frames_in_chunk = 0u32;
+    let mut progress_frames = Vec::with_capacity(chunk_frames as usize);
+    let mut step_events = Vec::new();
 
-    {
-        queue.write_buffer(&params_buf, 0, &base_params.to_bytes());
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ripple f0") });
-        pack_into_slice(target, &mut encoder, &g0, &g1_spread_a, &g2_dummy, &g3_out, pack_count);
-        let sub = target.submit(encoder.finish());
-        target.wait(sub)?;
-        frames_in_chunk = 1u32;
+    let flush = |chunk: &mut ChunkBuffers,
+                 ops: &mut Vec<RippleOp>,
+                 frames_in_chunk: &mut u32,
+                 progress_frames: &mut Vec<u32>,
+                 out: &mut Vec<u8>|
+     -> Result<(), Error> {
+        if *frames_in_chunk == 0 {
+            return Ok(());
+        }
+        chunk.upload(device, queue, target.pipelines)?;
+        let mut encoder =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ripple chunk") });
+        for op in ops.drain(..) {
+            match op {
+                RippleOp::Step { param_offset, read_a, has_events } => {
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("ripple spread"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&target.pipelines.ripple_spread);
+                        pass.set_bind_group(0, &chunk.g0, &[param_offset]);
+                        pass.set_bind_group(1, if read_a { &g1_spread_a } else { &g1_spread_b }, &[]);
+                        pass.set_bind_group(2, if read_a { &g2_spread_b } else { &g2_spread_a }, &[]);
+                        pass.set_bind_group(3, &g3_dummy, &[]);
+                        pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    }
+                    if has_events {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("ripple events"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&target.pipelines.ripple_events);
+                        pass.set_bind_group(0, &chunk.g0, &[param_offset]);
+                        pass.set_bind_group(1, if read_a { &g1_ev_b } else { &g1_ev_a }, &[]);
+                        pass.set_bind_group(2, &g2_dummy, &[]);
+                        pass.set_bind_group(3, &g3_dummy, &[]);
+                        pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    }
+                }
+                RippleOp::Pack { param_offset, read_a } => {
+                    pack_into_slice(
+                        target,
+                        &mut encoder,
+                        &chunk.g0,
+                        param_offset,
+                        if read_a { &g1_spread_a } else { &g1_spread_b },
+                        &g2_dummy,
+                        &g3_out,
+                        pack_count,
+                    );
+                }
+            }
+        }
+        let copy_bytes = (*frames_in_chunk as usize * words_per_frame * 4) as u64;
+        let raw = submit_and_readback_chunk(target, encoder, &out_buf, &staging, copy_bytes)?;
+        decode_frames(&raw, *frames_in_chunk as usize, words_per_frame, bytes_per_frame, out);
+        chunk.clear();
+        *frames_in_chunk = 0;
+        for done in progress_frames.drain(..) {
+            progress(done);
+        }
+        Ok(())
+    };
+
+    if frames > 0 {
+        let off = chunk.push_params(base_params)?;
+        ops.push(RippleOp::Pack { param_offset: off, read_a: true });
+        frames_in_chunk = 1;
     }
 
     for frame in 1..frames {
         if frames_in_chunk >= chunk_frames {
-            let copy_bytes = (frames_in_chunk as usize * words_per_frame * 4) as u64;
-            let raw = readback_bytes(target, &out_buf, &staging, copy_bytes)?;
-            decode_frames(&raw, frames_in_chunk as usize, words_per_frame, bytes_per_frame, &mut out);
-            frames_in_chunk = 0;
+            flush(&mut chunk, &mut ops, &mut frames_in_chunk, &mut progress_frames, &mut out)?;
         }
         for part in 0..scene.steps {
             if cancelled() {
@@ -1028,17 +1225,35 @@ fn run_ripple(
             }
             let time = |p: u32| f64::from(frame - 1) + f64::from(p) / f64::from(scene.steps);
             let [from_t, to_t] = [time(part), time(part + 1)];
-            events.clear();
+            step_events.clear();
             for obstacle in &scene.obstacles {
                 let (from, to) = (obstacle.at(from_t), obstacle.at(to_t));
                 if from != to {
                     let reach = obstacle.radius + 0.5;
-                    events.push(make_event(EVENT_RIPPLE_DISP, scene, to, reach, reach, -ripple::PUSH, [0.0; 2], 0.0));
-                    events.push(make_event(EVENT_RIPPLE_DISP, scene, from, reach, reach, ripple::PUSH, [0.0; 2], 0.0));
+                    step_events.push(make_event(
+                        EVENT_RIPPLE_DISP,
+                        scene,
+                        to,
+                        reach,
+                        reach,
+                        -ripple::PUSH,
+                        [0.0; 2],
+                        0.0,
+                    ));
+                    step_events.push(make_event(
+                        EVENT_RIPPLE_DISP,
+                        scene,
+                        from,
+                        reach,
+                        reach,
+                        ripple::PUSH,
+                        [0.0; 2],
+                        0.0,
+                    ));
                 }
             }
             for drop in sim.next_drops(scene) {
-                events.push(make_event(
+                step_events.push(make_event(
                     EVENT_RIPPLE_DROP,
                     scene,
                     [drop[0], drop[1]],
@@ -1053,68 +1268,35 @@ fn run_ripple(
             if let Some(message) = INJECTED_FAILURE.with(std::cell::Cell::get) {
                 return Err(Error::invalid(message));
             }
-            if events.len() > max_events {
-                return Err(Error::invalid("gridSim GPU: event buffer overflow"));
+            if !chunk.events_would_fit(step_events.len()) && frames_in_chunk > 0 {
+                flush(&mut chunk, &mut ops, &mut frames_in_chunk, &mut progress_frames, &mut out)?;
             }
-            base_params.event_count = events.len() as u32;
-            queue.write_buffer(&params_buf, 0, &base_params.to_bytes());
-            if !events.is_empty() {
-                queue.write_buffer(&events_buf, 0, &events_to_bytes(&events));
-            }
-            let mut encoder =
-                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ripple step") });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("ripple spread"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&target.pipelines.ripple_spread);
-                pass.set_bind_group(0, &g0, &[]);
-                pass.set_bind_group(1, if now_is_a { &g1_spread_a } else { &g1_spread_b }, &[]);
-                pass.set_bind_group(2, if now_is_a { &g2_spread_b } else { &g2_spread_a }, &[]);
-                pass.set_bind_group(3, &g3_dummy, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
+            let (event_offset, event_count) = chunk.push_events(&step_events)?;
+            let step_params = GridParams { event_count, event_offset, ..base_params };
+            let param_offset = chunk.push_params(step_params)?;
+            let read_a = now_is_a;
             now_is_a = !now_is_a;
-            if !events.is_empty() {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("ripple events"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&target.pipelines.ripple_events);
-                pass.set_bind_group(0, &g0, &[]);
-                pass.set_bind_group(1, if now_is_a { &g1_ev_a } else { &g1_ev_b }, &[]);
-                pass.set_bind_group(2, &g2_dummy, &[]);
-                pass.set_bind_group(3, &g3_dummy, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            let _ = target.submit(encoder.finish());
+            ops.push(RippleOp::Step { param_offset, read_a, has_events: event_count > 0 });
         }
-        base_params.frame_word_offset = frames_in_chunk * words_per_frame as u32;
-        base_params.event_count = 0;
-        base_params.phase = 0;
-        queue.write_buffer(&params_buf, 0, &base_params.to_bytes());
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ripple pack") });
-        pack_into_slice(
-            target,
-            &mut encoder,
-            &g0,
-            if now_is_a { &g1_spread_a } else { &g1_spread_b },
-            &g2_dummy,
-            &g3_out,
-            pack_count,
-        );
-        let sub = target.submit(encoder.finish());
-        target.wait(sub)?;
+        let pack_params = GridParams {
+            frame_word_offset: frames_in_chunk * words_per_frame as u32,
+            event_count: 0,
+            event_offset: 0,
+            phase: 0,
+            ..base_params
+        };
+        let pack_offset = chunk.push_params(pack_params)?;
+        ops.push(RippleOp::Pack { param_offset: pack_offset, read_a: now_is_a });
         frames_in_chunk += 1;
-        progress(frame + 1);
+        progress_frames.push(frame + 1);
     }
-    if frames_in_chunk > 0 {
-        let copy_bytes = (frames_in_chunk as usize * words_per_frame * 4) as u64;
-        let raw = readback_bytes(target, &out_buf, &staging, copy_bytes)?;
-        decode_frames(&raw, frames_in_chunk as usize, words_per_frame, bytes_per_frame, &mut out);
-    }
+    flush(&mut chunk, &mut ops, &mut frames_in_chunk, &mut progress_frames, &mut out)?;
     Ok(out)
+}
+
+enum ReactionOp {
+    Step { param_offset: u32, cur_is_0: bool, has_events: bool },
+    Pack { param_offset: u32, cur_is_0: bool },
 }
 
 fn run_reaction(
@@ -1145,20 +1327,9 @@ fn run_reaction(
     let staging =
         make_buffer(device, "grid staging", out_bytes, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
 
-    let max_events = scene.obstacles.len().max(64);
-    let params_buf = make_buffer(
-        device,
-        "grid params",
-        std::mem::size_of::<GridParams>() as u64,
-        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-    );
-    let events_buf = make_buffer(
-        device,
-        "grid events",
-        (max_events * std::mem::size_of::<GridEvent>()) as u64,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-    );
-    let g0 = make_g0(device, target.pipelines, &params_buf, &events_buf);
+    let initial_slots = (chunk_frames * (scene.steps + 1) + 1) as usize;
+    let initial_events = scene.obstacles.len().max(64);
+    let mut chunk = ChunkBuffers::new(device, target.pipelines, initial_slots, initial_events);
 
     let g1_01 = make_g1(device, target.pipelines, &u0, &u1, &d.v_ro, &d.v_rw);
     let g2_01 = make_g2(device, target.pipelines, &v0, &v1);
@@ -1181,7 +1352,7 @@ fn run_reaction(
     let pack_count = if channels == 4 { cells } else { cells.div_ceil(4) };
 
     let mut cur_is_0 = true;
-    let mut base_params = GridParams {
+    let base_params = GridParams {
         width: w,
         height: h,
         cells,
@@ -1193,38 +1364,98 @@ fn run_reaction(
         channels,
         frame_word_offset: 0,
         phase: 1,
-        pad0: 0,
+        event_offset: 0,
         low_color,
         diff_color,
     };
 
-    let mut frames_in_chunk;
-    let mut events = Vec::new();
+    let mut ops = Vec::with_capacity(initial_slots);
+    let mut frames_in_chunk = 0u32;
+    let mut progress_frames = Vec::with_capacity(chunk_frames as usize);
+    let mut step_events = Vec::new();
 
-    {
-        queue.write_buffer(&params_buf, 0, &base_params.to_bytes());
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rx f0") });
-        pack_into_slice(target, &mut encoder, &g0, &g1_pack_0, &g2_dummy, &g3_out, pack_count);
-        let sub = target.submit(encoder.finish());
-        target.wait(sub)?;
-        frames_in_chunk = 1u32;
+    let flush = |chunk: &mut ChunkBuffers,
+                 ops: &mut Vec<ReactionOp>,
+                 frames_in_chunk: &mut u32,
+                 progress_frames: &mut Vec<u32>,
+                 out: &mut Vec<u8>|
+     -> Result<(), Error> {
+        if *frames_in_chunk == 0 {
+            return Ok(());
+        }
+        chunk.upload(device, queue, target.pipelines)?;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rx chunk") });
+        for op in ops.drain(..) {
+            match op {
+                ReactionOp::Step { param_offset, cur_is_0, has_events } => {
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("rx step"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&target.pipelines.reaction_step);
+                        pass.set_bind_group(0, &chunk.g0, &[param_offset]);
+                        pass.set_bind_group(1, if cur_is_0 { &g1_01 } else { &g1_10 }, &[]);
+                        pass.set_bind_group(2, if cur_is_0 { &g2_01 } else { &g2_10 }, &[]);
+                        pass.set_bind_group(3, &g3_dummy, &[]);
+                        pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    }
+                    if has_events {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("rx events"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&target.pipelines.reaction_events);
+                        pass.set_bind_group(0, &chunk.g0, &[param_offset]);
+                        pass.set_bind_group(1, &g1_ev, &[]);
+                        pass.set_bind_group(2, if cur_is_0 { &g2_ev_1 } else { &g2_ev_0 }, &[]);
+                        pass.set_bind_group(3, &g3_dummy, &[]);
+                        pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    }
+                }
+                ReactionOp::Pack { param_offset, cur_is_0 } => {
+                    pack_into_slice(
+                        target,
+                        &mut encoder,
+                        &chunk.g0,
+                        param_offset,
+                        if cur_is_0 { &g1_pack_0 } else { &g1_pack_1 },
+                        &g2_dummy,
+                        &g3_out,
+                        pack_count,
+                    );
+                }
+            }
+        }
+        let copy_bytes = (*frames_in_chunk as usize * words_per_frame * 4) as u64;
+        let raw = submit_and_readback_chunk(target, encoder, &out_buf, &staging, copy_bytes)?;
+        decode_frames(&raw, *frames_in_chunk as usize, words_per_frame, bytes_per_frame, out);
+        chunk.clear();
+        *frames_in_chunk = 0;
+        for done in progress_frames.drain(..) {
+            progress(done);
+        }
+        Ok(())
+    };
+
+    if frames > 0 {
+        let off = chunk.push_params(base_params)?;
+        ops.push(ReactionOp::Pack { param_offset: off, cur_is_0: true });
+        frames_in_chunk = 1;
     }
 
     for frame in 1..frames {
         if frames_in_chunk >= chunk_frames {
-            let copy_bytes = (frames_in_chunk as usize * words_per_frame * 4) as u64;
-            let raw = readback_bytes(target, &out_buf, &staging, copy_bytes)?;
-            decode_frames(&raw, frames_in_chunk as usize, words_per_frame, bytes_per_frame, &mut out);
-            frames_in_chunk = 0;
+            flush(&mut chunk, &mut ops, &mut frames_in_chunk, &mut progress_frames, &mut out)?;
         }
         for part in 0..scene.steps {
             if cancelled() {
                 return Err(Error::Cancelled);
             }
             let to_t = f64::from(frame - 1) + f64::from(part + 1) / f64::from(scene.steps);
-            events.clear();
+            step_events.clear();
             for obstacle in &scene.obstacles {
-                events.push(make_event(
+                step_events.push(make_event(
                     EVENT_REACTION_STAMP,
                     scene,
                     obstacle.at(to_t),
@@ -1235,64 +1466,35 @@ fn run_reaction(
                     0.0,
                 ));
             }
-            base_params.event_count = events.len() as u32;
-            queue.write_buffer(&params_buf, 0, &base_params.to_bytes());
-            if !events.is_empty() {
-                queue.write_buffer(&events_buf, 0, &events_to_bytes(&events));
+            if !chunk.events_would_fit(step_events.len()) && frames_in_chunk > 0 {
+                flush(&mut chunk, &mut ops, &mut frames_in_chunk, &mut progress_frames, &mut out)?;
             }
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rx step") });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("rx step"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&target.pipelines.reaction_step);
-                pass.set_bind_group(0, &g0, &[]);
-                pass.set_bind_group(1, if cur_is_0 { &g1_01 } else { &g1_10 }, &[]);
-                pass.set_bind_group(2, if cur_is_0 { &g2_01 } else { &g2_10 }, &[]);
-                pass.set_bind_group(3, &g3_dummy, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
+            let (event_offset, event_count) = chunk.push_events(&step_events)?;
+            let step_params = GridParams { event_count, event_offset, ..base_params };
+            let param_offset = chunk.push_params(step_params)?;
+            let prev_is_0 = cur_is_0;
             cur_is_0 = !cur_is_0;
-            if !events.is_empty() {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("rx events"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&target.pipelines.reaction_events);
-                pass.set_bind_group(0, &g0, &[]);
-                pass.set_bind_group(1, &g1_ev, &[]);
-                pass.set_bind_group(2, if cur_is_0 { &g2_ev_0 } else { &g2_ev_1 }, &[]);
-                pass.set_bind_group(3, &g3_dummy, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            let _ = target.submit(encoder.finish());
+            ops.push(ReactionOp::Step { param_offset, cur_is_0: prev_is_0, has_events: event_count > 0 });
         }
-        base_params.frame_word_offset = frames_in_chunk * words_per_frame as u32;
-        base_params.event_count = 0;
-        base_params.phase = 1;
-        queue.write_buffer(&params_buf, 0, &base_params.to_bytes());
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rx pack") });
-        pack_into_slice(
-            target,
-            &mut encoder,
-            &g0,
-            if cur_is_0 { &g1_pack_0 } else { &g1_pack_1 },
-            &g2_dummy,
-            &g3_out,
-            pack_count,
-        );
-        let sub = target.submit(encoder.finish());
-        target.wait(sub)?;
+        let pack_params = GridParams {
+            frame_word_offset: frames_in_chunk * words_per_frame as u32,
+            event_count: 0,
+            event_offset: 0,
+            phase: 1,
+            ..base_params
+        };
+        let pack_offset = chunk.push_params(pack_params)?;
+        ops.push(ReactionOp::Pack { param_offset: pack_offset, cur_is_0 });
         frames_in_chunk += 1;
-        progress(frame + 1);
+        progress_frames.push(frame + 1);
     }
-    if frames_in_chunk > 0 {
-        let copy_bytes = (frames_in_chunk as usize * words_per_frame * 4) as u64;
-        let raw = readback_bytes(target, &out_buf, &staging, copy_bytes)?;
-        decode_frames(&raw, frames_in_chunk as usize, words_per_frame, bytes_per_frame, &mut out);
-    }
+    flush(&mut chunk, &mut ops, &mut frames_in_chunk, &mut progress_frames, &mut out)?;
     Ok(out)
+}
+
+enum SmokeOp {
+    Step { param_offset: u32 },
+    Pack { param_offset: u32 },
 }
 
 fn run_smoke(
@@ -1331,22 +1533,11 @@ fn run_smoke(
     let staging =
         make_buffer(device, "grid staging", out_bytes, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
 
-    let max_events = scene.obstacles.len().max(64);
-    let params_size = std::mem::size_of::<GridParams>() as u64;
-    let params_buf =
-        make_buffer(device, "grid params", params_size, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
-    let params_rb0 =
-        make_buffer(device, "grid params rb0", params_size, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
-    let params_rb1 =
-        make_buffer(device, "grid params rb1", params_size, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
-    let events_buf = make_buffer(
-        device,
-        "grid events",
-        (max_events * std::mem::size_of::<GridEvent>()) as u64,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-    );
+    let initial_slots = (chunk_frames * (scene.steps + 1) + 3) as usize;
+    let initial_events = scene.obstacles.len().max(64);
+    let mut chunk = ChunkBuffers::new(device, target.pipelines, initial_slots, initial_events);
 
-    let mut base_params = GridParams {
+    let base_params = GridParams {
         width: w,
         height: h,
         cells,
@@ -1358,38 +1549,25 @@ fn run_smoke(
         channels,
         frame_word_offset: 0,
         phase: 2,
-        pad0: 0,
+        event_offset: 0,
         low_color,
         diff_color,
     };
     let rb0_params = GridParams { phase: 0, ..base_params };
     let rb1_params = GridParams { phase: 1, ..base_params };
-    queue.write_buffer(&params_rb0, 0, &rb0_params.to_bytes());
-    queue.write_buffer(&params_rb1, 0, &rb1_params.to_bytes());
-
-    let g0 = make_g0(device, target.pipelines, &params_buf, &events_buf);
-    let g0_rb0 = make_g0(device, target.pipelines, &params_rb0, &events_buf);
-    let g0_rb1 = make_g0(device, target.pipelines, &params_rb1, &events_buf);
 
     let g2_dummy = make_g2(device, target.pipelines, &d.f2_ro, &d.f2_rw);
-
     let g1_obs = make_g1(device, target.pipelines, &d.f_ro, &density, &d.v_ro, &vel);
     let g3_solid_rw = make_g3(device, target.pipelines, &d.u_ro, &solid);
-
     let g1_adv_v = make_g1(device, target.pipelines, &d.f_ro, &d.f_rw, &old_vel, &vel);
     let g3_solid_ro = make_g3(device, target.pipelines, &solid, &d.u_rw);
-
     let g1_div = make_g1(device, target.pipelines, &d.f_ro, &divergence, &vel, &d.v_rw);
-
     let g1_rb = make_g1(device, target.pipelines, &divergence, &d.f_rw, &d.v_ro, &d.v_rw);
     let g2_rb = make_g2(device, target.pipelines, &d.f2_ro, &pressure);
-
     let g1_vup = make_g1(device, target.pipelines, &d.f_ro, &d.f_rw, &d.v_ro, &vel);
     let g2_vup = make_g2(device, target.pipelines, &pressure, &d.f2_rw);
-
     let g1_adv_d = make_g1(device, target.pipelines, &old_density, &d.f_rw, &vel, &d.v_rw);
     let g2_adv_d = make_g2(device, target.pipelines, &d.f2_ro, &density);
-
     let g1_pack = make_g1(device, target.pipelines, &density, &d.f_rw, &d.v_ro, &d.v_rw);
     let g3_out = make_g3(device, target.pipelines, &d.u_ro, &out_buf);
 
@@ -1398,24 +1576,140 @@ fn run_smoke(
     let wg_y = h.div_ceil(WORKGROUP);
     let pack_count = if channels == 4 { cells } else { cells.div_ceil(4) };
 
-    let mut frames_in_chunk;
-    let mut events = Vec::new();
+    let mut ops = Vec::with_capacity(initial_slots);
+    let mut frames_in_chunk = 0u32;
+    let mut progress_frames = Vec::with_capacity(chunk_frames as usize);
+    let mut step_events = Vec::new();
+    let mut rb_offsets = (chunk.push_params(rb0_params)?, chunk.push_params(rb1_params)?);
 
-    {
-        queue.write_buffer(&params_buf, 0, &base_params.to_bytes());
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("smoke f0") });
-        pack_into_slice(target, &mut encoder, &g0, &g1_pack, &g2_dummy, &g3_out, pack_count);
-        let sub = target.submit(encoder.finish());
-        target.wait(sub)?;
-        frames_in_chunk = 1u32;
+    let flush = |chunk: &mut ChunkBuffers,
+                 ops: &mut Vec<SmokeOp>,
+                 frames_in_chunk: &mut u32,
+                 progress_frames: &mut Vec<u32>,
+                 rb_offsets: &mut (u32, u32),
+                 out: &mut Vec<u8>|
+     -> Result<(), Error> {
+        if *frames_in_chunk == 0 {
+            return Ok(());
+        }
+        chunk.upload(device, queue, target.pipelines)?;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("smoke chunk") });
+        let (rb0_off, rb1_off) = *rb_offsets;
+        for op in ops.drain(..) {
+            match op {
+                SmokeOp::Step { param_offset } => {
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("smoke obs"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&target.pipelines.smoke_obstacles_buoyancy);
+                        pass.set_bind_group(0, &chunk.g0, &[param_offset]);
+                        pass.set_bind_group(1, &g1_obs, &[]);
+                        pass.set_bind_group(2, &g2_dummy, &[]);
+                        pass.set_bind_group(3, &g3_solid_rw, &[]);
+                        pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    }
+                    encoder.copy_buffer_to_buffer(&vel, 0, &old_vel, 0, v_bytes);
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("smoke advect vel"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&target.pipelines.smoke_advect_vel);
+                        pass.set_bind_group(0, &chunk.g0, &[param_offset]);
+                        pass.set_bind_group(1, &g1_adv_v, &[]);
+                        pass.set_bind_group(2, &g2_dummy, &[]);
+                        pass.set_bind_group(3, &g3_solid_ro, &[]);
+                        pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    }
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("smoke div"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&target.pipelines.smoke_divergence);
+                        pass.set_bind_group(0, &chunk.g0, &[param_offset]);
+                        pass.set_bind_group(1, &g1_div, &[]);
+                        pass.set_bind_group(2, &g2_dummy, &[]);
+                        pass.set_bind_group(3, &g3_solid_ro, &[]);
+                        pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    }
+                    for _ in 0..sim.iterations {
+                        for rb_off in [rb0_off, rb1_off] {
+                            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("smoke rb"),
+                                timestamp_writes: None,
+                            });
+                            pass.set_pipeline(&target.pipelines.smoke_pressure_rb);
+                            pass.set_bind_group(0, &chunk.g0, &[rb_off]);
+                            pass.set_bind_group(1, &g1_rb, &[]);
+                            pass.set_bind_group(2, &g2_rb, &[]);
+                            pass.set_bind_group(3, &g3_solid_ro, &[]);
+                            pass.dispatch_workgroups(wg_x, wg_y, 1);
+                        }
+                    }
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("smoke vel up"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&target.pipelines.smoke_vel_update);
+                        pass.set_bind_group(0, &chunk.g0, &[param_offset]);
+                        pass.set_bind_group(1, &g1_vup, &[]);
+                        pass.set_bind_group(2, &g2_vup, &[]);
+                        pass.set_bind_group(3, &g3_solid_ro, &[]);
+                        pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    }
+                    encoder.copy_buffer_to_buffer(&density, 0, &old_density, 0, f_bytes);
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("smoke advect dens"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&target.pipelines.smoke_advect_density);
+                        pass.set_bind_group(0, &chunk.g0, &[param_offset]);
+                        pass.set_bind_group(1, &g1_adv_d, &[]);
+                        pass.set_bind_group(2, &g2_adv_d, &[]);
+                        pass.set_bind_group(3, &g3_solid_ro, &[]);
+                        pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    }
+                }
+                SmokeOp::Pack { param_offset } => {
+                    pack_into_slice(
+                        target,
+                        &mut encoder,
+                        &chunk.g0,
+                        param_offset,
+                        &g1_pack,
+                        &g2_dummy,
+                        &g3_out,
+                        pack_count,
+                    );
+                }
+            }
+        }
+        let copy_bytes = (*frames_in_chunk as usize * words_per_frame * 4) as u64;
+        let raw = submit_and_readback_chunk(target, encoder, &out_buf, &staging, copy_bytes)?;
+        decode_frames(&raw, *frames_in_chunk as usize, words_per_frame, bytes_per_frame, out);
+        chunk.clear();
+        *rb_offsets = (chunk.push_params(rb0_params)?, chunk.push_params(rb1_params)?);
+        *frames_in_chunk = 0;
+        for done in progress_frames.drain(..) {
+            progress(done);
+        }
+        Ok(())
+    };
+
+    if frames > 0 {
+        let off = chunk.push_params(base_params)?;
+        ops.push(SmokeOp::Pack { param_offset: off });
+        frames_in_chunk = 1;
     }
 
     for frame in 1..frames {
         if frames_in_chunk >= chunk_frames {
-            let copy_bytes = (frames_in_chunk as usize * words_per_frame * 4) as u64;
-            let raw = readback_bytes(target, &out_buf, &staging, copy_bytes)?;
-            decode_frames(&raw, frames_in_chunk as usize, words_per_frame, bytes_per_frame, &mut out);
-            frames_in_chunk = 0;
+            flush(&mut chunk, &mut ops, &mut frames_in_chunk, &mut progress_frames, &mut rb_offsets, &mut out)?;
         }
         for part in 0..scene.steps {
             if cancelled() {
@@ -1423,11 +1717,11 @@ fn run_smoke(
             }
             let time = |p: u32| f64::from(frame - 1) + f64::from(p) / f64::from(scene.steps);
             let [from_t, to_t] = [time(part), time(part + 1)];
-            events.clear();
+            step_events.clear();
             for obstacle in &scene.obstacles {
                 let (start, end) = (obstacle.at(from_t), obstacle.at(to_t));
                 let kind = if obstacle.emit > 0.0 { EVENT_SMOKE_EMIT } else { EVENT_SMOKE_SOLID };
-                events.push(make_event(
+                step_events.push(make_event(
                     kind,
                     scene,
                     end,
@@ -1438,107 +1732,43 @@ fn run_smoke(
                     obstacle.emit,
                 ));
             }
-            base_params.event_count = events.len() as u32;
-            base_params.phase = 0;
-            queue.write_buffer(&params_buf, 0, &base_params.to_bytes());
-            if !events.is_empty() {
-                queue.write_buffer(&events_buf, 0, &events_to_bytes(&events));
+            if !chunk.events_would_fit(step_events.len()) && frames_in_chunk > 0 {
+                flush(&mut chunk, &mut ops, &mut frames_in_chunk, &mut progress_frames, &mut rb_offsets, &mut out)?;
             }
-            let mut encoder =
-                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("smoke step") });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("smoke obs"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&target.pipelines.smoke_obstacles_buoyancy);
-                pass.set_bind_group(0, &g0, &[]);
-                pass.set_bind_group(1, &g1_obs, &[]);
-                pass.set_bind_group(2, &g2_dummy, &[]);
-                pass.set_bind_group(3, &g3_solid_rw, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            encoder.copy_buffer_to_buffer(&vel, 0, &old_vel, 0, v_bytes);
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("smoke advect vel"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&target.pipelines.smoke_advect_vel);
-                pass.set_bind_group(0, &g0, &[]);
-                pass.set_bind_group(1, &g1_adv_v, &[]);
-                pass.set_bind_group(2, &g2_dummy, &[]);
-                pass.set_bind_group(3, &g3_solid_ro, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("smoke div"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&target.pipelines.smoke_divergence);
-                pass.set_bind_group(0, &g0, &[]);
-                pass.set_bind_group(1, &g1_div, &[]);
-                pass.set_bind_group(2, &g2_dummy, &[]);
-                pass.set_bind_group(3, &g3_solid_ro, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            for _ in 0..sim.iterations {
-                for rb_g0 in [&g0_rb0, &g0_rb1] {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("smoke rb"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&target.pipelines.smoke_pressure_rb);
-                    pass.set_bind_group(0, rb_g0, &[]);
-                    pass.set_bind_group(1, &g1_rb, &[]);
-                    pass.set_bind_group(2, &g2_rb, &[]);
-                    pass.set_bind_group(3, &g3_solid_ro, &[]);
-                    pass.dispatch_workgroups(wg_x, wg_y, 1);
-                }
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("smoke vel up"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&target.pipelines.smoke_vel_update);
-                pass.set_bind_group(0, &g0, &[]);
-                pass.set_bind_group(1, &g1_vup, &[]);
-                pass.set_bind_group(2, &g2_vup, &[]);
-                pass.set_bind_group(3, &g3_solid_ro, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            encoder.copy_buffer_to_buffer(&density, 0, &old_density, 0, f_bytes);
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("smoke advect dens"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&target.pipelines.smoke_advect_density);
-                pass.set_bind_group(0, &g0, &[]);
-                pass.set_bind_group(1, &g1_adv_d, &[]);
-                pass.set_bind_group(2, &g2_adv_d, &[]);
-                pass.set_bind_group(3, &g3_solid_ro, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            let _ = target.submit(encoder.finish());
+            let (event_offset, event_count) = chunk.push_events(&step_events)?;
+            let step_params = GridParams { event_count, event_offset, phase: 0, ..base_params };
+            let param_offset = chunk.push_params(step_params)?;
+            ops.push(SmokeOp::Step { param_offset });
         }
-        base_params.frame_word_offset = frames_in_chunk * words_per_frame as u32;
-        base_params.event_count = 0;
-        base_params.phase = 2;
-        queue.write_buffer(&params_buf, 0, &base_params.to_bytes());
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("smoke pack") });
-        pack_into_slice(target, &mut encoder, &g0, &g1_pack, &g2_dummy, &g3_out, pack_count);
-        let sub = target.submit(encoder.finish());
-        target.wait(sub)?;
+        let pack_params = GridParams {
+            frame_word_offset: frames_in_chunk * words_per_frame as u32,
+            event_count: 0,
+            event_offset: 0,
+            phase: 2,
+            ..base_params
+        };
+        let pack_offset = chunk.push_params(pack_params)?;
+        ops.push(SmokeOp::Pack { param_offset: pack_offset });
         frames_in_chunk += 1;
-        progress(frame + 1);
+        progress_frames.push(frame + 1);
     }
-    if frames_in_chunk > 0 {
-        let copy_bytes = (frames_in_chunk as usize * words_per_frame * 4) as u64;
-        let raw = readback_bytes(target, &out_buf, &staging, copy_bytes)?;
-        decode_frames(&raw, frames_in_chunk as usize, words_per_frame, bytes_per_frame, &mut out);
-    }
+    flush(&mut chunk, &mut ops, &mut frames_in_chunk, &mut progress_frames, &mut rb_offsets, &mut out)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_wgsl_validates_in_naga_without_oob_select_reads() {
+        assert!(!SHADER_WGSL.contains("select(0.0, v_in[at - 1u]"));
+        assert!(!SHADER_WGSL.contains("select(center_p, f_in_b[at - 1u]"));
+        let module = wgpu::naga::front::wgsl::parse_str(SHADER_WGSL).expect("parse grid wgsl");
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        );
+        validator.validate(&module).expect("validate grid wgsl");
+    }
 }

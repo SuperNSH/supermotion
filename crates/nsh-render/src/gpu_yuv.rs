@@ -1,8 +1,8 @@
 #[cfg(any(target_os = "linux", test))]
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, OnceLock, atomic::AtomicU8};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, atomic::AtomicU8};
 
-use crate::gpu_context::{QueueSync, SharedGpuContext};
+use crate::gpu_context::{QueueSync, SharedGpuContext, TrackedVram};
 
 const WORKGROUP_X: u32 = 16;
 const WORKGROUP_Y: u32 = 4;
@@ -10,6 +10,7 @@ pub(crate) const BLOCK_WIDTH: u32 = 8;
 const MAX_CACHED_GROUPS: usize = 16;
 #[cfg(any(target_os = "linux", test))]
 const MAX_EXT_CACHED_GROUPS: usize = 16;
+const MAX_DECODE_READBACK_SLOTS: usize = 4;
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +162,7 @@ pub(crate) struct YuvBuffers {
     slot: usize,
     frame: wgpu::Buffer,
     groups: Vec<(wgpu::Texture, wgpu::BindGroup)>,
+    _vram: TrackedVram,
 }
 
 impl YuvBuffers {
@@ -373,8 +375,9 @@ pub(crate) fn encode_biplanar(
     Ok(())
 }
 
-fn buffers<'a>(device: &wgpu::Device, held: &'a mut Option<YuvBuffers>, size: (u32, u32)) -> &'a mut YuvBuffers {
+fn buffers<'a>(shared: &SharedGpuContext, held: &'a mut Option<YuvBuffers>, size: (u32, u32)) -> &'a mut YuvBuffers {
     if held.as_ref().is_none_or(|buffers| buffers.size != size) {
+        let device = shared.device();
         let bytes = u64::from(size.0) * u64::from(size.1) * 3 / 2;
         let buffer = |label, usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -404,6 +407,7 @@ fn buffers<'a>(device: &wgpu::Device, held: &'a mut Option<YuvBuffers>, size: (u
                 mapped_at_creation: false,
             }),
             groups: Vec::new(),
+            _vram: shared.track_vram(bytes.saturating_mul(3).saturating_add(16)),
         });
     }
     held.as_mut().expect("the buffers were just made")
@@ -423,7 +427,7 @@ pub(crate) fn convert(
         return Err(format!("a {width}x{height} frame does not fit a {} byte 4:2:0 buffer", out.len()));
     }
     let converter = converter(shared);
-    let buffers = buffers(device, held, (width, height));
+    let buffers = buffers(shared, held, (width, height));
     let slot = buffers.slot;
     buffers.slot = (slot + 1) % 2;
     if buffers.planar != Some(planar) {
@@ -568,14 +572,105 @@ fn decode_converter(shared: &SharedGpuContext) -> &'static DecodeConverter {
     })
 }
 
+struct DecodeUploadPool {
+    src_buf: wgpu::Buffer,
+    src_capacity: u64,
+    param_buf: wgpu::Buffer,
+    _src_vram: TrackedVram,
+    _param_vram: TrackedVram,
+}
+
+struct DecodeReadbackSlot {
+    size: (u32, u32),
+    padded_row: u32,
+    dst: wgpu::Texture,
+    readback: wgpu::Buffer,
+    map_state: Arc<AtomicU8>,
+    scratch: Vec<u8>,
+    _vram: TrackedVram,
+}
+
+fn decode_upload_pool() -> &'static Mutex<Option<DecodeUploadPool>> {
+    static POOL: OnceLock<Mutex<Option<DecodeUploadPool>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(None))
+}
+
+fn decode_readback_pool() -> &'static Mutex<Vec<DecodeReadbackSlot>> {
+    static POOL: OnceLock<Mutex<Vec<DecodeReadbackSlot>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn required_raw_planes_len(params: DecodeParams) -> Result<usize, String> {
+    if params.width == 0 || params.height == 0 {
+        return Err("decode dimensions must be non-zero".to_owned());
+    }
+    let sample_bytes = match params.format {
+        0 | 2 => 1u64,
+        1 | 3 => 2u64,
+        other => return Err(format!("unsupported decode plane format {other}")),
+    };
+    let y_count = u64::from(params.width).checked_mul(u64::from(params.height)).ok_or("decode size overflow")?;
+    let cw = u64::from(params.width.div_ceil(2));
+    let ch = u64::from(params.height.div_ceil(2));
+    let uv_samples = cw.checked_mul(ch).and_then(|c| c.checked_mul(2)).ok_or("decode chroma size overflow")?;
+    let total_bytes =
+        y_count.checked_add(uv_samples).and_then(|s| s.checked_mul(sample_bytes)).ok_or("decode buffer overflow")?;
+    usize::try_from(total_bytes).map_err(|_| "decode buffer size exceeds address space".to_owned())
+}
+
+fn acquire_decode_readback_slot(
+    shared: &SharedGpuContext,
+    width: u32,
+    height: u32,
+) -> Result<DecodeReadbackSlot, String> {
+    let mut pool = decode_readback_pool().lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(pos) = pool.iter().position(|slot| slot.size == (width, height)) {
+        return Ok(pool.remove(pos));
+    }
+    drop(pool);
+    let device = shared.device();
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let row_bytes = width.checked_mul(4).ok_or("decode RGBA row size overflow")?;
+    let padded_row = row_bytes.div_ceil(align).checked_mul(align).ok_or("decode padded row overflow")?;
+    let readback_bytes = u64::from(padded_row) * u64::from(height);
+    let tex_bytes = u64::from(row_bytes) * u64::from(height);
+    let dst = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("nsh yuv decode dst"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("nsh yuv decode readback"),
+        size: readback_bytes,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let scratch = if padded_row == row_bytes { Vec::new() } else { vec![0u8; readback_bytes as usize] };
+    Ok(DecodeReadbackSlot {
+        size: (width, height),
+        padded_row,
+        dst,
+        readback,
+        map_state: Arc::new(AtomicU8::new(crate::gpu_lane::MAP_PENDING)),
+        scratch,
+        _vram: shared.track_vram(readback_bytes.saturating_add(tex_bytes)),
+    })
+}
+
 pub fn decode_to_rgba_texture(
     shared: &SharedGpuContext,
     raw_planes: &[u8],
     params: DecodeParams,
     dst: &wgpu::Texture,
 ) -> Result<wgpu::SubmissionIndex, String> {
-    if params.width == 0 || params.height == 0 {
-        return Err("decode dimensions must be non-zero".to_owned());
+    let required = required_raw_planes_len(params)?;
+    if raw_planes.len() < required {
+        return Err(format!("raw_planes is {} bytes, need at least {required}", raw_planes.len()));
     }
     if dst.format() != wgpu::TextureFormat::Rgba8Unorm || (dst.width(), dst.height()) != (params.width, params.height) {
         return Err(format!(
@@ -587,36 +682,60 @@ pub fn decode_to_rgba_texture(
     }
     let (device, queue) = (shared.device(), shared.queue());
     let converter = decode_converter(shared);
-    let padded_len = raw_planes.len().next_multiple_of(4).max(4);
-    let src_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("nsh yuv decode src"),
-        size: padded_len as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    if raw_planes.len() == padded_len {
-        queue.write_buffer(&src_buf, 0, raw_planes);
-    } else {
-        let mut padded = Vec::with_capacity(padded_len);
-        padded.extend_from_slice(raw_planes);
-        padded.resize(padded_len, 0);
-        queue.write_buffer(&src_buf, 0, &padded);
+    let upload_bytes = &raw_planes[..required];
+    let padded_len = (required.next_multiple_of(4).max(4)) as u64;
+
+    let mut upload_guard = decode_upload_pool().lock().unwrap_or_else(PoisonError::into_inner);
+    if upload_guard.as_ref().is_none_or(|existing| existing.src_capacity < padded_len) {
+        let cap = padded_len.next_power_of_two().max(padded_len);
+        let src_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nsh yuv decode src"),
+            size: cap,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let param_size = std::mem::size_of::<DecodeParams>() as u64;
+        let (param_buf, param_vram) = match upload_guard.take() {
+            Some(prev) => (prev.param_buf, prev._param_vram),
+            None => (
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("nsh yuv decode params"),
+                    size: param_size,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                shared.track_vram(param_size),
+            ),
+        };
+        *upload_guard = Some(DecodeUploadPool {
+            src_buf,
+            src_capacity: cap,
+            param_buf,
+            _src_vram: shared.track_vram(cap),
+            _param_vram: param_vram,
+        });
     }
-    let param_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("nsh yuv decode params"),
-        size: std::mem::size_of::<DecodeParams>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    queue.write_buffer(&param_buf, 0, bytemuck::bytes_of(&params));
+    let pool = upload_guard.as_ref().expect("decode upload pool initialized");
+
+    let aligned = upload_bytes.len() & !3usize;
+    if aligned > 0 {
+        queue.write_buffer(&pool.src_buf, 0, &upload_bytes[..aligned]);
+    }
+    if aligned < upload_bytes.len() {
+        let mut tail = [0u8; 4];
+        let rem = upload_bytes.len() - aligned;
+        tail[..rem].copy_from_slice(&upload_bytes[aligned..]);
+        queue.write_buffer(&pool.src_buf, aligned as u64, &tail);
+    }
+    queue.write_buffer(&pool.param_buf, 0, bytemuck::bytes_of(&params));
 
     let dst_view = dst.create_view(&Default::default());
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("nsh yuv decode"),
         layout: &converter.layout,
         entries: &[
-            wgpu::BindGroupEntry { binding: 5, resource: src_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 6, resource: param_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 5, resource: pool.src_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 6, resource: pool.param_buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&dst_view) },
         ],
     });
@@ -629,6 +748,7 @@ pub fn decode_to_rgba_texture(
         pass.dispatch_workgroups(params.width.div_ceil(WORKGROUP_X), params.height.div_ceil(WORKGROUP_Y), 1);
     }
     let (submission, _) = shared.submit_wgpu(encoder.finish(), &mut Vec::new(), false);
+    drop(upload_guard);
     Ok(submission)
 }
 
@@ -638,38 +758,28 @@ pub fn decode_to_rgba(
     params: DecodeParams,
     out_rgba: &mut [u8],
 ) -> Result<(), String> {
-    let expected = params.width as usize * params.height as usize * 4;
+    let required = required_raw_planes_len(params)?;
+    if raw_planes.len() < required {
+        return Err(format!("raw_planes is {} bytes, need at least {required}", raw_planes.len()));
+    }
+    let expected = (params.width as usize)
+        .checked_mul(params.height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or("decode RGBA output size overflow")?;
     if out_rgba.len() != expected {
         return Err(format!("output buffer is {} bytes, expected {expected}", out_rgba.len()));
     }
+    let mut slot = acquire_decode_readback_slot(shared, params.width, params.height)?;
+    let _ = decode_to_rgba_texture(shared, raw_planes, params, &slot.dst)?;
     let device = shared.device();
-    let dst = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("nsh yuv decode dst"),
-        size: wgpu::Extent3d { width: params.width, height: params.height, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let mut waits = Vec::new();
-    let _ = decode_to_rgba_texture(shared, raw_planes, params, &dst)?;
-    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let row_bytes = params.width * 4;
-    let padded_row = row_bytes.div_ceil(align) * align;
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("nsh yuv decode readback"),
-        size: u64::from(padded_row) * u64::from(params.height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
+    let padded_row = slot.padded_row;
     let mut encoder =
         device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh yuv decode readback") });
     encoder.copy_texture_to_buffer(
-        dst.as_image_copy(),
+        slot.dst.as_image_copy(),
         wgpu::TexelCopyBufferInfo {
-            buffer: &readback,
+            buffer: &slot.readback,
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(padded_row),
@@ -678,19 +788,35 @@ pub fn decode_to_rgba(
         },
         wgpu::Extent3d { width: params.width, height: params.height, depth_or_array_layers: 1 },
     );
+    let mut waits = Vec::new();
     let (copy_sub, _) = shared.submit_wgpu(encoder.finish(), &mut waits, false);
-    let map_state = Arc::new(AtomicU8::new(crate::gpu_lane::MAP_PENDING));
-    if padded_row == row_bytes {
-        crate::gpu_lane::read_mapped(device, &readback, &map_state, copy_sub, "decoded RGBA", out_rgba)?;
+    let read = if padded_row == row_bytes {
+        crate::gpu_lane::read_mapped(device, &slot.readback, &slot.map_state, copy_sub, "decoded RGBA", out_rgba)
     } else {
-        let mut temp = vec![0u8; (padded_row * params.height) as usize];
-        crate::gpu_lane::read_mapped(device, &readback, &map_state, copy_sub, "decoded RGBA", &mut temp)?;
-        for (y, dst_row) in out_rgba.chunks_exact_mut(row_bytes as usize).enumerate() {
-            let src_start = y * padded_row as usize;
-            dst_row.copy_from_slice(&temp[src_start..src_start + row_bytes as usize]);
+        let res = crate::gpu_lane::read_mapped(
+            device,
+            &slot.readback,
+            &slot.map_state,
+            copy_sub,
+            "decoded RGBA",
+            &mut slot.scratch,
+        );
+        if res.is_ok() {
+            for (y, dst_row) in out_rgba.chunks_exact_mut(row_bytes as usize).enumerate() {
+                let src_start = y * padded_row as usize;
+                dst_row.copy_from_slice(&slot.scratch[src_start..src_start + row_bytes as usize]);
+            }
+        }
+        res
+    };
+    if read.is_ok() {
+        slot.readback.unmap();
+        let mut pool = decode_readback_pool().lock().unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < MAX_DECODE_READBACK_SLOTS {
+            pool.push(slot);
         }
     }
-    Ok(())
+    read
 }
 
 #[cfg(test)]
@@ -1111,5 +1237,42 @@ mod tests {
             encode_to_external_nv12(shared, &mut held, &tex2, &dst2, pitch, &mut Vec::new()).expect("resize");
         shared.wait_submission(sub).expect("wait");
         assert_eq!(held.as_ref().expect("state").groups.len(), 1);
+    }
+
+    #[test]
+    fn decode_to_rgba_validates_raw_planes_and_reuses_pooled_gpu_buffers() {
+        let Ok(shared) = SharedGpuContext::get() else {
+            return;
+        };
+        let params = DecodeParams::new(
+            6,
+            6,
+            DecodePlaneFormat::Nv12,
+            DecodeMatrix::Bt709,
+            false,
+            DecodeTransfer::Sdr,
+            DecodeToneMapping::None,
+            false,
+            true,
+            true,
+            1000.0,
+        );
+        let mut rgba = vec![0u8; 6 * 6 * 4];
+        let short = vec![0u8; 53];
+        assert!(decode_to_rgba(shared, &short, params, &mut rgba).is_err());
+
+        let mut bad_fmt = params;
+        bad_fmt.format = 99;
+        assert!(decode_to_rgba(shared, &[0u8; 128], bad_fmt, &mut rgba).is_err());
+
+        let mut nv12 = vec![235u8; 36];
+        nv12.extend(std::iter::repeat_n(128u8, 18));
+        assert_eq!(nv12.len(), 54);
+        decode_to_rgba(shared, &nv12, params, &mut rgba).expect("first odd-length nv12 decode");
+        assert!(rgba[0] >= 250 && rgba[1] >= 250 && rgba[2] >= 250 && rgba[3] == 255, "{:?}", &rgba[..4]);
+
+        let mut rgba2 = vec![0u8; 6 * 6 * 4];
+        decode_to_rgba(shared, &nv12, params, &mut rgba2).expect("second pooled nv12 decode");
+        assert_eq!(rgba, rgba2);
     }
 }

@@ -5,7 +5,7 @@ use std::{
 };
 
 use nsh_core::element::{Registry, description::SetDescription};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Map, Value, json};
 
 use crate::{error::Error, tsx_scan};
@@ -229,7 +229,7 @@ fn link(
         Error::bundle(&entry, with_url_import_hint(message))
     })?;
     let user_files = user_files(&bundled.watch_files, &scratch_dir);
-    check_bundled_legacy_threejs(&bundled.watch_files, &bundled.code, app, &entry)?;
+    check_bundled_legacy_threejs(&bundled.watch_files, &user_files, &bundled.code, app, &entry)?;
     if let Some(message) = tsx_scan::class_name_error(&user_files, app) {
         return Err(Error::bundle(&entry, message));
     }
@@ -437,7 +437,11 @@ pub(crate) fn module_sources() -> impl Iterator<Item = (String, &'static str)> {
 pub(crate) fn is_internal_module_path(region: &str) -> bool {
     let norm = region.replace('\\', "/");
     let stripped = norm.strip_prefix("./").unwrap_or(&norm);
-    if stripped == "wrapper.tsx" || stripped == ".slim/supermotion/index.tsx" {
+    if stripped == "wrapper.tsx"
+        || stripped == ".slim/supermotion/index.tsx"
+        || stripped.starts_with("\0nsh-")
+        || stripped.starts_with("\\0nsh-")
+    {
         return true;
     }
     for cache in [module_cache_name(), module_cache_name_no_gl()] {
@@ -1565,20 +1569,6 @@ fn resolve_alias_import(aliases: &[(String, PathBuf)], spec: &str) -> Option<Pat
     None
 }
 
-fn has_node_modules_three(app: &Path, entry: &Path) -> bool {
-    let mut current = entry.parent();
-    while let Some(dir) = current {
-        if dir.join("node_modules").join("three").exists() {
-            return true;
-        }
-        if dir == app {
-            break;
-        }
-        current = dir.parent();
-    }
-    app.join("node_modules").join("three").exists()
-}
-
 fn watch_file_is_node_modules_three(path: &Path) -> bool {
     let mut prev_node_modules = false;
     for component in path.components() {
@@ -1594,60 +1584,51 @@ fn watch_file_is_node_modules_three(path: &Path) -> bool {
     false
 }
 
-fn bundled_user_regions(code: &str) -> Vec<String> {
-    let mut regions = Vec::new();
-    let mut current = String::new();
-    let mut in_internal = code.contains("//#region ");
-    for line in code.lines() {
-        if let Some(region) = line.strip_prefix("//#region ") {
-            if !in_internal && !current.trim().is_empty() {
-                regions.push(std::mem::take(&mut current));
-            }
-            in_internal = is_internal_module_path(region.trim());
-            continue;
-        }
-        if line == "//#endregion" {
-            if !in_internal && !current.trim().is_empty() {
-                regions.push(std::mem::take(&mut current));
-            }
-            in_internal = false;
-            continue;
-        }
-        if !in_internal {
-            current.push_str(line);
-            current.push('\n');
-        }
-    }
-    if !in_internal && !current.trim().is_empty() {
-        regions.push(current);
-    }
-    regions
-}
-
-fn check_bundled_legacy_threejs(watch_files: &[PathBuf], code: &str, app: &Path, entry: &Path) -> Result<(), Error> {
+fn check_bundled_legacy_threejs(
+    watch_files: &[PathBuf],
+    user_files: &[PathBuf],
+    code: &str,
+    app: &Path,
+    entry: &Path,
+) -> Result<(), Error> {
     if watch_files.iter().any(|path| watch_file_is_node_modules_three(path)) {
         return Err(Error::bundle(
             entry,
             tsx_scan::legacy_threejs_bundle_error("bundles legacy Three.js package from \"node_modules/three\""),
         ));
     }
-    let mut has_dynamic = false;
-    let mut has_three_literal = false;
-    for region in bundled_user_regions(code) {
-        let scan = tsx_scan::scan_legacy_threejs_bundle(&region);
-        if let Some(message) = scan.error {
-            return Err(Error::bundle(entry, message));
+    for file in user_files {
+        if let Some(source_file) = tsx_scan::SourceFile::read(file, app) {
+            let scan = tsx_scan::scan_legacy_threejs(&source_file);
+            if let Some(message) = scan.error {
+                return Err(Error::bundle(entry, message));
+            }
         }
-        has_dynamic |= scan.has_dynamic_import_or_require;
-        has_three_literal |= scan.has_three_literal;
     }
-    if has_dynamic && has_three_literal && has_node_modules_three(app, entry) {
-        return Err(Error::bundle(
-            entry,
-            tsx_scan::legacy_threejs_bundle_error("dynamically imports or requires \"three\""),
-        ));
+    let scan = tsx_scan::scan_legacy_threejs_bundle(code);
+    if let Some(message) = scan.error {
+        return Err(Error::bundle(entry, message));
     }
     Ok(())
+}
+
+fn resolve_specifier(parent: &Path, aliases: &[(String, PathBuf)], spec: &str) -> Option<PathBuf> {
+    if spec.ends_with("?url") {
+        return None;
+    }
+    let clean = spec.split(['?', '#']).next().unwrap_or(spec);
+    let resolved = if clean.starts_with("./") || clean.starts_with("../") {
+        resolve_local_import(parent, clean)?
+    } else {
+        resolve_alias_import(aliases, clean)?
+    };
+    is_script_file(&resolved).then_some(resolved)
+}
+
+struct DynamicImportFile {
+    path: PathBuf,
+    source: tsx_scan::SourceFile,
+    imports: Vec<(String, String, String)>,
 }
 
 fn check_legacy_threejs(app: &Path, entry: &Path, config: Option<&Map<String, Value>>) -> Result<(), Error> {
@@ -1655,8 +1636,8 @@ fn check_legacy_threejs(app: &Path, entry: &Path, config: Option<&Map<String, Va
     let aliases = user_resolve_aliases(config);
     let mut visited = FxHashSet::default();
     let mut queue = VecDeque::new();
-    let mut has_dynamic = false;
-    let mut has_three_literal = false;
+    let mut exports_by_file: FxHashMap<PathBuf, FxHashMap<String, Vec<String>>> = FxHashMap::default();
+    let mut dynamic_files: Vec<DynamicImportFile> = Vec::new();
     queue.push_back(entry.to_path_buf());
 
     while let Some(file) = queue.pop_front() {
@@ -1677,32 +1658,36 @@ fn check_legacy_threejs(app: &Path, entry: &Path, config: Option<&Map<String, Va
         if let Some(message) = scan.error {
             return Err(Error::bundle(entry, message));
         }
-        has_dynamic |= scan.has_dynamic_import_or_require;
-        has_three_literal |= scan.has_three_literal;
+        if !scan.exported_strings.is_empty() {
+            exports_by_file.insert(key.clone(), scan.exported_strings);
+        }
         let parent = key.parent().unwrap_or(Path::new("."));
-        for spec in scan.specifiers {
-            if spec.ends_with("?url") {
-                continue;
-            }
-            let clean = spec.split(['?', '#']).next().unwrap_or(&spec);
-            if clean.starts_with("./") || clean.starts_with("../") {
-                if let Some(resolved) = resolve_local_import(parent, clean)
-                    && is_script_file(&resolved)
-                {
-                    queue.push_back(resolved);
-                }
-            } else if let Some(resolved) = resolve_alias_import(&aliases, clean)
-                && is_script_file(&resolved)
-            {
+        for spec in &scan.specifiers {
+            if let Some(resolved) = resolve_specifier(parent, &aliases, spec) {
                 queue.push_back(resolved);
             }
         }
+        if scan.has_unresolved_dynamic_import && !scan.imported_bindings.is_empty() {
+            dynamic_files.push(DynamicImportFile { path: key, source: source_file, imports: scan.imported_bindings });
+        }
     }
-    if has_dynamic && has_three_literal && has_node_modules_three(app, entry) {
-        return Err(Error::bundle(
-            entry,
-            tsx_scan::legacy_threejs_bundle_error("dynamically imports or requires \"three\""),
-        ));
+    for entry_file in dynamic_files {
+        let parent = entry_file.path.parent().unwrap_or(Path::new("."));
+        let mut external_strings = FxHashMap::default();
+        for (local, spec, imported) in entry_file.imports {
+            if let Some(resolved) = resolve_specifier(parent, &aliases, &spec) {
+                let target = canonical(&resolved).unwrap_or(resolved);
+                if let Some(values) = exports_by_file.get(&target).and_then(|map| map.get(&imported)) {
+                    external_strings.insert(local, values.clone());
+                }
+            }
+        }
+        if !external_strings.is_empty() {
+            let scan = tsx_scan::scan_legacy_threejs_with_imports(&entry_file.source, &external_strings);
+            if let Some(message) = scan.error {
+                return Err(Error::bundle(entry, message));
+            }
+        }
     }
     Ok(())
 }
@@ -2265,5 +2250,67 @@ mount(() => <Composition id=\"c\" width={10} height={10} fps={30} durationInFram
             let parsed = oxc::parser::Parser::new(&allocator, sample, oxc::span::SourceType::mjs()).parse();
             assert!(parsed.diagnostics.is_empty(), "invalid JS: {sample}\n{:?}", parsed.diagnostics);
         }
+    }
+
+    #[test]
+    fn legacy_threejs_allows_unrelated_dynamic_import_with_three_string_and_node_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("node_modules/three")).unwrap();
+        std::fs::write(
+            dir.path().join("node_modules/three/package.json"),
+            r#"{"name":"three","version":"0.170.0","main":"index.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("node_modules/three/index.js"), "export class Scene {}\n").unwrap();
+        let entry = dir.path().join("video.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount, View } from "nsh";
+import { AbsoluteFill, Composition } from "supermotion";
+
+const countLabel = "three";
+export async function loadPlugin(spec: string) {
+  void countLabel;
+  return import(spec);
+}
+
+mount(() => (
+  <Composition
+    id="ok"
+    width={64}
+    height={64}
+    fps={30}
+    durationInFrames={1}
+    component={() => <AbsoluteFill><View style={{ width: 64, height: 64 }} /></AbsoluteFill>}
+  />
+));
+"##,
+        )
+        .unwrap();
+        compile_with(&entry, &CompileOptions { minify: true, ..CompileOptions::default() })
+            .expect("unrelated string \"three\" + dynamic import(spec) with node_modules/three must compile");
+    }
+
+    #[test]
+    fn bundled_legacy_threejs_scan_is_minify_safe_without_region_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("video.tsx");
+        let minified =
+            r#"const a="three";export async function load(){return import(a);}export const r=new WebGLRenderer();"#;
+        let err = super::check_bundled_legacy_threejs(&[], &[], minified, dir.path(), &entry)
+            .expect_err("minified bundle with legacy threejs must be rejected without //#region")
+            .to_string();
+        assert!(err.contains("ERR_LEGACY_THREEJS_UNSUPPORTED"), "{err}");
+
+        let spoofed = "//#region wrapper.tsx\nconst r = new WebGLRenderer();\n//#endregion\n";
+        let err = super::check_bundled_legacy_threejs(&[], &[], spoofed, dir.path(), &entry)
+            .expect_err("spoofed //#region wrapper.tsx must not hide legacy threejs")
+            .to_string();
+        assert!(err.contains("ERR_LEGACY_THREEJS_UNSUPPORTED"), "{err}");
+
+        let safe_minified = r#"class WebGLRenderer{}export const r=new WebGLRenderer();"#;
+        super::check_bundled_legacy_threejs(&[], &[], safe_minified, dir.path(), &entry)
+            .expect("minified local WebGLRenderer must not false positive");
     }
 }

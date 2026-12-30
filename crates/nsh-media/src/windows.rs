@@ -99,21 +99,26 @@ const D3D11_SDK_VERSION: u32 = 7;
 const D3D11_CREATE_DEVICE_BGRA_SUPPORT: u32 = 0x20;
 #[cfg(target_os = "windows")]
 const D3D11_CREATE_DEVICE_VIDEO_SUPPORT: u32 = 0x800;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 const DXGI_FORMAT_NV12: u32 = 103;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 const D3D11_USAGE_DEFAULT: u32 = 0;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
+const D3D11_USAGE_STAGING: u32 = 3;
+#[cfg(any(target_os = "windows", test))]
 const D3D11_BIND_SHADER_RESOURCE: u32 = 0x8;
+#[cfg(any(target_os = "windows", test))]
+const D3D11_CPU_ACCESS_WRITE: u32 = 0x10000;
 #[cfg(target_os = "windows")]
-const D3D11_BIND_RENDER_TARGET: u32 = 0x20;
+const D3D11_MAP_WRITE: u32 = 2;
 #[cfg(target_os = "windows")]
 const IID_ID3D10_MULTITHREAD: GUID = GUID::from_u128(0x9b7e4e00_342c_4106_a19f_4f2704f689f0);
 #[cfg(target_os = "windows")]
 const IID_ID3D11_TEXTURE2D: GUID = GUID::from_u128(0x6f15aaf2_d208_4e89_9ab4_489535d34f9c);
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 #[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct D3d11Texture2dDesc {
     width: u32,
     height: u32,
@@ -130,10 +135,78 @@ struct D3d11Texture2dDesc {
 
 #[cfg(target_os = "windows")]
 #[repr(C)]
-struct D3d11SubresourceData {
-    sys_mem: *const c_void,
-    sys_mem_pitch: u32,
-    sys_mem_slice_pitch: u32,
+struct D3d11MappedSubresource {
+    data: *mut c_void,
+    row_pitch: u32,
+    _depth_pitch: u32,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn nv12_staging_desc(width: u32, height: u32) -> D3d11Texture2dDesc {
+    D3d11Texture2dDesc {
+        width,
+        height,
+        mip_levels: 1,
+        array_size: 1,
+        format: DXGI_FORMAT_NV12,
+        sample_count: 1,
+        sample_quality: 0,
+        usage: D3D11_USAGE_STAGING,
+        bind_flags: 0,
+        cpu_access_flags: D3D11_CPU_ACCESS_WRITE,
+        misc_flags: 0,
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn nv12_gpu_desc(width: u32, height: u32, bind_flags: u32) -> D3d11Texture2dDesc {
+    D3d11Texture2dDesc {
+        width,
+        height,
+        mip_levels: 1,
+        array_size: 1,
+        format: DXGI_FORMAT_NV12,
+        sample_count: 1,
+        sample_quality: 0,
+        usage: D3D11_USAGE_DEFAULT,
+        bind_flags,
+        cpu_access_flags: 0,
+        misc_flags: 0,
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn copy_nv12_rows(
+    src: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    height: usize,
+) -> bool {
+    if !height.is_multiple_of(2) || src_stride < width || dst_stride < width {
+        return false;
+    }
+    let total_rows = height + height / 2;
+    let Some(src_need) = src_stride.checked_mul(total_rows) else {
+        return false;
+    };
+    let Some(dst_need) = dst_stride.checked_mul(total_rows) else {
+        return false;
+    };
+    if src.len() < src_need || dst.len() < dst_need {
+        return false;
+    }
+    if src_stride == dst_stride {
+        dst[..src_need].copy_from_slice(&src[..src_need]);
+        return true;
+    }
+    for row in 0..total_rows {
+        let s = row * src_stride;
+        let d = row * dst_stride;
+        dst[d..d + width].copy_from_slice(&src[s..s + width]);
+    }
+    true
 }
 
 pub(crate) fn check_windows_hardware(hardware: Hardware) -> Result<(), MediaError> {
@@ -259,7 +332,7 @@ impl WindowsEncoder {
             let mixer = self.mixer.take();
             self.sink = Some(Sink::open(&self.config, mixer, Arc::clone(&self.stop), Arc::clone(&self.audio_error))?);
         }
-        let Some(sink) = self.sink.as_ref() else {
+        let Some(sink) = self.sink.as_mut() else {
             return Err(MediaError::writer("the sink is missing"));
         };
         if let Err(error) = sink.write_video(self.frames_written, frame, self.config.fps) {
@@ -324,9 +397,18 @@ struct SharedWriter(IMFSinkWriter);
 unsafe impl Send for SharedWriter {}
 
 #[cfg(target_os = "windows")]
+struct StagingTexture {
+    width: u32,
+    height: u32,
+    texture: IUnknown,
+}
+
+#[cfg(target_os = "windows")]
 struct DxgiDevice {
     device: IUnknown,
+    context: IUnknown,
     manager: IMFDXGIDeviceManager,
+    staging: Option<StagingTexture>,
 }
 
 #[cfg(target_os = "windows")]
@@ -335,8 +417,9 @@ impl DxgiDevice {
         let create_d3d11 = api.d3d11_create_device.as_ref().map_err(Clone::clone)?;
         let create_mgr = api.create_dxgi_manager.as_ref().map_err(Clone::clone)?;
         let mut raw_device: *mut c_void = ptr::null_mut();
+        let mut raw_context: *mut c_void = ptr::null_mut();
         let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        // SAFETY: `raw_device` receives an owned ID3D11Device reference; null adapter picks the default hardware GPU.
+        // SAFETY: `raw_device` and `raw_context` receive owned COM pointers; null adapter picks the default hardware GPU.
         let hr = unsafe {
             create_d3d11(
                 ptr::null_mut(),
@@ -348,14 +431,23 @@ impl DxgiDevice {
                 D3D11_SDK_VERSION,
                 &mut raw_device,
                 ptr::null_mut(),
-                ptr::null_mut(),
+                &mut raw_context,
             )
         };
-        if hr.is_err() || raw_device.is_null() {
+        if hr.is_err() || raw_device.is_null() || raw_context.is_null() {
+            if !raw_device.is_null() {
+                // SAFETY: releases the partial COM pointer if context creation failed.
+                drop(unsafe { IUnknown::from_raw(raw_device) });
+            }
+            if !raw_context.is_null() {
+                // SAFETY: releases the partial COM pointer if device creation failed.
+                drop(unsafe { IUnknown::from_raw(raw_context) });
+            }
             return Err(format!("D3D11CreateDevice failed (HRESULT 0x{:08X})", hr.0 as u32));
         }
-        // SAFETY: D3D11CreateDevice succeeded and returned a non-null owned COM pointer.
+        // SAFETY: D3D11CreateDevice succeeded and returned owned ID3D11Device and ID3D11DeviceContext pointers.
         let device = unsafe { IUnknown::from_raw(raw_device) };
+        let context = unsafe { IUnknown::from_raw(raw_context) };
         enable_d3d11_multithread(&device);
 
         let mut reset_token = 0u32;
@@ -370,11 +462,85 @@ impl DxgiDevice {
         // SAFETY: `device` is an active ID3D11Device and `reset_token` came from MFCreateDXGIDeviceManager.
         unsafe { manager.ResetDevice(&device, reset_token) }
             .map_err(|err| format!("IMFDXGIDeviceManager::ResetDevice failed ({err})"))?;
-        Ok(Self { device, manager })
+        Ok(Self { device, context, manager, staging: None })
+    }
+
+    fn create_texture_2d(&self, desc: &D3d11Texture2dDesc) -> Option<IUnknown> {
+        let raw_device = self.device.as_raw();
+        // SAFETY: ID3D11Device vtable slot 5 is CreateTexture2D(This, pDesc, pInitialData, ppTexture2D).
+        let create_tex2d: unsafe extern "system" fn(
+            *mut c_void,
+            *const D3d11Texture2dDesc,
+            *const c_void,
+            *mut *mut c_void,
+        ) -> HRESULT = unsafe {
+            let vtable = *(raw_device as *const *const *const c_void);
+            std::mem::transmute(*vtable.add(5))
+        };
+        let mut raw_tex: *mut c_void = ptr::null_mut();
+        // why: D3D11 forbids non-null pInitialData on DXGI_FORMAT_NV12 textures, so upload goes through a staging texture.
+        // SAFETY: `desc` is valid and `pInitialData` is null.
+        let hr = unsafe { create_tex2d(raw_device, desc, ptr::null(), &mut raw_tex) };
+        if hr.is_err() || raw_tex.is_null() {
+            return None;
+        }
+        // SAFETY: CreateTexture2D succeeded and returned an owned ID3D11Texture2D COM pointer.
+        Some(unsafe { IUnknown::from_raw(raw_tex) })
+    }
+
+    fn staging_texture(&mut self, width: u32, height: u32) -> Option<&IUnknown> {
+        if self.staging.as_ref().is_none_or(|s| s.width != width || s.height != height) {
+            let desc = nv12_staging_desc(width, height);
+            let texture = self.create_texture_2d(&desc)?;
+            self.staging = Some(StagingTexture { width, height, texture });
+        }
+        self.staging.as_ref().map(|s| &s.texture)
+    }
+
+    fn upload_staging(&mut self, bytes: &[u8], width: u32, height: u32, stride: usize) -> bool {
+        let Some(staging_raw) = self.staging_texture(width, height).map(IUnknown::as_raw) else {
+            return false;
+        };
+        let raw_ctx = self.context.as_raw();
+        // SAFETY: ID3D11DeviceContext vtable slots 14 and 15 are Map and Unmap.
+        let (map_fn, unmap_fn): (
+            unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3d11MappedSubresource) -> HRESULT,
+            unsafe extern "system" fn(*mut c_void, *mut c_void, u32),
+        ) = unsafe {
+            let vtable = *(raw_ctx as *const *const *const c_void);
+            (std::mem::transmute(*vtable.add(14)), std::mem::transmute(*vtable.add(15)))
+        };
+        let mut mapped = D3d11MappedSubresource { data: ptr::null_mut(), row_pitch: 0, _depth_pitch: 0 };
+        // SAFETY: `staging_raw` is a live D3D11_USAGE_STAGING texture with D3D11_CPU_ACCESS_WRITE.
+        let hr = unsafe { map_fn(raw_ctx, staging_raw, 0, D3D11_MAP_WRITE, 0, &mut mapped) };
+        if hr.is_err() || mapped.data.is_null() {
+            return false;
+        }
+        let dst_stride = mapped.row_pitch as usize;
+        let total_rows = height as usize + (height as usize) / 2;
+        let copied = dst_stride.checked_mul(total_rows).is_some_and(|dst_len| {
+            // SAFETY: Map succeeded on an NV12 texture of `height` luma rows + `height / 2` chroma rows at `row_pitch` stride.
+            let dst = unsafe { std::slice::from_raw_parts_mut(mapped.data.cast::<u8>(), dst_len) };
+            copy_nv12_rows(bytes, stride, dst, dst_stride, width as usize, height as usize)
+        });
+        // SAFETY: balances the successful Map call on `staging_raw`.
+        unsafe { unmap_fn(raw_ctx, staging_raw, 0) };
+        copied
+    }
+
+    fn copy_resource(&self, dst: &IUnknown, src: &IUnknown) {
+        let raw_ctx = self.context.as_raw();
+        // SAFETY: ID3D11DeviceContext vtable slot 47 is CopyResource(This, pDstResource, pSrcResource).
+        unsafe {
+            let vtable = *(raw_ctx as *const *const *const c_void);
+            let copy_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
+                std::mem::transmute(*vtable.add(47));
+            copy_fn(raw_ctx, dst.as_raw(), src.as_raw());
+        }
     }
 
     fn create_nv12_sample(
-        &self,
+        &mut self,
         bytes: &[u8],
         width: u32,
         height: u32,
@@ -382,41 +548,14 @@ impl DxgiDevice {
         time: i64,
         duration: i64,
     ) -> Option<IMFSample> {
-        let desc = D3d11Texture2dDesc {
-            width,
-            height,
-            mip_levels: 1,
-            array_size: 1,
-            format: DXGI_FORMAT_NV12,
-            sample_count: 1,
-            sample_quality: 0,
-            usage: D3D11_USAGE_DEFAULT,
-            bind_flags: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
-            cpu_access_flags: 0,
-            misc_flags: 0,
-        };
-        let init = D3d11SubresourceData {
-            sys_mem: bytes.as_ptr().cast(),
-            sys_mem_pitch: stride as u32,
-            sys_mem_slice_pitch: 0,
-        };
-        let raw_device = self.device.as_raw();
-        let vtable = unsafe { *(raw_device as *const *const *const c_void) };
-        // SAFETY: ID3D11Device vtable slot 5 is CreateTexture2D(This, pDesc, pInitialData, ppTexture2D).
-        let create_tex2d: unsafe extern "system" fn(
-            *mut c_void,
-            *const D3d11Texture2dDesc,
-            *const D3d11SubresourceData,
-            *mut *mut c_void,
-        ) -> HRESULT = unsafe { std::mem::transmute(*vtable.add(5)) };
-        let mut raw_tex: *mut c_void = ptr::null_mut();
-        // SAFETY: `desc` and `init` describe the contiguous NV12 buffer `bytes` for `CreateTexture2D`.
-        let hr = unsafe { create_tex2d(raw_device, &desc, &init, &mut raw_tex) };
-        if hr.is_err() || raw_tex.is_null() {
+        let tex = self
+            .create_texture_2d(&nv12_gpu_desc(width, height, D3D11_BIND_SHADER_RESOURCE))
+            .or_else(|| self.create_texture_2d(&nv12_gpu_desc(width, height, 0)))?;
+        if !self.upload_staging(bytes, width, height, stride) {
             return None;
         }
-        // SAFETY: CreateTexture2D succeeded and returned an owned ID3D11Texture2D COM pointer.
-        let tex = unsafe { IUnknown::from_raw(raw_tex) };
+        let staging = &self.staging.as_ref()?.texture;
+        self.copy_resource(&tex, staging);
         // SAFETY: `tex` implements ID3D11Texture2D (`IID_ID3D11_TEXTURE2D`) and stays live until buffer drops.
         let buffer = unsafe { MFCreateDXGISurfaceBuffer(&IID_ID3D11_TEXTURE2D, &tex, 0, false) }.ok()?;
         // SAFETY: `buffer` is a live IMFMediaBuffer wrapping `tex`; `GetMaxLength` returns the DXGI surface's byte length.
@@ -545,12 +684,12 @@ impl Sink {
         Ok(Self { writer, dxgi, video_stream, audio, stop, release, progress, audio_error, _startup: startup })
     }
 
-    fn write_video(&self, index: u64, frame: &Frame, fps: Fps) -> Result<(), MediaError> {
+    fn write_video(&mut self, index: u64, frame: &Frame, fps: Fps) -> Result<(), MediaError> {
         let stride = aligned_nv12_stride(frame.size().width);
         let bytes = yuv::nv12(frame, stride)?;
         let start = video_time(index, fps);
         let duration = video_time(index + 1, fps) - start;
-        let sample = match self.dxgi.as_ref().and_then(|dxgi| {
+        let sample = match self.dxgi.as_mut().and_then(|dxgi| {
             dxgi.create_nv12_sample(&bytes, frame.size().width, frame.size().height, stride, start, duration)
         }) {
             Some(dxgi_sample) => dxgi_sample,
@@ -1291,6 +1430,35 @@ mod tests {
         assert_eq!(aligned_nv12_stride(1000), 1024);
         assert_eq!(aligned_nv12_stride(64), 64);
         assert_eq!(aligned_nv12_stride(2), 64);
+    }
+
+    #[test]
+    fn nv12_d3d11_descriptors_and_staging_row_copy_handle_pitch_and_flags() {
+        let staging = nv12_staging_desc(1920, 1080);
+        assert_eq!(staging.format, DXGI_FORMAT_NV12);
+        assert_eq!(staging.usage, D3D11_USAGE_STAGING);
+        assert_eq!(staging.bind_flags, 0);
+        assert_eq!(staging.cpu_access_flags, D3D11_CPU_ACCESS_WRITE);
+
+        let gpu = nv12_gpu_desc(1920, 1080, D3D11_BIND_SHADER_RESOURCE);
+        assert_eq!(gpu.format, DXGI_FORMAT_NV12);
+        assert_eq!(gpu.usage, D3D11_USAGE_DEFAULT);
+        assert_eq!(gpu.bind_flags, D3D11_BIND_SHADER_RESOURCE);
+        assert_eq!(gpu.cpu_access_flags, 0);
+
+        let mut src = vec![0u8; 8 * 6];
+        for row in 0..6 {
+            for col in 0..4 {
+                src[row * 8 + col] = (row * 10 + col + 1) as u8;
+            }
+        }
+        let mut dst = vec![0xEEu8; 16 * 6];
+        assert!(copy_nv12_rows(&src, 8, &mut dst, 16, 4, 4));
+        for row in 0..6 {
+            assert_eq!(&dst[row * 16..row * 16 + 4], &src[row * 8..row * 8 + 4]);
+        }
+        assert!(!copy_nv12_rows(&src[..10], 8, &mut dst, 16, 4, 4));
+        assert!(!copy_nv12_rows(&src, 8, &mut dst, 16, 4, 3));
     }
 
     #[test]

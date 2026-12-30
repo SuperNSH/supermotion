@@ -547,7 +547,7 @@
     let ry = plain(transform.yRotation) ?? 0;
     let orientation = triple(plain(transform.orientation), 0);
     if (layer.ao === 1) {
-      const step = 0.01 * fps;
+      const step = 0.01;
       const before = triple(plain(transformOf(layer.ks ?? {}, frame - step).position), 0);
       const after = triple(plain(transformOf(layer.ks ?? {}, frame + step).position), 0);
       const [dx, dy] = [after[0] - before[0], after[1] - before[1]];

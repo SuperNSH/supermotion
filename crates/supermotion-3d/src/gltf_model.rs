@@ -496,7 +496,6 @@ struct PointerBounds {
     cameras: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn parse_pointer_channel(
     pointer: &str,
     interpolation: &str,

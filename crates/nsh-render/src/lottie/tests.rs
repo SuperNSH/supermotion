@@ -631,13 +631,13 @@ fn adjustment_layers_apply_effects_and_masks_to_underlying_layers() {
     let values =
         |list: Value| -> Value { list.as_array().unwrap().iter().map(|v| json!({"ty": 0, "v": {"k": v}})).collect() };
     let tint = json!({"ty": 20, "nm": "Tint", "ef": values(json!([[0, 0, 0, 1], [0, 0, 1, 1], 100]))});
-    let adj_ty5 = json!({
-        "ty": 5, "nm": "Adj", "ip": 0, "op": 30,
+    let adj_masked = json!({
+        "ty": 5, "nm": "Adj", "adjustmentLayer": true, "ip": 0, "op": 30,
         "ks": {"o": {"k": 100}},
         "masksProperties": [mask("a", square(0.0, 0.0, 8.0), json!({}))],
         "ef": [tint]
     });
-    let rgba = draw(json!([adj_ty5, solid("#ffffff", json!({}))]));
+    let rgba = draw(json!([adj_masked, solid("#ffffff", json!({}))]));
     assert_eq!(pixel(&rgba, 4, 4), BLUE, "masked adjustment tints left top blue");
     assert_eq!(pixel(&rgba, 12, 12), [255, 255, 255, 255], "outside adjustment mask remains white");
 
@@ -648,6 +648,57 @@ fn adjustment_layers_apply_effects_and_masks_to_underlying_layers() {
     });
     let full = draw(json!([adj_flag, solid("#ffffff", json!({}))]));
     assert_eq!(pixel(&full, 12, 12), BLUE, "adjustmentLayer flag applies Tint instead of drawing solid green");
+
+    let adj_bounded = json!({
+        "ty": 1, "nm": "AdjHalf", "adjustmentLayer": true, "sw": 8, "sh": 8, "ip": 0, "op": 30,
+        "ks": {"p": {"k": [0, 0]}, "a": {"k": [0, 0]}, "o": {"k": 100}},
+        "ef": [tint]
+    });
+    let bounded = draw(json!([adj_bounded, solid("#ffffff", json!({}))]));
+    assert_eq!(pixel(&bounded, 4, 4), BLUE, "inside bounded adjustment layer is tinted");
+    assert_eq!(pixel(&bounded, 12, 12), [255, 255, 255, 255], "outside bounded replaces=true adjustment stays white");
+
+    let bad_text = animation(json!([{"ty": 5, "nm": "EmptyText", "ip": 0, "op": 30, "ks": {}}]), json!({}));
+    assert!(parse(&bad_text).is_err(), "ty 5 without text data must not be silently treated as an adjustment layer");
+}
+
+#[test]
+fn expression_orientation_slerp_and_ao_step_match_three_rs() {
+    let orient_keys = json!([
+        {"t": 0, "s": [0, 350, 0], "e": [0, 10, 0]},
+        {"t": 10, "s": [0, 10, 0]}
+    ]);
+    let layer = json!({
+        "ty": 1, "nm": "3D", "ddd": 1, "sw": 4, "sh": 4, "sc": "#ffffff", "ip": 0, "op": 30,
+        "ks": {
+            "p": {"k": [8, 8, 0]},
+            "a": {"k": [2, 2, 0]},
+            "or": {"a": 1, "k": orient_keys, "x": "var v = transform.orientation.valueAtTime(time); v;"},
+            "o": {"k": 100, "x": "var v = transform.orientation.valueAtTime(5 / 30); Math.abs(v[1]) < 1.0 || Math.abs(v[1] - 360) < 1.0 ? 100 : 0;"}
+        }
+    });
+    let rgba = draw(json!([layer]));
+    assert_eq!(
+        pixel(&rgba, 8, 8)[3],
+        255,
+        "expression orientation must interpolate along shortest arc (0/360, not 180)"
+    );
+
+    let ao_layer = json!({
+        "ty": 1, "nm": "AO", "sw": 4, "sh": 4, "sc": "#ffffff", "ip": 0, "op": 30, "ao": 1,
+        "ks": {
+            "p": {"a": 1, "k": [
+                {"t": 0, "s": [0, 0, 0], "e": [10, 0, 0]},
+                {"t": 10, "s": [10, 0, 0], "e": [10, 10, 0]},
+                {"t": 20, "s": [10, 10, 0]}
+            ]},
+            "a": {"k": [0, 0, 0]},
+            "o": {"k": 100, "x": "var pt = toComp([1, 0]); Math.abs(pt[1]) < 0.05 ? 100 : 0;"}
+        }
+    });
+    let ao_anim = animation(json!([ao_layer]), json!({"fr": 60, "ip": 0, "op": 30}));
+    let rendered = still(&ao_anim, 9.95 * 0.5).expect("render ao");
+    assert_eq!(pixel(&rendered, 11, 2)[3], 255, "expression ao step must be 0.01 frames, not 0.01*fps");
 }
 
 #[test]

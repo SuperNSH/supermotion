@@ -284,12 +284,10 @@ pub(crate) fn read_material(
     let extensions = Extensions { fields: source.extensions(), material: name };
     let document = cache.document;
     let spec_gloss = extensions.get("KHR_materials_pbrSpecularGlossiness")?;
-    let color = match color {
-        Some(map) => Some(map),
-        None if spec_gloss.is_present() => {
-            ext_map_ref(document, &extensions, "KHR_materials_pbrSpecularGlossiness", "diffuseTexture")?
-        }
-        None => None,
+    let color = if spec_gloss.is_present() {
+        ext_map_ref(document, &extensions, "KHR_materials_pbrSpecularGlossiness", "diffuseTexture")?.or(color)
+    } else {
+        color
     };
     let mut surface = Vec::new();
     for entry in SURFACE_TEXTURES {
@@ -297,19 +295,14 @@ pub(crate) fn read_material(
             surface.push((entry, map));
         }
     }
-    if spec_gloss.is_present()
-        && !surface.iter().any(|((kind, _, _), _)| *kind == SurfaceMap::SpecularColor)
-        && let Some(sg_map) =
-            ext_map_ref(document, &extensions, "KHR_materials_pbrSpecularGlossiness", "specularGlossinessTexture")?
-    {
-        surface.push((
-            (SurfaceMap::SpecularColor, "KHR_materials_pbrSpecularGlossiness", "specularGlossinessTexture"),
-            sg_map,
-        ));
-    }
+    let sg_tex_ref = if spec_gloss.is_present() {
+        ext_map_ref(document, &extensions, "KHR_materials_pbrSpecularGlossiness", "specularGlossinessTexture")?
+    } else {
+        None
+    };
     let resolve_set = |set: u32| if has_uv(set) { set } else { 0 };
     let mut uv_sets = Vec::new();
-    for map in [&color, &roughness, &normal, &emissive, &occlusion]
+    for map in [&color, &roughness, &normal, &emissive, &occlusion, &sg_tex_ref]
         .into_iter()
         .flatten()
         .chain(surface.iter().map(|(_, map)| map))
@@ -348,9 +341,15 @@ pub(crate) fn read_material(
     let normal_map = load(normal, true)?;
     let emissive_map = load(emissive, false)?;
     let ao_map = load(occlusion, true)?;
-    let mut surface_maps = Vec::with_capacity(surface.len());
+    let sg_texture = load(sg_tex_ref, false)?;
+    let mut surface_maps = Vec::with_capacity(surface.len() + usize::from(sg_texture.is_some()));
     for ((map, _, _), found) in surface {
         surface_maps.push((map, load(Some(found), map.is_linear())?));
+    }
+    if let Some(sg_tex) = &sg_texture
+        && !surface_maps.iter().any(|(kind, _)| *kind == SurfaceMap::SpecularColor)
+    {
+        surface_maps.push((SurfaceMap::SpecularColor, Some(Arc::clone(sg_tex))));
     }
     if !ignored.is_empty() {
         cache.warn(format!("material {name:?} ignores {}", ignored.join(", ")));
@@ -377,7 +376,7 @@ pub(crate) fn read_material(
         ao_strength: source.occlusion_texture().map_or(1.0, |info| info.strength().clamp(0.0, 1.0)),
         ..Material::default()
     };
-    let emissive_strength = apply_extensions(&mut material, &extensions)?;
+    let emissive_strength = apply_extensions(&mut material, &extensions, sg_texture.as_deref())?;
     for (map, texture) in surface_maps {
         material.set_surface_map(map, texture);
     }
@@ -389,7 +388,32 @@ pub(crate) fn read_material(
     Ok(ReadMaterial { material, uv_sets, emissive_base: (emissive_factor, emissive_strength) })
 }
 
-fn apply_extensions(material: &mut Material, extensions: &Extensions<'_>) -> Result<f32> {
+fn roughness_map_from_glossiness(sg_tex: &Texture, glossiness: f32) -> Result<Arc<Texture>> {
+    let count = (sg_tex.width as usize) * (sg_tex.height as usize);
+    let mut rgba = Vec::with_capacity(count * 4);
+    if let Some(raw) = &sg_tex.raw_rgba8 {
+        for pixel in raw.as_chunks::<4>().0 {
+            let alpha = f32::from(pixel[3]) / 255.0;
+            let rough = ((1.0 - glossiness * alpha).clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba.extend_from_slice(&[255, rough, 255, 255]);
+        }
+    } else {
+        for texel in sg_tex.texels() {
+            let rough = ((1.0 - glossiness * texel.w.clamp(0.0, 1.0)).clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba.extend_from_slice(&[255, rough, 255, 255]);
+        }
+    }
+    let mut map = Texture::from_linear_rgba8_owned(sg_tex.width, sg_tex.height, rgba)?
+        .with_repeat(sg_tex.repeat)
+        .with_sampler(sg_tex.wrap_u, sg_tex.wrap_v, sg_tex.filter)
+        .with_offset(sg_tex.offset)
+        .with_rotation(sg_tex.rotation);
+    map.uv_set = sg_tex.uv_set;
+    map.flip_y = sg_tex.flip_y;
+    Ok(Arc::new(map))
+}
+
+fn apply_extensions(material: &mut Material, extensions: &Extensions<'_>, sg_texture: Option<&Texture>) -> Result<f32> {
     material.unlit = extensions.get("KHR_materials_unlit")?.is_present();
     let emissive_strength =
         extensions.get("KHR_materials_emissive_strength")?.number("emissiveStrength")?.unwrap_or(1.0).max(0.0);
@@ -445,7 +469,14 @@ fn apply_extensions(material: &mut Material, extensions: &Extensions<'_>) -> Res
         let sg_specular = spec_gloss.color("specularFactor")?.unwrap_or(Vec3::ONE);
         let glossiness = spec_gloss.number("glossinessFactor")?.unwrap_or(1.0).clamp(0.0, 1.0);
         material.specular_color = sg_specular;
-        material.roughness = (1.0 - glossiness).max(0.04);
+        material.metalness_from_roughness = false;
+        if let Some(sg_tex) = sg_texture {
+            material.roughness = 1.0;
+            material.roughness_map = Some(roughness_map_from_glossiness(sg_tex, glossiness)?);
+        } else {
+            material.roughness = (1.0 - glossiness).max(0.04);
+            material.roughness_map = None;
+        }
         let dielectric_f0 = 0.04;
         let max_spec = sg_specular.max_element().clamp(0.0, 1.0);
         let max_diff = material.color.truncate().max_element().clamp(0.0, 1.0);
@@ -456,4 +487,93 @@ fn apply_extensions(material: &mut Material, extensions: &Extensions<'_>) -> Res
         };
     }
     Ok(emissive_strength)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::gltf_model;
+    use crate::surface_maps::SurfaceMap;
+
+    fn png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header().unwrap().write_image_data(rgba).unwrap();
+        out
+    }
+
+    #[test]
+    fn specular_glossiness_preserves_glossiness_alpha_in_roughness_map() {
+        let positions: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let uvs: [f32; 6] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+        let sg_png = png_rgba(2, 1, &[255, 128, 64, 255, 255, 128, 64, 0]);
+        let mut bin: Vec<u8> = positions.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let uv_offset = bin.len();
+        bin.extend(uvs.iter().flat_map(|v| v.to_le_bytes()));
+        let img_offset = bin.len();
+        bin.extend_from_slice(&sg_png);
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "extensionsUsed": ["KHR_materials_pbrSpecularGlossiness"],
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "material": 0, "mode": 4}]}],
+            "materials": [{
+                "extensions": {
+                    "KHR_materials_pbrSpecularGlossiness": {
+                        "diffuseFactor": [0.8, 0.6, 0.4, 1.0],
+                        "specularFactor": [0.9, 0.8, 0.7],
+                        "glossinessFactor": 0.8,
+                        "specularGlossinessTexture": {"index": 0}
+                    }
+                }
+            }],
+            "textures": [{"source": 0}],
+            "images": [{"bufferView": 2, "mimeType": "image/png"}],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"}
+            ],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": uv_offset, "byteLength": 24},
+                {"buffer": 0, "byteOffset": img_offset, "byteLength": sg_png.len()}
+            ],
+            "buffers": [{"byteLength": bin.len()}]
+        });
+        let mut json_bytes = doc.to_string().into_bytes();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let asset = gltf_model::load_asset_with(&glb, &mut |_| unreachable!()).expect("loads");
+        let parts = asset.evaluate(None, 0.0, false).expect("evaluates");
+        let mat = &parts[0].material;
+        assert!(mat.surface_map(SurfaceMap::SpecularColor).is_some());
+        assert!(!mat.metalness_from_roughness);
+        assert_eq!(mat.roughness, 1.0);
+        let rough_map = mat.roughness_map.as_ref().expect("glossiness roughness_map");
+        assert!(rough_map.linear);
+        let texels = rough_map.texels();
+        assert!((texels[0].y - 0.2).abs() < 0.01, "alpha=1, gloss=0.8 -> roughness 0.2, got {}", texels[0].y);
+        assert!((texels[1].y - 1.0).abs() < 0.01, "alpha=0, gloss=0.8 -> roughness 1.0, got {}", texels[1].y);
+    }
 }

@@ -62,6 +62,20 @@ struct IcdEnv<'a> {
     vk_add_driver_files: Option<&'a str>,
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_status_threads(status: &str) -> Option<usize> {
+    status.lines().find_map(|line| {
+        let rest = line.strip_prefix("Threads:")?;
+        rest.trim().parse::<usize>().ok()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn process_thread_count() -> Option<usize> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    parse_proc_status_threads(&status)
+}
+
 #[cfg(target_os = "linux")]
 fn probe_and_configure_linux_nvidia_icd() {
     if is_at_secure() {
@@ -102,11 +116,25 @@ fn probe_and_configure_linux_nvidia_icd() {
     ) else {
         return;
     };
-    log::info!("configured headless NVIDIA Vulkan ICD: {driver_files}");
-    // SAFETY: called once before CLI worker threads spawn and before Vulkan loader initialization.
-    unsafe {
-        std::env::set_var("VK_DRIVER_FILES", &driver_files);
-        std::env::set_var("VK_ICD_FILENAMES", &driver_files);
+    match process_thread_count() {
+        Some(1) => {
+            log::info!("configured headless NVIDIA Vulkan ICD: {driver_files}");
+            // SAFETY: /proc/self/status confirmed Threads == 1 right before mutation, so no other thread can race on environ.
+            unsafe {
+                std::env::set_var("VK_DRIVER_FILES", &driver_files);
+                std::env::set_var("VK_ICD_FILENAMES", &driver_files);
+            }
+        }
+        Some(threads) => {
+            log::warn!(
+                "skipping VK_DRIVER_FILES/VK_ICD_FILENAMES mutation because process already has {threads} threads; call prepare_vulkan_icd() before spawning threads or export VK_DRIVER_FILES={driver_files}"
+            );
+        }
+        None => {
+            log::warn!(
+                "skipping VK_DRIVER_FILES/VK_ICD_FILENAMES mutation because /proc/self/status thread count could not be verified; export VK_DRIVER_FILES={driver_files}"
+            );
+        }
     }
 }
 
@@ -1136,5 +1164,16 @@ mod tests {
                 PathBuf::from("/usr/share/vulkan/icd.d"),
             ]
         );
+    }
+
+    #[test]
+    fn parse_proc_status_threads_extracts_thread_count_and_rejects_invalid_entries() {
+        assert_eq!(
+            parse_proc_status_threads("Name:\tsupermotion\nState:\tR (running)\nThreads:\t1\nSigQ:\t0/1\n"),
+            Some(1)
+        );
+        assert_eq!(parse_proc_status_threads("Threads:   12\n"), Some(12));
+        assert_eq!(parse_proc_status_threads("Name:\tfoo\nPid:\t42\n"), None);
+        assert_eq!(parse_proc_status_threads("Threads:\tnot-a-number\n"), None);
     }
 }
