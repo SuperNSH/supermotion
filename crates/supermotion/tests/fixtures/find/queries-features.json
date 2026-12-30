@@ -2,6 +2,7 @@
  ["make things fall and bounce",["physics"]],
  ["remove the green screen",["Fx.key","Fx.chromaKey"]],
  ["ocean",["Water3D"]],
+ ["fluid simulation",["Fluid3D"]],
  ["make the mouth move",["visemes","mouthWeights"]],
  ["sale badge",["sale-burst"]],
  ["show the old price crossed out",["price-tag"]],

@@ -1,7 +1,7 @@
 import { Canvas, cleanup, computed, context, effect, Image, signal, Text, untracked, View, type CanvasRenderingContext2D, type JSX, type ViewStyle } from "nsh";
 
 import { parseColor, type Rgba } from "./color-parse";
-import type { LiveBaker } from "./bake";
+import { type LiveBaker, useBake } from "./bake";
 import { type BakedData, ConfigContext, isAudioPass, isLive, isPreview, rootFrame, send, wholeNumber, withSubframe } from "./host";
 import { useKit } from "./kit";
 import { hashSeed, shownNumber } from "./math";
@@ -774,6 +774,8 @@ type WaterValues = {
   seed?: number;
   time?: number;
 };
+
+export type Fluid3DProps = Reactive3D<Solid3D & { of: string; at?: number }> & { baked: string };
 
 export type Water3DProps = Reactive3D<Solid3D & WaterValues>;
 
@@ -4214,6 +4216,19 @@ function waterFields(component: string, values: WaterValues): Record<string, unk
     if (value !== undefined) out[prop] = finite(component, prop, value);
   }
   return out;
+}
+
+export function Fluid3D(props: Fluid3DProps): null {
+  if (isAudioPass()) return null;
+  const component = "Fluid3D";
+  const bake = useBake(props.baked);
+  const values = current(props);
+  const shape: Part = () => {
+    const points = bake.points(values.of, values.at ?? rootFrame.frame());
+    if (points === null) return null;
+    return `"kind":"fluid","component":"Fluid3D","positions":${bakedPointsJson(component, points)}`;
+  };
+  return addObject(component, values, () => localMatrix(component, values), [shape, ...solidParts(component, values)]);
 }
 
 export function Water3D(props: Water3DProps): null {

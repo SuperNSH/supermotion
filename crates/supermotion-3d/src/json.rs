@@ -916,6 +916,14 @@ fn shapes(
             let mat = material(fields.get("material"), assets).map_err(fail)?;
             push_mesh_object(mesh, matrix, mat, fields, assets, out).map_err(fail)
         }
+        "fluid" => {
+            let mesh = fluid_mesh(fields, assets).map_err(fail)?;
+            if mesh.indices.is_empty() {
+                return Ok(());
+            }
+            let mat = material(fields.get("material"), assets).map_err(fail)?;
+            push_mesh_object(mesh, matrix, mat, fields, assets, out).map_err(fail)
+        }
         "water" => {
             let water = parse_water(fields).map_err(fail)?;
             let mut material = material(fields.get("material"), assets).map_err(fail)?;
@@ -2515,10 +2523,59 @@ fn positions(value: Option<&Value>, what: &str, assets: &mut dyn Assets) -> Resu
     let mut out = Vec::with_capacity(track.items as usize);
     let mut point = [0.0; 3];
     for item in 0..track.items {
-        points.bake.values(track, item, points.at, &mut point);
-        out.push(Vec3::from_array(point));
+        if points.bake.values(track, item, points.at, &mut point) {
+            out.push(Vec3::from_array(point));
+        }
     }
     Ok(out)
+}
+
+fn fluid_mesh(fields: &Map<String, Value>, assets: &mut dyn Assets) -> Result<Arc<Mesh>> {
+    use splashsurf_lib::{GridDecompositionParameters, Parameters, SpatialDecomposition, reconstruct_surface};
+
+    let source =
+        object(baked_of(fields.get("positions")).ok_or_else(|| Error::new("missing water bake"))?, "positions.baked")?;
+    let points = BakedPoses::read(source, assets)?;
+    let track = points.track(TrackKind::Points)?;
+    let fluid = track.fluid.ok_or_else(|| Error::new(format!("track \"{}\" needs physics water", track.name)))?;
+    let at = points.at.clamp(0.0, f64::from(points.bake.frames() - 1));
+    let mut hash = blake3::Hasher::new();
+    hash.update(text(source.get("key"), "baked key")?.as_bytes());
+    hash.update(&[0]);
+    hash.update(track.name.as_bytes());
+    hash.update(&at.to_le_bytes());
+    let key = MeshKey::hashed("fluid", *hash.finalize().as_bytes());
+    assets.mesh(key, &mut || {
+        let mut particles = Vec::with_capacity(track.items as usize);
+        for item in 0..track.items {
+            let mut particle = [0.0; 3];
+            if points.bake.values(track, item, at, &mut particle) {
+                if !particle.iter().all(|value| value.is_finite()) {
+                    return Err(Error::new("non-finite water position"));
+                }
+                particles.push(particle.into());
+            }
+        }
+        if particles.is_empty() {
+            return Ok(Mesh::default());
+        }
+        let mut params = Parameters::new(fluid.drop, 4.0 * fluid.drop * fluid.smooth, 0.6 * fluid.drop);
+        // why: splashsurf guarantees the same surface across thread counts only with SIMD off and uniform decomposition forced.
+        params.enable_simd = false;
+        params.spatial_decomposition = SpatialDecomposition::UniformGrid(GridDecompositionParameters {
+            subdomain_num_cubes_per_dim: 64,
+            auto_disable: false,
+        });
+        let surface = reconstruct_surface::<i64, f32>(&particles, &params)
+            .map_err(|error| Error::new(format!("water surface reconstruction failed: {error}")))?
+            .mesh;
+        let positions: Vec<_> = surface.vertices.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect();
+        let indices: Vec<_> = surface.triangles.iter().flatten().map(|&index| index as u32).collect();
+        let normals = compute_vertex_normals(&positions, &indices);
+        let mesh = Mesh { positions, normals, indices, ..Mesh::default() };
+        mesh.check()?;
+        Ok(mesh)
+    })
 }
 
 fn baked_triangles(value: &Value, frame: f64, assets: &mut dyn Assets) -> Result<Vec<u32>> {

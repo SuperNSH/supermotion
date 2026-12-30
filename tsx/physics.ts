@@ -105,6 +105,19 @@ export type PhysicsVehicle = {
   throttle: { frame: number; value: number }[];
 };
 
+export type PhysicsWater = {
+  fill:
+    | { box: Vec3; position: Vec3 }
+    | { ball: number; position: Vec3 }
+    | { cylinder: [radius: number, height: number]; position: Vec3 }
+    | { spout: { at: Vec3; direction: Vec3; radius: number; speed: number; until: number } };
+  drop?: number;
+  thickness?: number;
+  start?: number;
+  settle?: number;
+  smooth?: number;
+};
+
 export type PhysicsOptions = {
   frames?: number;
   gravity?: Vec3;
@@ -114,6 +127,7 @@ export type PhysicsOptions = {
   wind?: FieldSpec[];
   plane?: { pixelsPerMetre: number };
   bodies?: Record<string, PhysicsBodies>;
+  water?: Record<string, PhysicsWater>;
   cloth?: Record<string, PhysicsCloth>;
   softRope?: Record<string, PhysicsRope>;
   jelly?: Record<string, PhysicsJelly>;

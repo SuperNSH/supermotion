@@ -51,6 +51,7 @@ ratex-font = { workspace = true }
 ratex-layout = { workspace = true }
 ratex-parser = { workspace = true }
 ratex-types = { workspace = true }
+salva3d = { path = "../../vendor/salva3d", version = "=0.11.0", features = ["rapier"] }
 same-file = { workspace = true }
 serde_json = { workspace = true }
 skrifa = { workspace = true }
