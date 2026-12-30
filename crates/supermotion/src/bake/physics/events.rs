@@ -59,7 +59,6 @@ struct Touch {
     a: Option<u32>,
     b: Option<u32>,
     strength: f32,
-    push: Vector,
     position: Vector,
 }
 
@@ -83,7 +82,26 @@ pub(super) struct Blow {
     pub(super) struck: usize,
     pub(super) by: usize,
     pub(super) strength: f32,
-    pub(super) push: Vector,
+}
+
+pub(super) struct Mark {
+    touches: usize,
+    touching: FxHashSet<[u32; 2]>,
+}
+
+fn item(collider: &Collider) -> Option<u32> {
+    u32::try_from(collider.user_data).ok()?.checked_sub(1)
+}
+
+pub(super) fn contacts(world: &PhysicsWorld) -> impl Iterator<Item = (usize, usize, f32)> {
+    world.narrow_phase.contact_pairs().filter_map(|pair| {
+        let push = pair.total_impulse_magnitude();
+        if push <= 0.0 {
+            return None;
+        }
+        let of = |handle| Some(item(&world.colliders[handle])? as usize);
+        Some((of(pair.collider1)?, of(pair.collider2)?, push))
+    })
 }
 
 #[derive(Clone, Copy, Default)]
@@ -117,6 +135,15 @@ impl Contacts {
                 pose: *body.position(),
             };
         }
+    }
+
+    pub(super) fn mark(&self) -> Mark {
+        Mark { touches: self.touches.len(), touching: self.touching.clone() }
+    }
+
+    pub(super) fn rewind(&mut self, mark: &Mark) {
+        self.touches.truncate(mark.touches);
+        self.touching.clone_from(&mark.touching);
     }
 
     pub(super) fn after_step(&mut self, world: &PhysicsWorld, step: u64) {
@@ -180,12 +207,9 @@ impl Contacts {
         if strength <= 0.0 {
             return None;
         }
-        let item = |data: u128| u32::try_from(data).ok().and_then(|data| data.checked_sub(1));
-        let (mut a, mut b) = (item(one.user_data), item(two.user_data));
-        let mut push = pair.total_impulse();
+        let (mut a, mut b) = (item(one), item(two));
         if a.is_none() || b.is_some_and(|b| a.is_some_and(|a| b < a)) {
             std::mem::swap(&mut a, &mut b);
-            push = -push;
         }
         Some(Touch {
             step,
@@ -195,7 +219,6 @@ impl Contacts {
             a,
             b,
             strength,
-            push,
             position: point + normal * (contact.dist * 0.5),
         })
     }
@@ -204,23 +227,19 @@ impl Contacts {
         let latest = self.touches.iter().rev().take_while(move |touch| touch.step == step);
         latest.filter_map(|touch| Some((touch.a? as usize, touch.b? as usize, touch))).flat_map(|(a, b, touch)| {
             let strength = touch.strength;
-            [
-                Blow { struck: a, by: b, strength, push: -touch.push },
-                Blow { struck: b, by: a, strength, push: touch.push },
-            ]
+            [Blow { struck: a, by: b, strength }, Blow { struck: b, by: a, strength }]
         })
     }
 
-    pub(super) fn release(&mut self, step: u64, delay: f64, item: usize, blow: Option<&Blow>, position: Vector) {
+    pub(super) fn release(&mut self, step: u64, delay: f64, item: usize, by: Option<(usize, f32)>, position: Vector) {
         self.releases.push(Touch {
             step,
             kind: RELEASE,
             delay,
             pair: [u32::MAX; 2],
             a: Some(item as u32),
-            b: blow.map(|blow| blow.by as u32),
-            strength: blow.map_or(0.0, |blow| blow.strength),
-            push: Vector::ZERO,
+            b: by.map(|(by, _)| by as u32),
+            strength: by.map_or(0.0, |(_, strength)| strength),
             position,
         });
     }
@@ -235,7 +254,6 @@ impl Contacts {
             a: Some(item),
             b: None,
             strength,
-            push: Vector::ZERO,
             position,
         });
     }
