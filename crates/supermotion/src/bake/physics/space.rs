@@ -106,7 +106,7 @@ pub(super) fn range(value: &Value) -> Option<[f32; 2]> {
     }
 }
 
-pub(super) fn turn(degrees: Vector) -> Rotation {
+pub(in crate::bake) fn turn(degrees: Vector) -> Rotation {
     let [x, y, z] = degrees.to_array().map(f32::to_radians);
     // why: the order Mesh's rotation prop uses, so a baked body and a placed mesh turn alike.
     Rotation::from_rotation_y(y) * Rotation::from_rotation_x(x) * Rotation::from_rotation_z(z)

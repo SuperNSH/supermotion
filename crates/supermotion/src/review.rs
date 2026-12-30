@@ -28,9 +28,11 @@ use crate::{
         Stepped, Stepper, left_out, render as render_video, resolve_media,
     },
     studio_edits::{self, EditDocument, Stage, StageSetup, props_over_studio},
+    three::{SeenScene, ThreeScenes},
     timespec::{Loader, TimeList, TimeRange, Timeline},
     tsx_scan::{self, SourceFile},
     unknown_props,
+    watch3d::SceneWatch,
 };
 
 pub const DEFAULT_SCALE: f32 = 0.25;
@@ -450,6 +452,7 @@ pub struct CheckOptions {
 }
 
 pub use crate::bake::BakeReport;
+pub use crate::watch3d::{WatchedFrame, WatchedThing};
 
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -464,6 +467,7 @@ pub struct CheckReport {
     pub findings: Vec<Finding>,
     pub notes: Vec<String>,
     pub bakes: Vec<BakeReport>,
+    pub watched: Vec<WatchedThing>,
 }
 
 impl CheckReport {
@@ -538,6 +542,7 @@ fn check_frames(
     let mut ledger = Ledger::new(step, checked.end);
     let mut text = TextChecker::new(session.fonts.clone());
     let mut reading = Reading::default();
+    let mut watch = SceneWatch::new(checked.start, checked.end);
     let mut flashes = (step == 1).then(FlashScreen::default);
     let mut blank = Vec::with_capacity(sampled.len());
     let mut hashes = Vec::with_capacity(sampled.len());
@@ -577,6 +582,7 @@ fn check_frames(
             check_text(captured.places, captured.list.size(), &image, &mut text, &mut ledger, index, zones, unit);
         overlap_findings(&visible, &mut ledger, index);
         reading.see(index, &visible);
+        watch.see(index, &captured.list, (&image, previous.as_ref()), meta_width, session.stepper.three())?;
         previous = Some(image);
     }
     let mut findings = ledger.findings;
@@ -606,6 +612,8 @@ fn check_frames(
         ));
     }
     findings.extend(reading.findings(step, fps, checked, total));
+    let watched = watch.finish();
+    findings.extend(watched.findings);
     frame_spans(&blank, &hashes, &sampled, step, fps, &mut findings);
     let meta = session.meta.clone();
     let geometry = Geometry { width: meta.width, height: meta.height, columns: grid.0, rows: grid.1 };
@@ -617,7 +625,7 @@ fn check_frames(
     findings.extend(session.stepper.still_svgs().into_iter().map(still_svg_finding));
     findings
         .extend(reading_speed::findings(&session.stepper.caption_pages(), options.max_cps.unwrap_or(DEFAULT_MAX_CPS)));
-    let mut notes = Vec::new();
+    let mut notes: Vec<String> = watched.notes.into_iter().collect();
     match &flashes {
         Some(screen) => findings.extend(screen.findings(fps, meta.width, meta.height)),
         None => notes.push("the flash screen (MOTION_W018) needs every frame, so --every skipped it".to_owned()),
@@ -644,6 +652,7 @@ fn check_frames(
         findings,
         notes,
         bakes,
+        watched: watched.things,
     })
 }
 
@@ -2464,6 +2473,32 @@ impl Session {
     }
 }
 
+pub(crate) struct SceneMoment {
+    pub(crate) frame: u32,
+    pub(crate) list: DisplayList,
+    pub(crate) scenes: Vec<SeenScene>,
+}
+
+pub(crate) fn scene_moments(source: &Source, frames: &[u32]) -> Result<(Arc<ThreeScenes>, Vec<SceneMoment>), Error> {
+    let mut session = Session::open(source)?;
+    let total = session.total();
+    if let Some(frame) = frames.iter().find(|frame| **frame >= total) {
+        return Err(Error::invalid(format!("frame {frame} is outside the {total} frames of {}", session.meta.id)));
+    }
+    let three = session.stepper.three().clone();
+    let mut moments = Vec::with_capacity(frames.len());
+    for frame in 0..=frames.iter().copied().max().unwrap_or(0) {
+        if !frames.contains(&frame) {
+            session.skip(frame)?;
+            continue;
+        }
+        let list = session.capture(frame)?.list;
+        let scenes = three.seen(&list);
+        moments.push(SceneMoment { frame, list, scenes });
+    }
+    Ok((three, moments))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct DiffJob {
@@ -2831,6 +2866,11 @@ pub(crate) fn check_sheet(count: u32, columns: u32, size: FrameSize, lower: &str
 }
 
 pub(crate) fn contact_sheet(cells: &[(String, Frame)], columns: u32) -> Result<Frame, Error> {
+    let labelled: Vec<(String, &Frame)> = cells.iter().map(|(text, image)| (text.clone(), image)).collect();
+    labelled_sheet(&labelled, columns)
+}
+
+pub(crate) fn labelled_sheet(cells: &[(String, &Frame)], columns: u32) -> Result<Frame, Error> {
     let Some((_, first)) = cells.first() else {
         return Err(Error::engine("a contact sheet has no frames"));
     };

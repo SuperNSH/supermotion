@@ -1,5 +1,7 @@
 use std::borrow::Cow;
-use std::sync::{Arc, OnceLock};
+use std::collections::BTreeMap;
+use std::iter::repeat_n;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 
@@ -7,7 +9,9 @@ use crate::error::{Error, Result};
 use crate::geometry::{SubdivisionPlan, Topology, topology};
 use crate::ik::{LookAt, Reach, about, bend, check_chain, check_weight, turn, two_bone};
 use crate::json::{ModelPart, PartNames};
+use crate::node_pick::NodeShare;
 use crate::scene::{AlphaMode, Camera, Light, LightKind, Material, Mesh, Texture};
+use crate::skeleton::{NodeLocal, NodePoses, with_pose};
 use crate::surface_maps::SurfaceMap;
 
 pub struct ModelAsset {
@@ -20,6 +24,19 @@ pub struct ModelAsset {
     pub(crate) lights: Vec<AssetLight>,
     pub(crate) cameras: Vec<AssetCamera>,
     pub(crate) warnings: Vec<String>,
+    pub(crate) cuts: Mutex<BTreeMap<Cut, Arc<Vec<PartCut>>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Cut {
+    pub only: bool,
+    pub nodes: Vec<String>,
+}
+
+pub(crate) enum PartCut {
+    Kept,
+    Gone,
+    Faces { kept: Vec<bool>, bind: Arc<Bind> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +63,7 @@ impl<'a> ClipLayer<'a> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Posing<'a> {
     pub layers: &'a [ClipLayer<'a>],
+    pub baked: &'a [NodeLocal],
     pub nodes: &'a [(String, Mat4)],
     pub morphs: &'a [(String, f32)],
     pub variant: Option<Selector<'a>>,
@@ -53,6 +71,7 @@ pub struct Posing<'a> {
     pub look_at: &'a [LookAt],
     pub floor: Option<f32>,
     pub placement: Mat4,
+    pub cut: Option<&'a Cut>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -210,6 +229,16 @@ pub struct Bind {
 }
 
 impl Bind {
+    fn new(part: &AssetPart, mesh: Arc<Mesh>) -> Self {
+        Self {
+            mesh,
+            skin: part.skin.clone(),
+            morph: part.morph.clone(),
+            topology: OnceLock::new(),
+            plans: [const { OnceLock::new() }; 5],
+        }
+    }
+
     pub(crate) fn topology(&self) -> &Topology {
         self.topology.get_or_init(|| {
             let count = self.mesh.positions.len();
@@ -294,7 +323,7 @@ pub(crate) enum Keys {
     WeightSpline { values: Vec<[Vec<f32>; 3]> },
 }
 
-type NodeWeights = Vec<Option<Vec<f32>>>;
+pub(crate) type NodeWeights = Vec<Option<Vec<f32>>>;
 
 #[cfg(test)]
 impl ModelAsset {
@@ -459,6 +488,7 @@ impl ModelAsset {
             lights: Vec::new(),
             cameras: Vec::new(),
             warnings,
+            cuts: Mutex::default(),
         }
     }
 
@@ -472,6 +502,7 @@ impl ModelAsset {
         let (world, node_weights) = self.world(posing)?;
         let pointers = self.pointer_samples(posing.layers)?;
         let overrides = self.morph_overrides(posing.morphs)?;
+        let cuts = posing.cut.map(|cut| self.cut(cut)).transpose()?;
         let mut parts = Vec::with_capacity(self.parts.len());
         for (index, part) in self.parts.iter().enumerate() {
             let matrix = world[part.node];
@@ -488,6 +519,12 @@ impl ModelAsset {
             let varied_index =
                 variant.and_then(|variant| part.variants.iter().position(|(names, _)| names.contains(&variant)));
             let Look { mesh, material, names } = varied_index.map_or(&part.look, |idx| &part.variants[idx].1);
+            let cut = cuts.as_ref().map(|cuts| &cuts[index]);
+            if let Some(PartCut::Gone) = cut {
+                let gone = ModelPart { matrix, names: names.clone(), ..ModelPart::default() };
+                parts.extend(repeat_n(gone, part.instances.len().max(1)));
+                continue;
+            }
             let mut material = material.clone();
             let material_idx = varied_index
                 .and_then(|idx| part.variant_material_indices.get(idx).copied().flatten())
@@ -513,16 +550,14 @@ impl ModelAsset {
                 }
                 (Some(skin), None) => Arc::new(skin_mesh(mesh, skin, &self.skins[skin.skeleton], &world, matrix)),
             };
-            let bind = (part.skin.is_some() || part.morph.is_some()).then(|| {
-                let bind = || Bind {
-                    mesh: part.look.mesh.clone(),
-                    skin: part.skin.clone(),
-                    morph: part.morph.clone(),
-                    topology: OnceLock::new(),
-                    plans: [const { OnceLock::new() }; 5],
-                };
-                part.bind.get_or_init(|| Arc::new(bind())).clone()
-            });
+            let (mesh, bind) = match cut {
+                Some(PartCut::Faces { bind, .. }) => (with_indices(mesh, &bind.mesh.indices), Some(bind.clone())),
+                _ => {
+                    let whole = || Arc::new(Bind::new(part, part.look.mesh.clone()));
+                    let bends = part.skin.is_some() || part.morph.is_some();
+                    (mesh, bends.then(|| part.bind.get_or_init(whole).clone()))
+                }
+            };
             if part.instances.is_empty() {
                 parts.push(ModelPart { mesh, material, matrix, names: names.clone(), bind });
             } else {
@@ -538,6 +573,38 @@ impl ModelAsset {
             }
         }
         Ok(parts)
+    }
+
+    pub(crate) fn cut(&self, cut: &Cut) -> Result<Arc<Vec<PartCut>>> {
+        if let Some(found) = self.cuts.lock().unwrap_or_else(PoisonError::into_inner).get(cut) {
+            return Ok(found.clone());
+        }
+        let under = self.under(if cut.only { "only" } else { "hide" }, &cut.nodes)?;
+        let parts: Vec<PartCut> = self.parts.iter().map(|part| self.cut_part(part, &under, cut.only)).collect();
+        let parts = Arc::new(parts);
+        self.cuts.lock().unwrap_or_else(PoisonError::into_inner).insert(cut.clone(), parts.clone());
+        Ok(parts)
+    }
+
+    fn cut_part(&self, part: &AssetPart, under: &[bool], only: bool) -> PartCut {
+        let source = &part.look.mesh;
+        if source.indices.is_empty() {
+            return PartCut::Gone;
+        }
+        let faces = match self.share_under(part, under) {
+            NodeShare::Faces(faces) => faces,
+            share if (share == NodeShare::Whole) == only => return PartCut::Kept,
+            _ => return PartCut::Gone,
+        };
+        let kept: Vec<bool> = faces.into_iter().map(|picked| picked == only).collect();
+        let corners = source.indices.as_chunks::<3>().0.iter().zip(&kept);
+        let indices: Vec<u32> = corners.filter(|(_, kept)| **kept).flat_map(|(corners, _)| *corners).collect();
+        let bind = Arc::new(Bind::new(part, with_indices(source.clone(), &indices)));
+        PartCut::Faces { kept, bind }
+    }
+
+    pub(crate) fn world_matrices(&self, posing: &Posing<'_>) -> Result<Vec<Mat4>> {
+        self.world(posing).map(|(world, _)| world)
     }
 
     fn morph_overrides(&self, given: &[(String, f32)]) -> Result<Vec<Vec<(usize, f32)>>> {
@@ -746,6 +813,10 @@ impl ModelAsset {
     }
 
     fn world(&self, posing: &Posing<'_>) -> Result<(Vec<Mat4>, NodeWeights)> {
+        self.placed(posing).map(|(poses, weights)| (poses.world, weights))
+    }
+
+    pub(crate) fn placed(&self, posing: &Posing<'_>) -> Result<(NodePoses, NodeWeights)> {
         let mut local: Vec<Mat4> = self.nodes.iter().map(|node| node.matrix).collect();
         let mut node_weights: NodeWeights = vec![None; self.nodes.len()];
         if !posing.layers.is_empty() {
@@ -763,6 +834,11 @@ impl ModelAsset {
                 }
             }
         }
+        for pose in posing.baked {
+            for node in self.named_nodes("nodes", &pose.name)? {
+                local[node] = with_pose(local[node], pose);
+            }
+        }
         for (key, transform) in posing.nodes {
             for node in self.named_nodes("nodeOverrides", key)? {
                 local[node] *= *transform;
@@ -771,10 +847,10 @@ impl ModelAsset {
         let mut world = self.compose(&local);
         self.look(posing, &mut local, &mut world)?;
         self.reach(posing, &mut local, &mut world)?;
-        Ok((world, node_weights))
+        Ok((NodePoses { local, world }, node_weights))
     }
 
-    fn compose(&self, local: &[Mat4]) -> Vec<Mat4> {
+    pub(crate) fn compose(&self, local: &[Mat4]) -> Vec<Mat4> {
         let mut world = vec![Mat4::ZERO; self.nodes.len()];
         for &node in &self.order {
             world[node] = self.parent_world(&world, node) * local[node];
@@ -930,7 +1006,7 @@ impl ModelAsset {
         select("variant", variant, self.variants.iter().map(|name| Some(name.as_str())))
     }
 
-    fn named_nodes(&self, what: &str, key: &str) -> Result<Vec<usize>> {
+    pub(crate) fn named_nodes(&self, what: &str, key: &str) -> Result<Vec<usize>> {
         let names: [fn(&AssetNode) -> Option<&str>; 2] = [|node| node.name.as_deref(), |node| node.mesh.as_deref()];
         for name in names {
             let found: Vec<usize> =
@@ -1463,6 +1539,12 @@ impl MorphTargets {
         }
         mesh
     }
+}
+
+fn with_indices(mesh: Arc<Mesh>, indices: &[u32]) -> Arc<Mesh> {
+    let mut mesh = Arc::unwrap_or_clone(mesh);
+    indices.clone_into(&mut mesh.indices);
+    Arc::new(mesh)
 }
 
 fn active(weights: &[f32]) -> bool {

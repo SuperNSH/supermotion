@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine as _;
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
@@ -136,7 +136,7 @@ pub fn load_asset_with(bytes: &[u8], read: &mut ReadFile<'_>) -> Result<ModelAss
             }
         })
         .collect();
-    Ok(ModelAsset { nodes, order, parts, skins, clips, variants, lights, cameras, warnings })
+    Ok(ModelAsset { nodes, order, parts, skins, clips, variants, lights, cameras, warnings, cuts: Mutex::default() })
 }
 
 pub fn external_files(bytes: &[u8]) -> Result<Vec<String>> {

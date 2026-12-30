@@ -666,6 +666,15 @@
     "example": "supermotion fonts list fonts --json"
   },
   {
+    "name": "cli:frame",
+    "kind": "cli",
+    "one_line": "Searches for cameras that show the named 3D subjects of one frame, and prints the best ones as props to paste.",
+    "plain": ["find a good camera angle", "where should the camera go", "show both characters at once", "pick the best 3d shot", "camera that sees everyone"],
+    "technical": ["camera search", "shot framing", "180-degree rule"],
+    "related": ["Mesh.watch", "Group3D.watch", "cli:check"],
+    "example": "supermotion frame scene.tsx --at 96 --subjects hero:1,mayor:0.8 -o cameras.png --json"
+  },
+  {
     "name": "cli:frames",
     "kind": "cli",
     "one_line": "Renders a frame range to numbered image files in a folder, named by composition frame.",

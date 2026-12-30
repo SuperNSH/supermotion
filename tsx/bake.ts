@@ -122,6 +122,19 @@ type LiveBakes = { names: string[]; bakes: Record<string, BakedData> | null };
 
 export const LiveBakeContext = context<LiveBakes | null>(null);
 
+export function bakeFinder(caller: string): (name: string) => BakedData | null {
+  const live = isLive() ? LiveBakeContext() : undefined;
+  return (name) => {
+    if (live === null) return null;
+    const names = live === undefined ? Object.keys(bakedByName()) : live.names;
+    if (!names.includes(name)) {
+      throw new Error(`${caller}: no bake named "${name}"; this composition declares ${quoted(names)}`);
+    }
+    const declared = live === undefined ? bakedByName() : live.bakes;
+    return declared === null ? null : declared[name];
+  };
+}
+
 export function useBake(name: string): BakeHandle {
   return bakeNamed(name, isLive() ? LiveBakeContext() : undefined);
 }

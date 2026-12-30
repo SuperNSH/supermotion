@@ -501,6 +501,12 @@ warn. WCAG states its area for a 1024x768 screen, so the frame is taken to fill 
 (`supermotion:captions`), each with its shown time divided by the enclosing sequence rate, when it mounts and `reading_speed.rs` turns those over the limit into `MOTION_W019`. A page
 carries no composition frame, so that finding has none, and one mounted outside `--frames` is still reported.
 
+`watch3d.rs` measures the 3D objects that carry a `watch` name. `watch_scene.rs` rebuilds the scene's JSON without lights and
+draws it as object ids at 180 px: once whole, and once per watched name alone, twice as wide, so the part outside the
+picture counts too. Brightness comes from the frame `check` already painted, under the visible pixels. `frame_cam.rs` uses the
+same pictures at 120 px to score cameras; the candidates are drawn before the threads start and sorted by index after, so the
+list does not depend on the worker count.
+
 ## Apps with Rust crates
 
 The binary links nsh/base only, so an entry that imports an app's own crate cannot bundle in it. For an app whose

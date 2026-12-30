@@ -1,3 +1,4 @@
+mod attach;
 pub mod bake;
 mod cache;
 mod caustics;
@@ -31,6 +32,7 @@ mod lens;
 mod lut;
 mod mesh_files;
 mod model;
+mod node_pick;
 pub mod noise;
 mod obj;
 mod parallel;
@@ -46,6 +48,7 @@ mod scene;
 mod sdf;
 mod shade;
 mod shadow;
+mod skeleton;
 mod sky;
 mod slice;
 mod stl;
@@ -55,6 +58,7 @@ mod volume;
 mod water;
 mod world;
 
+pub use attach::{flatten_children, posed_nodes};
 pub use cache::{MeshCache, MeshKey, contours_key};
 pub use env_map::EnvMap;
 pub use error::{Error, Result};
@@ -71,7 +75,8 @@ pub use ik::{LookAt, Reach};
 pub use json::{Assets, ModelPart, PartNames, SvgEmbed, parse_scene};
 pub use lut::Lut3D;
 pub use mesh_files::load_model_asset_with;
-pub use model::{Bind, ClipInfo, ClipLayer, ModelAsset, ModelInfo, Posing, RigNode, Selector};
+pub use model::{Bind, ClipInfo, ClipLayer, Cut, ModelAsset, ModelInfo, Posing, RigNode, Selector};
+pub use node_pick::NodeShare;
 pub use render::{Image, Window, map_tone, render, render_scenes, render_window};
 pub use scatter::{Clumps, ScatterOptions, scatter, triangles};
 pub use scene::{
@@ -85,6 +90,7 @@ pub use sdf::{
     DEFAULT_SDF_RESOLUTION, MAX_SDF_RESOLUTION, MIN_SDF_RESOLUTION, SdfColor, SdfColorZone, SdfNode, SdfOptions,
     TwistAxis, sdf_to_mesh,
 };
+pub use skeleton::{NodeLocal, NodePoses};
 pub use surface_maps::{SurfaceMap, SurfaceMaps};
 pub use text3d::{FontBook, Glyph3D, Text3DOptions, TextAlign, text_contours, text_glyphs, text_mesh};
 pub use volume::{Ramp, Volume, VolumeKind};

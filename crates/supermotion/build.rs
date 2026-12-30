@@ -73,6 +73,7 @@ const TSX_FILE_NAMES: &[&str] = &[
     "video.tsx",
     "gain.ts",
     "lottie.tsx",
+    "springs.ts",
     "three.tsx",
     "copies.ts",
     "shot3d.tsx",

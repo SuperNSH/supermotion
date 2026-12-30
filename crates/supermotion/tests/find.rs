@@ -204,7 +204,7 @@ fn words_scattered_over_a_request_do_not_report_a_missing_feature() {
 #[test]
 fn a_missing_feature_is_said_to_be_missing() {
     let needs = queries("queries-absent.json");
-    assert_eq!(needs.len(), 13);
+    assert_eq!(needs.len(), 12);
     for (need, _) in needs {
         let (status, text) = run(&[&need]);
         assert_eq!(status, Some(1), "{need}: {text}");

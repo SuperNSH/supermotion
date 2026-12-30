@@ -85,6 +85,71 @@ fore: {
 },
 ```
 
+## Characters: `rig` and falling
+
+`rig(src, { prefix, clips, ... })` returns an entry for `bodies`: one capsule per limb of a character model, which follows the model's clips and pushes whatever it meets. `release` lets go of it, and it falls as a ragdoll.
+
+```tsx
+const clips = [{ clip: "Walk" }];
+// declared on the composition
+bakes={() => ({
+  fall: physics({
+    ground: true,
+    bodies: {
+      ...rig("cast/mia.glb", { prefix: "mia", clips, release: { hit: "ball" }, rise: { after: 60 } }),
+      ball: { shape: "sphere", radius: 0.2, density: 40, positions: [0, 1.3, 3], velocity: [0, 1, -8] },
+    },
+    cloth: { cape: { size: [0.5, 0.9], position: [0, 1, -0.2], attach: [{ point: "top", to: "mia.Spine2" }] } },
+  }),
+})}
+// in the component
+<Mesh src="cast/mia.glb" animations={playClips(clips, frame(), fps)} nodes={{ baked: "fall" }} />
+```
+
+| Field (`PhysicsRigOptions`) | Default | Notes |
+|---|---|---|
+| `prefix` | required | The rig's name. Each limb is a body `mia.LeftArm`, named after its node without a namespace such as `mixamorig:`. `attach`, `joints` and `hit` take these names. |
+| `clips` | none (rest pose) | `[{ clip, time?, timeScale?, loop?, weight?, additive? }]`, as in the `animations` of `Mesh`, except that `time` is the clip's time at frame 0 and `weight` may be `[[frame, weight], ...]`. `playClips(clips, frame, fps)` turns the list into the `animations` for a frame. |
+| `at`, `path` | origin | `at: { position?, rotation?, scale? }` places the model, `path: [{ frame, position, rotation? }]` moves it. Give the `Mesh` the same place. |
+| `bones` | found by name | Node names to use. Without it, names like `Hips`, `Spine`, `LeftArm`, `thigh_l` or `J_Bip_L_UpperArm` are recognised. They must hang from one root. |
+| `thickness` | 1 | Scales the capsules' radii, which are a share of each bone's length or of the torso. They are not fitted to the skin. |
+| `release` | never | A frame, or `{ hit: name, minStrength? }`: when that body, group or other rig first strikes a limb at `minStrength` (2 m/s) or more. The limbs keep the speed the clip gave them, and the hit pushes the limb it struck once. |
+| `rise` | stays down | `{ after, frames? }`: `after` frames from the release, the model blends from where it lies back into its clips over `frames` (15). |
+| `density`, `friction`, `restitution`, `drag`, `ccd` | as for a body | |
+
+A rig writes two tracks. `mia` holds the capsules, and `mia.nodes` the pose of the nodes, which `nodes={{ baked: "fall" }}` on `Mesh` reads (add `rig: "mia"` when a bake holds several; [three.md](three.md)). Both count towards the 64 body groups. Limbs of one rig pass through each other until it falls, and those that overlap at that moment keep doing so. A rig needs a 3D scene and a self-contained model file. A ragdoll does not try to keep its balance, and `rise` is a blend, so the model does not push itself up with its hands.
+
+## Hair and tails: `springs`
+
+`springs()` is a bake of its own. It lets chains of a model's nodes trail behind its clips and swing back.
+
+```tsx
+bakes={() => ({
+  hair: springs({
+    model: "cast/mia.glb",
+    clips,
+    chains: { tail: { from: "Hair_01", stiffness: 0.35, damping: 0.5, gravity: 0.3, radius: 0.02 } },
+    colliders: ["Head", "Spine2"],
+  }),
+})}
+<Mesh src="cast/mia.glb" animations={playClips(clips, frame(), fps)} nodes={{ baked: "hair" }} />
+```
+
+`clips`, `at`, `path` and `wind` are written as for `rig` and `physics`. Pass the `path` the model walks along, or its hair will not trail behind the walk.
+
+| Field of a chain (`SpringChain`) | Default | Notes |
+|---|---|---|
+| `from`, `to` | `to`: the end of the chain | The first and last node. `to` is needed where the nodes branch. |
+| `tail` | 0 | Metres past the last node, which only turns if this is above 0. |
+| `stiffness` | 0.3 | 0 to 1: how hard it returns to the clip's pose. |
+| `damping` | 0.5 | 0 swings on, 1 returns without overshooting. |
+| `gravity` | 0 | 1 is real gravity. It acts as the model leans away from its rest pose, so an upright model keeps the hair as modelled. |
+| `radius` | 0 | Metres kept from colliders. |
+| `limit` | none | Degrees a node may turn away from the clip's pose. |
+| `drag` | 1 | How hard `wind` pulls. |
+
+A collider (`SpringCollider`) is a node name (a capsule along that bone), `{ node, radius? }`, `{ position, radius }`, `{ from, to, radius }`, or a plane `{ normal, distance? }`; the last three stay where they are in the scene. The joints of the hair are kept out of them, not the stretch between two joints. Chains do not collide with each other.
+
 ## Flat scenes
 
 With `plane: { pixelsPerMetre }` the scene is flat and written in composition pixels, y down: `positions`, `velocity`, anchors and `walls: { x, y }` are `[x, y]`, `rotations` and `spin` are one clockwise angle in degrees, shapes are `box` (`size: [w, h]`), `sphere` (a disc), `capsule` and `hull`, and `gravity` stays in m/s² with y up. `ground` is refused: use a `walls.y` bound. Each body group is saved as one `[x, y, angle]` row per body, in pixels and clockwise degrees: `useBake(name).useTrack(group)` gives `(frame) => rows` to place views with (the `physics-flat` composition in `examples/features/physics.tsx`).
@@ -312,6 +377,7 @@ Pieces collide as their convex hulls: a piece of a hollow wall is solid to the o
 - `physics-wind` in `examples/features/physics.tsx` (a flag, a rope and two light balls in a gusty wind) rendered 120 frames on the CPU with equal frame hashes at 1 and 8 workers.
 - `physics-soft` in `examples/features/physics.tsx` (a curtain on a moving rod, a rope with a weight, a jelly cube) rendered 120 frames on the CPU with equal frame hashes at 1 and 8 workers.
 
+- `rig` and `springs` have tests in the repository; no example with them has been rendered yet.
 - `physics-flat` in the same file (24 discs in a box) rendered 90 frames on the CPU with equal frame hashes at 1 and 8 workers.
 - `examples/features/physics.tsx` (dominoes, a Newton's cradle, falling letter blocks) rendered 150 frames on the CPU with equal frame hashes at 1 and 8 workers.
 - `examples/features/shatter.tsx` (a 3D pane hit by a ball, 75 frames, and a flat card, 45 frames) rendered on the CPU with equal frame hashes at 1 and 8 workers.

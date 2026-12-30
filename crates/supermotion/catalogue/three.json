@@ -864,6 +864,15 @@
     "example": "const info = useModelInfo(\"assets/car.glb\"); const clips = info().clips;"
   },
   {
+    "name": "useModelPose",
+    "kind": "function",
+    "one_line": "Tells you where every node of a model is at a given clip time, as one matrix per node name.",
+    "plain": ["where is the hand right now", "position of a bone over time", "find where the head is", "draw a trail behind the sword"],
+    "technical": ["joint matrices", "node world matrix", "skeleton pose readout"],
+    "related": ["useModelInfo", "Group3D.node", "projectToScreen"],
+    "example": "const nodes = useModelPose(\"assets/hero.glb\", () => ({ animation: \"Walk\", animationTime: frame() / 30 })); const hand = nodes().Hand;"
+  },
+  {
     "name": "Camera3D.focalLength",
     "kind": "setting",
     "one_line": "Frames a 3D shot by lens length in millimetres instead of fov; give one or the other.",
@@ -1573,6 +1582,33 @@
     "technical": ["node transform override"],
     "related": ["Mesh.materialOverrides", "composeMatrix"],
     "example": "<Mesh src=\"assets/laptop.glb\" nodeOverrides={{ Lid: composeMatrix({ rotation: [-90, 0, 0] }) }} />"
+  },
+  {
+    "name": "Mesh.nodes",
+    "kind": "setting",
+    "one_line": "Poses the nodes of a model from a springs or rig bake, over its clips.",
+    "plain": ["show the baked hair", "make the model follow its ragdoll", "put the fall on the character", "move bones from a simulation"],
+    "technical": ["baked skeleton pose", "node transforms from cache"],
+    "related": ["springs", "rig", "Mesh.animations"],
+    "example": "<Mesh src=\"assets/hero.glb\" nodes={{ baked: \"hair\" }} />"
+  },
+  {
+    "name": "Mesh.hide",
+    "kind": "setting",
+    "one_line": "Leaves out the named nodes of a model, their children and the skin that follows them; they cast no shadow either.",
+    "plain": ["hide one part of model", "remove the helmet from character", "first person without the head", "take the lid off"],
+    "technical": ["node visibility", "hide submesh"],
+    "related": ["Mesh.only", "Mesh.nodeOverrides", "useModelInfo"],
+    "example": "<Mesh src=\"assets/hero.glb\" hide={[\"Head\"]} />"
+  },
+  {
+    "name": "Mesh.only",
+    "kind": "setting",
+    "one_line": "Draws only the named nodes of a model, with their children and the skin that follows them.",
+    "plain": ["show just one part", "only the arms of character", "pull one piece out", "draw a single model part"],
+    "technical": ["isolate node", "submesh selection"],
+    "related": ["Mesh.hide", "useModelInfo"],
+    "example": "<Mesh src=\"assets/engine.glb\" only={[\"Piston\"]} />"
   },
   {
     "name": "Mesh.colors",
@@ -3834,6 +3870,33 @@
     "example": "<Group3D objectId={1}><Mesh geometry=\"box\" /></Group3D>"
   },
   {
+    "name": "Group3D.watch",
+    "kind": "setting",
+    "one_line": "Names a group so check reports when it is hidden, cut off, too small or too dark; the picture does not change.",
+    "plain": ["warn when the group is hidden", "is the character cut off", "keep the whole group in view", "tell me if something blocks it"],
+    "technical": ["group visibility check", "occlusion check"],
+    "related": ["Mesh.watch", "cli:check", "cli:frame"],
+    "example": "<Group3D watch=\"hero\"><Mesh geometry=\"box\" /></Group3D>"
+  },
+  {
+    "name": "Group3D.node",
+    "kind": "setting",
+    "one_line": "Inside a Mesh with src, puts the group on a named node of the model, so its objects and lights move with that bone.",
+    "plain": ["put a sword in hand", "character carries a lamp", "glue an object to bone", "hat stays on the head", "prop follows the animation"],
+    "technical": ["bone attachment", "socket", "parent to joint"],
+    "related": ["Group3D.nodeScale", "useModelPose", "Mesh.reach"],
+    "example": "<Mesh src=\"assets/hero.glb\"><Group3D node=\"Hand\"><Mesh geometry=\"box\" args={[0.05, 0.6, 0.05]} /></Group3D></Mesh>"
+  },
+  {
+    "name": "Group3D.nodeScale",
+    "kind": "setting",
+    "one_line": "Whether a group on a node takes the node's scale: \"keep\" (default) does, \"ignore\" takes only its place and turn.",
+    "plain": ["my prop is too tiny", "sword is a hundred times bigger", "keep real size of prop", "ignore the size of bone"],
+    "technical": ["inherit scale", "scale compensation"],
+    "related": ["Group3D.node"],
+    "example": "<Mesh src=\"assets/hero.glb\"><Group3D node=\"Hand\" nodeScale=\"ignore\"><Mesh geometry=\"sphere\" args={[0.1]} /></Group3D></Mesh>"
+  },
+  {
     "name": "Lathe3D.objectId",
     "kind": "setting",
     "one_line": "Numbers the lathe shape from 1 to 255 so Scene3D.output can pick it out.",
@@ -3868,6 +3931,15 @@
     "technical": ["model object id"],
     "related": ["Scene3D.output", "Mesh"],
     "example": "<Mesh geometry=\"box\" objectId={1} />"
+  },
+  {
+    "name": "Mesh.watch",
+    "kind": "setting",
+    "one_line": "Names a model, or one node of it, so check reports when it is hidden, cut off, too small or too dark; the picture does not change.",
+    "plain": ["is the face too dark", "warn when the model is hidden", "is my model too small", "is the head out of frame", "what is blocking my model"],
+    "technical": ["model visibility check", "motion_w020", "subject brightness"],
+    "related": ["Group3D.watch", "cli:check", "cli:frame"],
+    "example": "<Mesh geometry=\"box\" watch={{ name: \"hero\", visible: 0.8, light: 0.12 }} />"
   },
   {
     "name": "Points3D.objectId",
@@ -4039,6 +4111,33 @@
     "technical": ["rigid body", "collision", "gravity", "restitution", "friction", "continuous collision detection", "rapier", "contact event", "collision event", "closing speed", "joint", "hinge", "constraint", "motor", "kinematic body", "keyframed collider", "2d rigid body", "planar constraint", "soft body", "cloth simulation", "mass spring system", "pinned particles", "cloth tearing", "tear strain", "volume preservation", "pressure soft body", "wind field", "aerodynamic drag", "articulated joint", "multibody", "ragdoll", "inverse kinematics", "end effector", "ik", "ray cast vehicle", "suspension", "vehicle controller", "delayed activation", "fixed to dynamic", "convex hull collider", "mesh collider"],
     "related": ["useBake", "Mesh.baked", "Audio"],
     "example": "bakes={() => ({ pile: physics({ ground: true, bodies: { ball: { shape: \"sphere\", radius: 0.5, positions: [0, 3, 0] } } }) })}"
+  },
+  {
+    "name": "rig",
+    "kind": "function",
+    "one_line": "Puts a capsule on each limb of a character model, so it pushes things and can fall as a ragdoll and get up.",
+    "plain": ["character gets knocked over", "person falls down", "collapse when hit", "make my character go limp", "stand up again after falling", "walking model pushes boxes", "cape on a character", "limp falling body"],
+    "technical": ["skeleton ragdoll", "bone capsules", "kinematic to dynamic", "hit reaction"],
+    "related": ["physics", "Mesh.nodes", "playClips", "springs"],
+    "example": "bakes={() => ({ fall: physics({ ground: true, bodies: rig(\"assets/hero.glb\", { prefix: \"hero\", clips: [{ clip: \"Walk\" }], release: 40 }) }) })}"
+  },
+  {
+    "name": "springs",
+    "kind": "function",
+    "one_line": "Makes hair, tails and ears of a model trail behind its motion and swing back, worked out once and replayed.",
+    "plain": ["hair that moves", "ponytail swings when running", "wagging tail follows body", "floppy ears bounce", "dangling earrings", "loose straps on a character"],
+    "technical": ["spring bones", "secondary motion", "jiggle bones", "hair physics", "follow through"],
+    "related": ["Mesh.nodes", "playClips", "rig", "useBake"],
+    "example": "bakes={() => ({ hair: springs({ model: \"assets/hero.glb\", clips: [{ clip: \"Run\" }], chains: { tail: { from: \"Hair_01\", gravity: 0.3 } }, colliders: [\"Head\"] }) })}"
+  },
+  {
+    "name": "playClips",
+    "kind": "function",
+    "one_line": "Turns the clips of a springs or rig bake into the animations of a Mesh for one frame.",
+    "plain": ["same clip on model and hair", "keep mesh in step with bake", "crossfade two walks by frame", "play clips from frame zero"],
+    "technical": ["animation layers", "clip weights over time"],
+    "related": ["springs", "rig", "Mesh.animations"],
+    "example": "<Mesh src=\"assets/hero.glb\" animations={playClips([{ clip: \"Run\" }], frame(), 30)} nodes={{ baked: \"hair\" }} />"
   },
   {
     "name": "catenary",

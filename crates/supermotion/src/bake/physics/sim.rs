@@ -16,6 +16,7 @@ use super::{
     arm::{self, ArmScratch, Goal, Reach},
     events::{Blow, Contacts},
     joints, refused, release,
+    rig::{Cast, Clock},
     soft::Kind,
     stand_in,
     tear::Pieces,
@@ -48,6 +49,7 @@ pub(super) struct Sim<'a> {
     wind_scratch: WindScratch,
     reaches: Vec<(Reach, &'a Goal)>,
     arm_scratch: ArmScratch,
+    pub(super) cast: Cast<'a>,
     pub(super) contacts: Contacts,
     pub(super) step: u64,
 }
@@ -122,6 +124,7 @@ impl<'a> Sim<'a> {
             fixed: bodies.iter().map(|(group, ..)| group.kind == RigidBodyType::Fixed).collect(),
             bursts,
             shoved: Vec::new(),
+            cast: Cast::new(&scene.rigs, Clock { rate, fps }),
             bodies,
             waiting,
             held,
@@ -177,6 +180,7 @@ impl<'a> Sim<'a> {
                 let inertia = Vector::splat(0.5 * mass * radius * radius);
                 collider = collider.mass_properties(MassProperties::new(Vector::ZERO, mass, inertia));
             }
+            let collider = self.cast.filtered(index, collider);
             if self.chained[index] && group.kind.is_dynamic() && !self.scene.soft.is_empty() {
                 let [link, stand_in] = stand_in::insert(&mut self.world, builder, collider, group.density);
                 self.handles[index] = Some(link);
@@ -316,18 +320,20 @@ impl<'a> Sim<'a> {
                 self.world.bodies[*handle].set_next_kinematic_position(path.at(next).0);
             }
         }
+        self.cast.before_step(&mut self.world, &self.handles, self.step)?;
         self.blow();
         self.reach(next);
         self.drive();
         self.burst();
         self.aim();
         self.contacts.before_step(&self.world);
-        self.world.step_with_events(&(), &self.events);
+        self.world.step_with_events(self.cast.hooks(), &self.events);
         for handle in self.shoved.drain(..) {
             self.world.bodies[handle].reset_forces(false);
         }
         self.contacts.after_step(&self.world, self.step);
         self.release_hit();
+        self.cast.after_step(&mut self.world, &self.handles, self.step)?;
         self.record_tears();
         self.step += 1;
         if self.scene.space.plane.is_some() {
@@ -365,8 +371,9 @@ impl<'a> Sim<'a> {
         };
         for (&(group, ..), handle) in self.bodies.iter().zip(&self.handles) {
             let Some(handle) = handle else { continue };
-            if group.kind.is_dynamic() && group.drag > 0.0 {
-                air.push(&mut self.world.bodies[*handle], group.drag);
+            let body = &mut self.world.bodies[*handle];
+            if body.is_dynamic() && group.drag > 0.0 {
+                air.push(body, group.drag);
             }
         }
         for (soft, pieces) in self.scene.soft.iter().zip(&self.soft) {

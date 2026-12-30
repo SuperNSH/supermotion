@@ -21,15 +21,16 @@ mod joints;
 mod models;
 mod path;
 mod release;
+mod rig;
 mod sim;
 mod soft;
 #[cfg(test)]
 mod soft_tests;
-mod space;
+pub(super) mod space;
 mod stand_in;
 mod tear;
 mod vehicle;
-mod wind;
+pub(super) mod wind;
 #[cfg(test)]
 mod wind_tests;
 
@@ -37,6 +38,7 @@ use burst::Burst;
 use joints::Joint;
 use models::Models;
 use path::Path;
+use rig::{Clock, Fall, Rig};
 use sim::Sim;
 use soft::Soft;
 use space::Space;
@@ -95,6 +97,7 @@ struct Scene {
     groups: Vec<Group>,
     links: Vec<Vec<usize>>,
     bursts: Vec<Burst>,
+    rigs: Vec<Rig>,
     soft: Vec<Soft>,
     events: events::Settings,
     vehicle: Option<Vehicle>,
@@ -148,7 +151,8 @@ fn run(job: &Job) -> Result<BakeData, Error> {
     let count: usize = scene.groups.iter().map(|group| group.bodies.len()).sum::<usize>() + wheels;
     let channels = scene.space.channels();
     let particles: usize = scene.soft.iter().map(Soft::particles).sum();
-    let numbers = count as u64 * u64::from(channels) + particles as u64 * 3;
+    let turned: usize = scene.rigs.iter().map(|rig| rig.node_names().len()).sum();
+    let numbers = count as u64 * u64::from(channels) + (particles * 3 + turned * 7) as u64;
     if numbers * u64::from(job.frames) * 4 > MAX_BYTES as u64 {
         let things = if particles == 0 { "bodies" } else { "bodies and particles" };
         return Err(refused(format!(
@@ -158,7 +162,7 @@ fn run(job: &Job) -> Result<BakeData, Error> {
             MAX_BYTES >> 20
         )));
     }
-    let Motion { poses, soft, contacts } = simulate(&scene, job)?;
+    let Motion { poses, soft, contacts, falls } = simulate(&scene, job)?;
     let mut events = contacts.events(&scene.events, scene.rate, job.fps, job.frames);
     for event in &mut events {
         event.position = scene.space.event_position(event.position);
@@ -167,6 +171,10 @@ fn run(job: &Job) -> Result<BakeData, Error> {
     let mut first = 0;
     for group in &scene.groups {
         let items = group.bodies.len();
+        if scene.rigs.iter().any(|rig| rig.bodies().contains(&first)) {
+            first += items;
+            continue;
+        }
         let values = poses
             .chunks(count)
             .flat_map(|frame| &frame[first..first + items])
@@ -186,6 +194,27 @@ fn run(job: &Job) -> Result<BakeData, Error> {
             start: late.then(|| group.bodies.iter().map(|body| body.start).collect()),
         });
         first += items;
+    }
+    let clock = Clock { rate: f64::from(scene.rate), fps: job.fps };
+    for (rig, fall) in scene.rigs.iter().zip(&falls) {
+        let frames = || {
+            let own = rig.bodies();
+            poses.chunks(count).map(move |frame| &frame[own.clone()])
+        };
+        let mut nodes = Vec::with_capacity(rig.node_names().len() * job.frames as usize * 7);
+        for (frame, bodies) in (0..job.frames).zip(frames()) {
+            nodes.extend(rig.records(fall.as_ref(), frame, clock, bodies)?.into_iter().flatten());
+        }
+        let track = |name: String, names: Vec<String>, values| TrackData {
+            name,
+            items: names.len() as u32,
+            values: Values::Pose(values),
+            names,
+            scale: None,
+            start: None,
+        };
+        tracks.push(track(rig.name().to_owned(), rig.bone_names(), frames().flatten().flatten().copied().collect()));
+        tracks.push(track(format!("{}.nodes", rig.name()), rig.node_names().to_vec(), nodes));
     }
     if let Some(vehicle) = &scene.vehicle {
         let start =
@@ -243,6 +272,7 @@ struct Motion {
     poses: Vec<[f32; 7]>,
     soft: Vec<Surface>,
     contacts: events::Contacts,
+    falls: Vec<Option<Fall>>,
 }
 
 struct Surface {
@@ -359,7 +389,7 @@ fn simulate(scene: &Scene, job: &Job) -> Result<Motion, Error> {
             }
         }
     }
-    Ok(Motion { poses: records, soft, contacts: sim.contacts })
+    Ok(Motion { poses: records, soft, contacts: sim.contacts, falls: sim.cast.falls })
 }
 
 fn scene(spec: &Value, models: &Models) -> Result<Scene, Error> {
@@ -385,7 +415,7 @@ fn scene(spec: &Value, models: &Models) -> Result<Scene, Error> {
         return Err(refused("ground is at y = 0, the top of a flat scene; give walls a y instead".to_owned()));
     }
     let walls = space.walls(fields.get("walls"))?;
-    let wind = wind::fields(fields.get("wind"))?;
+    let wind = wind::fields(fields.get("wind")).map_err(refused)?;
     let none = Map::new();
     let soft_only = soft::declares(fields);
     let listed = match fields.get("bodies") {
@@ -403,8 +433,16 @@ fn scene(spec: &Value, models: &Models) -> Result<Scene, Error> {
     let mut names: Vec<&String> = listed.keys().collect();
     names.sort();
     let mut groups = Vec::new();
+    let mut rigs = Vec::new();
     let mut count = 0;
     for name in names {
+        if listed[name].get("rig").is_some() {
+            let (rig, mut bones) = rig::rig(name, &listed[name], count, space, models)?;
+            count += bones.len();
+            groups.append(&mut bones);
+            rigs.push(rig);
+            continue;
+        }
         let group = group(name, &listed[name], space, models)?;
         count += group.bodies.len();
         groups.push(group);
@@ -412,25 +450,27 @@ fn scene(spec: &Value, models: &Models) -> Result<Scene, Error> {
     if count > MAX_BODIES {
         return Err(refused(format!("{count} bodies; the limit is {MAX_BODIES}")));
     }
+    rig::find_hitters(&mut rigs, &groups)?;
     let events = events::settings(fields.get("events"))?;
     let joints = joints::joints(fields.get("joints"), &groups, space)?;
     let soft = soft::soft_bodies(fields, &groups, space)?;
     arm::check(&groups, &joints)?;
     let vehicle = vehicle::vehicle(fields.get("vehicle"), &groups, space)?;
-    if vehicle.is_some() && groups.len() >= MAX_TRACKS {
-        return Err(refused(format!("{} body groups and a vehicle; the limit is {}", groups.len(), MAX_TRACKS - 1)));
+    let tracks = listed.len() + rigs.len();
+    if vehicle.is_some() && tracks >= MAX_TRACKS {
+        return Err(refused(format!("{tracks} body groups and a vehicle; the limit is {}", MAX_TRACKS - 1)));
     }
     let soft_tracks: usize = soft.iter().map(|soft| 1 + usize::from(soft.faces_name().is_some())).sum();
-    let tracks = groups.len() + soft_tracks + usize::from(vehicle.is_some());
+    let tracks = listed.len() + rigs.len() + soft_tracks + usize::from(vehicle.is_some());
     if tracks > MAX_TRACKS {
         return Err(refused(format!(
-            "{tracks} tracks; the limit is {MAX_TRACKS}: a cloth, jelly or balloon takes two, all else one"
+            "{tracks} tracks; the limit is {MAX_TRACKS}: a rig, cloth, jelly or balloon takes two, all else one"
         )));
     }
     release::check(&groups)?;
     let links = release::links(&groups)?;
     let bursts = burst::bursts(fields.get("burst"), space)?;
-    Ok(Scene { gravity, rate, ground, walls, wind, space, joints, groups, links, bursts, soft, events, vehicle })
+    Ok(Scene { gravity, rate, ground, walls, wind, space, joints, groups, links, bursts, rigs, soft, events, vehicle })
 }
 
 fn group(name: &str, value: &Value, space: Space, models: &Models) -> Result<Group, Error> {

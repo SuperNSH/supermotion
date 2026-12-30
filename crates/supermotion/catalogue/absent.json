@@ -41,11 +41,11 @@
   "note": "no candle shape; draw closing prices as a line"
  },
  {
-  "absent": "ragdoll from a character",
-  "plain": ["limp falling body", "character goes limp"],
-  "technical": ["skeleton ragdoll"],
-  "nearest": ["physics", "Mesh.reach"],
-  "note": "physics joins bodies you list yourself into a ragdoll; nothing drives a model's skeleton"
+  "absent": "ragdoll that keeps its balance",
+  "plain": ["character catches its own fall", "stumble and stay standing"],
+  "technical": ["active ragdoll", "balance controller"],
+  "nearest": ["rig", "physics"],
+  "note": "a rig falls limp, and rise blends it back into its clips; it does not try to stay up"
  },
  {
   "absent": "fluid simulation",
@@ -81,12 +81,5 @@
   "technical": ["3d displacement mapping", "geometry displacement"],
   "nearest": ["material.bumpMap", "Surface3D", "shaderMaterial"],
   "note": "bumpMap fakes relief in the shading and Fx.displace moves flat pixels; to move 3D points use Surface3D or a vertex shader"
- },
- {
-  "absent": "attaching to a model's bones",
-  "plain": ["attach a prop to a hand", "put a sword in a hand", "hat follows an animated head"],
-  "technical": ["bone attachment", "bone socket"],
-  "nearest": ["Group3D", "Mesh.reach"],
-  "note": "Group3D moves objects together and reach brings a hand to a point you give; nothing follows a bone of a playing clip"
  }
 ]

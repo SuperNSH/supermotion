@@ -25,7 +25,7 @@ use crate::{
         three::{fractured, outline_registered_with_fonts},
     },
     render::Renderer,
-    three::{MAX_SCENE_BYTES, SceneAssets, render_preview_rgba},
+    three::{MAX_SCENE_BYTES, SceneAssets, flatten_on_cpu, render_preview_rgba},
 };
 
 pub(crate) const DEFAULT_MAX_SIDE: u32 = 960;
@@ -468,6 +468,7 @@ pub(crate) fn resolve_preview_text_objects<'a>(
         return Ok(Cow::Borrowed(scene_json));
     }
     let mut root: Value = serde_json::from_str(scene_json).map_err(|error| format!("Scene3D: {error}"))?;
+    flatten_on_cpu(assets, &mut root)?;
     let Some(objects) = root.get_mut("objects").and_then(Value::as_array_mut) else {
         return Ok(Cow::Borrowed(scene_json));
     };

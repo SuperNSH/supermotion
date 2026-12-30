@@ -20,6 +20,7 @@ use crate::{
     capture, catalogue, compositions_with, doctor,
     exact::{ExactOptions, Server},
     find::{self, Finder},
+    frame_cam::{self, FrameJob},
     init::{Aspect, Style, Template, listing, scaffold_styled},
     light_mix, mcp, pdf,
     prep::{self, Filter, SlowMode, Strength},
@@ -28,6 +29,7 @@ use crate::{
     types::{refresh_types, unused_tsconfig},
     voice,
     watch::{Entry, snapshot},
+    watch3d,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum, builder::PossibleValuesParser, value_parser};
 use nsh_media::{
@@ -117,6 +119,8 @@ enum Cmd {
     /// Render at reduced scale and report what looks wrong: clipped or tiny text, low contrast, blank or frozen
     /// spans, pops, a black first frame, missing glyphs and audio that ends off the video. Exits 1 on an error.
     Check(CheckArgs),
+    /// Search for cameras that show the named 3D subjects of one frame, and print the best ones as props to paste.
+    Frame(FrameArgs),
     /// Compare two videos, or two directories of PNG frames, frame by frame. Exits 1 when a frame falls below the
     /// threshold or a frame number is in only one of the two.
     Diff(DiffArgs),
@@ -672,6 +676,48 @@ struct CheckArgs {
 enum FailOnArg {
     Error,
     Warning,
+}
+
+#[derive(Args)]
+struct FrameArgs {
+    /// The TSX entry: a file, or an app directory whose nsh.json names one.
+    entry: PathBuf,
+    #[command(flatten)]
+    remote: RemoteArgs,
+    /// The frame to search at: 96, 3.2s, 50%, a <Sequence> scene (Intro) or a scene offset (Intro@1.2s).
+    #[arg(long)]
+    at: TimeList,
+    /// The last frame of the shot. The search then runs at both frames and prints pairs of cameras that stay on one
+    /// side of the line between the first two subjects.
+    #[arg(long, value_name = "TIME")]
+    until: Option<TimeList>,
+    /// The `watch` names, or model file names, to show, each with the share of the picture's height it should reach
+    /// (0.5 unless given): hero:1,mayor:0.8.
+    #[arg(long, value_name = "NAME[:HEIGHT],...")]
+    subjects: String,
+    /// Cameras in the first round; the second tries 40 small changes around each of the best 6.
+    #[arg(long = "try", value_name = "N", default_value_t = 200, value_parser = clap::value_parser!(u16).range(1..=5000))]
+    tries: u16,
+    /// How many cameras to print.
+    #[arg(long, value_name = "N", default_value_t = 6, value_parser = clap::value_parser!(u8).range(1..=24))]
+    top: u8,
+    /// Write a contact sheet of the printed cameras to this PNG.
+    #[arg(short = 'o', long = "out")]
+    output: Option<PathBuf>,
+    /// Search threads; defaults to the number of cores. The result is the same for any number.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=256))]
+    concurrency: Option<u16>,
+    /// The composition id; defaults to the first registered one.
+    #[arg(long)]
+    composition: Option<String>,
+    /// A JSON object, or @file.json, merged over the composition's defaultProps.
+    #[arg(long)]
+    props: Option<String>,
+    /// Painter of the contact sheet: auto uses the GPU when there is one; cpu or gpu forces one.
+    #[arg(long, value_enum, default_value = "auto")]
+    renderer: RendererArg,
+    #[arg(long, help = "Print one JSON object: the result or an error.")]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -1843,6 +1889,7 @@ fn command_json(command: &Cmd) -> bool {
         Cmd::Find(args) => args.json,
         Cmd::Show(args) => args.json,
         Cmd::Check(args) => args.json,
+        Cmd::Frame(args) => args.json,
         Cmd::Timeline(args) => args.json,
         Cmd::Capture(args) => args.json,
         Cmd::Fonts { command } => match command {
@@ -1884,6 +1931,7 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         Cmd::Strip(args) => Some(&args.entry),
         Cmd::Lights(args) => Some(&args.entry),
         Cmd::Check(args) => Some(&args.entry),
+        Cmd::Frame(args) => Some(&args.entry),
         Cmd::Bench(args) => Some(&args.entry),
         Cmd::Compositions(args) => Some(&args.entry),
         Cmd::Batch(args) => Some(&args.entry),
@@ -2021,6 +2069,7 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &mut MaybeExtensions) -> 
         Cmd::Strip(args) => run_strip(args, extensions.get()).map(|()| ExitCode::SUCCESS),
         Cmd::Lights(args) => run_lights(args, extensions.get()).map(|()| ExitCode::SUCCESS),
         Cmd::Check(args) => run_check(args, extensions.get()),
+        Cmd::Frame(args) => run_frame(args, extensions.get()).map(|()| ExitCode::SUCCESS),
         Cmd::Diff(args) => run_diff(args),
         Cmd::Bench(args) => run_bench(args, cancel, extensions.get()).map(|()| ExitCode::SUCCESS),
         Cmd::Audio { command } => run_audio(command, cancel, extensions).map(|()| ExitCode::SUCCESS),
@@ -2895,6 +2944,73 @@ fn run_check(args: CheckArgs, extensions: &Extensions) -> Result<ExitCode, Error
     Ok(if check_passed(&report, fail_on_warning) { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
+fn run_frame(args: FrameArgs, extensions: &Extensions) -> Result<(), Error> {
+    if let Some(path) = args.output.as_deref().filter(|path| !review::is_png(path)) {
+        return Err(Error::invalid(format!("the contact sheet is written as .png; got {}", path.display())));
+    }
+    let subjects = frame_cam::subjects(&args.subjects)?;
+    let mut source = review_source(args.entry, args.composition, args.props.as_deref(), 1.0, None, extensions)?;
+    source.renderer = args.renderer.into();
+    let one = |list: &TimeList, name: &str| match still_frames(list, &source, None)?.as_slice() {
+        [frame] => Ok(*frame),
+        frames => Err(Error::invalid(format!("{name} takes one time, got {}", frames.len()))),
+    };
+    let at = one(&args.at, "--at")?;
+    let until = args.until.as_ref().map(|until| one(until, "--until")).transpose()?;
+    if let Some(until) = until.filter(|until| *until <= at) {
+        return Err(Error::invalid(format!("--until {until} must be after --at {at}")));
+    }
+    let cores = || std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let job = FrameJob {
+        source,
+        at,
+        until,
+        subjects,
+        tries: usize::from(args.tries),
+        top: usize::from(args.top),
+        workers: args.concurrency.map_or_else(cores, usize::from),
+        sheet: args.output,
+    };
+    let found = frame_cam::find(&job)?;
+    if args.json {
+        let mut result = json!({
+            "type": "result",
+            "command": "frame",
+            "tried": found.tried,
+            "cameras": frame_cam::takes_json(&found.takes),
+            "sheet": job.sheet.as_ref().map(|path| path.display().to_string()),
+        });
+        if let Some(refused) = found.refused {
+            result["refused"] = json!(refused);
+        }
+        out!("{result}");
+        return Ok(());
+    }
+    for (rank, take) in found.takes.iter().enumerate() {
+        out!("{}  score {:.2}", rank + 1, take.score);
+        for shot in &take.shots {
+            out!("   frame {}  {}", shot.frame, shot.props());
+            for subject in &shot.subjects {
+                out!(
+                    "     {}: {:.0}% visible, {:.0}% inside, {:.1}% of the picture",
+                    subject.name,
+                    subject.visible * 100.0,
+                    subject.inside * 100.0,
+                    subject.size * 100.0
+                );
+            }
+        }
+    }
+    out!("tried {} cameras", found.tried);
+    if let Some(refused) = found.refused {
+        out!("refused {refused} pairs that cross the line between the first two subjects");
+    }
+    if let Some(path) = &job.sheet {
+        out!("{}", path.display());
+    }
+    Ok(())
+}
+
 pub(crate) fn check_options(
     frames: Option<TimeRange>,
     every: Option<review::Every>,
@@ -3013,6 +3129,9 @@ pub(crate) fn check_json(report: &review::CheckReport, fail_on_warning: bool) ->
     });
     if !report.notes.is_empty() {
         result["notes"] = json!(report.notes);
+    }
+    if !report.watched.is_empty() {
+        result["watched"] = watch3d::things_json(&report.watched);
     }
     result
 }
@@ -3567,6 +3686,7 @@ fn remote_access(command: &Cmd, cancel: &Cancel) -> Option<RemoteAccess> {
         Cmd::Strip(args) => args.remote.access(),
         Cmd::Lights(args) => args.remote.access(),
         Cmd::Check(args) => args.remote.access(),
+        Cmd::Frame(args) => args.remote.access(),
         Cmd::Bench(args) => args.remote.access(),
         Cmd::Batch(args) => args.remote.access(),
         Cmd::Preview(args) => args.remote.access(),

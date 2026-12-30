@@ -8,7 +8,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use glam::Vec2;
+use glam::{Mat4, Vec2};
 use nsh_render::{FontRegistry, SharedGpuContext, TextureSource, rasterize_svg, render_canvas_rgba};
 use nsh_scene::{
     DisplayItem, DisplayList,
@@ -27,7 +27,7 @@ use crate::{
     kit::SharedFonts,
     render::Renderer,
     render::resolve_media,
-    review::{Edges, placed},
+    review::{Edges, Xf, placed},
 };
 
 pub(crate) const CARRIER: &str = "asset:/.supermotion-3d/";
@@ -1019,7 +1019,7 @@ impl SceneAssets {
         id
     }
 
-    fn model_asset(&self, src: &str) -> supermotion_3d::Result<Arc<ModelAsset>> {
+    pub(crate) fn model_asset(&self, src: &str) -> supermotion_3d::Result<Arc<ModelAsset>> {
         let mut held = self.model_assets.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(asset) = held.get(src) {
             return Ok(asset.clone());
@@ -1039,6 +1039,23 @@ impl SceneAssets {
             None => self.fallback_fonts.get_or_init(|| Arc::new(FontRegistry::new(false))),
         }
     }
+}
+
+pub(crate) struct SeenScene {
+    pub(crate) id: String,
+    pub(crate) json: Arc<str>,
+    pub(crate) rect: Rect,
+    pub(crate) xf: Xf,
+}
+
+pub(crate) fn parse_on_cpu(assets: &SceneAssets, scene: &str) -> Result<Scene, String> {
+    let mut loader = SharedLoader { assets, gpu: None, canvases: None, lists: None, depth: 0, max_subtree_depth: 0 };
+    supermotion_3d::parse_scene(scene, &mut loader).map_err(|error| error.message().to_owned())
+}
+
+pub(crate) fn flatten_on_cpu(assets: &SceneAssets, scene: &mut Value) -> Result<(), String> {
+    let mut loader = SharedLoader { assets, gpu: None, canvases: None, lists: None, depth: 0, max_subtree_depth: 0 };
+    supermotion_3d::flatten_children(scene, &mut loader).map_err(|error| error.message().to_owned())
 }
 
 pub(crate) fn render_preview_rgba(
@@ -1245,6 +1262,47 @@ impl ThreeScenes {
         self.lists.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(crate) fn assets(&self) -> &SceneAssets {
+        &self.scene_assets
+    }
+
+    pub(crate) fn seen(&self, list: &DisplayList) -> Vec<SeenScene> {
+        let mut found = Vec::new();
+        placed(list, |_, item, pose| {
+            if let DisplayItem::Image(image) = item
+                && let Some(key) = image.key.strip_prefix(RESOLVED)
+                && let Some((id, json)) = self.description_of(key.split(['+', '@']).next().unwrap_or(key))
+            {
+                found.push(SeenScene { id, json, rect: image.rect, xf: pose.xf });
+            }
+        });
+        found
+    }
+
+    pub(crate) fn picture_of(
+        &self,
+        list: &DisplayList,
+        scene: &str,
+        size: (u32, u32),
+        mode: Renderer,
+    ) -> Result<Vec<u8>, Error> {
+        let (canvases, _) = snapshot_named_canvases(list)?;
+        let kept = Kept { lists: None, canvases: canvases.as_deref() };
+        render_scene_rgba(&self.scene_assets, kept, scene, size.0, size.1, mode)
+            .map(|(rgba, _)| rgba)
+            .map_err(Error::invalid)
+    }
+
+    fn description_of(&self, hash: &str) -> Option<(String, Arc<str>)> {
+        let mut state = self.lock();
+        let slot = state.slots.iter().filter(|(_, (held, _))| held.as_str() == hash).min_by_key(|(id, _)| *id);
+        if let Some((id, (_, stored))) = slot {
+            let (StoredScene::Single(text) | StoredScene::Blurred { whole: text, .. }) = stored;
+            return Some((id.clone(), text.json.clone()));
+        }
+        state.descriptions.get(hash).map(|json| (hash.to_owned(), json.clone()))
+    }
+
     pub(crate) fn drew_animated_svg(&self) -> bool {
         self.lock().has_animated_svg
     }
@@ -1264,6 +1322,10 @@ impl ThreeScenes {
 
     pub(crate) fn model_info(&self, src: &str) -> supermotion_3d::Result<ModelInfo> {
         self.scene_assets.model_asset(src)?.info()
+    }
+
+    pub(crate) fn model_pose(&self, src: &str, posing: &Value) -> supermotion_3d::Result<Vec<(String, Mat4)>> {
+        supermotion_3d::posed_nodes(&self.scene_assets.model_asset(src)?, posing)
     }
 
     #[cfg(test)]
