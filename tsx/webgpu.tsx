@@ -4,7 +4,7 @@ import { GPUDevice } from "../nsh-webgpu/tsx/api/GPUDevice";
 import { type GPUTexture, wrapTexture } from "../nsh-webgpu/tsx/api/GPUTexture";
 import { call, WgpuCanvasContext, WgpuOffscreenCanvas } from "../nsh-webgpu/tsx/internal/native";
 import { handleOf, INTERNAL } from "../nsh-webgpu/tsx/internal/object";
-import type { CanvasRef, NativeCanvas, RNCanvasContext } from "../nsh-webgpu/tsx/types";
+import type { CanvasRef, CanvasStats, NativeCanvas, RNCanvasContext } from "../nsh-webgpu/tsx/types";
 
 import { isAudioPass } from "./host";
 
@@ -151,6 +151,7 @@ export function Canvas(props: CanvasProps): JSX.Element {
 
   const canvasRef: CanvasRef = {
     getContextId: () => contextId,
+    getStats: (): CanvasStats => call(() => WgpuCanvasContext.getCanvasStats(contextId)) as CanvasStats,
     getNativeSurface: (): NativeCanvas => {
       const { width, height } = pixels();
       return {

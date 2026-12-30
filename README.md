@@ -16,7 +16,7 @@
   <a href="https://github.com/SuperNSH/supermotion/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/SuperNSH/supermotion/actions/workflows/ci.yml/badge.svg?branch=master"></a>
   <a href="https://github.com/SuperNSH/supermotion/releases/tag/latest"><img alt="Release" src="https://github.com/SuperNSH/supermotion/actions/workflows/release.yml/badge.svg?branch=master"></a>
   <a href="Cargo.toml"><img alt="Rust 1.97+" src="https://img.shields.io/badge/rust-1.97%2B-orange?logo=rust"></a>
-  <a href="https://github.com/SuperNSH/nsh"><img alt="NSH 0.11.0" src="https://img.shields.io/badge/NSH-0.11.0-8B5CF6"></a>
+  <a href="https://github.com/SuperNSH/nsh"><img alt="NSH 0.12.0" src="https://img.shields.io/badge/NSH-0.12.0-8B5CF6"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <a href="https://supermotion.fyi"><img alt="Website" src="https://img.shields.io/badge/website-supermotion.fyi-111827"></a>
 </p>
@@ -108,7 +108,7 @@ From source:
 cargo install --locked --git https://github.com/SuperNSH/supermotion supermotion
 ```
 
-`--locked` builds with the repository's `Cargo.lock`. The NSH crates are pinned to 0.11.0 from crates.io, so a newer NSH does
+`--locked` builds with the repository's `Cargo.lock`. The NSH crates are pinned to 0.12.0 from crates.io, so a newer NSH does
 not change this build until the pin is moved on purpose.
 
 `ffmpeg` and `ffprobe` are runtime dependencies (not linked). They must be on `PATH`, or point `FFMPEG` and `FFPROBE` at the
@@ -433,7 +433,7 @@ prints the same object as the MCP `inspect` tool.
 Opens the composition in a native window that plays it live, through `nsh run`. The `nsh` command is the one the
 `NSH` variable names, or the newest by `nsh --version` among `~/.local/bin`, `~/.nsh/bin` and `PATH`, in that order
 for a tie, so a Homebrew 0.4.0 does not shadow a 0.9.0 in `~/.local/bin`. Without one, or with one older than
-0.11.0, the command stops and prints the install line.
+0.12.0, the command stops and prints the install line.
 
 - Saving a source file rebuilds the composition; the playhead stays where it was, and on macOS the window offers *Reload*
   (`Cmd+R`). The preview lives inside your app: `.supermotion/` holds
@@ -638,7 +638,7 @@ supermotion render my-app/video.tsx -o out.mp4   # builds the runner first, then
 Not supported:
 
 - Packages with Rust that come through `nsh.json` `"dependencies"`: only the crates listed in `"rust"` are linked.
-- Crates that use another nsh-core than the one supermotion builds with: they must ask for NSH crates at 0.11.0 from
+- Crates that use another nsh-core than the one supermotion builds with: they must ask for NSH crates at 0.12.0 from
   crates.io (a `longbridge/nsh` git pin in supermotion's `Cargo.toml` is patched into their build).
 
 ## Authoring
@@ -824,7 +824,7 @@ Local builds and tests are allowed in this repo: the output has to be verified l
 ```sh
 just check    # cargo fmt --check + clippy -D warnings
 just test     # cargo test --workspace
-just types    # type checks tsx/, the templates and the examples; needs jq and nsh 0.11.0
+just types    # type checks tsx/, the templates and the examples; needs jq and nsh 0.12.0
 ```
 
 Skia comes from the vendored `nsh-skia-safe = "=0.158.2"` with `textlayout`, `svg` and `webp`, plus `ganesh`

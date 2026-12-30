@@ -2029,7 +2029,7 @@ fn gradient_paint(gradient: &Gradient, rect: Rect, pr: f32) -> Option<Paint> {
         }
         GradientKind::Radial { circle, size, x, y } => {
             let (cx, cy) = (x.0 * width, y.0 * height);
-            let (radius_x, radius_y) = radial_radii(circle, size, cx, cy, width, height);
+            let (radius_x, radius_y) = radial_radii(circle, size, cx, cy, width, height, pr);
             // why: nsh-core measures length stops along the ray to the right, as CSS does.
             let line = radius_x.max(f32::EPSILON);
             let stops = resolve_stops(&gradient.stops, line, pr);
@@ -2090,25 +2090,33 @@ fn average_color(stops: &[GradientStop]) -> Rgba {
     Rgba::new(channel(r), channel(g), channel(b), alpha)
 }
 
-fn radial_radii(circle: bool, size: GradientSize, cx: f32, cy: f32, width: f32, height: f32) -> (f32, f32) {
+fn radial_radii(circle: bool, size: GradientSize, cx: f32, cy: f32, width: f32, height: f32, pr: f32) -> (f32, f32) {
     let near = (cx.min(width - cx).abs(), cy.min(height - cy).abs());
     let far = (cx.max(width - cx).abs(), cy.max(height - cy).abs());
+    let (dx, dy) = match size {
+        GradientSize::Radii { x, y } => {
+            let radius = |length: DefiniteLength, side: f32| match length {
+                DefiniteLength::Fraction(fraction) => fraction.0 * side,
+                DefiniteLength::Absolute(points) => points.to_points(REM_SIZE).0 * pr,
+            };
+            return (radius(x, width), radius(y, height));
+        }
+        GradientSize::ClosestSide | GradientSize::ClosestCorner => near,
+        GradientSize::FarthestSide | GradientSize::FarthestCorner => far,
+    };
     if circle {
         let r = match size {
-            GradientSize::ClosestSide => near.0.min(near.1),
-            GradientSize::FarthestSide => far.0.max(far.1),
-            GradientSize::ClosestCorner => near.0.hypot(near.1),
-            GradientSize::FarthestCorner => far.0.hypot(far.1),
+            GradientSize::ClosestSide => dx.min(dy),
+            GradientSize::FarthestSide => dx.max(dy),
+            _ => dx.hypot(dy),
         };
         return (r, r);
     }
-    let s = std::f32::consts::SQRT_2;
-    match size {
-        GradientSize::ClosestSide => near,
-        GradientSize::FarthestSide => far,
-        GradientSize::ClosestCorner => (near.0 * s, near.1 * s),
-        GradientSize::FarthestCorner => (far.0 * s, far.1 * s),
+    if matches!(size, GradientSize::ClosestCorner | GradientSize::FarthestCorner) {
+        let s = std::f32::consts::SQRT_2;
+        return (dx * s, dy * s);
     }
+    (dx, dy)
 }
 
 fn resolve_stops(stops: &[ColorStop], line: f32, pr: f32) -> Vec<GradientStop> {
@@ -3630,6 +3638,42 @@ mod tests {
         assert_eq!(gradient.radius_x, 25.0);
         assert_eq!(gradient.radius_y, 50.0);
         assert!((gradient.stops[1].offset - 0.4).abs() < 1e-5, "{:?}", gradient.stops[1].offset);
+    }
+
+    #[test]
+    fn radial_explicit_radii_scale_absolute_lengths_by_pixel_ratio() {
+        let gradient = Gradient {
+            kind: GradientKind::Radial {
+                circle: false,
+                size: GradientSize::Radii {
+                    x: DefiniteLength::Absolute(nsh_core::geometry::AbsoluteLength::Points(px(12.0))),
+                    y: DefiniteLength::Fraction(nsh_core::geometry::percentage(0.25)),
+                },
+                x: nsh_core::geometry::percentage(0.5),
+                y: nsh_core::geometry::percentage(0.5),
+            },
+            stops: vec![
+                ColorStop { color: Color::rgba(255, 0, 0, 255), position: None },
+                ColorStop { color: Color::rgba(0, 0, 255, 255), position: None },
+            ],
+            repeating: false,
+        };
+        let effects = Arc::new(Effects { background_images: vec![gradient], ..Default::default() });
+        let mut scene = Scene::new(Size::new(px(100.0), px(200.0)), 2.0);
+        scene.apply(&batch(vec![
+            MountItem::Create { id: 2, kind: ViewKind::View },
+            MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+            MountItem::Frame { id: 2, frame: frame(0.0, 0.0, 100.0, 200.0) },
+            MountItem::ViewStyle { id: 2, style: Box::new(ViewStyle { effects: Some(effects), ..Default::default() }) },
+        ]));
+        let list = scene.display_list();
+        let Some(DisplayItem::FillRect { paint: Paint::Radial(gradient), .. }) =
+            list.items().iter().find(|item| matches!(item, DisplayItem::FillRect { .. }))
+        else {
+            panic!("expected a radial gradient");
+        };
+        assert_eq!(gradient.radius_x, 24.0);
+        assert_eq!(gradient.radius_y, 100.0);
     }
 
     fn canvas_item(list: &DisplayList) -> &CanvasItem {

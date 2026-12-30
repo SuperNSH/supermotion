@@ -66,11 +66,11 @@ Switch checklist once `nsh-core` compares `typeset_width` when invalidating cach
    `crates/supermotion/src/driver.rs`.
 3. Run `cargo test -p supermotion --test text_start_frame` (every case must pass without re-typesetting workarounds).
 
-## `nsh-webgpu` (`=0.4.0` on crates.io)
+## `nsh-webgpu` (`=0.6.1` on crates.io)
 
-Verified complete for the current `0.11.0` / `wgpu 30` stack: `Cargo.toml` pins `nsh-webgpu = { version = "=0.4.0",
-default-features = false }` from crates.io (depending on `nsh-core ^0.11.0` and `wgpu ^30`), and `cargo tree -i
-nsh-core` resolves a single `nsh-core v0.11.0` across the workspace. Any future bump to `wgpu 31+` remains gated on a
+Verified complete for the current `0.12.0` / `wgpu 30` stack: `Cargo.toml` pins `nsh-webgpu = { version = "=0.6.1",
+default-features = false }` from crates.io (depending on `nsh-core ^0.12.0` and `wgpu ^30`), and `cargo tree -i
+nsh-core` resolves a single `nsh-core v0.12.0` across the workspace. Any future bump to `wgpu 31+` remains gated on a
 matching `nsh-webgpu` release.
 
 ## `wgpu` (`EXPERIMENTAL_RAY_QUERY` and hardware ray tracing)

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Updated NSH crates to `0.12.0`, `nsh-webgpu` to `0.6.1`, and `quickjs-jit` to `0.15.5`.
+- `nsh-scene`: handle `GradientSize::Radii` in radial gradients, scaling absolute lengths by the device pixel ratio.
+
 ## [0.2.2] - 2026-12-30
 
 - `supermotion`: `instances` on a `<Mesh src>` takes a list of objects, so each copy has its own place, clips, `variant`, `reach`, `lookAt`, `materialOverrides` and `objectId`. Copies in the same pose are posed once and drawn together; `poseStep` sets how close their clip times must be.

@@ -20,8 +20,8 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   # why: kache stores test programs unless this is 0, about 8 GB a run, and its action ignores `cache-executables: false`.
   KACHE_CACHE_EXECUTABLES: "0"
-  NSH_VERSION: v0.11.0
-  NSH_LINUX_SHA256: 518c8536ce9c4bbcf47b5827af70404027a2bb7d287c05f1537d0dbbdd4dc287
+  NSH_VERSION: v0.12.0
+  NSH_LINUX_SHA256: 51bfac1ad4a0cda659142aa786fb90de2f141ef26c8c93571348c13a9a693cb0
 
 jobs:
   format:
