@@ -72,14 +72,25 @@ fn size_of_mesh(mesh: &Mesh) -> usize {
 pub(crate) fn mesh_digest(mesh: &Mesh) -> [u8; 32] {
     let Mesh { positions, normals, uvs, uvs1, colors, indices, laid_on } = mesh;
     let counts = [positions.len(), normals.len(), uvs.len(), uvs1.len(), colors.len(), indices.len(), laid_on.len()];
-    let mut bytes = Vec::with_capacity(size_of_mesh(mesh) + size_of_val(&counts));
-    counts.iter().for_each(|count| bytes.extend((*count as u64).to_le_bytes()));
+    let mut hasher = blake3::Hasher::new();
+    for count in counts {
+        hasher.update(&(count as u64).to_le_bytes());
+    }
     let floats = (positions.iter().chain(normals).chain(laid_on).flat_map(|held| held.to_array()))
         .chain(uvs.iter().chain(uvs1).flat_map(|held| held.to_array()))
         .chain(colors.iter().flat_map(|held| held.to_array()));
-    floats.for_each(|value| bytes.extend(value.to_le_bytes()));
-    indices.iter().for_each(|index| bytes.extend(index.to_le_bytes()));
-    *blake3::hash(&bytes).as_bytes()
+    let mut block = [0u8; 8192];
+    let mut used = 0;
+    for word in floats.map(f32::to_bits).chain(indices.iter().copied()) {
+        block[used..used + 4].copy_from_slice(&word.to_le_bytes());
+        used += 4;
+        if used == block.len() {
+            hasher.update(&block);
+            used = 0;
+        }
+    }
+    hasher.update(&block[..used]);
+    *hasher.finalize().as_bytes()
 }
 
 impl MeshCache {
@@ -171,6 +182,19 @@ mod tests {
             cache.get_or_build(key, &mut || Ok(Mesh { indices: vec![0; 16 << 20], ..Mesh::default() })).unwrap();
         }
         assert!(cache.len() <= 4, "{} meshes of 64 MiB are held", cache.len());
+    }
+
+    #[test]
+    fn a_mesh_digest_crosses_the_buffer_boundary() {
+        let mesh = Mesh { indices: (0..2049).collect(), ..Mesh::default() };
+        let mut expected = blake3::Hasher::new();
+        for count in [0u64, 0, 0, 0, 0, 2049, 0] {
+            expected.update(&count.to_le_bytes());
+        }
+        for index in 0..2049u32 {
+            expected.update(&index.to_le_bytes());
+        }
+        assert_eq!(mesh_digest(&mesh), *expected.finalize().as_bytes());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::num::NonZero;
 
 use glam::{DMat4, DVec3, Mat4, Vec3};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cache::mesh_digest;
 use crate::noise::noise3d;
@@ -110,6 +110,34 @@ impl Lattice {
 }
 
 impl Deform {
+    fn hash_into(&self, hasher: &mut blake3::Hasher) {
+        let mut fields = |tag: u8, vectors: &[DVec3], scalars: &[f64]| {
+            hasher.update(&[tag]);
+            for value in vectors.iter().flat_map(|v| v.to_array()).chain(scalars.iter().copied()) {
+                hasher.update(&value.to_le_bytes());
+            }
+        };
+        match self {
+            Self::Bend { at, along, toward, radians, length } => {
+                fields(0, &[*at, *along, *toward], &[*radians, *length])
+            }
+            Self::Dent { at, radius, push } => fields(1, &[*at, *push], &[*radius]),
+            Self::Squash { at, axis, amount } => fields(2, &[*at, *axis], &[*amount]),
+            Self::Smear { at, along, amount, streaks: None } => fields(3, &[*at, *along], &[*amount]),
+            Self::Smear { at, along, amount, streaks: Some(streaks) } => {
+                fields(4, &[*at, *along], &[*amount, streaks.width, f64::from(streaks.seed)])
+            }
+            Self::Wave { at, radius, width, height } => fields(5, &[*at], &[*radius, *width, *height]),
+            Self::Twist { at, axis, radians_per_unit } => fields(6, &[*at, *axis], &[*radians_per_unit]),
+            Self::Lattice(grid) => {
+                fields(7, &[grid.low, grid.high], &grid.sides.map(|n| n as f64));
+                for value in grid.points.iter().flat_map(|point| point.to_array()) {
+                    hasher.update(&value.to_le_bytes());
+                }
+            }
+        }
+    }
+
     fn is_still(&self) -> bool {
         match self {
             Self::Bend { radians, .. } => *radians == 0.0,
@@ -134,8 +162,9 @@ impl Deform {
                 let radius = length / radians;
                 let turn = ahead.min(*length) / radius;
                 let past = (ahead - length).max(0.0);
-                let (sin, cos) = turn.sin_cos();
-                let rise = 2.0 * radius * (turn / 2.0).sin().powi(2);
+                let (sin, cos) = libm::sincos(turn);
+                let half = libm::sin(turn / 2.0);
+                let rise = 2.0 * radius * (half * half);
                 at + rest + along * ((radius - aside) * sin + past * cos) + toward * (rise + aside * cos + past * sin)
             }
             Self::Dent { at, radius, push } => {
@@ -145,7 +174,7 @@ impl Deform {
             Self::Squash { at, axis, amount } => {
                 let local = point - at;
                 let along = axis * local.dot(*axis);
-                at + along * *amount + (local - along) / amount.sqrt()
+                at + along * *amount + (local - along) / libm::sqrt(*amount)
             }
             Self::Smear { at, along, amount, streaks } => {
                 let local = point - at;
@@ -158,16 +187,42 @@ impl Deform {
             }
             Self::Wave { at, radius, width, height } => {
                 let away = (flat(point - at).length() - radius) / width;
-                point + DVec3::Y * (height * (-away * away).exp())
+                point + DVec3::Y * (height * libm::exp(-away * away))
             }
             Self::Twist { at, axis, radians_per_unit } => {
                 let local = point - at;
                 let ahead = local.dot(*axis);
-                let (sin, cos) = (ahead * radians_per_unit).sin_cos();
+                let (sin, cos) = libm::sincos(ahead * radians_per_unit);
                 at + local * cos + axis.cross(local) * sin + axis * (ahead * (1.0 - cos))
             }
             Self::Lattice(lattice) => lattice.apply(point),
         }
+    }
+
+    fn interior_sample(&self, triangle: [DVec3; 3]) -> Option<DVec3> {
+        let (relative, radius, crest) = match self {
+            Self::Dent { at, radius, .. } => (triangle.map(|p| p - at), *radius, 0.0),
+            Self::Wave { at, radius, width, .. } => {
+                (triangle.map(|p| flat(p - at)), radius + width * RING_REACH, *radius)
+            }
+            _ => return None,
+        };
+        let [a, b, c] = relative;
+        let normal = (b - a).cross(c - a);
+        let areas = DVec3::new(b.cross(c).dot(normal), c.cross(a).dot(normal), a.cross(b).dot(normal));
+        if areas.min_element() <= 0.0 {
+            return None;
+        }
+        let weights = areas / areas.element_sum();
+        let nearest = a * weights.x + b * weights.y + c * weights.z;
+        if nearest.length() >= radius || relative.iter().any(|p| p.length() < radius) {
+            return None;
+        }
+        let lengths = DVec3::from_array(relative.map(DVec3::length));
+        let far = lengths.max_position();
+        let mut end = DVec3::ZERO;
+        end[far] = 1.0;
+        Some(weights.lerp(end, crest / lengths[far]))
     }
 
     fn curves(&self, from: DVec3, to: DVec3) -> bool {
@@ -204,19 +259,37 @@ impl Deform {
 pub(crate) struct Route<'a> {
     hops: Vec<(DMat4, &'a [Deform])>,
     back: DMat4,
+    feature: f64,
 }
 
 impl<'a> Route<'a> {
     pub(crate) fn new(matrix: &Mat4, warps: &'a [Warp]) -> Self {
         let start = matrix.as_dmat4();
         let mut from = start;
+        let mut feature = f64::INFINITY;
         let mut hops = Vec::with_capacity(warps.len());
         for warp in warps {
             let to = warp.matrix.as_dmat4();
+            let local = to.inverse() * start;
+            let stretch =
+                [local.x_axis, local.y_axis, local.z_axis].into_iter().map(|v| v.length()).fold(0.0, f64::max);
+            for step in &warp.steps {
+                let scale = match step {
+                    Deform::Bend { length, radians, .. } => length / radians.abs().max(1.0),
+                    Deform::Dent { radius, .. } => *radius,
+                    Deform::Wave { width, .. } | Deform::Smear { streaks: Some(Streaks { width, .. }), .. } => *width,
+                    Deform::Twist { radians_per_unit, .. } => radians_per_unit.abs().recip(),
+                    Deform::Lattice(grid) => {
+                        grid.cell().to_array().into_iter().filter(|&v| v > 0.0).fold(f64::INFINITY, f64::min)
+                    }
+                    _ => continue,
+                };
+                feature = feature.min(scale / stretch);
+            }
             hops.push((to.inverse() * from, warp.steps.as_slice()));
             from = to;
         }
-        Self { hops, back: start.inverse() * from }
+        Self { hops, back: start.inverse() * from, feature }
     }
 
     fn run(&self, point: DVec3) -> DVec3 {
@@ -236,24 +309,30 @@ impl<'a> Route<'a> {
         let turned = normal.as_dvec3().try_normalize().and_then(|up| {
             let right = up.any_orthonormal_vector();
             let slope = |way: DVec3| (self.run(at + way * side) - self.run(at - way * side)) / side;
-            slope(right).cross(slope(up.cross(right))).try_normalize()
+            let (a, b) = (slope(right), slope(up.cross(right)));
+            let area = a.cross(b);
+            let scale = a.length_squared().max(b.length_squared());
+            if area.length() > 1e-8 * scale.max(1.0) { area.try_normalize() } else { None }
         });
-        (self.place(position), turned.map_or(normal, |normal| normal.as_vec3()))
+        (self.place(position), turned.unwrap_or_default().as_vec3())
     }
 
-    fn curves(&self, from: Vec3, to: Vec3) -> bool {
-        let ends = if from.to_array() > to.to_array() { [to, from] } else { [from, to] };
-        let mut held = ends.map(|end| end.as_dvec3());
+    fn refinement(&self, face: [Vec3; 3]) -> ([bool; 3], Option<Vec3>) {
+        let mut held = face.map(|p| p.as_dvec3());
+        let mut marked = [false; 3];
         for (into, steps) in &self.hops {
-            held = held.map(|end| into.transform_point3(end));
+            held = held.map(|p| into.transform_point3(p));
             for step in *steps {
-                if step.curves(held[0], held[1]) {
-                    return true;
+                if let Some(weights) = step.interior_sample(held) {
+                    return ([true; 3], Some(weights.as_vec3()));
                 }
-                held = held.map(|end| step.apply(end));
+                for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                    marked[i] = marked[i] || step.curves(held[i], held[j]);
+                }
+                held = held.map(|p| step.apply(p));
             }
         }
-        false
+        (marked, None)
     }
 }
 
@@ -273,22 +352,77 @@ fn add_middle(mesh: &mut Mesh, from: u32, to: u32) -> u32 {
     made
 }
 
-fn split_once(mesh: &mut Mesh, route: &Route<'_>) -> bool {
+fn add_sample(mesh: &mut Mesh, face: [u32; 3], weights: Vec3) -> u32 {
+    let [a, b, c] = face.map(|index| index as usize);
+    let Vec3 { x, y, z } = weights;
+    let made = mesh.positions.len() as u32;
+    let blend = |values: &[Vec3]| values[a] * x + values[b] * y + values[c] * z;
+    mesh.positions.push(blend(&mesh.positions));
+    mesh.normals.push(blend(&mesh.normals).normalize_or(mesh.normals[a]));
+    for uvs in [&mut mesh.uvs, &mut mesh.uvs1] {
+        if !uvs.is_empty() {
+            uvs.push(uvs[a] * x + uvs[b] * y + uvs[c] * z);
+        }
+    }
+    if !mesh.colors.is_empty() {
+        let colors = &mut mesh.colors;
+        colors.push(colors[a] * x + colors[b] * y + colors[c] * z);
+    }
+    made
+}
+
+fn split_once(mesh: &mut Mesh, route: &Route<'_>, limit: usize) -> bool {
+    let faces = mesh.indices.as_chunks::<3>().0;
+    if faces.len() >= limit {
+        return false;
+    }
+    let edges = |[a, b, c]: [u32; 3]| [(a, b), (b, c), (c, a)];
+    let position = |index: u32| mesh.positions[index as usize];
+    let key = |(a, b)| {
+        let [a, b] = [a, b].map(|i| (position(i) + 0.0).to_array().map(f32::to_bits));
+        (a.min(b), a.max(b))
+    };
+    let mut marked = FxHashSet::default();
+    let mut samples = FxHashMap::default();
+    for (index, &face) in faces.iter().enumerate() {
+        let (split, sample) = route.refinement(face.map(position));
+        if let Some(weights) = sample {
+            samples.insert(index, weights);
+        }
+        for (edge, split) in edges(face).into_iter().zip(split) {
+            if split {
+                marked.insert(key(edge));
+            }
+        }
+        if faces.len() + marked.len() + samples.len() * 2 > limit {
+            return false;
+        }
+    }
+    if marked.is_empty() {
+        return false;
+    }
+    let mut count = faces.len() + samples.len() * 2;
+    let mut masks = Vec::with_capacity(faces.len());
+    for &face in faces {
+        let mask = edges(face).map(|edge| marked.contains(&key(edge)));
+        count += mask.iter().filter(|&&split| split).count();
+        if count > limit {
+            return false;
+        }
+        masks.push(mask);
+    }
+    drop(marked);
     let faces = std::mem::take(&mut mesh.indices);
     let anchors = std::mem::take(&mut mesh.laid_on);
-    let mut middles: FxHashMap<(u32, u32), Option<u32>> = FxHashMap::default();
-    let mut indices: Vec<u32> = Vec::with_capacity(faces.len());
-    let mut laid_on = Vec::with_capacity(anchors.len());
-    for (index, &[a, b, c]) in faces.as_chunks::<3>().0.iter().enumerate() {
-        let found = [(a, b), (b, c), (c, a)].map(|(from, to)| {
+    let mut middles = FxHashMap::default();
+    let mut indices: Vec<u32> = Vec::with_capacity(count * 3);
+    let mut laid_on = Vec::with_capacity(if anchors.is_empty() { 0 } else { count });
+    for (index, &face) in faces.as_chunks::<3>().0.iter().enumerate() {
+        let [a, b, c] = face;
+        let found: [Option<u32>; 3] = std::array::from_fn(|side| {
+            let (from, to) = edges(face)[side];
             let key = (from.min(to), from.max(to));
-            if let Some(held) = middles.get(&key) {
-                return *held;
-            }
-            let long = route.curves(mesh.positions[from as usize], mesh.positions[to as usize]);
-            let middle = long.then(|| add_middle(mesh, key.0, key.1));
-            middles.insert(key, middle);
-            middle
+            masks[index][side].then(|| *middles.entry(key).or_insert_with(|| add_middle(mesh, key.0, key.1)))
         });
         let mut add = |triangles: &[[u32; 3]]| {
             indices.extend(triangles.iter().flatten());
@@ -304,13 +438,17 @@ fn split_once(mesh: &mut Mesh, route: &Route<'_>) -> bool {
             [Some(m), Some(n), None] => add(&[[m, b, n], [a, m, n], [a, n, c]]),
             [None, Some(m), Some(n)] => add(&[[m, c, n], [a, b, m], [a, m, n]]),
             [Some(m), None, Some(n)] => add(&[[a, m, n], [m, b, c], [m, c, n]]),
+            [Some(m), Some(n), Some(o)] if samples.contains_key(&index) => {
+                let p = add_sample(mesh, face, samples[&index]);
+                add(&[[a, m, p], [m, b, p], [b, n, p], [n, c, p], [c, o, p], [o, a, p]]);
+            }
             [Some(m), Some(n), Some(o)] => add(&[[a, m, o], [m, b, n], [o, n, c], [m, n, o]]),
         }
     }
-    let grew = indices.len() > faces.len();
+    debug_assert_eq!(indices.len(), count * 3);
     mesh.indices = indices;
     mesh.laid_on = laid_on;
-    grew
+    true
 }
 
 pub(crate) fn moving(mut warps: Vec<Warp>) -> Vec<Warp> {
@@ -322,7 +460,18 @@ pub(crate) fn moving(mut warps: Vec<Warp>) -> Vec<Warp> {
 pub(crate) fn digest(mesh: &Mesh, matrix: &Mat4, warps: &[Warp]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&mesh_digest(mesh));
-    hasher.update(format!("{matrix:?}{warps:?}").as_bytes());
+    for value in matrix.to_cols_array() {
+        hasher.update(&value.to_le_bytes());
+    }
+    for warp in warps {
+        for value in warp.matrix.to_cols_array() {
+            hasher.update(&value.to_le_bytes());
+        }
+        hasher.update(&(warp.steps.len() as u64).to_le_bytes());
+        for step in &warp.steps {
+            step.hash_into(&mut hasher);
+        }
+    }
     *hasher.finalize().as_bytes()
 }
 
@@ -335,20 +484,50 @@ fn deform_on(mesh: &Mesh, matrix: &Mat4, warps: &[Warp], threads: usize) -> Mesh
     let route = Route::new(matrix, warps);
     let mut out = mesh.clone();
     for _ in 0..MAX_PASSES {
-        if out.triangle_count() > MAX_SPLIT_TRIANGLES || !split_once(&mut out, &route) {
+        if !split_once(&mut out, &route, MAX_SPLIT_TRIANGLES) {
             break;
         }
     }
-    let reach = out.positions.iter().fold(0.0f32, |most, at| most.max(at.abs().max_element()));
-    let side = f64::from(reach.max(1e-6)) * SIDE_STEP;
     let vertices = out.positions.len();
+    let mut steps = vec![route.feature; vertices];
+    for &[a, b, c] in out.indices.as_chunks::<3>().0 {
+        for (i, j) in [(a, b), (b, c), (c, a)] {
+            let [i, j] = [i, j].map(|id| id as usize);
+            let length = out.positions[i].as_dvec3().distance(out.positions[j].as_dvec3());
+            if length > 0.0 {
+                steps[i] = steps[i].min(length);
+                steps[j] = steps[j].min(length);
+            }
+        }
+    }
     let moved = parallel::map(vertices.div_ceil(VERTICES_PER_TASK), threads, |task| {
         let first = task * VERTICES_PER_TASK;
         (first..(first + VERTICES_PER_TASK).min(vertices))
-            .map(|index| route.vertex(out.positions[index], out.normals[index], side))
+            .map(|index| {
+                route.vertex(
+                    out.positions[index],
+                    out.normals[index],
+                    if steps[index].is_finite() { steps[index] * SIDE_STEP } else { SIDE_STEP },
+                )
+            })
             .collect::<Vec<_>>()
     });
     (out.positions, out.normals) = moved.into_iter().flatten().unzip();
+    if out.normals.contains(&Vec3::ZERO) {
+        let mut sums = vec![DVec3::ZERO; vertices];
+        for face in out.indices.as_chunks::<3>().0 {
+            let [a, b, c] = face.map(|i| out.positions[i as usize].as_dvec3());
+            let area = (b - a).cross(c - a);
+            for &i in face {
+                sums[i as usize] += area;
+            }
+        }
+        for (normal, sum) in out.normals.iter_mut().zip(sums) {
+            if *normal == Vec3::ZERO {
+                *normal = sum.normalize_or(DVec3::Y).as_vec3();
+            }
+        }
+    }
     out.laid_on.iter_mut().for_each(|anchor| *anchor = route.place(*anchor));
     out
 }
@@ -432,6 +611,71 @@ mod tests {
         let rope: Vec<Vec3> = (0..8).map(|index| Vec3::X * index as f32).collect();
         assert_eq!(grid_sides(&rope), None);
         assert_eq!(grid_sides(&[]), None);
+    }
+
+    #[test]
+    fn deformation_keys_include_parameters_and_transforms() {
+        let mesh = primitive("plane", &[2.0, 2.0]).unwrap();
+        let warp = one(Deform::Dent { at: DVec3::ZERO, radius: 1.0, push: DVec3::Z });
+        let key = |steps: &[Warp]| digest(&mesh, &Mat4::IDENTITY, steps);
+        let mut moved = warp.clone();
+        moved[0].matrix = Mat4::from_translation(Vec3::Y);
+        assert_ne!(key(&warp), key(&moved));
+        assert_ne!(key(&warp), digest(&mesh, &moved[0].matrix, &warp));
+        assert_ne!(key(&warp), key(&one(Deform::Dent { at: DVec3::ZERO, radius: 1.0 + f64::EPSILON, push: DVec3::Z })));
+    }
+
+    #[test]
+    fn an_interior_ring_samples_its_crest() {
+        let mesh = Mesh {
+            positions: vec![Vec3::ZERO, Vec3::Z * 100.0, Vec3::X * 100.0],
+            normals: vec![Vec3::Y; 3],
+            indices: vec![0, 1, 2],
+            ..Mesh::default()
+        };
+        let wave = one(Deform::Wave { at: DVec3::new(17.0, 0.0, 23.0), radius: 1.0, width: 0.01, height: 2.0 });
+        let bent = deform_on(&mesh, &Mat4::IDENTITY, &wave, 1);
+        assert!(bent.positions.iter().any(|at| at.y > 1.9));
+    }
+
+    #[test]
+    fn a_split_that_would_exceed_the_budget_changes_nothing() {
+        let mesh = primitive("plane", &[4.0, 1.0]).unwrap();
+        let twist = one(Deform::Twist { at: DVec3::ZERO, axis: DVec3::X, radians_per_unit: 2.0 });
+        let mut held = mesh.clone();
+        assert!(!split_once(&mut held, &Route::new(&Mat4::IDENTITY, &twist), 3));
+        assert_eq!(held, mesh);
+    }
+
+    #[test]
+    fn normals_follow_local_detail_far_from_the_origin() {
+        let normal = |x: f32| {
+            let mut mesh = primitive("plane", &[2.0, 2.0]).unwrap();
+            mesh.positions.iter_mut().for_each(|at| at.x += x);
+            let at = DVec3::new(f64::from(x) - 0.75, -1.0, 0.0);
+            let dent = one(Deform::Dent { at, radius: 0.5, push: DVec3::Z });
+            deform_on(&mesh, &Mat4::IDENTITY, &dent, 1).normals[0]
+        };
+        assert!(normal(0.0).dot(normal(100_000.0)) > 0.9999);
+    }
+
+    #[test]
+    fn a_singular_derivative_uses_the_deformed_face() {
+        let mesh = Mesh {
+            positions: vec![Vec3::ZERO, Vec3::Y, Vec3::new(-0.1, 1.0, 0.0)],
+            normals: vec![Vec3::Z; 3],
+            indices: vec![0, 1, 2],
+            ..Mesh::default()
+        };
+        let bend = one(Deform::Bend {
+            at: DVec3::new(-1.0, -1.0, 0.0),
+            along: DVec3::X,
+            toward: DVec3::Y,
+            radians: 2.0,
+            length: 2.0,
+        });
+        let bent = deform_on(&mesh, &Mat4::IDENTITY, &bend, 1);
+        assert!(bent.normals[0].dot(Vec3::NEG_Z) > 0.999);
     }
 
     #[test]

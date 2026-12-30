@@ -737,6 +737,8 @@ fn cut_objects(
     };
     let Some(origin) = origin else { return Ok(()) };
     check_transform(&origin)?;
+    let mut body = Vec::new();
+    let mut overlays = Vec::new();
     for object in out.split_off(start) {
         let Object::Mesh { mesh, matrix, material } = object else {
             return Err(Error::new("cut works on meshes only"));
@@ -745,26 +747,67 @@ fn cut_objects(
             return Err(Error::new("cut does not work on a material with a vertex shader"));
         }
         check_transform(&matrix)?;
-        let into_tools = if in_world { matrix } else { slice::into_object(&origin, &matrix, &mesh) };
+        if mesh.laid_on.is_empty() && !material.fur {
+            body.push((mesh, matrix, material));
+        } else {
+            overlays.push((mesh, matrix, material));
+        }
+    }
+    if body.len() > 1 {
+        for (mesh, matrix, _) in &mut body {
+            let local = slice::into_object(&origin, matrix, mesh);
+            if local != Mat4::IDENTITY {
+                let normals = glam::Mat3::from_mat4(local).inverse().transpose();
+                let mesh = Arc::make_mut(mesh);
+                for at in &mut mesh.positions {
+                    *at = local.transform_point3(*at);
+                }
+                for normal in &mut mesh.normals {
+                    *normal = (normals * *normal).normalize_or(*normal);
+                }
+                if local.determinant() < 0.0 {
+                    for face in mesh.indices.as_chunks_mut::<3>().0 {
+                        face.swap(1, 2);
+                    }
+                }
+            }
+            *matrix = origin;
+        }
+    }
+    let groups = std::iter::once(body).chain(overlays.into_iter().map(|part| vec![part]));
+    for parts in groups {
+        let Some((first, matrix, material)) = parts.first() else { continue };
+        let matrix = *matrix;
+        let into_tools = if in_world { matrix } else { slice::into_object(&origin, &matrix, first) };
         let tools: Vec<Tool> = tools.iter().map(|tool| tool.moved(&into_tools)).collect();
-        let fill = (mesh.laid_on.is_empty() && !material.fur).then(|| Fill {
+        let fill = (first.laid_on.is_empty() && !material.fur).then(|| Fill {
             thickness: thickness * 3.0 / slice::stretch(&into_tools).element_sum(),
             close,
             repeats: slice::stretch(&matrix) / inside_scale,
         });
-        let digest = slice::digest(&mesh, &tools, fill.as_ref());
+        let meshes: Vec<_> = parts.iter().map(|(mesh, _, _)| mesh.as_ref()).collect();
+        let digest = slice::digest(&meshes, &tools, fill.as_ref());
         let mut made: Option<Cut> = None;
-        let skin = assets.mesh(MeshKey::hashed("cut-skin", digest), &mut || {
-            let cut = made.get_or_insert_with(|| slice::cut(&mesh, &tools, fill.as_ref()));
-            Ok(std::mem::take(&mut cut.skin))
-        })?;
+        let mut build = || slice::cut(&meshes, &tools, fill.as_ref());
+        let mut skins = Vec::with_capacity(parts.len());
+        for index in 0..parts.len() {
+            let mut key = blake3::Hasher::new();
+            key.update(&digest);
+            key.update(&(index as u64).to_le_bytes());
+            skins.push(assets.mesh(MeshKey::hashed("cut-skin", *key.finalize().as_bytes()), &mut || {
+                let cut = made.get_or_insert_with(&mut build);
+                Ok(std::mem::take(&mut cut.skins[index]))
+            })?);
+        }
         let caps = assets.mesh(MeshKey::hashed("cut-caps", digest), &mut || {
-            let cut = made.get_or_insert_with(|| slice::cut(&mesh, &tools, fill.as_ref()));
+            let cut = made.get_or_insert_with(&mut build);
             Ok(std::mem::take(&mut cut.caps))
         })?;
-        let face_material = inside.clone().unwrap_or_else(|| untextured(&material));
-        if skin.triangle_count() > 0 {
-            out.push(Object::Mesh { mesh: skin, matrix, material });
+        let face_material = inside.clone().unwrap_or_else(|| untextured(material));
+        for (skin, (_, _, material)) in skins.into_iter().zip(parts) {
+            if skin.triangle_count() > 0 {
+                out.push(Object::Mesh { mesh: skin, matrix, material });
+            }
         }
         if caps.triangle_count() > 0 {
             out.push(Object::Mesh { mesh: caps, matrix, material: face_material });
