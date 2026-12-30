@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-31
+
 - `skills/stickman/` is a new agent skill for stick-figure comedy shorts: a TSX character kit with five drawing styles, a gunshot and foley set, a sound mixer with lip-sync, a comedy-timing guide and an 8-second starter.
 - Updated NSH crates to `0.12.0`, `nsh-webgpu` to `0.6.1`, and `quickjs-jit` to `0.15.5`.
 - `nsh-scene`: handle `GradientSize::Radii` in radial gradients, scaling absolute lengths by the device pixel ratio.
