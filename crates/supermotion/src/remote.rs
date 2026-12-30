@@ -606,8 +606,10 @@ fn check_address(host: &str, port: u16, access: &RemoteAccess) -> Result<(), Str
     }
 }
 
-fn dns_cache() -> &'static Mutex<FxHashMap<(String, u16), (Instant, Vec<IpAddr>)>> {
-    static CACHE: OnceLock<Mutex<FxHashMap<(String, u16), (Instant, Vec<IpAddr>)>>> = OnceLock::new();
+type DnsCacheMap = FxHashMap<(String, u16), (Instant, Vec<IpAddr>)>;
+
+fn dns_cache() -> &'static Mutex<DnsCacheMap> {
+    static CACHE: OnceLock<Mutex<DnsCacheMap>> = OnceLock::new();
     CACHE.get_or_init(Mutex::default)
 }
 
@@ -863,8 +865,10 @@ pub struct LocalFont {
     pub bytes: Vec<u8>,
 }
 
-fn font_family_cache() -> &'static Mutex<FxHashMap<(PathBuf, Stamp), Option<String>>> {
-    static CACHE: OnceLock<Mutex<FxHashMap<(PathBuf, Stamp), Option<String>>>> = OnceLock::new();
+type FontFamilyCacheMap = FxHashMap<(PathBuf, Stamp), Option<String>>;
+
+fn font_family_cache() -> &'static Mutex<FontFamilyCacheMap> {
+    static CACHE: OnceLock<Mutex<FontFamilyCacheMap>> = OnceLock::new();
     CACHE.get_or_init(Mutex::default)
 }
 
@@ -898,7 +902,7 @@ fn read_name_table_family(path: &Path) -> Option<String> {
     file.read_exact(&mut dir).ok()?;
     let mut has_head = false;
     let mut name_span: Option<(u32, u32)> = None;
-    for record in dir.chunks_exact(16) {
+    for record in dir.as_chunks::<16>().0 {
         let tag = &record[0..4];
         let offset = u32::from_be_bytes([record[8], record[9], record[10], record[11]]);
         let length = u32::from_be_bytes([record[12], record[13], record[14], record[15]]);

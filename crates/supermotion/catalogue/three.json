@@ -507,7 +507,7 @@
     "name": "hitStop",
     "kind": "function",
     "one_line": "Holds time for a few frames at every hit, for Freeze.",
-    "plain": ["hold the picture when a punch lands", "pause for a moment on impact", "freeze when the sword lands", "make a hit feel heavy"],
+    "plain": ["hold frame on impact", "pause for a moment on impact", "freeze when the sword lands", "make a hit feel heavy"],
     "technical": ["hit pause", "impact freeze"],
     "related": ["Freeze", "shake3", "Trail3D", "useBake"],
     "example": "<Freeze frame={hitStop(frame(), [30, 62], 4)}><Fight /></Freeze>"

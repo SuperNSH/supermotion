@@ -288,11 +288,11 @@ fn step_row_band_with(
             let (ml, alive, mr) = row_neighbors(mid_row, 0, words_per_row, last_col, wrap);
             let (dl, d, dr) = row_neighbors(d_row, 0, words_per_row, last_col, wrap);
             out_row[0] = eval_word(ul, u, ur, ml, alive, mr, dl, d, dr, &eval);
-            for word in 1..last_word {
+            for (word, slot) in out_row.iter_mut().enumerate().take(last_word).skip(1) {
                 let (ul, u, ur) = interior_neighbors(u_row, word);
                 let (ml, alive, mr) = interior_neighbors(mid_row, word);
                 let (dl, d, dr) = interior_neighbors(d_row, word);
-                out_row[word] = eval_word(ul, u, ur, ml, alive, mr, dl, d, dr, &eval);
+                *slot = eval_word(ul, u, ur, ml, alive, mr, dl, d, dr, &eval);
             }
             let (ul, u, ur) = row_neighbors(u_row, last_word, words_per_row, last_col, wrap);
             let (ml, alive, mr) = row_neighbors(mid_row, last_word, words_per_row, last_col, wrap);

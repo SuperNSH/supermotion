@@ -4805,11 +4805,6 @@ const GPU_SAMPLES: u32 = 4;
 const HEAVY_SHADOW_BLUR: f32 = 64.0;
 const HEAVY_SHADOW_WORK: f32 = 200.0;
 
-pub(crate) fn should_use_gpu(renderer: Renderer, parts: &[(DisplayList, u32)], total: u32) -> Result<bool, Error> {
-    let warned = AtomicBool::new(false);
-    should_use_gpu_with(renderer, env_truthy("SUPERMOTION_ALLOW_SOFTWARE_GPU"), parts, total, &warned)
-}
-
 fn should_use_gpu_with(
     renderer: Renderer,
     allow_software_gpu: bool,
