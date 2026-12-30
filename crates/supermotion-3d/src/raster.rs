@@ -168,7 +168,8 @@ fn clip_polygon(polygon: &[Clipped], out: &mut [Clipped; 6], inside: impl Fn(Vec
             count += 1;
         }
         if (da >= 0.0) != (db >= 0.0) {
-            out[count] = a.lerp(b, da / (da - db));
+            // why: two triangles walk their shared edge in opposite directions, and must cut it at the same point.
+            out[count] = if da >= 0.0 { a.lerp(b, da / (da - db)) } else { b.lerp(a, db / (db - da)) };
             count += 1;
         }
     }
@@ -2878,6 +2879,97 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn clip_polygon_cuts_shared_near_edge_bit_identically_in_both_directions() {
+        let vertex = |clip: Vec4, world: Vec3| Clipped {
+            clip,
+            vertex: WVertex { world, normal: Vec3::Y, uv: Vec2::ZERO, uv1: Vec2::ZERO, color: Vec4::ONE },
+        };
+        let c1 = vertex(Vec4::new(-2.0, -1.0, 3.0, 4.0), Vec3::new(-10.0, 0.0, -10.0));
+        let c2 = vertex(Vec4::new(2.0, -1.0, 3.0, 4.0), Vec3::new(10.0, 0.0, -10.0));
+        for step in 0..32u32 {
+            let s = step as f32;
+            let da = 0.1 + s * 0.037;
+            let db = -(0.2 + s * 0.071);
+            let a_clip = Vec4::new(1.3 + s * 0.19, -0.7 - s * 0.11, da, 1.1 + s * 0.05);
+            let b_clip = Vec4::new(-2.7 - s * 0.23, 0.9 + s * 0.13, db, 0.3 + s * 0.04);
+            let a = vertex(a_clip, Vec3::new(10.0, 0.0, -10.0));
+            let b = vertex(b_clip, Vec3::new(-10.0, 0.0, 10.0));
+            let mut out_ab = [a; 6];
+            let len_ab = clip_polygon(&[a, b, c1], &mut out_ab, |clip| clip.z);
+            let mut out_ba = [a; 6];
+            let len_ba = clip_polygon(&[b, a, c2], &mut out_ba, |clip| clip.z);
+            assert_eq!(len_ab, 4);
+            assert_eq!(len_ba, 4);
+            assert_eq!(
+                out_ab[1].clip.to_array().map(f32::to_bits),
+                out_ba[0].clip.to_array().map(f32::to_bits),
+                "shared edge near-plane cut differed at step {step}"
+            );
+            assert_eq!(
+                out_ab[1].vertex.world.to_array().map(f32::to_bits),
+                out_ba[0].vertex.world.to_array().map(f32::to_bits),
+                "shared edge world cut differed at step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn cpu_floor_under_camera_has_no_bright_holes() {
+        let plane = std::sync::Arc::new(crate::geometry::primitive("plane", &[20.0, 20.0]).expect("plane"));
+        let floor_matrix = Mat4::from_cols(
+            Vec4::new(1.0, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, -1.0, 0.0),
+            Vec4::new(0.0, 1.0, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, 0.0, 1.0),
+        );
+        let (width, height) = (540u32, 960u32);
+        for frame in [0u32, 4, 12] {
+            let x = (f64::from(frame) * 0.13) as f32;
+            let y = (1.6 + f64::from(frame) * 0.02) as f32;
+            let scene = crate::scene::Scene {
+                camera: crate::scene::Camera {
+                    position: Vec3::new(x, y, 7.0),
+                    target: Vec3::new(0.0, 0.8, 0.0),
+                    fov_y_degrees: 42.0,
+                    ..crate::scene::Camera::default()
+                },
+                background: Some(Vec4::ONE),
+                environment: crate::scene::Environment::None,
+                tone_mapping: crate::scene::ToneMapping::Linear,
+                antialias: 4,
+                objects: vec![crate::scene::Object::Mesh {
+                    mesh: plane.clone(),
+                    matrix: floor_matrix,
+                    material: Material { color: Vec4::new(0.0, 0.0, 0.0, 1.0), unlit: true, ..Material::default() },
+                }],
+                ..crate::scene::Scene::default()
+            };
+            let image = crate::render::render(&scene, width, height, 4).expect("render floor");
+            let (w, h) = (image.width as usize, image.height as usize);
+            let luma = |x: usize, y: usize| {
+                let base = (y * w + x) * 4;
+                u16::from(image.rgba[base]) + u16::from(image.rgba[base + 1]) + u16::from(image.rgba[base + 2])
+            };
+            assert_eq!(luma(w / 2, 1), 255 * 3, "sky should be white at frame {frame}");
+            assert_eq!(luma(w / 2, h - 2), 0, "floor should be black at frame {frame}");
+            let mut holes = 0usize;
+            for y in 1..h - 1 {
+                for x in 1..w - 1 {
+                    let center = luma(x, y);
+                    if center > luma(x - 1, y)
+                        && center > luma(x + 1, y)
+                        && center > luma(x, y - 1)
+                        && center > luma(x, y + 1)
+                    {
+                        holes += 1;
+                    }
+                }
+            }
+            assert_eq!(holes, 0, "floor had {holes} bright hole pixels at frame {frame}");
         }
     }
 }

@@ -425,8 +425,8 @@ fn clip_vec4(polygon: &[Vec4], out: &mut [Vec4; 6], inside: impl Fn(Vec4) -> f32
             count += 1;
         }
         if (da >= 0.0) != (db >= 0.0) {
-            let t = da / (da - db);
-            out[count] = a.lerp(b, t);
+            // why: two triangles walk their shared edge in opposite directions, and must cut it at the same point.
+            out[count] = if da >= 0.0 { a.lerp(b, da / (da - db)) } else { b.lerp(a, db / (db - da)) };
             count += 1;
         }
     }
@@ -517,8 +517,10 @@ fn clip(polygon: &[(Vec4, Cuts)], out: &mut [(Vec4, Cuts)], inside: impl Fn((Vec
             count += 1;
         }
         if (da >= 0.0) != (db >= 0.0) {
-            let t = da / (da - db);
-            out[count] = (a.0.lerp(b.0, t), std::array::from_fn(|plane| a.1[plane] + (b.1[plane] - a.1[plane]) * t));
+            // why: two triangles walk their shared edge in opposite directions, and must cut it at the same point.
+            let (from, to, t) = if da >= 0.0 { (a, b, da / (da - db)) } else { (b, a, db / (db - da)) };
+            let cuts = std::array::from_fn(|plane| from.1[plane] + (to.1[plane] - from.1[plane]) * t);
+            out[count] = (from.0.lerp(to.0, t), cuts);
             count += 1;
         }
     }
@@ -1573,5 +1575,51 @@ mod tests {
         assert!(map.factor(Vec3::new(-0.25, 0.0, 0.5), Vec3::Y) < 0.2, "kept quadrant casts shadow");
         assert!(map.factor(Vec3::new(-0.75, 0.0, 0.5), Vec3::Y) > 0.9, "x-clipped region stays lit");
         assert!(map.factor(Vec3::new(-0.25, 0.0, -0.5), Vec3::Y) > 0.9, "z-clipped region stays lit");
+    }
+
+    #[test]
+    fn shadow_clippers_cut_shared_edge_bit_identically_in_both_directions() {
+        let c1 = Vec4::new(-2.0, -1.0, 3.0, 4.0);
+        let c2 = Vec4::new(2.0, -1.0, 3.0, 4.0);
+        let c1_cuts = [2.0; CUTS];
+        let c2_cuts = [2.0; CUTS];
+        for step in 0..32u32 {
+            let s = step as f32;
+            let da = 0.1 + s * 0.037;
+            let db = -(0.2 + s * 0.071);
+            let a = Vec4::new(1.3 + s * 0.19, -0.7 - s * 0.11, da, 1.1 + s * 0.05);
+            let b = Vec4::new(-2.7 - s * 0.23, 0.9 + s * 0.13, db, 0.3 + s * 0.04);
+
+            let mut out_ab = [Vec4::ZERO; 6];
+            let len_ab = clip_vec4(&[a, b, c1], &mut out_ab, |clip| clip.z);
+            let mut out_ba = [Vec4::ZERO; 6];
+            let len_ba = clip_vec4(&[b, a, c2], &mut out_ba, |clip| clip.z);
+            assert_eq!(len_ab, 4);
+            assert_eq!(len_ba, 4);
+            assert_eq!(
+                out_ab[1].to_array().map(f32::to_bits),
+                out_ba[0].to_array().map(f32::to_bits),
+                "clip_vec4 shared edge cut differed at step {step}"
+            );
+
+            let a_cuts = std::array::from_fn(|p| if p == 0 { da } else { 0.4 + s * 0.05 + p as f32 * 0.13 });
+            let b_cuts = std::array::from_fn(|p| if p == 0 { db } else { -0.3 - s * 0.07 + p as f32 * 0.17 });
+            let mut clip_ab = [(Vec4::ZERO, [0.0; CUTS]); CUTS + 5];
+            let clen_ab = clip(&[(a, a_cuts), (b, b_cuts), (c1, c1_cuts)], &mut clip_ab, |(_, at)| at[0]);
+            let mut clip_ba = [(Vec4::ZERO, [0.0; CUTS]); CUTS + 5];
+            let clen_ba = clip(&[(b, b_cuts), (a, a_cuts), (c2, c2_cuts)], &mut clip_ba, |(_, at)| at[0]);
+            assert_eq!(clen_ab, 4);
+            assert_eq!(clen_ba, 4);
+            assert_eq!(
+                clip_ab[1].0.to_array().map(f32::to_bits),
+                clip_ba[0].0.to_array().map(f32::to_bits),
+                "clip shared edge position cut differed at step {step}"
+            );
+            assert_eq!(
+                clip_ab[1].1.map(f32::to_bits),
+                clip_ba[0].1.map(f32::to_bits),
+                "clip shared edge plane cuts differed at step {step}"
+            );
+        }
     }
 }
