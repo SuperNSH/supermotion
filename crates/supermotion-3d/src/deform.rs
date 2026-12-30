@@ -12,6 +12,7 @@ const MAX_PASSES: usize = 4;
 const MAX_SPLIT_TRIANGLES: usize = 2_000_000;
 const VERTICES_PER_TASK: usize = 4096;
 const SIDE_STEP: f64 = 1e-5;
+const MIN_SIDE_RATIO: f64 = 1e-9;
 const MAX_TWIST_PER_EDGE: f64 = 0.2;
 const RING_REACH: f64 = 2.5;
 
@@ -504,11 +505,10 @@ fn deform_on(mesh: &Mesh, matrix: &Mat4, warps: &[Warp], threads: usize) -> Mesh
         let first = task * VERTICES_PER_TASK;
         (first..(first + VERTICES_PER_TASK).min(vertices))
             .map(|index| {
-                route.vertex(
-                    out.positions[index],
-                    out.normals[index],
-                    if steps[index].is_finite() { steps[index] * SIDE_STEP } else { SIDE_STEP },
-                )
+                let position = out.positions[index];
+                let scale = position.as_dvec3().abs().max_element().max(1.0);
+                let step = if steps[index].is_finite() { steps[index] * SIDE_STEP } else { SIDE_STEP };
+                route.vertex(position, out.normals[index], step.max(scale * MIN_SIDE_RATIO))
             })
             .collect::<Vec<_>>()
     });

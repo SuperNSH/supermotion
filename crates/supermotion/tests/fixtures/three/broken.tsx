@@ -15,7 +15,7 @@ const crash = () => ({
 
 function Stage(props: { children?: JSX.Element }) {
   return (
-    <Scene3D {...SIZE} camera={{ position: [0, 0, 6], target: [0, 0, 0], fov: 40 }} background="#000000" environment="none" antialias={1}>
+    <Scene3D {...SIZE} camera={{ position: [0, 0, 6], target: [0, 0, 0], fov: 40 }} background="#000000" environment="none" toneMapping="linear" antialias={1}>
       <Light type="directional" position={[2, 4, 6]} intensity={2} />
       {props.children}
     </Scene3D>

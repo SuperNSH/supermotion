@@ -5,7 +5,7 @@ const SIZE = { width: 96, height: 72 };
 
 function Stage(props: { children?: JSX.Element }) {
   return (
-    <Scene3D {...SIZE} camera={{ position: [0, 0, 4], target: [0, 0, 0], fov: 40 }} background="#000000" environment="none" antialias={1}>
+    <Scene3D {...SIZE} camera={{ position: [0, 0, 4], target: [0, 0, 0], fov: 40 }} background="#000000" environment="none" toneMapping="linear" antialias={1}>
       {props.children}
     </Scene3D>
   );

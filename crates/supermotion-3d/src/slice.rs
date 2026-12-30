@@ -892,11 +892,18 @@ pub(crate) fn cut(meshes: &[&Mesh], tools: &[Tool], fill: Option<&Fill>) -> Cut 
     let blades: Vec<Blade> = tools.iter().map(Blade::of).collect();
     let mut parts = Vec::with_capacity(meshes.len() + 1);
     let mut offset = 0;
+    let mut changed = false;
     for mesh in meshes {
-        parts.push(trim_skin(mesh, &shells, offset, &blades));
+        let (part, trimmed) = trim_skin(mesh, &shells, offset, &blades);
+        changed |= trimmed;
+        parts.push(part);
         offset += mesh.triangle_count();
     }
-    parts.push(fill.map(|fill| caps(&shells, &blades, fill)).unwrap_or_default());
+    let caps = fill.map(|fill| caps(&shells, &blades, fill)).unwrap_or_default();
+    if !changed && caps.mesh.indices.is_empty() {
+        return Cut { skins: meshes.iter().map(|mesh| (*mesh).clone()).collect(), caps: Mesh::default() };
+    }
+    parts.push(caps);
     reconcile(&mut parts);
     let caps = parts.pop().unwrap();
     let skins = parts.into_iter().zip(meshes).map(|(part, mesh)| part.done(mesh)).collect();
@@ -904,8 +911,9 @@ pub(crate) fn cut(meshes: &[&Mesh], tools: &[Tool], fill: Option<&Fill>) -> Cut 
     Cut { skins, caps: caps.done(&like) }
 }
 
-fn trim_skin(mesh: &Mesh, shells: &Shells, offset: usize, blades: &[Blade]) -> Builder {
+fn trim_skin(mesh: &Mesh, shells: &Shells, offset: usize, blades: &[Blade]) -> (Builder, bool) {
     let mut skin = Builder::default();
+    let mut changed = false;
     for (index, (face, places)) in mesh.indices.as_chunks::<3>().0.iter().zip(&shells.faces[offset..]).enumerate() {
         if is_line(places) {
             continue;
@@ -926,11 +934,12 @@ fn trim_skin(mesh: &Mesh, shells: &Shells, offset: usize, blades: &[Blade]) -> B
             skin.keep(*face, &corners, anchor);
             continue;
         }
+        changed = true;
         for polygon in trimmed(corners.to_vec(), blades) {
             skin.add(&polygon, anchor);
         }
     }
-    skin
+    (skin, changed)
 }
 
 fn caps(shells: &Shells, blades: &[Blade], fill: &Fill) -> Builder {
