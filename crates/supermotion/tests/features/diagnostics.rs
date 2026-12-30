@@ -42,8 +42,30 @@ fn stderr(output: &Output) -> String {
 }
 
 fn check(dir: &Path, entry: &str) -> Value {
-    let output = supermotion(dir, &["check", entry, "--every", "30", "--json"]);
+    check_with(dir, entry, &[])
+}
+
+fn check_with(dir: &Path, entry: &str, extra: &[&str]) -> Value {
+    let mut arguments = vec!["check", entry, "--every", "30", "--json"];
+    arguments.extend_from_slice(extra);
+    let output = supermotion(dir, &arguments);
     serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{entry}: {}", stderr(&output)))
+}
+
+fn gpu_available() -> bool {
+    let required = std::env::var_os("NSH_REQUIRE_GPU").is_some_and(|value| !value.is_empty());
+    let allow_software = std::env::var_os("SUPERMOTION_ALLOW_SOFTWARE_GPU")
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    required
+        || nsh_render::SharedGpuContext::get()
+            .is_ok_and(|shared| (!shared.adapter_info().is_cpu || allow_software) && shared.ganesh_available().is_ok())
+}
+
+fn requires_gpu_renderer(report: &Value) -> bool {
+    report["type"] == "error"
+        && report["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("requires the GPU renderer") && !message.contains("MOTION_"))
 }
 
 fn findings<'a>(report: &'a Value, code: &str) -> Vec<&'a Value> {
@@ -284,6 +306,7 @@ fn no_template_example_or_block_has_an_ignored_style_image_or_prop() {
         tsx_files(&root.join(sources), &mut entries);
     }
     assert!(entries.len() > 40, "{entries:#?}");
+    let gpu = gpu_available();
     let checked = AtomicUsize::new(0);
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -292,7 +315,17 @@ fn no_template_example_or_block_has_an_ignored_style_image_or_prop() {
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(entry) = entries.get(index) else { break };
-                    let report = check(entry.parent().expect("a project"), entry.to_str().expect("a UTF-8 path"));
+                    let project = entry.parent().expect("a project");
+                    let path = entry.to_str().expect("a UTF-8 path");
+                    let mut report = check(project, path);
+                    // why: CPU-only CI hosts lack a hardware GPU, so examples using surfaceMaterial cannot render there.
+                    if requires_gpu_renderer(&report) {
+                        if gpu {
+                            report = check_with(project, path, &["--renderer", "gpu"]);
+                        } else {
+                            continue;
+                        }
+                    }
                     // why: some feature fixtures exist to throw, so they have no findings to read.
                     if index >= shipped && report["type"] == "error" {
                         continue;
