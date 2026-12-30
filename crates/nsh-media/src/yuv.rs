@@ -14,6 +14,17 @@ pub fn nv12_from_straight(rgba: &[u8], width: usize, height: usize, out: &mut [u
     convert::<true, false>(rgba, width, height, out)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn nv12_from_straight_strided(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    out: &mut [u8],
+) -> Result<(), MediaError> {
+    convert_strided::<true, false>(rgba, width, height, stride, out)
+}
+
 pub fn yuv420p_from_premultiplied(rgba: &[u8], width: usize, height: usize, out: &mut [u8]) -> Result<(), MediaError> {
     convert::<false, true>(rgba, width, height, out)
 }

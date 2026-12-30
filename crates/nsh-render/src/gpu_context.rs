@@ -637,7 +637,7 @@ impl SharedGpuContext {
         (self.queue.submit([commands]), None)
     }
 
-    #[cfg(all(test, not(any(target_os = "linux", target_os = "windows"))))]
+    #[cfg(any(target_os = "macos", all(test, not(any(target_os = "linux", target_os = "windows")))))]
     pub(crate) fn submit_wgpu_tracked(
         &self,
         commands: wgpu::CommandBuffer,
@@ -975,7 +975,12 @@ pub(crate) struct Native {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn skia_vk_version(instance_api_version: u32) -> skia_safe::gpu::vk::Version {
-    let version = if instance_api_version == 0 { ash::vk::API_VERSION_1_1 } else { instance_api_version };
+    // why: Skia rejects Vulkan devices such as Mesa llvmpipe when told an API version above 1.1.0 without matching extensions.
+    let version = if instance_api_version == 0 {
+        ash::vk::API_VERSION_1_1
+    } else {
+        instance_api_version.min(ash::vk::API_VERSION_1_1)
+    };
     skia_safe::gpu::vk::Version::new(
         ash::vk::api_version_major(version) as usize,
         ash::vk::api_version_minor(version) as usize,
@@ -1378,13 +1383,15 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
-    fn skia_vk_version_derives_major_minor_patch_from_instance_api_version() {
+    fn skia_vk_version_clamps_instance_api_version_to_vulkan_1_1() {
+        let v10 = skia_vk_version(ash::vk::API_VERSION_1_0);
+        assert_eq!((v10.major(), v10.minor(), v10.patch()), (1, 0, 0));
         let v11 = skia_vk_version(ash::vk::API_VERSION_1_1);
         assert_eq!((v11.major(), v11.minor(), v11.patch()), (1, 1, 0));
         let v13 = skia_vk_version(ash::vk::API_VERSION_1_3);
-        assert_eq!((v13.major(), v13.minor(), v13.patch()), (1, 3, 0));
+        assert_eq!((v13.major(), v13.minor(), v13.patch()), (1, 1, 0));
         let custom = skia_vk_version(ash::vk::make_api_version(0, 1, 2, 175));
-        assert_eq!((custom.major(), custom.minor(), custom.patch()), (1, 2, 175));
+        assert_eq!((custom.major(), custom.minor(), custom.patch()), (1, 1, 0));
         let fallback = skia_vk_version(0);
         assert_eq!((fallback.major(), fallback.minor(), fallback.patch()), (1, 1, 0));
     }

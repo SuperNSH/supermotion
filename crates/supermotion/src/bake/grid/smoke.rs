@@ -717,10 +717,6 @@ impl Rule for Smoke {
             }
         }
     }
-
-    fn level(&self, cell: usize) -> f32 {
-        self.density[cell]
-    }
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ use rapier3d::{
     control::DynamicRayCastVehicleController,
     dynamics::{
         ImpulseJointHandle, LockedAxes, MassProperties, MultibodyJointHandle, RigidBodyBuilder, RigidBodyHandle,
-        RigidBodyType, SoftBodyTearEvent,
+        RigidBodyType, SoftBody, SoftBodyHandle, SoftBodyTearEvent,
     },
     geometry::{ColliderBuilder, SharedShape},
     math::{Pose, Rotation, Vector},
@@ -288,12 +288,11 @@ impl<'a> Sim<'a> {
         }
     }
 
-    pub(super) fn faces(&self, index: usize) -> Vec<[u32; 3]> {
-        let surface = self.soft[index].surface(&self.world);
+    pub(super) fn faces(&mut self, index: usize) -> &[[u32; 3]] {
         match self.scene.soft[index].kind {
-            Kind::Cloth => surface.into_iter().map(|[a, b, c]| [a, c, b]).collect(),
-            Kind::Jelly | Kind::Balloon => surface,
-            Kind::Rope => Vec::new(),
+            Kind::Cloth => self.soft[index].surface(&self.world, true),
+            Kind::Jelly | Kind::Balloon => self.soft[index].surface(&self.world, false),
+            Kind::Rope => &[],
         }
     }
 
@@ -305,19 +304,34 @@ impl<'a> Sim<'a> {
         let soft = &self.scene.soft[index];
         let pieces = &self.soft[index];
         let lost = self.world.quarantine().soft_bodies();
+        let particles = pieces.particles();
+        let fail = || {
+            refused(format!(
+                "{} {} left the finite range at {:.1} s; lower the speed or raise stepsPerSecond",
+                soft.kind.field(),
+                soft.name,
+                self.step as f64 / f64::from(self.scene.rate)
+            ))
+        };
         into.clear();
-        for id in 0..pieces.len() {
-            let (handle, particle) = pieces.particle(id);
-            let body = self.world.soft_bodies.get(handle);
-            let at = body.map(|body| body.particle_position(particle as usize));
-            let at = at.filter(|at| at.is_finite() && !lost.contains(&handle)).ok_or_else(|| {
-                refused(format!(
-                    "{} {} left the finite range at {:.1} s; lower the speed or raise stepsPerSecond",
-                    soft.kind.field(),
-                    soft.name,
-                    self.step as f64 / f64::from(self.scene.rate)
-                ))
-            })?;
+        into.reserve(particles.len());
+        let mut current: Option<(SoftBodyHandle, &SoftBody)> = None;
+        for &(handle, particle) in particles {
+            let body = match current {
+                Some((cached, body)) if cached == handle => body,
+                _ => {
+                    if !lost.is_empty() && lost.contains(&handle) {
+                        return Err(fail());
+                    }
+                    let body = self.world.soft_bodies.get(handle).ok_or_else(fail)?;
+                    current = Some((handle, body));
+                    body
+                }
+            };
+            let at = body.particle_position(particle as usize);
+            if !at.is_finite() {
+                return Err(fail());
+            }
             into.push(at.to_array());
         }
         Ok(())
@@ -382,12 +396,15 @@ impl<'a> Sim<'a> {
 
     pub(super) fn poses(&self) -> impl Iterator<Item = Result<(usize, Pose), Error>> {
         let lost = self.world.quarantine().bodies();
+        let any_lost = !lost.is_empty();
         self.handles.iter().enumerate().filter_map(|(index, handle)| Some((index, (*handle)?))).map(
             move |(index, handle)| {
                 let pose = *self.world.bodies[handle].position();
                 let finite = pose.translation.is_finite() && pose.rotation.is_finite();
-                let half_lost = self.stand_ins[index].is_some_and(|stand_in| lost.contains(&stand_in));
-                if lost.contains(&handle) || half_lost || !finite {
+                let quarantined = any_lost
+                    && (lost.contains(&handle)
+                        || self.stand_ins[index].is_some_and(|stand_in| lost.contains(&stand_in)));
+                if quarantined || !finite {
                     let (group, item, _) = self.bodies[index];
                     return Err(refused(format!(
                         "body {}[{item}] left the finite range at {:.1} s; lower the speed or raise stepsPerSecond",

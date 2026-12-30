@@ -90,7 +90,6 @@ const RULES: [(&str, u64, &[&str]); 4] = [
 
 trait Rule {
     fn step(&mut self, scene: &Scene, frames: [f64; 2]);
-    fn level(&self, cell: usize) -> f32;
 }
 
 struct Scene {
@@ -240,21 +239,12 @@ enum ParsedRule {
 }
 
 impl ParsedRule {
-    fn as_dyn_mut(&mut self) -> &mut dyn Rule {
+    fn step(&mut self, scene: &Scene, frames: [f64; 2]) {
         match self {
-            Self::Ripple(rule) => rule,
-            Self::Life(rule) => rule,
-            Self::Reaction(rule) => rule,
-            Self::Smoke(rule) => rule,
-        }
-    }
-
-    fn as_dyn(&self) -> &dyn Rule {
-        match self {
-            Self::Ripple(rule) => rule,
-            Self::Life(rule) => rule,
-            Self::Reaction(rule) => rule,
-            Self::Smoke(rule) => rule,
+            Self::Ripple(rule) => rule.step(scene, frames),
+            Self::Life(rule) => rule.step(scene, frames),
+            Self::Reaction(rule) => rule.step(scene, frames),
+            Self::Smoke(rule) => rule.step(scene, frames),
         }
     }
 }
@@ -367,30 +357,41 @@ fn brightness([width, height]: [usize; 2], source: &str, job: &Job) -> Result<Ve
     Ok(out)
 }
 
-fn record(scene: &Scene, rule: &dyn Rule, out: &mut Vec<u8>) {
+#[inline]
+fn record_slice(colors: Option<[[f32; 4]; 2]>, src: &[f32], out: &mut Vec<u8>, level: impl Fn(f32) -> f32) {
     let byte = |value: f32| (value * 255.0).round() as u8;
-    let cells = scene.width * scene.height;
+    let cells = src.len();
     let start = out.len();
-    match scene.colors {
+    match colors {
         None => {
             out.resize(start + cells, 0);
             let dst = &mut out[start..start + cells];
-            for (cell, slot) in dst.iter_mut().enumerate() {
-                *slot = byte(rule.level(cell).clamp(0.0, 1.0));
+            for (&raw, slot) in src.iter().zip(dst.iter_mut()) {
+                *slot = byte(level(raw).clamp(0.0, 1.0));
             }
         }
         Some([low, high]) => {
             out.resize(start + cells * 4, 0);
             let dst = &mut out[start..start + cells * 4];
             let diff = [high[0] - low[0], high[1] - low[1], high[2] - low[2], high[3] - low[3]];
-            for (cell, pixel) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let level = rule.level(cell).clamp(0.0, 1.0);
-                pixel[0] = byte(low[0] + diff[0] * level);
-                pixel[1] = byte(low[1] + diff[1] * level);
-                pixel[2] = byte(low[2] + diff[2] * level);
-                pixel[3] = byte(low[3] + diff[3] * level);
+            for (&raw, pixel) in src.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
+                let t = level(raw).clamp(0.0, 1.0);
+                pixel[0] = byte(low[0] + diff[0] * t);
+                pixel[1] = byte(low[1] + diff[1] * t);
+                pixel[2] = byte(low[2] + diff[2] * t);
+                pixel[3] = byte(low[3] + diff[3] * t);
             }
         }
+    }
+}
+
+fn record(scene: &Scene, rule: &ParsedRule, out: &mut Vec<u8>) {
+    let cells = scene.width * scene.height;
+    match rule {
+        ParsedRule::Ripple(r) => record_slice(scene.colors, &r.now[..cells], out, |v| 0.5 + v * 0.5),
+        ParsedRule::Life(l) => l.record(scene.colors, out),
+        ParsedRule::Reaction(r) => record_slice(scene.colors, &r.now[1][..cells], out, |v| v * reaction::SHOWN),
+        ParsedRule::Smoke(s) => record_slice(scene.colors, &s.density[..cells], out, |v| v),
     }
 }
 
@@ -464,16 +465,16 @@ fn run(job: &Job) -> Result<BakeData, Error> {
 
 fn run_cpu(scene: &Scene, rule: &mut ParsedRule, job: &Job, bytes: usize) -> Result<Vec<u8>, Error> {
     let mut values = Vec::with_capacity(bytes);
-    record(scene, rule.as_dyn(), &mut values);
+    record(scene, rule, &mut values);
     for frame in 1..job.frames {
         for part in 0..scene.steps {
             if (job.cancelled)() {
                 return Err(Error::Cancelled);
             }
             let time = |part: u32| f64::from(frame - 1) + f64::from(part) / f64::from(scene.steps);
-            rule.as_dyn_mut().step(scene, [time(part), time(part + 1)]);
+            rule.step(scene, [time(part), time(part + 1)]);
         }
-        record(scene, rule.as_dyn(), &mut values);
+        record(scene, rule, &mut values);
         (job.progress)(frame + 1);
     }
     Ok(values)

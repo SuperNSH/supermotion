@@ -30,15 +30,22 @@ fn spread_band(now: &[f32], last: &mut [f32], width: usize, height: usize, start
             }
             continue;
         }
+        let last_col = width - 1;
         let sides0 = up_row[0] + down_row[0] + mid_row[0] + mid_row[1];
         let centre0 = mid_row[0];
         dst[0] = (centre0 + (centre0 - dst[0]) + pull * (sides0 - 4.0 * centre0)) * keep;
-        for column in 1..width - 1 {
-            let sides = up_row[column] + down_row[column] + mid_row[column - 1] + mid_row[column + 1];
-            let centre = mid_row[column];
-            dst[column] = (centre + (centre - dst[column]) + pull * (sides - 4.0 * centre)) * keep;
+        let interior = width - 2;
+        let dst_in = &mut dst[1..1 + interior];
+        let up_in = &up_row[1..1 + interior];
+        let dn_in = &down_row[1..1 + interior];
+        let mid_l = &mid_row[..interior];
+        let mid_c = &mid_row[1..1 + interior];
+        let mid_r = &mid_row[2..2 + interior];
+        for i in 0..interior {
+            let sides = up_in[i] + dn_in[i] + mid_l[i] + mid_r[i];
+            let centre = mid_c[i];
+            dst_in[i] = (centre + (centre - dst_in[i]) + pull * (sides - 4.0 * centre)) * keep;
         }
-        let last_col = width - 1;
         let sides_last = up_row[last_col] + down_row[last_col] + mid_row[last_col - 1] + mid_row[last_col];
         let centre_last = mid_row[last_col];
         dst[last_col] = (centre_last + (centre_last - dst[last_col]) + pull * (sides_last - 4.0 * centre_last)) * keep;
@@ -155,9 +162,5 @@ impl Rule for Ripple {
         for drop in self.next_drops(scene) {
             raise(scene, &mut self.now, [drop[0], drop[1], drop[2]], drop[3]);
         }
-    }
-
-    fn level(&self, cell: usize) -> f32 {
-        0.5 + self.now[cell] * 0.5
     }
 }
