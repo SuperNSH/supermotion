@@ -123,7 +123,7 @@ pub(crate) fn rect_area_basis(light: &Light) -> Result<(Vec3, Vec3, Vec3, f32, f
     Ok((right, up, forward, width * 0.5, height * 0.5))
 }
 
-pub(crate) const MAX_LIGHTS: usize = 32;
+pub(crate) const MAX_LIGHTS: usize = 128;
 pub(crate) const MAX_GOBOS: usize = 4;
 
 pub(crate) fn check_lights(lights: &[Light]) -> Result<()> {
@@ -1180,6 +1180,7 @@ pub(crate) struct MaterialExtras {
     pub(crate) render_order: i32,
     pub(crate) stencil: Option<StencilState>,
     pub(crate) data: Option<Box<crate::data::DataShade>>,
+    pub(crate) light_mask: u128,
 }
 
 impl MaterialExtras {
@@ -1198,6 +1199,7 @@ impl MaterialExtras {
             && self.render_order == 0
             && self.stencil.is_none()
             && self.data.is_none()
+            && self.light_mask == u128::MAX
     }
 }
 
@@ -1218,6 +1220,7 @@ impl Default for MaterialExtras {
             render_order: 0,
             stencil: None,
             data: None,
+            light_mask: u128::MAX,
         }
     }
 }
@@ -1396,6 +1399,22 @@ impl Material {
             return;
         }
         self.extras_mut().clip_planes = planes;
+        self.compact_extras();
+    }
+
+    pub(crate) fn every_clip_plane(&self) -> impl Iterator<Item = Vec4> + '_ {
+        self.clip_plane.into_iter().chain(self.clip_planes().iter().copied())
+    }
+
+    pub fn light_mask(&self) -> u128 {
+        self.extras.as_deref().map_or(u128::MAX, |e| e.light_mask)
+    }
+
+    pub fn set_light_mask(&mut self, light_mask: u128) {
+        if light_mask == u128::MAX && self.extras.is_none() {
+            return;
+        }
+        self.extras_mut().light_mask = light_mask;
         self.compact_extras();
     }
 
@@ -2848,7 +2867,13 @@ mod tests {
         mat.set_render_order(0);
         mat.set_stencil(None);
         mat.set_data(None);
+        mat.set_light_mask(u128::MAX);
         assert!(mat.extras.is_none(), "writing default/empty values must not allocate MaterialExtras");
+
+        mat.set_light_mask(1);
+        assert_eq!(mat.light_mask(), 1);
+        mat.set_light_mask(u128::MAX);
+        assert!(mat.extras.is_none(), "a mask of every light should compact MaterialExtras");
 
         let alpha = Arc::new(Texture::from_linear_rgba8(1, 1, &[255, 128, 255, 255]).unwrap());
         mat.set_alpha_map(Some(alpha));

@@ -348,3 +348,40 @@ fn too_many_area_shadow_maps_fail_naming_the_light() -> Result<()> {
     assert!(error.contains("light 1 (rectArea)") && error.contains("shadowSamples"), "{error}");
     Ok(())
 }
+
+#[test]
+fn an_object_that_a_light_skips_still_casts_its_shadow() -> Result<()> {
+    let mut scene = stage(vec![sun(Vec3::new(4.0, 4.0, 0.0)), ambient()], vec![floor()?, pillar()?]);
+    let lit = paint(&scene)?;
+    let Object::Mesh { material, .. } = &mut scene.objects[1] else { panic!("the pillar is a mesh") };
+    material.set_light_mask(!1);
+    let skipped = paint(&scene)?;
+    let shaded = floor_pixel(&skipped, -1.0, 0.0);
+    assert_eq!(shaded, floor_pixel(&lit, -1.0, 0.0));
+    assert!(shaded[1] + 20 < floor_pixel(&skipped, 1.5, 0.0)[1], "the shadow is still on the floor: {shaded:?}");
+    let red = |image: &Image| image.rgba.as_chunks::<4>().0.iter().map(|p| p[0] - p[0].min(p[1])).max();
+    assert!(red(&skipped) < red(&lit), "the pillar itself goes darker");
+    Ok(())
+}
+
+#[test]
+fn a_shadow_catcher_shows_only_the_shadows_of_lights_that_reach_it() -> Result<()> {
+    let catcher = |mask: u128| -> Result<Object> {
+        let mut material = catcher_material(0.9);
+        material.set_light_mask(mask);
+        Ok(Object::Mesh {
+            mesh: Arc::new(primitive("plane", &[12.0, 12.0])?),
+            matrix: Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            material,
+        })
+    };
+    let caught = |mask: u128| -> Result<[bool; 2]> {
+        let lights = vec![sun(Vec3::new(4.0, 4.0, 0.0)), sun(Vec3::new(-4.0, 4.0, 0.0))];
+        let image = paint(&stage(lights, vec![catcher(mask)?, pillar()?]))?;
+        Ok([-1.0, 1.0].map(|x| floor_pixel(&image, x, 0.0)[3] > 50))
+    };
+    assert_eq!(caught(u128::MAX)?, [true, true]);
+    assert_eq!(caught(!1)?, [false, true]);
+    assert_eq!(caught(!2)?, [true, false]);
+    Ok(())
+}

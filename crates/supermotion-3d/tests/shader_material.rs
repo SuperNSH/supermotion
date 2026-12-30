@@ -846,3 +846,29 @@ fn shade_point(input: PointInput) -> vec4f {
     assert!(err.message().contains("Points3D"), "unexpected error: {}", err.message());
     Ok(())
 }
+
+#[test]
+fn a_custom_shader_is_cut_by_the_planes_of_the_scene() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    let wgsl = "fn shade_custom(input: CustomInput) -> vec4f { return vec4f(0.0, 1.0, 0.0, 1.0); }";
+    for count in [0, 1, 128] {
+        let mut scene = base_scene();
+        let mut lamp = Light::default();
+        lamp.kind = LightKind::Point;
+        lamp.position = Vec3::splat(-9.0);
+        scene.lights = vec![lamp; count];
+        scene.clip_planes = vec![Vec4::new(1.0, 0.0, 0.0, 0.0), Vec4::new(0.0, 1.0, 0.0, 0.0)];
+        scene.objects.push(Object::Mesh {
+            mesh: Arc::new(primitive("plane", &[2.5, 2.5])?),
+            matrix: Mat4::IDENTITY,
+            material: mat_with(ShaderMaterial::new(wgsl)),
+        });
+        let image = renderer.encode_and_submit(&scene, 64, 64)?.read(&device, &queue)?;
+        let kept = [(16, 16), (48, 16), (16, 48), (48, 48)].map(|(x, y)| pixel(&image, x, y)[1] > 200);
+        assert_eq!(kept, [false, true, false, false], "{count} lights");
+    }
+    Ok(())
+}

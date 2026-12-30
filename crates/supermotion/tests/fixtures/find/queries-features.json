@@ -53,5 +53,8 @@
   ["clouds i can fly through",["Volume3D"]],
   ["save slides as a pdf",["cli:handout"]],
   ["lip sync from a recording",["cli:lipsync"]],
-  ["round off a blocky model",["Mesh.subdivide"]]
+  ["round off a blocky model",["Mesh.subdivide"]],
+  ["light only some objects",["Light.only"]],
+  ["portal to another room",["Scene3D.output"]],
+  ["bend a 3d model",["shaderMaterial"]]
 ]

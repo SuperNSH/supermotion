@@ -61,6 +61,7 @@ impl Spot {
 
 #[derive(Clone, Copy, Debug)]
 struct Hemisphere {
+    slot: u32,
     up: Vec3,
     sky: Vec3,
     ground: Vec3,
@@ -96,6 +97,11 @@ pub(crate) struct Surface<'a> {
     pub subsurface: f32,
     pub subsurface_color: Vec3,
     pub thickness: f32,
+    pub light_mask: u128,
+}
+
+fn reaches(light_mask: u128, slot: u32) -> bool {
+    (light_mask >> slot) & 1 == 1
 }
 
 impl<'a> Surface<'a> {
@@ -120,6 +126,7 @@ impl<'a> Surface<'a> {
 
 pub(crate) struct Lighting {
     direct: Vec<Direct>,
+    slots: Vec<u32>,
     hemispheres: Vec<Hemisphere>,
     ambient: Vec3,
     environment: Environment,
@@ -144,8 +151,10 @@ impl Lighting {
         gobos: Vec<Arc<Texture>>,
     ) -> Result<Self> {
         let mut direct = Vec::new();
+        let mut slots = Vec::new();
         let mut hemispheres = Vec::new();
         let mut ambient = Vec3::ZERO;
+        let mut next_slot = 0;
         let mut next_shadow = 0;
         for light in lights {
             let radiance = light.color * light.intensity;
@@ -153,11 +162,16 @@ impl Lighting {
                 next_shadow += 1;
                 next_shadow - 1
             });
+            let slot = next_slot;
+            next_slot += u32::from(light.kind != LightKind::Ambient);
+            if !matches!(light.kind, LightKind::Ambient | LightKind::Hemisphere { .. }) {
+                slots.push(slot);
+            }
             match light.kind {
                 LightKind::Ambient => ambient += radiance,
                 LightKind::Hemisphere { ground_color } => {
                     let up = (light.position - light.target).normalize_or(Vec3::Y);
-                    hemispheres.push(Hemisphere { up, sky: radiance, ground: ground_color * light.intensity });
+                    hemispheres.push(Hemisphere { slot, up, sky: radiance, ground: ground_color * light.intensity });
                 }
                 LightKind::Directional => {
                     let to_light = (light.position - light.target).normalize_or(Vec3::Y);
@@ -199,6 +213,7 @@ impl Lighting {
         }
         Ok(Self {
             direct,
+            slots,
             hemispheres,
             ambient,
             environment,
@@ -245,8 +260,20 @@ impl Lighting {
         }
     }
 
-    pub(crate) fn matte_fill(&self, direction: Vec3) -> Vec3 {
-        self.hemispheres.iter().fold(self.ambient, |fill, hemisphere| {
+    pub(crate) fn reaches(&self, index: usize, light_mask: u128) -> bool {
+        reaches(light_mask, self.slots[index])
+    }
+
+    fn lights_on(&self, light_mask: u128) -> impl Iterator<Item = &Direct> {
+        self.direct.iter().zip(&self.slots).filter(move |(_, slot)| reaches(light_mask, **slot)).map(|(light, _)| light)
+    }
+
+    fn skies_on(&self, light_mask: u128) -> impl Iterator<Item = &Hemisphere> {
+        self.hemispheres.iter().filter(move |hemisphere| reaches(light_mask, hemisphere.slot))
+    }
+
+    pub(crate) fn matte_fill(&self, direction: Vec3, light_mask: u128) -> Vec3 {
+        self.skies_on(light_mask).fold(self.ambient, |fill, hemisphere| {
             fill + hemisphere.ground.lerp(hemisphere.sky, 0.5 * direction.dot(hemisphere.up) + 0.5)
         })
     }
@@ -259,7 +286,7 @@ impl Lighting {
     }
 
     pub(crate) fn fill(&self) -> Vec3 {
-        let mut matte = self.matte_fill(Vec3::Y);
+        let mut matte = self.matte_fill(Vec3::Y, u128::MAX);
         if let Some(probe) = &self.light_probe_sh {
             matte += irradiance(probe, Vec3::Y).max(Vec3::ZERO) / PI;
         }
@@ -285,10 +312,10 @@ impl Lighting {
         radiance * self.env_intensity
     }
 
-    pub(crate) fn shadow_mask(&self, position: Vec3, normal: Vec3) -> f32 {
+    pub(crate) fn shadow_mask(&self, position: Vec3, normal: Vec3, light_mask: u128) -> f32 {
         let mut mask = 1.0;
-        for shadow in &self.shadows {
-            mask *= shadow.factor(position, normal);
+        for shadow in self.lights_on(light_mask).filter_map(|light| light.shadow()) {
+            mask *= self.shadows[shadow].factor(position, normal);
             if mask <= 0.0 {
                 return 0.0;
             }
@@ -317,7 +344,7 @@ impl Lighting {
         let view = (eye - surface.position).normalize_or(Vec3::Z);
         let through = (-4.0 * surface.thickness).exp2();
         let mut light_in = Vec3::ZERO;
-        for light in &self.direct {
+        for light in self.lights_on(surface.light_mask) {
             let (to_light, radiance) = match *light {
                 Direct::RectArea(rect) => {
                     let offset = rect.position - surface.position;
@@ -404,7 +431,7 @@ impl Lighting {
         let sheen_atten =
             if has_sheen { 1.0 - 0.15 * sheen * sheen_color.max_element().min(1.0) * rim_factor } else { 1.0 };
         let mut color = Vec3::ZERO;
-        for light in self.direct.iter() {
+        for light in self.lights_on(surface.light_mask) {
             if let Direct::RectArea(rect) = *light {
                 let params = ShadePoint {
                     position: surface.position,
@@ -549,7 +576,7 @@ impl Lighting {
         if let Some(probe) = &self.light_probe_sh {
             indirect_diffuse += irradiance(probe, normal).max(Vec3::ZERO) / PI;
         }
-        for hemi in &self.hemispheres {
+        for hemi in self.skies_on(surface.light_mask) {
             let weight = 0.5 * normal.dot(hemi.up) + 0.5;
             indirect_diffuse += hemi.ground.lerp(hemi.sky, weight);
         }

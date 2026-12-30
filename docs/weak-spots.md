@@ -5,9 +5,10 @@ fix it. "Read" means the code was read and nothing was measured. Delete an entry
 
 ## Speed
 
-- **Path tracing runs on the CPU.** `quality={{ mode: "path" }}` never uses the graphics card. A 1080p frame at 64 samples took
-  35 s on a busy M3 Max. At 960x540 with 12 to 20 samples a Ryzen 5 5600H laptop took 6 to 12 s a frame. Plan:
-  [plans/gpu-path-tracing.md](plans/gpu-path-tracing.md). L
+- **Some path-traced scenes still run on the CPU.** `quality={{ mode: "path" }}` uses the graphics card under `--renderer gpu`,
+  but caustics, light maps, light groups, a lens and some material maps send the frame to the CPU. A 1080p frame at 64
+  samples took 35 s there on a busy M3 Max, and 960x540 with 12 to 20 samples 6 to 12 s on a Ryzen 5 5600H laptop. The list:
+  [plans/gpu-path-tracing.md](plans/gpu-path-tracing.md). M
 - **Smoke, ripples and reaction-diffusion use one CPU thread** (`crates/supermotion/src/bake/grid/`). Read. The result is
   cached, so it is paid after each change. M for threads, L for the card
 - **Encoding on Windows and Linux is done in software.** With ffmpeg there is no NVENC, QSV, AMF or VAAPI. Read. M

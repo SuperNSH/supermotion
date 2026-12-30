@@ -4,7 +4,7 @@ use glam::{Mat4, Vec2, Vec3, Vec4};
 
 use crate::raster::{WVertex, wrap_linear};
 use crate::render::{casts_shadow, reflector_plane, reflector_quad};
-use crate::scene::{AlphaMode, Mesh, Object, Scene, TextureWrap};
+use crate::scene::{AlphaMode, Material, Mesh, Object, Scene, TextureWrap};
 use crate::shadow::{self, CasterPart, Casters};
 use crate::world::bounds_of;
 
@@ -79,25 +79,26 @@ impl Contact {
         let mut positions = Vec::new();
         let mut corners = Vec::new();
         let mut parts = Vec::new();
-        let mut add = |mesh: &Arc<Mesh>, model: &Mat4, clip_plane: Option<Vec4>| {
+        let mut add = |mesh: &Arc<Mesh>, model: &Mat4, material: &Material| {
             if local_bounds(mesh).is_some_and(|bounds| self.catches(bounds, model)) {
                 let (first, start) = (positions.len(), corners.len());
                 positions.extend(mesh.positions.iter().map(|&at| model.transform_point3(at)));
                 corners
                     .extend(mesh.indices.as_chunks::<3>().0.iter().map(|face| face.map(|index| first as u32 + index)));
                 let bounds = bounds_of(&positions[first..]);
-                parts.push(CasterPart { corners: start..corners.len(), bounds, clip_plane });
+                let clip_planes = material.every_clip_plane().collect();
+                parts.push(CasterPart { corners: start..corners.len(), bounds, clip_planes });
             }
         };
         for object in &scene.objects {
             match object {
                 Object::Mesh { mesh, matrix, material } if casts_shadow(material, mesh) => {
-                    add(mesh, matrix, material.clip_plane);
+                    add(mesh, matrix, material);
                 }
                 Object::InstancedMesh { mesh, matrix, material, instances } if casts_shadow(material, mesh) => {
                     let auto = material.alpha_mode == AlphaMode::Auto;
                     for instance in instances.iter().filter(|instance| !auto || instance.color.w >= 1.0) {
-                        add(mesh, &(*matrix * instance.matrix), material.clip_plane);
+                        add(mesh, &(*matrix * instance.matrix), material);
                     }
                 }
                 _ => {}

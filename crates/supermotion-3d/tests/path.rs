@@ -896,3 +896,48 @@ fn a_window_gives_the_pixels_of_the_whole_picture_and_leaves_the_rest_empty() ->
     }
     Ok(())
 }
+
+#[test]
+fn a_masked_light_skips_the_surface_and_its_lamp_still_shows_where_it_reaches() -> Result<()> {
+    let masked = |mut material: Material, mask: u128| {
+        material.set_light_mask(mask);
+        material
+    };
+    let brightness = |kind: LightKind, material: Material, distance: f32, intensity: f32| -> Result<f32> {
+        let mut scene = traced(vec![plane(4.0, Mat4::IDENTITY, material)?], 64, 1);
+        scene.lights = vec![light(kind, Vec3::new(0.0, 0.0, distance), intensity)];
+        let image = render(&scene, 17, 17, 1)?;
+        assert_eq!(image, render(&scene, 17, 17, 4)?);
+        Ok(linear(&image, 8, 8))
+    };
+    let panel = LightKind::RectArea { width: 2.0, height: 2.0 };
+    for kind in [LightKind::Directional, LightKind::Point, panel, LightKind::Hemisphere { ground_color: Vec3::ONE }] {
+        let reached = brightness(kind, lambert(0.8), 3.0, 4.0)?;
+        let skipped = brightness(kind, masked(lambert(0.8), !1), 3.0, 4.0)?;
+        assert!(reached > 0.05 && skipped == 0.0, "{kind:?}: {reached} {skipped}");
+    }
+    let mut mirror = Material::default();
+    mirror.color = Vec4::ONE;
+    mirror.metalness = 1.0;
+    mirror.roughness = 0.0;
+    let wall = LightKind::RectArea { width: 8.0, height: 8.0 };
+    let shown = brightness(wall, masked(mirror.clone(), !2), 9.0, 0.5)?;
+    assert!((shown - 0.5).abs() < 0.03, "a mirror that the lamp reaches shows it: {shown}");
+    assert_eq!(brightness(wall, masked(mirror, !1), 9.0, 0.5)?, 0.0);
+    Ok(())
+}
+
+#[test]
+fn caustics_refuse_a_masked_light() -> Result<()> {
+    let mut material = lambert(0.8);
+    material.set_light_mask(!1);
+    let mut scene = traced(vec![plane(4.0, Mat4::IDENTITY, material)?], 1, 1);
+    scene.lights = vec![light(LightKind::Point, Vec3::Z * 3.0, 4.0)];
+    render(&scene, 8, 8, 1)?;
+    if let Some(settings) = &mut scene.path {
+        settings.caustics = true;
+    }
+    let error = render(&scene, 8, 8, 1).expect_err("caustics with a masked light");
+    assert_eq!(error.message(), "Scene3D: caustics does not support a Light with only or except");
+    Ok(())
+}

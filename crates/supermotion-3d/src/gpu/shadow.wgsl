@@ -23,6 +23,12 @@ struct Draw {
     transmission: vec4f,
     attenuation: vec4f,
     aniso: vec4f,
+    specular: vec4f,
+    extra: vec4f,
+    triplanar: vec4f,
+    subsurface: vec4f,
+    extra_clips: array<vec4f, 4>,
+    extra_clip_info: vec4u,
 }
 
 struct VertexShadowIn {
@@ -75,7 +81,17 @@ fn vs_shadow_clip_instanced(vertex: VertexShadowIn, inst: InstanceIn) -> VertexS
 }
 
 fn clipped_by_plane(world: vec3f) -> bool {
-    return (draw.flags.w & 1024u) != 0u && dot(draw.clip_plane.xyz, world) + draw.clip_plane.w < 0.0;
+    if (draw.flags.w & 1024u) != 0u && dot(draw.clip_plane.xyz, world) + draw.clip_plane.w < 0.0 {
+        return true;
+    }
+    let extra_count = min(draw.extra_clip_info.x, 4u);
+    for (var i = 0u; i < extra_count; i++) {
+        let p = draw.extra_clips[i];
+        if dot(p.xyz, world) + p.w < 0.0 {
+            return true;
+        }
+    }
+    return false;
 }
 
 @fragment

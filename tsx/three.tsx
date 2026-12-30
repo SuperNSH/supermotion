@@ -329,6 +329,8 @@ export type LightDesc3D = {
   castShadow?: boolean;
   map?: TextureSource3D | "caustics";
   mapTime?: number;
+  only?: string | string[];
+  except?: string | string[];
 };
 
 export type SdfColorStop3D = [number, ColorInput3D];
@@ -391,6 +393,7 @@ export type SdfNode3D =
 
 export type ObjectDesc3D = ShadowFlags3D & ModelPose3D & {
   objectId?: number;
+  lightGroup?: string | string[];
   kind:
     | "mesh"
     | "model"
@@ -609,7 +612,13 @@ export type ShadowFlags3D = { castShadow?: boolean; receiveShadow?: boolean };
 
 export type Reactive3D<T> = { [K in keyof T]: Value<T[K]> };
 
-type Transform3D = { position?: Vec3; rotation?: Vec3; scale?: number | Vec3; objectId?: number };
+type Transform3D = {
+  position?: Vec3;
+  rotation?: Vec3;
+  scale?: number | Vec3;
+  objectId?: number;
+  lightGroup?: string | string[];
+};
 type Solid3D = ShadowFlags3D & Transform3D & { instances?: Instances3D | BakedInstances3D; material?: Material3D };
 
 type SceneValues = {
@@ -739,6 +748,8 @@ export type LightProps = Reactive3D<{
   castShadow?: boolean;
   map?: TextureSource3D | "caustics";
   mapTime?: number;
+  only?: string | string[];
+  except?: string | string[];
 }>;
 
 type SurfaceValues = ShadowFlags3D &
@@ -860,6 +871,7 @@ export type Sprite3DProps = Reactive3D<{
   map?: TextureSource3D;
   scale?: number | Vec3;
   objectId?: number;
+  lightGroup?: string | string[];
 }>;
 
 export type Reflector3DProps = Reactive3D<
@@ -916,7 +928,8 @@ export type Text3DProps = Reactive3D<TextValues> & { letter?: (letter: Letter3D)
 export type ScreenPoint = { x: number; y: number; depth: number };
 
 type Matrix = number[];
-type Emit = (parent: Matrix, lights: string[], objects: string[], objectId: number) => void;
+type Inherited = { objectId: number; lightGroup: string | null };
+type Emit = (parent: Matrix, lights: string[], objects: string[], inherited: Inherited) => void;
 type Collector = { add: (emit: Emit) => () => void; bump: () => void };
 type TextOutline = { outline: string; count: number };
 type TextGlyphs = { glyphs: { index: number; x: number; y: number; outline: string }[] };
@@ -927,6 +940,7 @@ const Scene3DContext = context<Collector | null>(null);
 let nextSceneSlot = 0;
 
 const IDENTITY: Matrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+const UNGROUPED: Inherited = { objectId: 0, lightGroup: null };
 const GEOMETRIES: readonly Geometry[] = [
   "box",
   "sphere",
@@ -1734,7 +1748,7 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
     if (l.mapTime !== undefined) out.mapTime = finite("Light", "mapTime", l.mapTime);
     if (l.distance !== undefined) out.distance = positive("Light", "distance", l.distance);
     if (l.castShadow !== undefined) out.castShadow = boolean("Light", "castShadow", l.castShadow);
-    return out;
+    return Object.assign(out, audienceJson("Light", l));
   });
   const objects = (desc.objects ?? []).map((obj) => {
     const label = obj.component ?? KIND_COMPONENTS[obj.kind] ?? "Mesh";
@@ -1754,6 +1768,7 @@ function normalizeSceneDesc(desc: Scene3DDesc, size?: PictureSize): Record<strin
       ...shadowFlags(label, obj),
     };
     if (obj.objectId !== undefined) out.objectId = objectIdOf(label, obj.objectId);
+    if (obj.lightGroup !== undefined) out.lightGroup = groupNames(label, "lightGroup", obj.lightGroup);
     if (obj.geometry !== undefined) out.geometry = obj.geometry;
     if (obj.args !== undefined) out.args = obj.args.map((v) => finite(label, "args", v));
     if (obj.src !== undefined) out.src = obj.src;
@@ -3072,7 +3087,7 @@ function createSceneDescriptor(
     const canvasMap = new Map<string, CanvasTextureEntry>();
     activeCanvasCollector = canvasMap;
     try {
-      for (let i = 0; i < emitters.length; i++) emitters[i](IDENTITY, lights, objects, 0);
+      for (let i = 0; i < emitters.length; i++) emitters[i](IDENTITY, lights, objects, UNGROUPED);
     } finally {
       activeCanvasCollector = previousCollector;
     }
@@ -3337,9 +3352,34 @@ function objectIdOf(component: string, value: number | undefined): number {
   return value;
 }
 
+function groupNames(component: string, prop: string, value: string | string[] | undefined): string[] | null {
+  if (value === undefined) return null;
+  const names = typeof value === "string" ? [value] : value;
+  if (!Array.isArray(names) || names.some((name) => typeof name !== "string" || name === "")) {
+    throw new Error(`${component}: ${prop} must be a name or a list of names`);
+  }
+  return names;
+}
+
+function audienceJson(
+  component: string,
+  values: { only?: string | string[]; except?: string | string[] },
+): Record<string, string[]> {
+  const only = groupNames(component, "only", values.only);
+  const except = groupNames(component, "except", values.except);
+  if (only !== null && except !== null) throw new Error(`${component}: give only or except, not both`);
+  if (only !== null) return { only };
+  return except === null ? {} : { except };
+}
+
+function lightGroupJson(component: string, value: string | string[] | undefined): string | null {
+  const names = groupNames(component, "lightGroup", value);
+  return names === null ? null : JSON.stringify(names);
+}
+
 function addObject(
   component: string,
-  values: { objectId?: number },
+  values: { objectId?: number; lightGroup?: string | string[] },
   local: () => Matrix,
   parts: Part[],
   pieces?: () => Piece[] | null | undefined,
@@ -3348,6 +3388,7 @@ function addObject(
   if (isAudioPass()) return null;
   const readLocal = reactive(local);
   const readId = reactive(() => objectIdOf(component, values.objectId));
+  const readGroup = reactive(() => lightGroupJson(component, values.lightGroup));
   const readParts = parts.map(reactive);
   const readBody = reactive(() => {
     const fields: string[] = [];
@@ -3363,22 +3404,32 @@ function addObject(
   let cachedLocal: Matrix | null = null;
   let cachedBody = "";
   let cachedId = 0;
+  let cachedGroup: string | null = null;
   let cachedPieces: Piece[] | undefined;
   let cachedJson = "";
   const remove = parent.add((world, _lights, objects, inherited) => {
     const body = readBody();
     if (body === null) return;
     const matrix = readLocal();
-    const id = readId() || inherited;
+    const id = readId() || inherited.objectId;
+    const group = readGroup() ?? inherited.lightGroup;
     const list = readPieces?.();
     if (list === null) return;
-    if (world !== cachedWorld || matrix !== cachedLocal || body !== cachedBody || id !== cachedId || list !== cachedPieces) {
+    if (
+      world !== cachedWorld ||
+      matrix !== cachedLocal ||
+      body !== cachedBody ||
+      id !== cachedId ||
+      group !== cachedGroup ||
+      list !== cachedPieces
+    ) {
       cachedWorld = world;
       cachedLocal = matrix;
       cachedBody = body;
       cachedId = id;
+      cachedGroup = group;
       cachedPieces = list;
-      const tag = id === 0 ? "" : `,"objectId":${id}`;
+      const tag = (id === 0 ? "" : `,"objectId":${id}`) + (group === null ? "" : `,"lightGroup":${group}`);
       const placed = multiply(world, matrix);
       cachedJson =
         list === undefined
@@ -3915,6 +3966,7 @@ export function Group3D(props: GroupProps): JSX.Element {
     let cachedLocal: Matrix | null = null;
     let cachedMatrix: Matrix = IDENTITY;
     const readId = reactive(() => objectIdOf(component, values.objectId));
+    const readGroup = reactive(() => lightGroupJson(component, values.lightGroup));
     const remove = parent.add((world, lights, objects, inherited) => {
       const local = readLocal();
       if (world !== cachedWorld || local !== cachedLocal) {
@@ -3922,7 +3974,8 @@ export function Group3D(props: GroupProps): JSX.Element {
         cachedLocal = local;
         cachedMatrix = multiply(world, local);
       }
-      for (let i = 0; i < emitters.length; i++) emitters[i](cachedMatrix, lights, objects, readId() || inherited);
+      const own = { objectId: readId() || inherited.objectId, lightGroup: readGroup() ?? inherited.lightGroup };
+      for (let i = 0; i < emitters.length; i++) emitters[i](cachedMatrix, lights, objects, own);
     });
     cleanup(remove);
   }
@@ -3964,6 +4017,7 @@ export function Light(props: LightProps): null {
     if (distance !== undefined) body += `,"distance":${positive(component, "distance", distance)}`;
     if (values.map !== undefined) body += `,"map":${JSON.stringify(textureSourceJson(component, "map", values.map))}`;
     if (values.mapTime !== undefined) body += `,"mapTime":${finite(component, "mapTime", values.mapTime)}`;
+    for (const [key, names] of Object.entries(audienceJson(component, values))) body += `,"${key}":${JSON.stringify(names)}`;
     return body;
   });
   const readAim = reactive(() => {
@@ -4316,7 +4370,7 @@ export function GridHelper3D(props: GridHelper3DProps): JSX.Element {
   const width = (): number => positive(component, "lineWidth", values.lineWidth ?? 0.02);
   const color = (value: ColorInput3D): ColorInput3D => colorInputJson(component, value) as ColorInput3D;
   return (
-    <Group3D position={values.position} rotation={values.rotation} scale={values.scale} objectId={values.objectId}>
+    <Group3D position={values.position} rotation={values.rotation} scale={values.scale} objectId={values.objectId} lightGroup={values.lightGroup}>
       <Lines segments={lines(true)} width={width()} color={color(values.colorCenter ?? "#64748b")} />
       <Lines segments={lines(false)} width={width()} color={color(values.colorGrid ?? "#334155")} />
     </Group3D>
@@ -4330,7 +4384,7 @@ export function AxesHelper3D(props: AxesHelper3DProps): JSX.Element {
   const size = (): number => positive(component, "size", values.size ?? 1);
   const width = (): number => positive(component, "lineWidth", values.lineWidth ?? 0.03);
   return (
-    <Group3D position={values.position} rotation={values.rotation} scale={values.scale} objectId={values.objectId}>
+    <Group3D position={values.position} rotation={values.rotation} scale={values.scale} objectId={values.objectId} lightGroup={values.lightGroup}>
       <Axis points={[[0, 0, 0], [size(), 0, 0]]} width={width()} color="#ef4444" />
       <Axis points={[[0, 0, 0], [0, size(), 0]]} width={width()} color="#22c55e" />
       <Axis points={[[0, 0, 0], [0, 0, size()]]} width={width()} color="#3b82f6" />

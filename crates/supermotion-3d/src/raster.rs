@@ -856,7 +856,7 @@ fn shade_pixel(
         normal = -normal;
     }
     if let Some(opacity) = material.shadow_catcher {
-        let darkness = opacity * (1.0 - drawing.lighting.shadow_mask(world, normal));
+        let darkness = opacity * (1.0 - drawing.lighting.shadow_mask(world, normal, material.light_mask()));
         return (darkness > 0.0).then_some([0.0, 0.0, 0.0, darkness].into());
     }
     let mut transmitted = None;
@@ -962,6 +962,7 @@ fn shade_pixel(
             subsurface: material.subsurface,
             subsurface_color: material.subsurface_color,
             thickness,
+            light_mask: material.light_mask(),
         };
         drawing.lighting.shade(&surface, drawing.eye)
     };

@@ -1,15 +1,17 @@
 # Path tracing on the graphics card
 
-Not started; listed in [weak-spots.md](../weak-spots.md). `<Scene3D quality={{ mode: "path" }}>` traces on the CPU only, with `--renderer gpu` too, so a card's ray
-tracing cores are not used. At 960x540 with 12 to 20 samples a Ryzen 5 5600H laptop took 6 to 12 s a frame.
-The code is `crates/supermotion-3d/src/path/`: the tracer, its BVH, the denoiser and the photons for caustics.
+Built in `3db08e82`; what is left is listed in [weak-spots.md](../weak-spots.md). `<Scene3D quality={{ mode: "path" }}>` under `--renderer gpu`
+runs a WGSL compute tracer (`crates/supermotion-3d/src/gpu/path.rs` and `path.wgsl`) that walks our own BVH from storage
+buffers, or uses hardware ray queries where the device has `Features::EXPERIMENTAL_RAY_QUERY`. The CPU tracer in
+`crates/supermotion-3d/src/path/` is the reference and draws every scene the GPU tracer cannot.
 
-Steps, each usable on its own:
+`PathFallbackReason` in `gpu/mod.rs` names why a frame went to the CPU. `SUPERMOTION_STRICT_GPU=1` turns that into an error.
+Still on the CPU:
 
-1. A WGSL compute tracer that walks our own BVH from storage buffers, for Metal, Vulkan and DX12. It draws what the CPU
-   tracer draws, with the same seed, samples and bounces. A scene it cannot draw goes to the CPU as today.
-2. Hardware ray queries where the device has them (`Features::EXPERIMENTAL_RAY_QUERY` in wgpu 30, which documents Vulkan
-   only), with step 1 as the fallback.
+- `caustics`, a `lens`, light maps (gobos) and `LightProbe3D`.
+- A `Light` with `only` or `except`. The mask would have to move into `path.wgsl`.
+- Materials with `aoMap`, `alphaMap` or the extra surface maps, and with `anisotropy`, `iridescence` or `dispersion`.
+- Frames larger than the device's storage buffer limit.
 
 To watch:
 

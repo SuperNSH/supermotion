@@ -117,8 +117,9 @@ const instances: Change = {
 const castShadow = step(true, false);
 const receiveShadow: Change = { ...step(true, false), base: { position: [0.6, -0.25, 0.3], scale: 0.8 } };
 const color = step<ColorInput3D>("#ef4444", "#22c55e");
+const lightGroup = step("other", "cast");
 const place = { position, rotation, scale };
-const solid = { ...place, material, castShadow, receiveShadow };
+const solid = { ...place, material, castShadow, receiveShadow, lightGroup };
 
 const TRIANGLE: Vec2[] = [[-0.8, -0.6], [0.8, -0.6], [0, 0.8]];
 const PROFILE: Vec2[] = [[0.2, -0.6], [0.7, 0], [0.3, 0.6]];
@@ -326,7 +327,7 @@ const SUBJECTS: Subject[] = [
     fontData: { at: (t) => (t < 0.5 ? undefined : embeddedFont) },
     align: step("left", "right"),
   }),
-  subject<GroupProps>("Group3D", "group", Group3D, {}, place),
+  subject<GroupProps>("Group3D", "group", Group3D, {}, { ...place, lightGroup }),
   subject<LightProps>("Light", "light", Light, { type: "spot", position: [1, 3, 2], intensity: 20, shadowMapSize: 128 }, {
     type: step("spot", "point"),
     color,
@@ -347,6 +348,8 @@ const SUBJECTS: Subject[] = [
     penumbra: ramp(0.1, 1),
     distance: ramp(3, 9),
     castShadow,
+    only: step("other", "cast"),
+    except: step("other", "cast"),
   }),
   subject<Scene3DProps>("Scene3D", "scene", Scene3D, { width: 48, height: 36, camera: { position: [0, 1, 4], target: [0, 0, 0] }, antialias: 1 }, {
     width: step(40, 48),
@@ -393,8 +396,9 @@ function Stage(props: { place: Place; children?: JSX.Element }) {
     >
       <Light type="ambient" intensity={lit ? 0.1 : 0.5} />
       {lit ? null : <Light type="directional" position={[2, 4, 3]} intensity={2} shadowMapSize={128} />}
+      {lit ? null : <Light type="point" position={[0, 2, 3]} color="#f59e0b" intensity={30} castShadow={false} only="cast" />}
       <Mesh geometry="box" args={[6, 0.1, 6]} position={[0, -0.9, 0]} material={{ color: "#e2e8f0" }} />
-      {lit || props.place === "beside" ? <Mesh geometry="box" args={[0.8, 0.8, 0.8]} position={[0, 0, 0]} material={BLUE} /> : null}
+      {lit || props.place === "beside" ? <Mesh geometry="box" args={[0.8, 0.8, 0.8]} position={[0, 0, 0]} material={BLUE} lightGroup="cast" /> : null}
       {props.children}
     </Scene3D>
   );

@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- `supermotion`: `lightGroup` on `Group3D` and the 3D meshes, with `only` or `except` on `Light`, says which objects a light reaches. A skipped object still casts the light's shadow. In path mode these scenes are traced on the CPU, and `caustics` with them fails the render.
+- `supermotion-3d`: a scene takes 128 lights besides ambient ones, up from 32.
+- `supermotion-3d`: material `clipPlanes` cut the shadow as `clipPlane` does, and a material with `clipPlane` and four `clipPlanes` no longer loses one on the GPU. **Pixels change** for shadows of materials with `clipPlanes`.
+- `supermotion-3d`: `material.stencil` together with `Reflector3D`, `dof`, `ssao`, `ssr` or `Volume3D` no longer stops the GPU renderer.
+- `supermotion-3d`: `post.outline` on the CPU uses the GPU's kernel, so the two renderers draw the same line. **Pixels change** on the CPU.
+- `supermotion`: `supermotion find` answers "light only some objects", "portal to another room", "bend a 3d model" and "attach a prop to a hand".
+
 ## [0.2.1] - 2026-12-30
 
 - `supermotion`, `supermotion-3d`, `nsh-render`, `nsh-media`: Fix `clippy -D warnings` on Linux/Windows (`smoke.rs`, `gltf_model.rs`, `lottie/paint.rs`, `windows.rs`), TypeScript checks (`tsx/artistic.tsx`, `tsx/pixels.ts`, `tsx/stack.tsx`), and the `track_3d_lottie_physics` adjustment-layer fixture (`adjustmentLayer: 1`).

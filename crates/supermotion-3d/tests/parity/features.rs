@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use supermotion_3d::{
-    AlphaMode, Environment, Fog, Instance, Light, LightKind, Material, Mesh, Object, PostFx, Result, Scene, Texture,
-    TextureFilter, TextureWrap, ToneMapping, primitive, render,
+    AlphaMode, Dof, Environment, Fog, Instance, Light, LightKind, Material, Mesh, Object, PostFx, Result, Scene, Ssao,
+    StencilFunc, StencilOp, StencilState, Texture, TextureFilter, TextureWrap, ToneMapping, primitive, render,
 };
 
 use crate::support::{assert_alike, both, gpu, pixel, psnr};
@@ -333,20 +333,20 @@ fn halation_adds_the_same_red_halo_on_both_renderers() -> Result<()> {
 }
 
 #[test]
-fn both_renderers_take_32_lights_and_reject_the_next_one_alike() -> Result<()> {
+fn both_renderers_take_128_lights_and_reject_the_next_one_alike() -> Result<()> {
     let build = |count: usize| -> Result<Scene> {
         let mut scene = above_scene(vec![floor()?]);
-        scene.lights = vec![light(LightKind::Directional, Vec3::Y, 0.05); count];
+        scene.lights = vec![light(LightKind::Directional, Vec3::Y, 0.0125); count];
         scene.lights.extend(vec![light(LightKind::Ambient, Vec3::Y, 0.01); 3]);
         Ok(scene)
     };
-    assert_alike(&both(&build(32)?, SIZE)?, "32 lights", 48.0);
-    let mut errors = vec![render(&build(33)?, 8, 8, 1).expect_err("the CPU rejects 33 lights").to_string()];
+    assert_alike(&both(&build(128)?, SIZE)?, "128 lights", 48.0);
+    let mut errors = vec![render(&build(129)?, 8, 8, 1).expect_err("the CPU rejects 129 lights").to_string()];
     if let Some(gpu) = gpu() {
-        errors.push(gpu.paint(&build(33)?, (8, 8)).expect_err("the GPU rejects 33 lights").to_string());
+        errors.push(gpu.paint(&build(129)?, (8, 8)).expect_err("the GPU rejects 129 lights").to_string());
     }
     for error in &errors {
-        assert!(error.contains("up to 32 lights") && error.contains("33"), "{error}");
+        assert!(error.contains("up to 128 lights") && error.contains("129"), "{error}");
         assert_eq!(*error, errors[0]);
     }
     Ok(())
@@ -462,5 +462,209 @@ fn a_translucent_instance_leaves_the_shadows_of_the_solid_ones_alone() -> Result
         assert!(pixel(image, 73, 60)[0] > 120, "{name}: the translucent one does not");
     }
     assert_alike(&images, "mixed instances", 36.0);
+    Ok(())
+}
+
+#[test]
+fn the_128th_light_reaches_the_picture_on_both_renderers() -> Result<()> {
+    let build = |last: f32| -> Result<Scene> {
+        let mut scene = above_scene(vec![floor()?]);
+        scene.lights = vec![light(LightKind::Directional, Vec3::Y, 0.0); 127];
+        scene.lights.push(light(LightKind::Directional, Vec3::Y, last));
+        Ok(scene)
+    };
+    let (dark, lit) = (both(&build(0.0)?, SIZE)?, both(&build(1.0)?, SIZE)?);
+    for ((name, dark), (_, lit)) in dark.iter().zip(&lit) {
+        assert!(pixel(dark, 60, 60)[0] == 0 && pixel(lit, 60, 60)[0] > 100, "{name}: the last light counts");
+    }
+    assert_alike(&lit, "the last of 128 lights", 48.0);
+    Ok(())
+}
+
+fn in_group(mut object: Object, light_mask: u128) -> Object {
+    if let Object::Mesh { material, .. } = &mut object {
+        material.set_light_mask(light_mask);
+    }
+    object
+}
+
+#[test]
+fn equal_meshes_in_different_light_groups_keep_their_own_lights() -> Result<()> {
+    let ball = |x: f32| mesh("sphere", &[0.6], Mat4::from_translation(Vec3::new(x, 0.8, 0.0)), Material::default());
+    let build = |masks: [u128; 2]| -> Result<Scene> {
+        let [left, right] = masks;
+        let mut scene = front_scene(vec![floor()?, in_group(ball(-1.0)?, left), in_group(ball(1.0)?, right)]);
+        scene.camera.position = Vec3::new(0.0, 1.4, 6.0);
+        scene.camera.target = Vec3::new(0.0, 0.6, 0.0);
+        scene.camera.ortho_height = Some(4.0);
+        scene.lights = vec![
+            light(LightKind::Ambient, Vec3::Y, 0.1),
+            light(LightKind::Hemisphere { ground_color: Vec3::splat(0.2) }, Vec3::Y, 0.1),
+            light(LightKind::Point, Vec3::new(0.0, 0.4, 1.5), 12.0),
+        ];
+        Ok(scene)
+    };
+    let (without_sky, without_lamp) = (!1, !2);
+    let everywhere = both(&build([u128::MAX; 2])?, SIZE)?;
+    let split = both(&build([without_lamp, without_sky])?, SIZE)?;
+    let swapped = both(&build([without_sky, without_lamp])?, SIZE)?;
+    for (index, (name, all)) in everywhere.iter().enumerate() {
+        let red = |image: &supermotion_3d::Image, x: u32| pixel(image, x, 54)[0];
+        let (split, swapped) = (&split[index].1, &swapped[index].1);
+        assert!(red(all, 30) > 100 && red(all, 90) > 100, "{name}: the lamp lights both balls");
+        assert!(red(split, 30) + 40 < red(split, 90), "{name}: the left ball skips the lamp");
+        assert!(red(swapped, 90) + 40 < red(swapped, 30), "{name}: the right ball skips the lamp");
+        assert_eq!(pixel(split, 60, 85), pixel(all, 60, 85), "{name}: the floor keeps every light");
+    }
+    assert_alike(&split, "light groups", 45.0);
+    assert_alike(&swapped, "light groups swapped", 45.0);
+    Ok(())
+}
+
+#[test]
+fn every_clip_plane_cuts_the_shadow_alike_on_both_renderers() -> Result<()> {
+    let build = |clip_plane: Option<Vec4>, clip_planes: &[Vec4]| -> Result<Scene> {
+        let mut material = unlit(Vec4::new(1.0, 0.0, 0.0, 1.0));
+        material.clip_plane = clip_plane;
+        material.set_clip_planes(clip_planes.to_vec());
+        let block = mesh("box", &[1.0, 1.6, 1.0], Mat4::from_translation(Vec3::new(0.0, 0.8, 0.0)), material)?;
+        let mut scene = above_scene(vec![floor()?, block]);
+        scene.shadows = true;
+        scene.lights =
+            vec![light(LightKind::Directional, Vec3::new(3.0, 3.0, 0.0), 2.0), light(LightKind::Ambient, Vec3::Y, 0.1)];
+        Ok(scene)
+    };
+    let top = Vec4::new(0.0, -1.0, 0.0, 0.5);
+    let sides = [Vec4::X, Vec4::NEG_X, Vec4::Z].map(|side| side + Vec4::W);
+    let whole = both(&build(None, &[])?, SIZE)?;
+    let cuts = [
+        ("clipPlane", build(Some(top), &[])?),
+        ("clipPlanes", build(None, &[top])?),
+        ("the last of four clipPlanes", build(None, &[sides[0], sides[1], sides[2], top])?),
+        ("the last of five planes", build(Some(sides[0]), &[sides[1], sides[2], sides[2], top])?),
+    ];
+    let (inside, beyond) = ((44, 60), (36, 60));
+    for (name, image) in &whole {
+        assert!(pixel(image, beyond.0, beyond.1)[0] < 120, "{name}: the whole block shades the floor");
+    }
+    assert_alike(&whole, "whole block", 34.0);
+    for (what, scene) in &cuts {
+        let images = both(scene, SIZE)?;
+        for (name, image) in &images {
+            assert!(pixel(image, inside.0, inside.1)[0] < 120, "{name} {what}: the lower half still shades");
+            assert!(pixel(image, beyond.0, beyond.1)[0] > 160, "{name} {what}: the cut half does not");
+        }
+        assert_alike(&images, what, 34.0);
+    }
+    Ok(())
+}
+
+fn stencilled(mut material: Material, func: StencilFunc, pass_op: StencilOp) -> Material {
+    material.set_stencil(Some(StencilState { func, ref_value: 1, pass_op, ..StencilState::default() }));
+    material
+}
+
+fn window_scene() -> Result<Scene> {
+    let opening = stencilled(unlit(Vec4::new(0.1, 0.1, 0.3, 1.0)), StencilFunc::Always, StencilOp::Replace);
+    let mut behind = stencilled(unlit(Vec4::new(0.9, 0.5, 0.1, 1.0)), StencilFunc::Equal, StencilOp::Keep);
+    behind.set_render_order(1);
+    let mut scene = front_scene(vec![
+        mesh("plane", &[1.0, 1.0], Mat4::from_translation(Vec3::new(0.0, 0.2, -0.4)), opening)?,
+        mesh("box", &[2.4, 0.5, 0.2], Mat4::from_translation(Vec3::new(0.0, 0.2, 0.2)), behind)?,
+        floor_at(-0.8)?,
+    ]);
+    scene.camera.position = Vec3::new(0.0, 1.0, 5.0);
+    scene.camera.ortho_height = Some(3.0);
+    scene.lights = vec![light(LightKind::Ambient, Vec3::Y, 0.6)];
+    Ok(scene)
+}
+
+fn floor_at(y: f32) -> Result<Object> {
+    mesh("box", &[6.0, 0.1, 6.0], Mat4::from_translation(Vec3::new(0.0, y, 0.0)), Material::default())
+}
+
+fn assert_window(images: &[(&str, supermotion_3d::Image)], what: &str) {
+    for (name, image) in images {
+        let orange = |x: u32| {
+            let [red, _, blue, _] = pixel(image, x, 60);
+            red > 150 && blue < 120
+        };
+        assert!((40..80).any(orange), "{name} {what}: the bar shows inside the window");
+        assert!(!(8..28).any(orange), "{name} {what}: the bar is cut off outside it");
+    }
+}
+
+#[test]
+fn a_stencil_draws_beside_effects_that_read_the_depth() -> Result<()> {
+    let plain = window_scene()?;
+    let images = both(&plain, SIZE)?;
+    assert_window(&images, "stencil");
+    assert_alike(&images, "stencil", 40.0);
+
+    let mut dof = Dof::default();
+    dof.focus_distance = 5.0;
+    dof.aperture = 0.2;
+    let mut blurred = window_scene()?;
+    blurred.dof = Some(dof);
+    let mut occluded = window_scene()?;
+    occluded.ssao = Some(Ssao::default());
+    for (what, scene) in [("stencil with dof", blurred), ("stencil with ssao", occluded)] {
+        let mut open = scene.clone();
+        for object in &mut open.objects {
+            if let Object::Mesh { material, .. } = object {
+                material.set_stencil(None);
+            }
+        }
+        let before = gpu().map(|gpu| gpu.paint(&open, SIZE)).transpose()?;
+        let images = both(&scene, SIZE)?;
+        assert_window(&images, what);
+        assert_alike(&images, what, 40.0);
+        let after = gpu().map(|gpu| gpu.paint(&open, SIZE)).transpose()?;
+        assert!(before == after, "{what}: a frame without a stencil is the same after one with it");
+        let mut smooth = scene;
+        smooth.antialias = 4;
+        assert_window(&both(&smooth, SIZE)?, what);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_mirror_shows_what_a_stencil_lets_through() -> Result<()> {
+    let mut scene = window_scene()?;
+    scene.objects.pop();
+    scene.objects.push(Object::Reflector {
+        width: 6.0,
+        depth: 6.0,
+        matrix: Mat4::from_translation(Vec3::new(0.0, -0.4, 0.0)),
+        color: Vec3::ONE,
+        reflectivity: 0.9,
+        fresnel: 0.0,
+        roughness: 0.0,
+    });
+    let images = both(&scene, SIZE)?;
+    assert_window(&images, "stencil with a mirror");
+    assert_alike(&images, "stencil with a mirror", 40.0);
+    Ok(())
+}
+
+#[test]
+fn the_outline_is_the_same_line_on_both_renderers() -> Result<()> {
+    let build = |thickness: f32| -> Result<Scene> {
+        let block = mesh("box", &[0.9, 0.9, 0.9], Mat4::from_rotation_y(0.6), unlit(Vec4::new(0.8, 0.8, 0.2, 1.0)))?;
+        let mut scene = front_scene(vec![block]);
+        let mut post = PostFx::default();
+        post.outline_thickness = thickness;
+        post.outline_color = Vec3::new(1.0, 0.0, 0.0);
+        scene.post = Some(post);
+        Ok(scene)
+    };
+    for thickness in [1.0, 2.5] {
+        let images = both(&build(thickness)?, SIZE)?;
+        for (name, image) in &images {
+            let line = image.rgba.as_chunks::<4>().0.iter().filter(|p| p[0] > 180 && p[1] < 60).count();
+            assert!(line > 100, "{name}: a red line surrounds the block, {line} pixels");
+        }
+        assert_alike(&images, "outline", 40.0);
+    }
     Ok(())
 }

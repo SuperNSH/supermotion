@@ -1134,7 +1134,7 @@ fn shadows(
         .map(|part| CasterPart {
             corners: part.corners.clone(),
             bounds: part.bounds,
-            clip_plane: materials[part.material as usize].clip_plane,
+            clip_planes: materials[part.material as usize].every_clip_plane().collect(),
         })
         .collect();
     let casters = Casters { positions: &world.positions, corners: &world.corners, parts };
@@ -1817,7 +1817,7 @@ fn apply_post(image: &Image, post: &PostFx, threads: usize) -> Image {
                             rgb = rgb.lerp(graded, post.lut_intensity);
                         }
                         if post.outline_thickness > 0.0 {
-                            let r = post.outline_thickness.round().max(1.0) as i32;
+                            let r = post.outline_thickness.round_ties_even().max(1.0) as i32;
                             let lum_at = |x: i32, y: i32| {
                                 let cx = x.clamp(0, max_x) as usize;
                                 let cy = y.clamp(0, max_y) as usize;
@@ -1827,10 +1827,13 @@ fn apply_post(image: &Image, post: &PostFx, threads: usize) -> Image {
                                     + f32::from(src[si + 2]) * 0.0722)
                                     / 255.0
                             };
-                            let gx = lum_at(px as i32 + r, py as i32) - lum_at(px as i32 - r, py as i32);
-                            let gy = lum_at(px as i32, py as i32 + r) - lum_at(px as i32, py as i32 - r);
-                            let edge = (gx * gx + gy * gy).sqrt().clamp(0.0, 1.0);
-                            let ink = smoothstep(post.outline_threshold, post.outline_threshold + 0.15, edge);
+                            let (x, y) = (px as i32, py as i32);
+                            let across = |row: i32| lum_at(x + r, row) - lum_at(x - r, row);
+                            let down = |column: i32| lum_at(column, y + r) - lum_at(column, y - r);
+                            let gx = across(y - r) + 2.0 * across(y) + across(y + r);
+                            let gy = down(x - r) + 2.0 * down(x) + down(x + r);
+                            let edge = (gx * gx + gy * gy).sqrt();
+                            let ink = ((edge - post.outline_threshold) * 4.0).clamp(0.0, 1.0);
                             rgb = rgb.lerp(post.outline_color, ink);
                         }
                         if post.halftone_scale > 0.0 {

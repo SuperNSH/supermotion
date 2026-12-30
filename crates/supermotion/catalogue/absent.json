@@ -81,5 +81,12 @@
   "technical": ["3d displacement mapping", "geometry displacement"],
   "nearest": ["material.bumpMap", "Surface3D", "shaderMaterial"],
   "note": "bumpMap fakes relief in the shading and Fx.displace moves flat pixels; to move 3D points use Surface3D or a vertex shader"
+ },
+ {
+  "absent": "attaching to a model's bones",
+  "plain": ["attach a prop to a hand", "put a sword in a hand", "hat follows an animated head"],
+  "technical": ["bone attachment", "bone socket"],
+  "nearest": ["Group3D", "Mesh.reach"],
+  "note": "Group3D moves objects together and reach brings a hand to a point you give; nothing follows a bone of a playing clip"
  }
 ]

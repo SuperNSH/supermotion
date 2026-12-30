@@ -732,8 +732,8 @@
     "name": "shaderMaterial",
     "kind": "function",
     "one_line": "A surface drawn by your own WGSL fragment shader, with uniforms and time; GPU renderer only.",
-    "plain": ["write my own surface effect", "hologram or scanline look", "animated pattern on a shape", "custom gpu code for colour"],
-    "technical": ["wgsl", "fragment shader", "uniforms"],
+    "plain": ["write my own surface effect", "hologram or scanline look", "animated pattern on a shape", "custom gpu code for colour", "bend a 3d model", "move points with a shader"],
+    "technical": ["wgsl", "fragment shader", "uniforms", "vertex shader"],
     "related": ["materials", "sceneTexture", "Mesh"],
     "example": "<Mesh geometry=\"sphere\" material={shaderMaterial(\"fn shade_custom(input: CustomInput) -> vec4f { return vec4f(input.uv, 1.0, 1.0); }\", { time: frame() / 30 })} />"
   },
@@ -804,7 +804,7 @@
     "name": "Scene3D.output",
     "kind": "setting",
     "one_line": "Draws depth, normals, object ids or a matte of chosen objects instead of the picture.",
-    "plain": ["depth map", "mask of a 3d object", "cut out one part", "text behind object", "title behind product", "words behind 3d shape", "headline tucked behind"],
+    "plain": ["depth map", "mask of a 3d object", "cut out one part", "text behind object", "title behind product", "words behind 3d shape", "headline tucked behind", "portal to another room", "look through a magic door"],
     "technical": ["depth pass", "aov", "g-buffer", "matte pass", "matte", "depth compositing"],
     "related": ["Mesh.objectId", "Layer", "Scene3D"],
     "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0] }} output={{ kind: \"matte\", ids: [1] }}><Mesh geometry=\"box\" objectId={1} /></Scene3D>"
@@ -4773,7 +4773,7 @@
     "name": "Scene3D.clipPlanes",
     "kind": "setting",
     "one_line": "Up to four global world-space planes clipping all objects in the 3D scene.",
-    "plain": ["slice whole 3d scene", "multiple global clipping planes", "cutaway box across scene", "section cut entire scene"],
+    "plain": ["slice whole 3d scene", "multiple global clipping planes", "cutaway box across scene", "section cut entire scene", "cut the scene at a doorway"],
     "technical": ["global clip planes", "multi plane clipping"],
     "related": ["material.clipPlanes", "material.clipPlane"],
     "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} clipPlanes={[[0, -1, 0, 1]]}>{children}</Scene3D>"
@@ -5290,5 +5290,219 @@
     "technical": ["screen unprojection", "inverse view projection"],
     "related": ["rayFromScreen", "Camera3D.projectionMatrix"],
     "example": "const world = unprojectFromScreen([960, 540], { position: [0, 0, 5], target: [0, 0, 0] }, 1920, 1080);"
+  },
+  {
+    "name": "Light.only",
+    "kind": "setting",
+    "one_line": "Lights only the objects in the named light groups and skips the rest.",
+    "plain": ["light only some objects", "lamp for one object only", "light just the character", "this lamp hits one thing"],
+    "technical": ["light linking", "light include list"],
+    "related": ["Light.except", "Mesh.lightGroup", "Group3D.lightGroup"],
+    "example": "<Light type=\"spot\" intensity={30} position={[0, 4, 4]} only=\"cast\" />"
+  },
+  {
+    "name": "Light.except",
+    "kind": "setting",
+    "one_line": "Lights everything but the objects in the named light groups.",
+    "plain": ["keep a lamp off a face", "lamp skips one object", "floor glow bleaches the face", "exclude object from a light"],
+    "technical": ["light exclusion", "light exclude list"],
+    "related": ["Light.only", "Mesh.lightGroup", "Group3D.lightGroup"],
+    "example": "<Light type=\"point\" intensity={60} position={[0, 0.4, 0]} except=\"cast\" />"
+  },
+  {
+    "name": "AxesHelper3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Accepted and ignored: no light shines on the axis arrows.",
+    "plain": [],
+    "technical": [],
+    "related": ["Mesh.lightGroup"],
+    "example": "<AxesHelper3D lightGroup=\"cast\" />",
+    "hidden": true,
+    "why": "has no effect on AxesHelper3D"
+  },
+  {
+    "name": "CustomMesh3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Names the light groups the custom shape is in, for Light only and except.",
+    "plain": ["which lamps reach the custom shape", "lamp skips the custom shape", "lamps chosen for the custom shape", "name the custom shape for lamps"],
+    "technical": ["custom shape light linking"],
+    "related": ["Light.only", "Light.except", "CustomMesh3D"],
+    "example": "<CustomMesh3D positions={[[0, 0, 0], [1, 0, 0], [0, 1, 0]]} lightGroup=\"cast\" />"
+  },
+  {
+    "name": "Edges3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Accepted and ignored: no light shines on the edge lines.",
+    "plain": [],
+    "technical": [],
+    "related": ["Mesh.lightGroup"],
+    "example": "<Edges3D geometry=\"box\" lightGroup=\"cast\" />",
+    "hidden": true,
+    "why": "has no effect on Edges3D"
+  },
+  {
+    "name": "Extrude3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Names the light groups the extruded shape is in, for Light only and except.",
+    "plain": ["which lamps reach the extruded shape", "lamp skips the extruded shape", "lamps chosen for the extruded shape", "name the extruded shape for lamps"],
+    "technical": ["extruded shape light linking"],
+    "related": ["Light.only", "Light.except", "Extrude3D"],
+    "example": "<Extrude3D contours={[[[0, 0], [1, 0], [0.5, 1]]]} depth={0.3} lightGroup=\"cast\" />"
+  },
+  {
+    "name": "GridHelper3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Accepted and ignored: no light shines on the floor grid.",
+    "plain": [],
+    "technical": [],
+    "related": ["Mesh.lightGroup"],
+    "example": "<GridHelper3D lightGroup=\"cast\" />",
+    "hidden": true,
+    "why": "has no effect on GridHelper3D"
+  },
+  {
+    "name": "Group3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Names the light groups the group is in, for Light only and except.",
+    "plain": ["same lamps for a whole set", "children share a light group", "lamps chosen for the group", "name the group for lamps"],
+    "technical": ["group light linking"],
+    "related": ["Light.only", "Light.except", "Group3D"],
+    "example": "<Group3D lightGroup=\"cast\"><Mesh geometry=\"box\" /></Group3D>"
+  },
+  {
+    "name": "Lathe3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Names the light groups the lathe shape is in, for Light only and except.",
+    "plain": ["which lamps reach the lathe shape", "lamp skips the lathe shape", "lamps chosen for the lathe shape", "name the lathe shape for lamps"],
+    "technical": ["lathe shape light linking"],
+    "related": ["Light.only", "Light.except", "Lathe3D"],
+    "example": "<Lathe3D points={[[0.1, -0.5], [0.6, 0], [0.3, 0.5]]} lightGroup=\"cast\" />"
+  },
+  {
+    "name": "Line3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Accepted and ignored: no light shines on the space line.",
+    "plain": [],
+    "technical": [],
+    "related": ["Mesh.lightGroup"],
+    "example": "<Line3D points={[[-1, 0, 0], [1, 0, 0]]} lightGroup=\"cast\" />",
+    "hidden": true,
+    "why": "has no effect on Line3D"
+  },
+  {
+    "name": "LineSegments3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Accepted and ignored: no light shines on the line segments.",
+    "plain": [],
+    "technical": [],
+    "related": ["Mesh.lightGroup"],
+    "example": "<LineSegments3D segments={[[[-1, 0, 0], [1, 0, 0]]]} lightGroup=\"cast\" />",
+    "hidden": true,
+    "why": "has no effect on LineSegments3D"
+  },
+  {
+    "name": "Mesh.lightGroup",
+    "kind": "setting",
+    "one_line": "Names the light groups the model is in, for Light only and except.",
+    "plain": ["pick which lamps reach it", "name an object for lights", "lamps chosen for the model", "name the model for lamps"],
+    "technical": ["model light linking"],
+    "related": ["Light.only", "Light.except", "Mesh"],
+    "example": "<Mesh geometry=\"box\" lightGroup=\"cast\" />"
+  },
+  {
+    "name": "Points3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Accepted and ignored: no light shines on the point cloud.",
+    "plain": [],
+    "technical": [],
+    "related": ["Mesh.lightGroup"],
+    "example": "<Points3D positions={[[0, 0, 0], [1, 0, 0]]} lightGroup=\"cast\" />",
+    "hidden": true,
+    "why": "has no effect on Points3D"
+  },
+  {
+    "name": "Polygon3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Names the light groups the flat polygon is in, for Light only and except.",
+    "plain": ["which lamps reach the flat polygon", "lamp skips the flat polygon", "lamps chosen for the flat polygon", "name the flat polygon for lamps"],
+    "technical": ["flat polygon light linking"],
+    "related": ["Light.only", "Light.except", "Polygon3D"],
+    "example": "<Polygon3D points={[[0, 0], [1, 0], [0.5, 1]]} lightGroup=\"cast\" />"
+  },
+  {
+    "name": "Reflector3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Accepted and ignored: no light shines on the mirror plane.",
+    "plain": [],
+    "technical": [],
+    "related": ["Mesh.lightGroup"],
+    "example": "<Reflector3D lightGroup=\"cast\" />",
+    "hidden": true,
+    "why": "has no effect on Reflector3D"
+  },
+  {
+    "name": "Ring3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Names the light groups the flat ring is in, for Light only and except.",
+    "plain": ["which lamps reach the flat ring", "lamp skips the flat ring", "lamps chosen for the flat ring", "name the flat ring for lamps"],
+    "technical": ["flat ring light linking"],
+    "related": ["Light.only", "Light.except", "Ring3D"],
+    "example": "<Ring3D lightGroup=\"cast\" />"
+  },
+  {
+    "name": "Sdf3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Names the light groups the blob shape is in, for Light only and except.",
+    "plain": ["which lamps reach the blob shape", "lamp skips the blob shape", "lamps chosen for the blob shape", "name the blob shape for lamps"],
+    "technical": ["blob shape light linking"],
+    "related": ["Light.only", "Light.except", "Sdf3D"],
+    "example": "<Sdf3D node={sdf.sphere(1)} lightGroup=\"cast\" />"
+  },
+  {
+    "name": "Sprite3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Accepted and ignored: no light shines on the billboard.",
+    "plain": [],
+    "technical": [],
+    "related": ["Mesh.lightGroup"],
+    "example": "<Sprite3D lightGroup=\"cast\" />",
+    "hidden": true,
+    "why": "has no effect on Sprite3D"
+  },
+  {
+    "name": "Surface3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Names the light groups the math surface is in, for Light only and except.",
+    "plain": ["which lamps reach the math surface", "lamp skips the math surface", "lamps chosen for the math surface", "name the math surface for lamps"],
+    "technical": ["math surface light linking"],
+    "related": ["Light.only", "Light.except", "Surface3D"],
+    "example": "<Surface3D fn={(u, v) => [u, Math.sin(u) * Math.cos(v), v]} lightGroup=\"cast\" />"
+  },
+  {
+    "name": "Text3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Names the light groups the lettering is in, for Light only and except.",
+    "plain": ["which lamps reach the lettering", "lamp skips the lettering", "lamps chosen for the lettering", "name the lettering for lamps"],
+    "technical": ["lettering light linking"],
+    "related": ["Light.only", "Light.except", "Text3D"],
+    "example": "<Text3D lightGroup=\"cast\">HELLO</Text3D>"
+  },
+  {
+    "name": "Tube3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Names the light groups the tube is in, for Light only and except.",
+    "plain": ["which lamps reach the tube", "lamp skips the tube", "lamps chosen for the tube", "name the tube for lamps"],
+    "technical": ["tube light linking"],
+    "related": ["Light.only", "Light.except", "Tube3D"],
+    "example": "<Tube3D path={[[-1, 0, 0], [0, 1, 0], [1, 0, 0]]} radius={0.1} lightGroup=\"cast\" />"
+  },
+  {
+    "name": "Water3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Names the light groups the water is in, for Light only and except.",
+    "plain": ["which lamps reach the water", "lamp skips the water", "lamps chosen for the water", "name the water for lamps"],
+    "technical": ["water light linking"],
+    "related": ["Light.only", "Light.except", "Water3D"],
+    "example": "<Water3D size={[40, 40]} lightGroup=\"cast\" />"
   }
 ]

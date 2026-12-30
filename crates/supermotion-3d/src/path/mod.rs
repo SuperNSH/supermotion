@@ -35,18 +35,22 @@ pub(crate) fn check(scene: &Scene, settings: PathTrace) -> Result<()> {
     if scene.fog.is_some_and(|fog| fog.is_active()) {
         return refuse("fog");
     }
-    check_common(scene)?;
+    check_common(scene, settings)?;
     check_objects(&scene.objects, None)
 }
 
 #[cfg(feature = "gpu")]
 pub(crate) fn check_gpu(scene: &Scene, settings: PathTrace) -> Result<()> {
     settings.check()?;
-    check_common(scene)?;
+    check_common(scene, settings)?;
     check_mesh_materials(&scene.objects)
 }
 
-fn check_common(scene: &Scene) -> Result<()> {
+pub(crate) fn caustics_with_masked_light() -> Error {
+    Error::new("Scene3D: caustics does not support a Light with only or except")
+}
+
+fn check_common(scene: &Scene, settings: PathTrace) -> Result<()> {
     if scene.god_rays.is_some_and(|rays| rays.intensity > 0.0) {
         return refuse("godRays");
     }
@@ -61,6 +65,13 @@ fn check_common(scene: &Scene) -> Result<()> {
     }
     if !scene.clip_planes.is_empty() {
         return refuse("scene clipPlanes");
+    }
+    let masked = |object: &Object| match object {
+        Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } => material.light_mask() != u128::MAX,
+        _ => false,
+    };
+    if settings.caustics && scene.objects.iter().any(masked) {
+        return Err(caustics_with_masked_light());
     }
     Ok(())
 }
@@ -282,6 +293,7 @@ impl<'a> Tracer<'a> {
         let mut throughput = Vec3::ONE;
         let mut fill = Vec3::ZERO;
         let mut arrival = Arrival::Camera;
+        let (mut fill_mask, mut lamp_mask) = (u128::MAX, u128::MAX);
         let (mut scattered, mut interfaces) = (0, 0);
         let mut primary = true;
         let mut transmitted = true;
@@ -291,7 +303,8 @@ impl<'a> Tracer<'a> {
             let need_veil = guide.is_some() && veil.is_none() && primary;
             let hit = self.nearest(&ray, near, reach, primary, need_veil, random);
             let far = hit.as_ref().map_or(reach, |point| point.t);
-            light += throughput * self.rect_lights(&ray, near, far, arrival, focused && self.photons.is_some());
+            light +=
+                throughput * self.rect_lights(&ray, near, far, (arrival, lamp_mask), focused && self.photons.is_some());
             let Some(point) = hit else {
                 if primary && let Some(next) = legs.next() {
                     (ray, near, reach) = next;
@@ -311,7 +324,7 @@ impl<'a> Tracer<'a> {
                     return (light != Vec3::ZERO).then_some((light, 1.0));
                 }
                 light += throughput * self.lighting.sky_radiance(ray.direction);
-                light += fill * self.lighting.matte_fill(ray.direction);
+                light += fill * self.lighting.matte_fill(ray.direction, fill_mask);
                 return Some((light, 1.0));
             };
             if point.faded || (point.transmission > 0.0 && transmitted) {
@@ -361,6 +374,9 @@ impl<'a> Tracer<'a> {
                             Arrival::Scatter(..) | Arrival::Bent if crossed => Arrival::Bent,
                             _ => Arrival::Mirror,
                         };
+                        if !crossed {
+                            lamp_mask = point.material.light_mask();
+                        }
                         travelled += point.t;
                         ray = next;
                         focused |= crossed && point.solid && scattered > 0;
@@ -387,17 +403,27 @@ impl<'a> Tracer<'a> {
                 fill = throughput * bounce.matte;
                 throughput *= bounce.weight;
                 arrival = Arrival::Scatter(point.position, bounce.density);
+                fill_mask = point.material.light_mask();
+                lamp_mask = fill_mask;
                 ray = bounce.ray;
             }
             (near, reach, primary) = (0.0, f32::INFINITY, false);
         }
     }
 
-    fn rect_lights(&self, ray: &Ray, near: f32, far: f32, arrival: Arrival, photographed: bool) -> Vec3 {
+    fn rect_lights(
+        &self,
+        ray: &Ray,
+        near: f32,
+        far: f32,
+        (arrival, light_mask): (Arrival, u128),
+        photographed: bool,
+    ) -> Vec3 {
         if matches!(arrival, Arrival::Camera | Arrival::Bent) {
             return Vec3::ZERO;
         }
-        let lamps = (0..self.casts.len()).filter(|&index| !(photographed && self.casts[index]));
+        let lamps = (0..self.casts.len())
+            .filter(|&index| !(photographed && self.casts[index]) && self.lighting.reaches(index, light_mask));
         lamps.filter_map(|index| self.lighting.rect_light(index)).fold(Vec3::ZERO, |sum, rect| {
             let facing = -ray.direction.dot(rect.forward);
             if facing <= 0.0 {
@@ -426,6 +452,9 @@ impl<'a> Tracer<'a> {
     fn direct(&self, point: &Point, random: &mut Random) -> Vec3 {
         let mut sum = Vec3::ZERO;
         for (index, &casts) in self.casts.iter().enumerate() {
+            if !self.lighting.reaches(index, point.material.light_mask()) {
+                continue;
+            }
             let (to_light, reach, radiance, rect_density) = match self.lighting.rect_light(index) {
                 Some(rect) => {
                     let across = rect.right * ((random.next() * 2.0 - 1.0) * rect.half_width);

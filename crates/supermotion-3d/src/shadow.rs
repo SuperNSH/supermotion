@@ -6,7 +6,7 @@ use glam::{Mat4, Vec3, Vec4};
 
 use crate::error::{Error, Result};
 use crate::parallel;
-use crate::scene::{Light, LightKind, ShadowMapType, rect_area_basis};
+use crate::scene::{Light, LightKind, MAX_CLIP_PLANES, ShadowMapType, rect_area_basis};
 use crate::world::{Unit, clip_code, clip_positions, outside, units};
 
 pub(crate) const DEFAULT_SIZE: usize = 2048;
@@ -294,8 +294,12 @@ pub(crate) struct Casters<'a> {
 pub(crate) struct CasterPart {
     pub(crate) corners: Range<usize>,
     pub(crate) bounds: [Vec3; 2],
-    pub(crate) clip_plane: Option<Vec4>,
+    pub(crate) clip_planes: Vec<Vec4>,
 }
+
+const CUTS: usize = MAX_CLIP_PLANES + 1;
+
+type Cuts = [f32; CUTS];
 
 const BAND_ROWS: usize = 32;
 
@@ -308,13 +312,17 @@ impl Batch {
     fn project(casters: &Casters, clips: &[Vec4], unit: &Unit, size: usize) -> Self {
         let mut raw = Vec::with_capacity(unit.iter().map(|(_, corners)| corners.len()).sum());
         for (part, corners) in unit {
-            let clip_plane = casters.parts[*part].clip_plane;
+            let clip_planes = &casters.parts[*part].clip_planes;
             for face in &casters.corners[corners.clone()] {
                 let clip = face.map(|index| clips[index as usize]);
-                let distances = clip_plane.map_or([0.0; 3], |plane| {
-                    face.map(|index| plane.truncate().dot(casters.positions[index as usize]) + plane.w)
+                let cuts = face.map(|index| {
+                    let mut cuts = [0.0; CUTS];
+                    for (cut, plane) in cuts.iter_mut().zip(clip_planes) {
+                        *cut = plane.truncate().dot(casters.positions[index as usize]) + plane.w;
+                    }
+                    cuts
                 });
-                project_clipped(clip, distances, size as f32, &mut raw);
+                project_clipped(clip, cuts, size as f32, &mut raw);
             }
         }
         let mut bands: Vec<Vec<u32>> = vec![Vec::new(); size.div_ceil(BAND_ROWS)];
@@ -371,59 +379,49 @@ pub(crate) fn depth_map(casters: &Casters, view_projection: Mat4, size: usize, t
     ShadowLayer::build(casters, view_projection, size, None, threads).depth
 }
 
-fn project_clipped([ca, cb, cc]: [Vec4; 3], [da, db, dc]: [f32; 3], size: f32, out: &mut Vec<[Vec3; 3]>) {
-    let code_a = clip_code(ca);
-    let code_b = clip_code(cb);
-    let code_c = clip_code(cc);
-    if (code_a & code_b & code_c) != 0 || (da < 0.0 && db < 0.0 && dc < 0.0) {
+fn project_clipped(corners: [Vec4; 3], cuts: [Cuts; 3], size: f32, out: &mut Vec<[Vec3; 3]>) {
+    let [code_a, code_b, code_c] = corners.map(clip_code);
+    let hidden = |plane: usize| cuts.iter().all(|at| at[plane] < 0.0);
+    if (code_a & code_b & code_c) != 0 || (0..CUTS).any(hidden) {
         return;
     }
-    let mut buf_a = [(Vec4::ZERO, 0.0); 8];
-    let mut buf_b = [(Vec4::ZERO, 0.0); 8];
-    buf_a[0] = (ca, da);
-    buf_a[1] = (cb, db);
-    buf_a[2] = (cc, dc);
+    let mut polygon = [(Vec4::ZERO, [0.0; CUTS]); CUTS + 5];
+    let mut spare = polygon;
+    for (slot, corner) in polygon.iter_mut().zip(corners.into_iter().zip(cuts)) {
+        *slot = corner;
+    }
     let mut len = 3;
-    let mut in_a = true;
-    if da < 0.0 || db < 0.0 || dc < 0.0 {
-        len = clip(&buf_a[..len], &mut buf_b, |(_, d)| d);
-        in_a = false;
-        if len < 3 {
-            return;
+    let mut needs_depth_clip = ((code_a | code_b | code_c) & 0b11_0000) != 0;
+    for plane in 0..CUTS {
+        if polygon[..len].iter().any(|(_, at)| at[plane] < 0.0) {
+            len = clip(&polygon[..len], &mut spare, |(_, at)| at[plane]);
+            std::mem::swap(&mut polygon, &mut spare);
+            needs_depth_clip = true;
+            if len < 3 {
+                return;
+            }
         }
     }
-    let needs_depth_clip = !in_a || ((code_a | code_b | code_c) & 0b11_0000) != 0;
     if needs_depth_clip {
-        len = if in_a {
-            clip(&buf_a[..len], &mut buf_b, |(corner, _)| corner.z)
-        } else {
-            clip(&buf_b[..len], &mut buf_a, |(corner, _)| corner.z)
-        };
-        in_a = !in_a;
+        len = clip(&polygon[..len], &mut spare, |(corner, _)| corner.z);
         if len < 3 {
             return;
         }
-        len = if in_a {
-            clip(&buf_a[..len], &mut buf_b, |(corner, _)| corner.w - corner.z)
-        } else {
-            clip(&buf_b[..len], &mut buf_a, |(corner, _)| corner.w - corner.z)
-        };
-        in_a = !in_a;
+        len = clip(&spare[..len], &mut polygon, |(corner, _)| corner.w - corner.z);
         if len < 3 {
             return;
         }
     }
-    let polygon = if in_a { &buf_a[..len] } else { &buf_b[..len] };
-    let screen = |(corner, _): (Vec4, f32)| {
+    let screen = |(corner, _): (Vec4, Cuts)| {
         let ndc = corner.truncate() / corner.w;
         Vec3::new((ndc.x * 0.5 + 0.5) * size, (0.5 - ndc.y * 0.5) * size, ndc.z)
     };
-    for index in 1..polygon.len() - 1 {
+    for index in 1..len - 1 {
         out.push([screen(polygon[0]), screen(polygon[index]), screen(polygon[index + 1])]);
     }
 }
 
-fn clip(polygon: &[(Vec4, f32)], out: &mut [(Vec4, f32); 8], inside: impl Fn((Vec4, f32)) -> f32) -> usize {
+fn clip(polygon: &[(Vec4, Cuts)], out: &mut [(Vec4, Cuts)], inside: impl Fn((Vec4, Cuts)) -> f32) -> usize {
     let len = polygon.len();
     let mut count = 0;
     for index in 0..len {
@@ -435,7 +433,7 @@ fn clip(polygon: &[(Vec4, f32)], out: &mut [(Vec4, f32); 8], inside: impl Fn((Ve
         }
         if (da >= 0.0) != (db >= 0.0) {
             let t = da / (da - db);
-            out[count] = (a.0.lerp(b.0, t), a.1 + (b.1 - a.1) * t);
+            out[count] = (a.0.lerp(b.0, t), std::array::from_fn(|plane| a.1[plane] + (b.1[plane] - a.1[plane]) * t));
             count += 1;
         }
     }
@@ -723,7 +721,7 @@ mod tests {
 
     fn rasterized(plan: Plan, triangles: [[Vec3; 3]; 2]) -> LightShadow {
         let positions = triangles.as_flattened();
-        let part = CasterPart { corners: 0..2, bounds: bounds_of(positions), clip_plane: None };
+        let part = CasterPart { corners: 0..2, bounds: bounds_of(positions), clip_planes: Vec::new() };
         LightShadow::rasterize(plan, &Casters { positions, corners: &[[0, 1, 2], [3, 4, 5]], parts: vec![part] }, 1)
     }
 

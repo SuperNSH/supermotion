@@ -1087,3 +1087,119 @@ fn hidden_and_offscreen_meshes_change_nothing_and_every_thread_count_agrees() ->
     }
     Ok(())
 }
+
+const SKIPS_FIRST_LIGHT: u128 = !1;
+
+fn painted(mut object: Object, paint: impl FnOnce(&mut Material)) -> Object {
+    if let Object::Mesh { material, .. } = &mut object {
+        paint(material);
+    }
+    object
+}
+
+fn half(image: &Image, right: bool) -> Vec<[u8; 4]> {
+    let middle = image.width / 2;
+    let columns = if right { middle..image.width } else { 0..middle };
+    (0..image.height).flat_map(|y| columns.clone().map(move |x| (x, y))).map(|(x, y)| pixel(image, x, y)).collect()
+}
+
+fn point_light(position: Vec3, intensity: f32) -> Light {
+    let mut lamp = Light::default();
+    lamp.kind = LightKind::Point;
+    lamp.position = position;
+    lamp.intensity = intensity;
+    lamp
+}
+
+#[test]
+fn a_light_for_one_sphere_leaves_the_other_as_if_it_were_not_there() -> Result<()> {
+    let sphere = |x: f32| solid("sphere", &[0.7], Mat4::from_translation(Vec3::new(x, 0.0, 0.0)), Vec4::ONE);
+    let skipped = painted(sphere(1.2)?, |material| material.set_light_mask(SKIPS_FIRST_LIGHT));
+    let mut scene = lit_scene(vec![sphere(-1.2)?, skipped]);
+    scene.lights = vec![ambient_light(0.2), point_light(Vec3::new(0.0, 1.0, 2.0), 12.0)];
+    let lit = render(&scene, 96, 64, 1)?;
+    assert_eq!(lit, render(&scene, 96, 64, 4)?);
+    scene.lights.pop();
+    let unlit = render(&scene, 96, 64, 1)?;
+    assert!(half(&lit, true) == half(&unlit, true), "the skipped sphere does not see the light");
+    assert!(half(&lit, false) != half(&unlit, false), "the other sphere does");
+    Ok(())
+}
+
+#[test]
+fn an_ambient_light_with_except_darkens_only_the_named_object() -> Result<()> {
+    let picture = |audience: &str| -> Result<Image> {
+        let cube = |x: f32, group: &str| {
+            format!(
+                r#"{{"kind":"mesh","geometry":"box","args":[1,1,1],"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,{x},0,0,1],"lightGroup":"{group}"}}"#
+            )
+        };
+        let json = format!(
+            r#"{{{CAMERA},"environment":"none","antialias":1,"lights":[{{"type":"ambient","color":[1,1,1],"intensity":0.6,"position":[0,5,0],"target":[0,0,0]{audience}}}],"objects":[{},{}]}}"#,
+            cube(-1.2, "a"),
+            cube(1.2, "b")
+        );
+        render(&parse_scene(&json, &mut NoTextures)?, 96, 64, 1)
+    };
+    let (plain, masked) = (picture("")?, picture(r#","except":"a""#)?);
+    let brightest = |image: &Image, right: bool| half(image, right).iter().map(|texel| texel[0]).max().unwrap_or(0);
+    assert!(brightest(&plain, false) > 100 && brightest(&masked, false) == 0, "the named object loses the light");
+    let kept = half(&plain, true).into_iter().zip(half(&masked, true));
+    let worst = kept.flat_map(|(a, b)| [0, 1, 2, 3].map(|channel| a[channel].abs_diff(b[channel]))).max();
+    assert!(worst <= Some(1), "the other object keeps it: {worst:?}");
+    Ok(())
+}
+
+fn box_shadow(cut: impl Fn(&mut Material)) -> Result<Image> {
+    let mut sun = Light::default();
+    sun.position = Vec3::new(3.0, 5.0, 2.0);
+    sun.intensity = 2.0;
+    let floor = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+    let caster = solid("box", &[0.8, 2.0, 0.8], Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)), RED)?;
+    let mut scene = lit_scene(vec![painted(caster, cut), solid("plane", &[10.0, 10.0], floor, Vec4::ONE)?]);
+    scene.lights = vec![sun, ambient_light(0.2)];
+    scene.shadows = true;
+    scene.camera.position = Vec3::new(0.0, 7.0, 0.01);
+    scene.camera.target = Vec3::ZERO;
+    let image = render(&scene, 96, 96, 1)?;
+    assert_eq!(image, render(&scene, 96, 96, 4)?);
+    Ok(image)
+}
+
+fn shaded_floor(image: &Image) -> usize {
+    let shaded = |texel: &&[u8; 4]| texel[3] == 255 && texel[0] < 140 && texel[0].abs_diff(texel[1]) < 8;
+    image.rgba.as_chunks::<4>().0.iter().filter(shaded).count()
+}
+
+#[test]
+fn clip_planes_cut_the_shadow_as_clip_plane_does() -> Result<()> {
+    let below_the_top = Vec4::new(0.0, -1.0, 0.0, 0.4);
+    let right_half = Vec4::new(1.0, 0.0, 0.0, 0.0);
+    let whole = box_shadow(|_| {})?;
+    let single = box_shadow(|material| material.clip_plane = Some(below_the_top))?;
+    let listed = box_shadow(|material| material.set_clip_planes(vec![below_the_top]))?;
+    assert!(single == listed, "one plane draws the same bytes from either prop");
+    let pair = box_shadow(|material| material.set_clip_planes(vec![below_the_top, right_half]))?;
+    let split = box_shadow(|material| {
+        material.clip_plane = Some(below_the_top);
+        material.set_clip_planes(vec![right_half]);
+    })?;
+    assert!(pair == split, "two planes draw the same bytes however they are given");
+    let areas = [&whole, &single, &pair].map(shaded_floor);
+    assert!(areas[0] > areas[1] && areas[1] > areas[2] && areas[2] > 0, "each plane shrinks the shadow: {areas:?}");
+    let gone = box_shadow(|material| material.set_clip_planes(vec![below_the_top, Vec4::new(0.0, 1.0, 0.0, -0.9)]))?;
+    assert_eq!(shaded_floor(&gone), 0, "a box cut away whole casts nothing");
+    Ok(())
+}
+
+#[test]
+fn a_fifth_plane_cuts_the_shadow_too() -> Result<()> {
+    let around = [Vec4::X, Vec4::NEG_X, Vec4::Z, Vec4::NEG_Z].map(|side| side + Vec4::W * 2.0);
+    let top = Vec4::new(0.0, -1.0, 0.0, 0.4);
+    let five = box_shadow(|material| {
+        material.clip_plane = Some(around[0]);
+        material.set_clip_planes(vec![around[1], around[2], around[3], top]);
+    })?;
+    assert!(five == box_shadow(|material| material.clip_plane = Some(top))?);
+    Ok(())
+}

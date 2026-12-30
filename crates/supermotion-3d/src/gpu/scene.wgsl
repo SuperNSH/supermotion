@@ -1,5 +1,5 @@
 const PI: f32 = 3.14159265358979;
-const MAX_LIGHTS: u32 = 32u;
+const MAX_LIGHTS: u32 = 128u;
 const MAX_SHADOW_LAYERS: u32 = 24u;
 const SHADOW_BIAS: f32 = 0.002;
 
@@ -62,9 +62,10 @@ struct Draw {
     extra: vec4f,
     triplanar: vec4f,
     subsurface: vec4f,
-    extra_clips: array<vec4f, 3>,
+    extra_clips: array<vec4f, 4>,
     extra_clip_info: vec4u,
     extra_params: vec4f,
+    light_mask: vec4u,
 }
 
 struct SurfaceMap {
@@ -251,7 +252,7 @@ fn clipped_by_plane(world: vec3f) -> bool {
     if (draw.flags.w & 1024u) != 0u && dot(draw.clip_plane.xyz, world) + draw.clip_plane.w < 0.0 {
         return true;
     }
-    let extra_count = min(draw.extra_clip_info.x, 3u);
+    let extra_count = min(draw.extra_clip_info.x, 4u);
     for (var i = 0u; i < extra_count; i++) {
         let p = draw.extra_clips[i];
         if dot(p.xyz, world) + p.w < 0.0 {
@@ -821,9 +822,16 @@ fn shadow_layer_factor(offset: vec3f, texel: f32, light: Light, index: i32, arra
     return 1.0 - light.shadow.w * (1.0 - raw);
 }
 
+fn light_reaches(index: u32) -> bool {
+    return (draw.light_mask[index >> 5u] & (1u << (index & 31u))) != 0u;
+}
+
 fn shadow_mask(position: vec3f, normal: vec3f) -> f32 {
     var mask = 1.0;
     for (var index = 0u; index < frame.info.x; index++) {
+        if !light_reaches(index) {
+            continue;
+        }
         let light = frame.lights[index];
         if light.shadow.x >= 0.0 {
             mask *= shadow_factor(position, normal, light);
@@ -1296,6 +1304,9 @@ fn shade(
     var color = vec3f(0.0);
     var indirect_diffuse = frame.ambient.xyz + light_map_contrib;
     for (var index = 0u; index < frame.info.x; index++) {
+        if !light_reaches(index) {
+            continue;
+        }
         let light = frame.lights[index];
         if light.kind.x > 2.5 {
             var area_visibility = 1.0;
@@ -1551,6 +1562,9 @@ fn subsurface_light(
     let through = exp2(-4.0 * thickness);
     var light_in = vec3f(0.0);
     for (var index = 0u; index < frame.info.x; index++) {
+        if !light_reaches(index) {
+            continue;
+        }
         let light = frame.lights[index];
         var to_light = light.vector.xyz;
         var radiance = light.radiance.xyz;
@@ -1731,6 +1745,9 @@ fn shade_no_coat(
     var color = vec3f(0.0);
     var indirect_diffuse = frame.ambient.xyz;
     for (var index = 0u; index < frame.info.x; index++) {
+        if !light_reaches(index) {
+            continue;
+        }
         let light = frame.lights[index];
         if light.kind.x > 2.5 {
             var area_visibility = 1.0;

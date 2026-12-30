@@ -48,7 +48,7 @@ fn blind_requests_keep_their_floor() {
 #[test]
 fn every_newer_feature_is_found_by_plain_words() {
     let (_, three, missed) = score("queries-features.json");
-    assert_eq!((three, missed), (55, Vec::new()));
+    assert_eq!((three, missed), (58, Vec::new()));
 }
 
 #[test]
@@ -204,7 +204,7 @@ fn words_scattered_over_a_request_do_not_report_a_missing_feature() {
 #[test]
 fn a_missing_feature_is_said_to_be_missing() {
     let needs = queries("queries-absent.json");
-    assert_eq!(needs.len(), 12);
+    assert_eq!(needs.len(), 13);
     for (need, _) in needs {
         let (status, text) = run(&[&need]);
         assert_eq!(status, Some(1), "{need}: {text}");

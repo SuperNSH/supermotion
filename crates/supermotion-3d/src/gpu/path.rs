@@ -581,6 +581,9 @@ pub(crate) fn explain_unsupported(
         return Some(super::PathFallbackReason::LightProbe);
     }
     for material in materials {
+        if material.light_mask() != u128::MAX {
+            return Some(super::PathFallbackReason::MaskedLights);
+        }
         if material.ao_map.is_some() {
             return Some(super::PathFallbackReason::AoMap);
         }

@@ -570,7 +570,7 @@
     "name": "Layer",
     "kind": "component",
     "one_line": "Wraps children with clip, matte, filters, outline, blend mode and opacity, applied together as one layer.",
-    "plain": ["blend this over that", "make a whole group see through", "cut an element with another", "put an outline around it"],
+    "plain": ["blend this over that", "make a whole group see through", "cut an element with another", "put an outline around it", "mask one scene with another"],
     "technical": ["compositing", "blend mode", "track matte"],
     "related": ["ClipTo", "Effects", "Glass"],
     "example": "<Layer opacity={0.6} blend=\"multiply\" style={{ width: 300 }}>{child}</Layer>"

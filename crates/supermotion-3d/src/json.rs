@@ -182,14 +182,26 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
     if let Some(lens) = &scene.lens {
         lens.check()?;
     }
+    let mut audiences = Vec::new();
     if let Some(lights) = root.get("lights").and_then(Value::as_array) {
         for value in lights {
-            let parsed = light(value)
+            let light_error = |error: Error| Error::new(format!("Light: {}", error.message()));
+            let mut parsed = light(value)
                 .and_then(|light| with_gobo(light, value, assets, &mut scene.gobos))
-                .map_err(|error| Error::new(format!("Light: {}", error.message())))?;
+                .map_err(light_error)?;
+            let audience = light_audience(value).map_err(light_error)?;
+            if audience.is_some() && parsed.kind == LightKind::Ambient {
+                parsed.kind = LightKind::Hemisphere { ground_color: parsed.color };
+            }
             scene.lights.push(parsed);
+            audiences.push(audience);
         }
     }
+    let masked = audiences.iter().any(Option::is_some);
+    if masked && scene.traced_path().is_some_and(|path| path.caustics) {
+        return Err(path::caustics_with_masked_light());
+    }
+    let mut grouped = Vec::new();
     if let Some(objects) = root.get("objects").and_then(Value::as_array) {
         scene.objects.reserve(objects.len());
         for (index, value) in objects.iter().enumerate() {
@@ -211,11 +223,66 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
             }
             let id = object_id(value).map_err(scene_error)?;
             scene.object_ids.resize(scene.objects.len(), id);
+            let groups = group_names(fields.get("lightGroup"), "lightGroup")
+                .map_err(|error| Error::new(format!("{}: {}", component_of(fields), error.message())))?;
+            grouped.push((start..scene.objects.len(), groups.unwrap_or_default()));
             model_lights(value, assets, &mut scene.lights)
                 .map_err(|error| Error::new(format!("Mesh: {}", error.message())))?;
         }
     }
+    if masked {
+        for (drawn, groups) in grouped {
+            let mask = light_mask(&scene.lights, &audiences, &groups);
+            for object in &mut scene.objects[drawn] {
+                if let Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } = object {
+                    material.set_light_mask(mask);
+                }
+            }
+        }
+    }
     Ok(scene)
+}
+
+struct Audience<'a> {
+    names: Vec<&'a str>,
+    except: bool,
+}
+
+fn group_names<'a>(value: Option<&'a Value>, what: &str) -> Result<Option<Vec<&'a str>>> {
+    let name = |value: &'a Value| {
+        value
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| Error::new(format!("{what} must be a name or a list of names")))
+    };
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(list)) => list.iter().map(name).collect::<Result<_>>().map(Some),
+        Some(value) => Ok(Some(vec![name(value)?])),
+    }
+}
+
+fn light_audience(value: &Value) -> Result<Option<Audience<'_>>> {
+    let fields = object(value, "light")?;
+    let only = group_names(fields.get("only"), "only")?;
+    let except = group_names(fields.get("except"), "except")?;
+    match (only, except) {
+        (Some(_), Some(_)) => Err(Error::new("give only or except, not both")),
+        (Some(names), None) => Ok(Some(Audience { names, except: false })),
+        (None, Some(names)) => Ok(Some(Audience { names, except: true })),
+        (None, None) => Ok(None),
+    }
+}
+
+fn light_mask(lights: &[Light], audiences: &[Option<Audience>], groups: &[&str]) -> u128 {
+    let misses = |audience: &Audience| audience.names.iter().any(|name| groups.contains(name)) == audience.except;
+    lights
+        .iter()
+        .zip(audiences)
+        .filter(|(light, _)| light.kind != LightKind::Ambient)
+        .zip(0u32..)
+        .filter(|((_, audience), _)| audience.as_ref().is_some_and(misses))
+        .fold(u128::MAX, |mask, (_, slot)| mask & !1u128.checked_shl(slot).unwrap_or(0))
 }
 
 fn scene_error(error: Error) -> Error {
@@ -5079,6 +5146,100 @@ mod tests {
             r#"{{{SCENE_HEAD},"objects":[{{"kind":"mesh","geometry":"chamferBox","args":[1.0,0.4,0.6,0.25],"matrix":{IDENTITY_M}}}]}}"#
         );
         assert!(parse_scene(&too_large, &mut StubAssets).is_err());
+        Ok(())
+    }
+
+    fn grouped_scene(lights: &[(&str, &str)], groups: &[&str], fields: &str) -> Result<Scene> {
+        let lights: Vec<String> = lights
+            .iter()
+            .map(|(kind, audience)| {
+                format!(
+                    r#"{{"type":"{kind}","color":[1,1,1],"intensity":1,"position":[0,3,0],"target":[0,0,0]{audience}}}"#
+                )
+            })
+            .collect();
+        let objects: Vec<String> = groups
+            .iter()
+            .map(|group| format!(r#"{{"kind":"mesh","geometry":"box","args":[1,1,1],"matrix":{IDENTITY_M}{group}}}"#))
+            .collect();
+        let camera = r#""camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100}"#;
+        let json = format!(
+            r#"{{{camera},"environment":"none","antialias":1,"lights":[{}],"objects":[{}]{fields}}}"#,
+            lights.join(","),
+            objects.join(",")
+        );
+        parse_scene(&json, &mut StubAssets)
+    }
+
+    fn masks(lights: &[(&str, &str)], groups: &[&str]) -> Result<Vec<u128>> {
+        let scene = grouped_scene(lights, groups, "")?;
+        let mask = |object: &Object| match object {
+            Object::Mesh { material, .. } => material.light_mask(),
+            _ => panic!("a mesh"),
+        };
+        Ok(scene.objects.iter().map(mask).collect())
+    }
+
+    const UNNAMED: &str = "";
+    const CAST: &str = r#","lightGroup":"cast""#;
+    const SET: &str = r#","lightGroup":["set","floor"]"#;
+    const SKIPS_FIRST: u128 = !1;
+
+    #[test]
+    fn only_and_except_pick_the_objects_a_light_reaches() -> Result<()> {
+        let groups = [UNNAMED, CAST, SET];
+        for (audience, wanted) in [
+            ("", [u128::MAX; 3]),
+            (r#","only":null,"except":null"#, [u128::MAX; 3]),
+            (r#","only":"cast""#, [SKIPS_FIRST, u128::MAX, SKIPS_FIRST]),
+            (r#","except":"cast""#, [u128::MAX, SKIPS_FIRST, u128::MAX]),
+            (r#","only":["cast","floor"]"#, [SKIPS_FIRST, u128::MAX, u128::MAX]),
+            (r#","except":["cast","floor"]"#, [u128::MAX, SKIPS_FIRST, SKIPS_FIRST]),
+            (r#","only":"nobody""#, [SKIPS_FIRST; 3]),
+        ] {
+            assert_eq!(masks(&[("point", audience)], &groups)?, wanted, "{audience}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_light_group_that_is_not_a_name_fails_naming_its_prop() {
+        for (audience, wanted) in [
+            (r#","only":"a","except":"b""#, "Light: give only or except, not both"),
+            (r#","only":"""#, "Light: only must be a name or a list of names"),
+            (r#","except":["a",""]"#, "Light: except must be a name or a list of names"),
+            (r#","only":3"#, "Light: only must be a name or a list of names"),
+        ] {
+            let error = masks(&[("point", audience)], &[CAST]).expect_err(audience);
+            assert_eq!(error.message(), wanted, "{audience}");
+        }
+        let error = masks(&[("point", "")], &[r#","lightGroup":"""#]).expect_err("an empty group name");
+        assert_eq!(error.message(), "Mesh: lightGroup must be a name or a list of names");
+    }
+
+    #[test]
+    fn a_mask_names_the_slot_of_a_light_among_all_but_plain_ambient_ones() -> Result<()> {
+        let only = r#","only":"cast""#;
+        let lights = [("ambient", ""), ("hemisphere", ""), ("directional", ""), ("point", only)];
+        assert_eq!(masks(&lights, &[UNNAMED, CAST])?, [!(1 << 2), u128::MAX]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_ambient_light_with_an_audience_takes_a_slot_as_an_even_hemisphere() -> Result<()> {
+        let lights = [("ambient", r#","except":"cast""#), ("point", "")];
+        let scene = grouped_scene(&lights, &[CAST], "")?;
+        assert_eq!(scene.lights[0].kind, LightKind::Hemisphere { ground_color: Vec3::ONE });
+        assert_eq!(masks(&lights, &[CAST, UNNAMED])?, [SKIPS_FIRST, u128::MAX]);
+        Ok(())
+    }
+
+    #[test]
+    fn caustics_refuse_a_light_with_an_audience() -> Result<()> {
+        let quality = r#","quality":{"mode":"path","caustics":true}"#;
+        let error = grouped_scene(&[("point", r#","only":"cast""#)], &[CAST], quality).expect_err("a masked light");
+        assert_eq!(error.message(), "Scene3D: caustics does not support a Light with only or except");
+        grouped_scene(&[("point", "")], &[CAST], quality)?;
         Ok(())
     }
 }

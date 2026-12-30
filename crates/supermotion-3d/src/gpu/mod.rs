@@ -32,11 +32,11 @@ use crate::render::{
     reflection_matrix, reflector_plane, reflector_quad, render_path_with, render_scenes, sprite_material, sprite_quad,
 };
 use crate::scene::{
-    AlphaMode, Blending, Dof, Environment, Fog, Instance, LensBend, LightKind, MAX_GOBOS, MAX_LIGHTS, MAX_SHADER_MAPS,
-    MAX_SHADER_UNIFORMS, Material, Mesh, Object, Output, OutputColorSpace, PathTrace, PostFx, Scene, ShaderMaterial,
-    ShaderUniformKind, ShadowMapType, Ssao, StencilFunc, StencilOp, StencilState, Texture, TextureFilter, TextureWrap,
-    ToneMapping, check_clip_plane, check_lights, check_points, check_sprite, check_transform, linear_to_srgb,
-    rect_area_basis,
+    AlphaMode, Blending, Dof, Environment, Fog, Instance, LensBend, LightKind, MAX_CLIP_PLANES, MAX_GOBOS, MAX_LIGHTS,
+    MAX_SHADER_MAPS, MAX_SHADER_UNIFORMS, Material, Mesh, Object, Output, OutputColorSpace, PathTrace, PostFx, Scene,
+    ShaderMaterial, ShaderUniformKind, ShadowMapType, Ssao, StencilFunc, StencilOp, StencilState, Texture,
+    TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_lights, check_points, check_sprite,
+    check_transform, linear_to_srgb, rect_area_basis,
 };
 use crate::shade::project;
 use crate::shadow::{self, DepthBias, MAX_LAYERS};
@@ -72,6 +72,7 @@ pub enum PathFallbackReason {
     AoMap,
     UnsupportedObject,
     FrameTooLarge { width: u32, height: u32 },
+    MaskedLights,
     DeviceUnsupported,
     SceneBuildUnsupported,
     RayQueryFallback,
@@ -98,6 +99,7 @@ impl std::fmt::Display for PathFallbackReason {
             Self::FrameTooLarge { width, height } => {
                 write!(f, "frame {width}x{height} exceeds GPU path buffer limits")
             }
+            Self::MaskedLights => write!(f, "a Light has only or except"),
             Self::DeviceUnsupported => write!(f, "GPU device limits do not support path tracing"),
             Self::SceneBuildUnsupported => write!(f, "scene could not be built for GPU path tracing"),
             Self::RayQueryFallback => write!(f, "EXPERIMENTAL_RAY_QUERY unavailable; using software BVH"),
@@ -114,7 +116,8 @@ const LIGHT_BYTES: usize = 96;
 const SHADOW_LAYER_BYTES: u64 = 64;
 const FRAME_HEAD_BYTES: usize = 64 + 16 + 16 + 16 * 9 + 16 + 16 + 16 + 16 + 16;
 const SHADOWS_OFFSET: usize = FRAME_HEAD_BYTES;
-const LIGHTS_OFFSET: usize = SHADOWS_OFFSET + 96 * MAX_LAYERS;
+const SHADOW_LAYER_FRAME_BYTES: usize = 96;
+const LIGHTS_OFFSET: usize = SHADOWS_OFFSET + SHADOW_LAYER_FRAME_BYTES * MAX_LAYERS;
 const FRAME_TAIL_OFFSET: usize = LIGHTS_OFFSET + LIGHT_BYTES * MAX_LIGHTS;
 const FRAME_TAIL_BYTES: usize = 64 + 16 + 16 + 32;
 const FRAME_BYTES: usize = FRAME_TAIL_OFFSET + FRAME_TAIL_BYTES;
@@ -125,7 +128,7 @@ const DEPTH_STENCIL: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStenc
 const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const VERTEX_FLOATS: usize = 17;
 const INSTANCE_FLOATS: usize = 29;
-const DRAW_BYTES: u64 = 560;
+const DRAW_BYTES: u64 = 592;
 const SURFACE_MAP_BYTES: usize = 48;
 const SHADER_PARAMS_BYTES: u64 = 16 + 16 * (MAX_SHADER_MAPS as u64) * 2 + 16 * MAX_SHADER_UNIFORMS as u64;
 const MAX_CUSTOM_PIPELINES: usize = 64;
@@ -551,6 +554,7 @@ struct Targets {
     radiance: wgpu::TextureView,
     multisampled: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
+    sampled_depth: wgpu::TextureView,
 }
 
 #[derive(Clone)]
@@ -560,7 +564,8 @@ struct TargetEntry {
     multisampled_retained: Option<wgpu::TextureView>,
     depth_transient: Option<wgpu::TextureView>,
     depth_retained: Option<wgpu::TextureView>,
-    depth_stencil: Option<wgpu::TextureView>,
+    depth_stencil: Option<(wgpu::TextureView, wgpu::TextureView)>,
+    sampled_with_stencil: bool,
 }
 
 #[derive(Clone)]
@@ -4425,7 +4430,7 @@ impl GpuRenderer {
         let refracts = prepared.refraction_levels.is_some();
         let depth_read = dof_active || prepared.ssao_bytes.is_some() || ssr_active || !prepared.volumes.is_empty();
         let target_key = (width * factor, height * factor, samples);
-        let Targets { radiance: radiance_view, multisampled, depth, .. } =
+        let Targets { radiance: radiance_view, multisampled, depth, sampled_depth } =
             lane.targets(&self.device, target_key, refracts, depth_read, prepared.has_stencil);
         let mut reflect_groups: Vec<wgpu::BindGroup> = Vec::with_capacity(prepared.reflectors.len());
         for (index, reflector) in prepared.reflectors.iter().enumerate() {
@@ -4563,7 +4568,10 @@ impl GpuRenderer {
                             load: wgpu::LoadOp::Clear(1.0),
                             store: wgpu::StoreOp::Discard,
                         }),
-                        stencil_ops: None,
+                        stencil_ops: prepared.has_stencil.then_some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
                     }),
                     timestamp_writes: None,
                     occlusion_query_set: None,
@@ -4575,6 +4583,7 @@ impl GpuRenderer {
                     for transparent in [false, true] {
                         let mut active: Option<PipelineKey> = None;
                         let mut active_custom: Option<usize> = None;
+                        let mut active_stencil_ref: Option<u32> = None;
                         let mut bound_mesh: Option<usize> = None;
                         for (draw_idx, (draw, group)) in prepared.draws.iter().zip(&draw_groups).enumerate() {
                             if draw.pipeline.is_transparent() != transparent
@@ -4606,6 +4615,12 @@ impl GpuRenderer {
                                 pass.set_pipeline(&prepared.reflect_pipelines[&draw.pipeline_key]);
                                 active = Some(draw.pipeline_key);
                                 active_custom = None;
+                            }
+                            if let Some(sref) = draw.stencil_ref
+                                && active_stencil_ref != Some(sref)
+                            {
+                                pass.set_stencil_reference(sref);
+                                active_stencil_ref = Some(sref);
                             }
                             let bind_group = group.as_ref().unwrap_or(default_group);
                             record(
@@ -4980,11 +4995,11 @@ impl GpuRenderer {
                 );
             }
             let depth_1x = if samples > 1 {
-                let resolved = self.resolve_depth(encoder, lane, target_key, &depth, full_size);
+                let resolved = self.resolve_depth(encoder, lane, target_key, &sampled_depth, full_size);
                 resolved_depth_1x = Some(resolved.clone());
                 resolved
             } else {
-                depth.clone()
+                sampled_depth.clone()
             };
             let ssao_occ = lane.ssao_occ(&self.device, full_size);
             let occ_group = lane.ssao_occ_group(self, target_key, &depth_1x);
@@ -5038,10 +5053,10 @@ impl GpuRenderer {
         if !prepared.volumes.is_empty() {
             let depth_1x = if samples > 1 {
                 resolved_depth_1x
-                    .get_or_insert_with(|| self.resolve_depth(encoder, lane, target_key, &depth, full_size))
+                    .get_or_insert_with(|| self.resolve_depth(encoder, lane, target_key, &sampled_depth, full_size))
                     .clone()
             } else {
-                depth.clone()
+                sampled_depth.clone()
             };
             let gpu = (&self.device, &self.queue);
             self.volume_pass().encode(
@@ -5068,10 +5083,10 @@ impl GpuRenderer {
             }
             let depth_1x = if samples > 1 {
                 resolved_depth_1x
-                    .get_or_insert_with(|| self.resolve_depth(encoder, lane, target_key, &depth, full_size))
+                    .get_or_insert_with(|| self.resolve_depth(encoder, lane, target_key, &sampled_depth, full_size))
                     .clone()
             } else {
-                depth.clone()
+                sampled_depth.clone()
             };
             let ssr_view = lane.ssr_radiance(&self.device, full_size);
             let ssr_group = lane.ssr_group(self, target_key, &depth_1x, &radiance_view);
@@ -5104,9 +5119,10 @@ impl GpuRenderer {
         };
         let post_radiance = if let Some(dof_bytes) = &prepared.dof {
             let depth_1x = if samples > 1 {
-                resolved_depth_1x.unwrap_or_else(|| self.resolve_depth(encoder, lane, target_key, &depth, full_size))
+                resolved_depth_1x
+                    .unwrap_or_else(|| self.resolve_depth(encoder, lane, target_key, &sampled_depth, full_size))
             } else {
-                depth.clone()
+                sampled_depth.clone()
             };
             let dof_buf = lane.dof_buffer(&self.device).clone();
             lane.write_buffer(&self.device, &self.queue, encoder, self.direct_mappable_ring, &dof_buf, dof_bytes);
@@ -5943,11 +5959,11 @@ fn nsh_fs_focus(input: VertexOut, @builtin(front_facing) front_facing: bool) -> 
     out
 }
 
-fn compose_point_wgsl(shader: &ShaderMaterial, attr_names: &[String]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(shader.wgsl.len() + 3072);
-    out.push_str(
-        r#"struct nsh_Frame {
+fn custom_bindings_wgsl() -> String {
+    let shadows = SHADOW_LAYER_FRAME_BYTES / 16 * MAX_LAYERS;
+    let lights = LIGHT_BYTES / 16 * MAX_LIGHTS;
+    format!(
+        r#"struct nsh_Frame {{
     view_projection: mat4x4f,
     eye: vec4f,
     ambient: vec4f,
@@ -5957,14 +5973,14 @@ fn compose_point_wgsl(shader: &ShaderMaterial, attr_names: &[String]) -> String 
     fog_params: vec4f,
     reflect_clip: vec4f,
     lens: vec4f,
-    shadows: array<vec4f, 144>,
-    lights: array<vec4f, 192>,
+    shadows: array<vec4f, {shadows}>,
+    lights: array<vec4f, {lights}>,
     clip_planes: array<vec4f, 4>,
     clip_info: vec4u,
     clip_params: vec4f,
-}
+}}
 
-struct nsh_Draw {
+struct nsh_Draw {{
     model: mat4x4f,
     normal: mat4x4f,
     color: vec4f,
@@ -5989,17 +6005,23 @@ struct nsh_Draw {
     dispersion: vec4f,
     triplanar: vec4f,
     subsurface: vec4f,
-    extra_clips: array<vec4f, 3>,
+    extra_clips: array<vec4f, {MAX_CLIP_PLANES}>,
     extra_clip_info: vec4u,
     extra_params: vec4f,
-}
+}}
 
 @group(0) @binding(0) var<uniform> nsh_frame: nsh_Frame;
 @group(1) @binding(0) var<uniform> nsh_draw: nsh_Draw;
 @group(1) @binding(1) var nsh_albedo_map: texture_2d<f32>;
 @group(1) @binding(2) var nsh_albedo_sampler: sampler;
-"#,
-    );
+"#
+    )
+}
+
+fn compose_point_wgsl(shader: &ShaderMaterial, attr_names: &[String]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(shader.wgsl.len() + 3072);
+    out.push_str(&custom_bindings_wgsl());
     push_params_struct(&mut out, shader);
     out.push_str("@group(2) @binding(0) var<uniform> params: nsh_Params;\n");
     push_shader_map_bindings(&mut out, shader, "nsh_transform_uv");
@@ -6083,7 +6105,7 @@ fn nsh_clipped_by_scene(world: vec3f) -> bool {
     if (nsh_draw.flags.w & 1024u) != 0u && dot(nsh_draw.clip_plane.xyz, world) + nsh_draw.clip_plane.w < 0.0 {
         return true;
     }
-    let extra_count = min(nsh_draw.extra_clip_info.x, 3u);
+    let extra_count = min(nsh_draw.extra_clip_info.x, 4u);
     for (var i = 0u; i < extra_count; i = i + 1u) {
         let p = nsh_draw.extra_clips[i];
         if dot(p.xyz, world) + p.w < 0.0 {
@@ -6225,60 +6247,7 @@ fn compose_custom_wgsl(shader: &ShaderMaterial) -> String {
         return compose_point_wgsl(shader, point_attrs);
     }
     let mut out = String::with_capacity(shader.wgsl.len() + 3072);
-    out.push_str(
-        r#"struct nsh_Frame {
-    view_projection: mat4x4f,
-    eye: vec4f,
-    ambient: vec4f,
-    sh: array<vec4f, 9>,
-    info: vec4u,
-    fog: vec4f,
-    fog_params: vec4f,
-    reflect_clip: vec4f,
-    lens: vec4f,
-    shadows: array<vec4f, 144>,
-    lights: array<vec4f, 192>,
-    clip_planes: array<vec4f, 4>,
-    clip_info: vec4u,
-    clip_params: vec4f,
-}
-
-struct nsh_Draw {
-    model: mat4x4f,
-    normal: mat4x4f,
-    color: vec4f,
-    emissive: vec4f,
-    surface: vec4f,
-    coat: vec4f,
-    sheen: vec4f,
-    iridescence: vec4f,
-    uv_repeat_0: vec4f,
-    uv_repeat_1: vec4f,
-    uv_xform_albedo: vec4f,
-    uv_xform_emissive: vec4f,
-    uv_xform_normal: vec4f,
-    uv_xform_roughness: vec4f,
-    uv_xform_ao: vec4f,
-    flags: vec4u,
-    clip_plane: vec4f,
-    transmission: vec4f,
-    attenuation: vec4f,
-    aniso: vec4f,
-    specular: vec4f,
-    dispersion: vec4f,
-    triplanar: vec4f,
-    subsurface: vec4f,
-    extra_clips: array<vec4f, 3>,
-    extra_clip_info: vec4u,
-    extra_params: vec4f,
-}
-
-@group(0) @binding(0) var<uniform> nsh_frame: nsh_Frame;
-@group(1) @binding(0) var<uniform> nsh_draw: nsh_Draw;
-@group(1) @binding(1) var nsh_albedo_map: texture_2d<f32>;
-@group(1) @binding(2) var nsh_albedo_sampler: sampler;
-"#,
-    );
+    out.push_str(&custom_bindings_wgsl());
     push_params_struct(&mut out, shader);
     out.push_str("@group(2) @binding(0) var<uniform> params: nsh_Params;\n");
     push_shader_map_bindings(&mut out, shader, "nsh_transform_uv");
@@ -6369,7 +6338,7 @@ fn nsh_clipped_by_scene(world: vec3f) -> bool {
     if (nsh_draw.flags.w & 1024u) != 0u && dot(nsh_draw.clip_plane.xyz, world) + nsh_draw.clip_plane.w < 0.0 {
         return true;
     }
-    let extra_count = min(nsh_draw.extra_clip_info.x, 3u);
+    let extra_count = min(nsh_draw.extra_clip_info.x, 4u);
     for (var i = 0u; i < extra_count; i = i + 1u) {
         let p = nsh_draw.extra_clips[i];
         if dot(p.xyz, world) + p.w < 0.0 {
@@ -7224,6 +7193,7 @@ impl Lane {
                     depth_transient: None,
                     depth_retained: None,
                     depth_stencil: None,
+                    sampled_with_stencil: false,
                 },
             );
         }
@@ -7257,38 +7227,40 @@ impl Lane {
                     .clone()
             }
         });
-        let depth = if has_stencil {
+        if depth_read && entry.sampled_with_stencil != has_stencil {
+            entry.sampled_with_stencil = has_stencil;
+            self.dof_groups.clear();
+            self.ssao_depth_groups.clear();
+            self.ssao_occ_groups.clear();
+            self.ssao_blur_groups.clear();
+            self.ssr_groups.clear();
+        }
+        let (depth, sampled_depth) = if has_stencil {
             entry
                 .depth_stencil
                 .get_or_insert_with(|| {
-                    depth_target(
-                        device,
-                        "supermotion-3d depth stencil",
-                        width,
-                        height,
-                        samples,
-                        refracts || depth_read,
-                        false,
-                        DEPTH_STENCIL,
-                    )
-                })
-                .clone()
-        } else if refracts || depth_read {
-            entry
-                .depth_retained
-                .get_or_insert_with(|| {
-                    depth_target(device, "supermotion-3d depth", width, height, samples, true, false, DEPTH)
+                    let label = "supermotion-3d depth stencil";
+                    let depth = depth_target(device, label, width, height, samples, true, false, DEPTH_STENCIL);
+                    let sampled = depth.texture().create_view(&wgpu::TextureViewDescriptor {
+                        aspect: wgpu::TextureAspect::DepthOnly,
+                        ..Default::default()
+                    });
+                    (depth, sampled)
                 })
                 .clone()
         } else {
-            entry
-                .depth_transient
-                .get_or_insert_with(|| {
+            let depth = if refracts || depth_read {
+                entry.depth_retained.get_or_insert_with(|| {
+                    depth_target(device, "supermotion-3d depth", width, height, samples, true, false, DEPTH)
+                })
+            } else {
+                entry.depth_transient.get_or_insert_with(|| {
                     depth_target(device, "supermotion-3d depth", width, height, samples, false, true, DEPTH)
                 })
-                .clone()
+            };
+            (depth.clone(), depth.clone())
         };
-        Targets { radiance: entry.radiance.clone(), multisampled, depth }
+        Targets { radiance: entry.radiance.clone(), multisampled, depth, sampled_depth }
     }
 
     fn staging_belt(&mut self, device: &wgpu::Device, direct_mappable_ring: bool) -> &mut wgpu::util::StagingBelt {
@@ -9558,7 +9530,8 @@ fn same_surface_maps(a: &Material, b: &Material) -> bool {
 }
 
 fn same_material(a: &Material, b: &Material) -> bool {
-    same_opt_tex(&a.texture, &b.texture)
+    a.light_mask() == b.light_mask()
+        && same_opt_tex(&a.texture, &b.texture)
         && same_opt_tex(&a.matcap, &b.matcap)
         && same_opt_tex(&a.emissive_map, &b.emissive_map)
         && same_opt_tex(&a.normal_map, &b.normal_map)
@@ -10164,7 +10137,8 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
     draw.f32s(&uv_xform(material.normal_map.as_ref()));
     draw.f32s(&uv_xform(material.roughness_map.as_ref()));
     draw.f32s(&uv_xform(material.ao_map.as_ref()));
-    let primary_clip = material.clip_plane.or_else(|| material.clip_planes().first().copied());
+    let mut clips = material.every_clip_plane().map(normalize_plane);
+    let primary_clip = clips.next();
     let bits = u32::from(material.texture.is_some())
         | (u32::from(mirrored) << 1)
         | (u32::from(!material.receive_shadow) << 2)
@@ -10188,7 +10162,7 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         | (u32::from(material.matcap.is_some()) << 24)
         | (u32::from(material.triplanar.is_some()) << 25);
     draw.u32s(&[mode, u32::from(material.wireframe), u32::from(material.double_sided), bits]);
-    draw.vec4(primary_clip.map_or(Vec4::ZERO, normalize_plane));
+    draw.vec4(primary_clip.unwrap_or(Vec4::ZERO));
     draw.f32s(&[
         material.transmission,
         material.ior,
@@ -10208,16 +10182,11 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
     ]);
     draw.f32s(&[material.triplanar.unwrap_or(0.0), 0.0, 0.0, 0.0]);
     draw.vec4(material.subsurface_color.extend(material.subsurface));
-    let extra_start = usize::from(material.clip_plane.is_some());
     let mut extra_count = 0u32;
-    for slot in 0..3 {
-        let plane = material.clip_planes().get(slot + if extra_start == 0 { 1 } else { 0 }).copied();
-        if let Some(plane) = plane {
-            draw.vec4(normalize_plane(plane));
-            extra_count += 1;
-        } else {
-            draw.vec4(Vec4::ZERO);
-        }
+    for _ in 0..MAX_CLIP_PLANES {
+        let plane = clips.next();
+        extra_count += u32::from(plane.is_some());
+        draw.vec4(plane.unwrap_or(Vec4::ZERO));
     }
     let flip_y_flags = flip_y_flag(material.texture.as_ref(), 0)
         | flip_y_flag(glow_slot, 1)
@@ -10226,6 +10195,8 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         | flip_y_flag(material.ao_map.as_ref(), 4);
     draw.u32s(&[extra_count, u32::from(material.dithering()), flip_y_flags, 0]);
     draw.f32s(&[material.light_map_intensity(), 0.0, 0.0, 0.0]);
+    let mask = material.light_mask();
+    draw.u32s(&[mask as u32, (mask >> 32) as u32, (mask >> 64) as u32, (mask >> 96) as u32]);
 }
 
 fn normalize_plane(plane: Vec4) -> Vec4 {
@@ -12789,5 +12760,31 @@ mod tests {
             attributes: Vec::new(),
         });
         assert_eq!(super::explain_scene_gpu_path(&scene, settings), Some(super::PathFallbackReason::UnsupportedObject));
+        let mut material = Material::default();
+        material.set_light_mask(!1);
+        let mesh = Arc::new(primitive("box", &[1.0, 1.0, 1.0]).expect("a primitive"));
+        scene.objects = vec![Object::Mesh { mesh, matrix: Mat4::IDENTITY, material }];
+        assert_eq!(super::explain_scene_gpu_path(&scene, settings), Some(super::PathFallbackReason::MaskedLights));
+    }
+
+    #[test]
+    fn the_shaders_and_the_frame_agree_on_the_uniform_layout() {
+        let layout = |source: &str, name: &str| {
+            let module = wgpu::naga::front::wgsl::parse_str(source).expect("the shader parses");
+            let structure = module.types.iter().map(|(_, kind)| kind).find(|kind| kind.name.as_deref() == Some(name));
+            let Some(wgpu::naga::TypeInner::Struct { members, span }) = structure.map(|kind| &kind.inner) else {
+                panic!("no struct {name}")
+            };
+            let offsets: Vec<_> = members.iter().map(|member| (member.name.clone(), member.offset)).collect();
+            (offsets, *span as usize)
+        };
+        let (scene, custom) = (include_str!("scene.wgsl"), super::custom_bindings_wgsl());
+        let (frame, frame_span) = layout(scene, "Frame");
+        let (custom_frame, _) = layout(&custom, "nsh_Frame");
+        assert_eq!(frame_span, super::FRAME_BYTES);
+        assert_eq!(custom_frame, frame[..custom_frame.len()]);
+        assert_eq!(layout(scene, "Draw").1, super::DRAW_BYTES as usize);
+        let guaranteed = wgpu::Limits::downlevel_defaults().max_uniform_buffer_binding_size;
+        assert!(super::FRAME_BYTES as u64 <= guaranteed);
     }
 }
