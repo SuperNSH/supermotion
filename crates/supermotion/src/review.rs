@@ -266,14 +266,14 @@ fn focus(source: &Source, frames: Option<&TimeRange>, total: u32, fps: f64) -> R
         None => Ok(FrameRange { start: 0, end: total - 1 }),
         Some(range) => match range.span() {
             Some(span) => span.resolve(total, fps),
-            None => Loader::open(source, None)?.resolve(|timeline| range.resolve(timeline)),
+            None => Loader::open(source, source.fps)?.resolve(|timeline| range.resolve(timeline)),
         },
     }
 }
 
 fn at_frames(source: &Source, list: &TimeList, total: u32, fps: f64) -> Result<Vec<u32>, Error> {
     let mut frames = if list.uses_scenes() {
-        Loader::open(source, None)?.resolve(|timeline| list.resolve(timeline))?
+        Loader::open(source, source.fps)?.resolve(|timeline| list.resolve(timeline))?
     } else {
         list.resolve(&Timeline::new(fps, total, &[]))?
     };
@@ -834,7 +834,7 @@ fn audio_findings(clips: &[AudioClip], assets: &AssetResolver, duration: f64, fp
             }
             continue;
         }
-        let source_end = clip.trim_end_s.unwrap_or(info.duration);
+        let source_end = clip.trim_end_s.map_or(info.duration, |end| end.min(info.duration));
         let muted =
             clip.volume <= 0.0 || (!clip.envelope.is_empty() && clip.envelope.iter().all(|(_, gain)| *gain <= 0.0));
         if muted {
@@ -848,7 +848,7 @@ fn audio_findings(clips: &[AudioClip], assets: &AssetResolver, duration: f64, fp
                 .with_node(clip.src.clone()),
             );
         }
-        match decode_mono(&path, SILENCE_RATE) {
+        let audible = match decode_mono(&path, SILENCE_RATE) {
             Ok(pcm) => {
                 let rate = f64::from(pcm.sample_rate);
                 let first = ((clip.trim_start_s * rate) as usize).min(pcm.samples.len());
@@ -868,14 +868,22 @@ fn audio_findings(clips: &[AudioClip], assets: &AssetResolver, duration: f64, fp
                         .with_node(clip.src.clone()),
                     );
                 }
+                !muted && peak >= SILENT_PEAK
             }
             Err(error) => {
                 findings.push(unreadable(error.into()));
                 continue;
             }
-        }
+        };
         if clip.looped {
-            any_looped = true;
+            if audible {
+                match clip.end_s {
+                    Some(sequence_end) => {
+                        latest = Some(latest.map_or(sequence_end, |value| value.max(sequence_end)));
+                    }
+                    None => any_looped = true,
+                }
+            }
             continue;
         }
         let mut end = clip.start_s + (source_end - clip.trim_start_s).max(0.0) / playback_rate(clip);
@@ -900,7 +908,9 @@ fn audio_findings(clips: &[AudioClip], assets: &AssetResolver, duration: f64, fp
                 .with_fix(past_end_fix(clip, duration, end, fps)),
             );
         }
-        latest = Some(latest.map_or(end, |value| value.max(end)));
+        if audible {
+            latest = Some(latest.map_or(end, |value| value.max(end)));
+        }
     }
     if let Some(end) = latest
         && !any_looped
@@ -3589,6 +3599,58 @@ mount(() => <Composition id="wipe" width={200} height={100} fps={10} durationInF
         let audible = AudioClip { volume: 1.0, ..clip };
         findings.clear();
         audio_findings(&[audible], &assets, 1.0, 10.0, &mut findings);
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn trim_end_past_media_duration_and_silent_or_bounded_loops_report_accurately() {
+        let has_ffmpeg = std::process::Command::new(nsh_media::ffprobe_binary())
+            .arg("-version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !has_ffmpeg {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        sine_wav(&dir.path().join("tone.wav"));
+        let assets = AssetResolver::new(dir.path(), &[]).expect("assets");
+        let base = AudioClip {
+            src: "tone.wav".to_owned(),
+            start_s: 0.0,
+            end_s: None,
+            trim_start_s: 0.0,
+            trim_end_s: None,
+            volume: 1.0,
+            envelope: Vec::new(),
+            looped: false,
+            from_video: false,
+            pan: 0.0,
+            playback_rate: 1.0,
+            pitch_semitones: 0.0,
+            lowpass_hz: None,
+            highpass_hz: None,
+            effects: None,
+        };
+        let mut findings = Vec::new();
+        let trimmed = AudioClip { trim_end_s: Some(5.0), ..base.clone() };
+        audio_findings(&[trimmed], &assets, 1.0, 10.0, &mut findings);
+        assert!(findings.is_empty(), "{findings:?}");
+
+        findings.clear();
+        let muted_loop = AudioClip { volume: 0.0, looped: true, ..base.clone() };
+        audio_findings(&[base.clone(), muted_loop], &assets, 5.0, 10.0, &mut findings);
+        let codes: Vec<&str> = findings.iter().map(|finding| finding.code).collect();
+        assert_eq!(codes, vec![W_AUDIO_SILENT, W_AUDIO_SHORT]);
+
+        findings.clear();
+        let early_loop = AudioClip { looped: true, end_s: Some(2.0), ..base.clone() };
+        audio_findings(&[early_loop], &assets, 5.0, 10.0, &mut findings);
+        let codes: Vec<&str> = findings.iter().map(|finding| finding.code).collect();
+        assert_eq!(codes, vec![W_AUDIO_SHORT]);
+
+        findings.clear();
+        let unbounded_loop = AudioClip { looped: true, ..base };
+        audio_findings(&[unbounded_loop], &assets, 5.0, 10.0, &mut findings);
         assert!(findings.is_empty(), "{findings:?}");
     }
 

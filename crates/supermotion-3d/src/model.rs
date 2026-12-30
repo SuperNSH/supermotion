@@ -8,6 +8,7 @@ use crate::geometry::{SubdivisionPlan, Topology, topology};
 use crate::ik::{LookAt, Reach, about, bend, check_chain, check_weight, turn, two_bone};
 use crate::json::{ModelPart, PartNames};
 use crate::scene::{AlphaMode, Camera, Light, LightKind, Material, Mesh, Texture};
+use crate::surface_maps::SurfaceMap;
 
 pub struct ModelAsset {
     pub(crate) nodes: Vec<AssetNode>,
@@ -115,6 +116,7 @@ pub(crate) enum TextureSlot {
     Normal,
     Emissive,
     Occlusion,
+    Surface(SurfaceMap),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -151,8 +153,10 @@ pub(crate) enum PointerTarget {
     LightInnerCone(usize),
     LightOuterCone(usize),
     CameraFov(usize),
+    CameraAspectRatio(usize),
     CameraNear(usize),
     CameraFar(usize),
+    CameraOrthoXmag(usize),
     CameraOrthoYmag(usize),
 }
 
@@ -671,6 +675,22 @@ impl ModelAsset {
                 }
             }
         }
+        for layer in layers.iter().filter(|layer| layer.additive && layer.weight > 0.0) {
+            let motion = self.motion(layer.clip)?;
+            if motion.pointers.is_empty() {
+                continue;
+            }
+            let time = motion.time(layer.seconds, layer.looping);
+            for channel in &motion.pointers {
+                let reference = channel.sample(0.0);
+                let delta = (channel.sample(time) - reference) * layer.weight;
+                if let Some((_, held, _)) = out.iter_mut().find(|(target, _, _)| *target == channel.target) {
+                    *held += delta;
+                } else {
+                    out.push((channel.target, reference + delta, layer.weight));
+                }
+            }
+        }
         Ok(out.into_iter().map(|(target, value, _)| (target, value)).collect())
     }
 
@@ -1170,14 +1190,14 @@ impl PointerChannel {
 }
 
 fn texture_slot_mut(material: &mut Material, slot: TextureSlot) -> Option<&mut Texture> {
-    let field = match slot {
-        TextureSlot::BaseColor => &mut material.texture,
-        TextureSlot::MetallicRoughness => &mut material.roughness_map,
-        TextureSlot::Normal => &mut material.normal_map,
-        TextureSlot::Emissive => &mut material.emissive_map,
-        TextureSlot::Occlusion => &mut material.ao_map,
-    };
-    field.as_mut().map(Arc::make_mut)
+    match slot {
+        TextureSlot::BaseColor => material.texture.as_mut().map(Arc::make_mut),
+        TextureSlot::MetallicRoughness => material.roughness_map.as_mut().map(Arc::make_mut),
+        TextureSlot::Normal => material.normal_map.as_mut().map(Arc::make_mut),
+        TextureSlot::Emissive => material.emissive_map.as_mut().map(Arc::make_mut),
+        TextureSlot::Occlusion => material.ao_map.as_mut().map(Arc::make_mut),
+        TextureSlot::Surface(map) => material.surface_maps.as_mut().map(Arc::make_mut)?.get_mut(map).map(Arc::make_mut),
+    }
 }
 
 fn apply_material_pointers(
@@ -1329,31 +1349,53 @@ fn apply_light_pointers(light: &mut Light, light_idx: usize, pointers: &[(Pointe
 }
 
 fn apply_camera_pointers(camera: &mut Camera, cam_idx: usize, pointers: &[(PointerTarget, Vec4)]) {
+    let mut new_near: Option<f32> = None;
+    let mut new_far: Option<f32> = None;
     for &(target, value) in pointers {
         match target {
             PointerTarget::CameraFov(idx) if idx == cam_idx => {
                 let deg = value.x.to_degrees();
-                if deg > 0.0 && deg < 180.0 {
+                if deg.is_finite() && deg > 0.0 && deg < 180.0 {
                     camera.fov_y_degrees = deg;
                 }
             }
-            PointerTarget::CameraNear(idx) if idx == cam_idx => {
-                if value.x > 0.0 {
-                    camera.near = value.x;
+            PointerTarget::CameraAspectRatio(idx) if idx == cam_idx => {
+                if value.x.is_finite() && value.x > 0.0 {
+                    camera.aspect_ratio = Some(value.x);
                 }
             }
+            PointerTarget::CameraNear(idx) if idx == cam_idx => {
+                new_near = Some(value.x);
+            }
             PointerTarget::CameraFar(idx) if idx == cam_idx => {
-                if value.x > camera.near {
-                    camera.far = value.x;
+                new_far = Some(value.x);
+            }
+            PointerTarget::CameraOrthoXmag(idx) if idx == cam_idx => {
+                let width = 2.0 * value.x.abs();
+                if width.is_finite() && width > 0.0 {
+                    camera.ortho_width = Some(width);
                 }
             }
             PointerTarget::CameraOrthoYmag(idx) if idx == cam_idx => {
                 let height = 2.0 * value.x.abs();
-                if height > 0.0 {
+                if height.is_finite() && height > 0.0 {
                     camera.ortho_height = Some(height);
                 }
             }
             _ => {}
+        }
+    }
+    if new_near.is_some() || new_far.is_some() {
+        let near = new_near.unwrap_or(camera.near);
+        let far = new_far.unwrap_or(camera.far);
+        let near_valid = if camera.ortho_height.is_some() {
+            near.is_finite() && near >= 0.0
+        } else {
+            near.is_finite() && near > 0.0
+        };
+        if near_valid && far.is_finite() && far > near {
+            camera.near = near;
+            camera.far = far;
         }
     }
 }

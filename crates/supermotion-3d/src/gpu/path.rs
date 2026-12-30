@@ -952,6 +952,58 @@ fn upload_env_texture(device: &wgpu::Device, queue: &wgpu::Queue, env_map: Optio
     tex.create_view(&Default::default())
 }
 
+type AccelKey = ([u8; 32], [u8; 32]);
+
+fn hash_pod_slice<T: Pod>(items: &[T]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(items.len() as u64).to_le_bytes());
+    hasher.update(bytemuck::cast_slice(items));
+    *hasher.finalize().as_bytes()
+}
+
+fn hash_world_faces(world: &World) -> ([u8; 32], [u8; 32], usize) {
+    let mut faces_hasher = blake3::Hasher::new();
+    let mut topo_hasher = blake3::Hasher::new();
+    let mut face_count = 0usize;
+    for part in &world.parts {
+        let slice = &world.corners[part.corners.clone()];
+        if slice.is_empty() {
+            continue;
+        }
+        face_count += slice.len();
+        let raw: &[u8] = bytemuck::cast_slice(slice);
+        faces_hasher.update(&part.material.to_le_bytes());
+        faces_hasher.update(&(slice.len() as u64).to_le_bytes());
+        faces_hasher.update(raw);
+        topo_hasher.update(raw);
+    }
+    let count_bytes = (face_count as u64).to_le_bytes();
+    faces_hasher.update(&count_bytes);
+    topo_hasher.update(&count_bytes);
+    (*faces_hasher.finalize().as_bytes(), *topo_hasher.finalize().as_bytes(), face_count)
+}
+
+fn hash_world_vertices(world: &World) -> ([u8; 32], [u8; 32]) {
+    let mut pos_hasher = blake3::Hasher::new();
+    pos_hasher.update(&(world.positions.len() as u64).to_le_bytes());
+    for p in &world.positions {
+        let arr = p.to_array();
+        pos_hasher.update(bytemuck::bytes_of(&arr));
+    }
+    let positions_hash = *pos_hasher.finalize().as_bytes();
+    let mut vert_hasher = blake3::Hasher::new();
+    vert_hasher.update(&positions_hash);
+    vert_hasher.update(&(world.attributes.len() as u64).to_le_bytes());
+    for a in &world.attributes {
+        let raw = [
+            a.normal.x, a.normal.y, a.normal.z, a.uv.x, a.uv.y, a.uv1.x, a.uv1.y, a.color.x, a.color.y, a.color.z,
+            a.color.w,
+        ];
+        vert_hasher.update(bytemuck::bytes_of(&raw));
+    }
+    (positions_hash, *vert_hasher.finalize().as_bytes())
+}
+
 struct PooledBuffer {
     buffer: wgpu::Buffer,
     cap: u64,
@@ -1052,6 +1104,13 @@ struct PathBufferPool {
     rt_blas: Option<RtBlas>,
     rt_tlas: Option<wgpu::Tlas>,
     rt_group: Option<wgpu::BindGroup>,
+    faces_hash: Option<[u8; 32]>,
+    verts_hash: Option<[u8; 32]>,
+    mats_hash: Option<[u8; 32]>,
+    lights_hash: Option<[u8; 32]>,
+    hemi_hash: Option<[u8; 32]>,
+    sw_bvh_state: Option<(AccelKey, bool)>,
+    rt_accel_state: Option<AccelKey>,
 }
 
 impl PathBufferPool {
@@ -1103,6 +1162,13 @@ impl PathBufferPool {
             rt_blas: None,
             rt_tlas: None,
             rt_group: None,
+            faces_hash: None,
+            verts_hash: None,
+            mats_hash: None,
+            lights_hash: None,
+            hemi_hash: None,
+            sw_bvh_state: None,
+            rt_accel_state: None,
         }
     }
 }
@@ -1371,29 +1437,10 @@ impl GpuPathTracer {
         inputs: &PathTraceInputs<'_>,
     ) -> Result<u64> {
         let PathTraceInputs { world, materials, scene, lens, size: (width, height), settings } = *inputs;
-        let faces: Vec<GpuFace> = world
-            .parts
-            .iter()
-            .flat_map(|part| {
-                world.corners[part.corners.clone()].iter().map(|&[v0, v1, v2]| GpuFace {
-                    v0,
-                    v1,
-                    v2,
-                    material: part.material,
-                })
-            })
-            .collect();
-        let vertices: Vec<GpuVertex> = (0..world.positions.len() as u32)
-            .map(|index| {
-                let v = world.vertex(index);
-                GpuVertex {
-                    position: v.world.extend(0.0).to_array(),
-                    normal: v.normal.extend(0.0).to_array(),
-                    color: v.color.to_array(),
-                    uv_uv1: [v.uv.x, v.uv.y, v.uv1.x, v.uv1.y],
-                }
-            })
-            .collect();
+        let (faces_hash, topo_hash, face_count) = hash_world_faces(world);
+        let (positions_hash, verts_hash) = hash_world_vertices(world);
+        let accel_key = (topo_hash, positions_hash);
+        let vertex_count = world.positions.len();
 
         let textures = collect_textures(materials);
         let tex_keys: Vec<TexKey> = textures.iter().map(|(k, _)| *k).collect();
@@ -1450,9 +1497,9 @@ impl GpuPathTracer {
         let max_buffer = device.limits().max_buffer_size;
 
         let use_rt = self.rt.is_some()
-            && !faces.is_empty()
-            && !vertices.is_empty()
-            && faces.len() <= device.limits().max_blas_primitive_count as usize;
+            && face_count > 0
+            && vertex_count > 0
+            && face_count <= device.limits().max_blas_primitive_count as usize;
 
         let accum_changed = PooledBuffer::ensure(
             &mut pool.accum,
@@ -1469,51 +1516,112 @@ impl GpuPathTracer {
 
         let storage_rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         let verts_usage = if self.rt.is_some() { storage_rw | wgpu::BufferUsages::BLAS_INPUT } else { storage_rw };
-        let faces_changed = PooledBuffer::upload(
-            &mut pool.faces_buf,
-            device,
-            queue,
-            "supermotion-3d path faces",
-            &faces,
-            storage_rw,
-            max_storage,
-        )?;
-        let verts_changed = PooledBuffer::upload(
-            &mut pool.verts_buf,
-            device,
-            queue,
-            "supermotion-3d path vertices",
-            &vertices,
-            verts_usage,
-            max_storage,
-        )?;
-        let mats_changed = PooledBuffer::upload(
-            &mut pool.mats_buf,
-            device,
-            queue,
-            "supermotion-3d path materials",
-            &gpu_materials,
-            storage_rw,
-            max_storage,
-        )?;
-        let lights_changed = PooledBuffer::upload(
-            &mut pool.lights_buf,
-            device,
-            queue,
-            "supermotion-3d path lights",
-            &gpu_lights,
-            storage_rw,
-            max_storage,
-        )?;
-        let hemi_changed = PooledBuffer::upload(
-            &mut pool.hemi_buf,
-            device,
-            queue,
-            "supermotion-3d path hemispheres",
-            &hemispheres,
-            storage_rw,
-            max_storage,
-        )?;
+        let faces_changed = if pool.faces_hash == Some(faces_hash) && pool.faces_buf.is_some() {
+            false
+        } else {
+            pool.faces_hash = None;
+            let faces: Vec<GpuFace> = world
+                .parts
+                .iter()
+                .flat_map(|part| {
+                    world.corners[part.corners.clone()].iter().map(|&[v0, v1, v2]| GpuFace {
+                        v0,
+                        v1,
+                        v2,
+                        material: part.material,
+                    })
+                })
+                .collect();
+            let changed = PooledBuffer::upload(
+                &mut pool.faces_buf,
+                device,
+                queue,
+                "supermotion-3d path faces",
+                &faces,
+                storage_rw,
+                max_storage,
+            )?;
+            pool.faces_hash = Some(faces_hash);
+            changed
+        };
+        let verts_changed = if pool.verts_hash == Some(verts_hash) && pool.verts_buf.is_some() {
+            false
+        } else {
+            pool.verts_hash = None;
+            let vertices: Vec<GpuVertex> = (0..vertex_count as u32)
+                .map(|index| {
+                    let v = world.vertex(index);
+                    GpuVertex {
+                        position: v.world.extend(0.0).to_array(),
+                        normal: v.normal.extend(0.0).to_array(),
+                        color: v.color.to_array(),
+                        uv_uv1: [v.uv.x, v.uv.y, v.uv1.x, v.uv1.y],
+                    }
+                })
+                .collect();
+            let changed = PooledBuffer::upload(
+                &mut pool.verts_buf,
+                device,
+                queue,
+                "supermotion-3d path vertices",
+                &vertices,
+                verts_usage,
+                max_storage,
+            )?;
+            pool.verts_hash = Some(verts_hash);
+            changed
+        };
+        let mats_hash = hash_pod_slice(&gpu_materials);
+        let mats_changed = if pool.mats_hash == Some(mats_hash) && pool.mats_buf.is_some() {
+            false
+        } else {
+            pool.mats_hash = None;
+            let changed = PooledBuffer::upload(
+                &mut pool.mats_buf,
+                device,
+                queue,
+                "supermotion-3d path materials",
+                &gpu_materials,
+                storage_rw,
+                max_storage,
+            )?;
+            pool.mats_hash = Some(mats_hash);
+            changed
+        };
+        let lights_hash = hash_pod_slice(&gpu_lights);
+        let lights_changed = if pool.lights_hash == Some(lights_hash) && pool.lights_buf.is_some() {
+            false
+        } else {
+            pool.lights_hash = None;
+            let changed = PooledBuffer::upload(
+                &mut pool.lights_buf,
+                device,
+                queue,
+                "supermotion-3d path lights",
+                &gpu_lights,
+                storage_rw,
+                max_storage,
+            )?;
+            pool.lights_hash = Some(lights_hash);
+            changed
+        };
+        let hemi_hash = hash_pod_slice(&hemispheres);
+        let hemi_changed = if pool.hemi_hash == Some(hemi_hash) && pool.hemi_buf.is_some() {
+            false
+        } else {
+            pool.hemi_hash = None;
+            let changed = PooledBuffer::upload(
+                &mut pool.hemi_buf,
+                device,
+                queue,
+                "supermotion-3d path hemispheres",
+                &hemispheres,
+                storage_rw,
+                max_storage,
+            )?;
+            pool.hemi_hash = Some(hemi_hash);
+            changed
+        };
         let common_changed =
             accum_changed || faces_changed || verts_changed || mats_changed || lights_changed || hemi_changed;
 
@@ -1523,60 +1631,74 @@ impl GpuPathTracer {
 
         if use_rt {
             has_bvh = true;
-            let rt_indices: Vec<u32> = faces.iter().flat_map(|face| [face.v0, face.v1, face.v2]).collect();
-            let index_count = rt_indices.len() as u32;
-            let vertex_count = vertices.len() as u32;
-            PooledBuffer::upload(
-                &mut pool.rt_indices_buf,
-                device,
-                queue,
-                "supermotion-3d path rt indices",
-                &rt_indices,
-                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::BLAS_INPUT,
-                max_buffer,
-            )?;
-            let needs_blas =
-                pool.rt_blas.as_ref().is_none_or(|blas| blas.vertex_cap < vertex_count || blas.index_cap < index_count);
-            if needs_blas {
-                let vertex_cap = vertex_count.next_power_of_two().max(64);
-                let index_cap = index_count.next_power_of_two().max(192);
-                let cap_desc = wgpu::BlasTriangleGeometrySizeDescriptor {
-                    vertex_format: wgpu::VertexFormat::Float32x3,
-                    vertex_count: vertex_cap,
-                    index_format: Some(wgpu::IndexFormat::Uint32),
-                    index_count: Some(index_cap),
-                    flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
-                };
-                let blas = device.create_blas(
-                    &wgpu::CreateBlasDescriptor {
-                        label: Some("supermotion-3d path blas"),
+            let rt_hit = pool.rt_accel_state == Some(accel_key)
+                && pool.rt_blas.is_some()
+                && pool.rt_tlas.is_some()
+                && pool.rt_indices_buf.is_some();
+            let mut tlas_created = false;
+            if !rt_hit {
+                pool.rt_accel_state = None;
+                let rt_indices: Vec<u32> = world
+                    .parts
+                    .iter()
+                    .flat_map(|part| world.corners[part.corners.clone()].iter().flat_map(|&[v0, v1, v2]| [v0, v1, v2]))
+                    .collect();
+                let index_count = rt_indices.len() as u32;
+                let vertex_count = vertex_count as u32;
+                PooledBuffer::upload(
+                    &mut pool.rt_indices_buf,
+                    device,
+                    queue,
+                    "supermotion-3d path rt indices",
+                    &rt_indices,
+                    wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::BLAS_INPUT,
+                    max_buffer,
+                )?;
+                let needs_blas = pool
+                    .rt_blas
+                    .as_ref()
+                    .is_none_or(|blas| blas.vertex_cap < vertex_count || blas.index_cap < index_count);
+                if needs_blas {
+                    let vertex_cap = vertex_count.next_power_of_two().max(64);
+                    let index_cap = index_count.next_power_of_two().max(192);
+                    let cap_desc = wgpu::BlasTriangleGeometrySizeDescriptor {
+                        vertex_format: wgpu::VertexFormat::Float32x3,
+                        vertex_count: vertex_cap,
+                        index_format: Some(wgpu::IndexFormat::Uint32),
+                        index_count: Some(index_cap),
+                        flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+                    };
+                    let blas = device.create_blas(
+                        &wgpu::CreateBlasDescriptor {
+                            label: Some("supermotion-3d path blas"),
+                            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+                        },
+                        wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![cap_desc] },
+                    );
+                    pool.rt_blas = Some(RtBlas { blas, vertex_cap, index_cap });
+                }
+                tlas_created = pool.rt_tlas.is_none();
+                let tlas = pool.rt_tlas.get_or_insert_with(|| {
+                    device.create_tlas(&wgpu::CreateTlasDescriptor {
+                        label: Some("supermotion-3d path tlas"),
+                        max_instances: 1,
                         flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
                         update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-                    },
-                    wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![cap_desc] },
-                );
-                pool.rt_blas = Some(RtBlas { blas, vertex_cap, index_cap });
+                    })
+                });
+                let blas = &pool.rt_blas.as_ref().expect("blas created").blas;
+                let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+                tlas[0] = Some(wgpu::TlasInstance::new(blas, identity, 0, 0xFF));
+                rt_size_desc = Some(wgpu::BlasTriangleGeometrySizeDescriptor {
+                    vertex_format: wgpu::VertexFormat::Float32x3,
+                    vertex_count,
+                    index_format: Some(wgpu::IndexFormat::Uint32),
+                    index_count: Some(index_count),
+                    flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+                });
+                rt_build_needed = true;
             }
-            let tlas_created = pool.rt_tlas.is_none();
-            let tlas = pool.rt_tlas.get_or_insert_with(|| {
-                device.create_tlas(&wgpu::CreateTlasDescriptor {
-                    label: Some("supermotion-3d path tlas"),
-                    max_instances: 1,
-                    flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                    update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-                })
-            });
-            let blas = &pool.rt_blas.as_ref().expect("blas created").blas;
-            let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-            tlas[0] = Some(wgpu::TlasInstance::new(blas, identity, 0, 0xFF));
-            rt_size_desc = Some(wgpu::BlasTriangleGeometrySizeDescriptor {
-                vertex_format: wgpu::VertexFormat::Float32x3,
-                vertex_count,
-                index_format: Some(wgpu::IndexFormat::Uint32),
-                index_count: Some(index_count),
-                flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
-            });
-            rt_build_needed = true;
             if common_changed || tlas_created || pool.rt_group.is_none() {
                 let rt = self.rt.as_ref().expect("rt pipeline");
                 pool.rt_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1616,65 +1738,79 @@ impl GpuPathTracer {
                 }));
             }
         } else {
-            let bvh = Bvh::new(
-                faces
+            let bvh_hit = pool.sw_bvh_state.is_some_and(|(key, _)| key == accel_key)
+                && pool.nodes_buf.is_some()
+                && pool.tris_buf.is_some();
+            let (nodes_changed, tris_changed) = if bvh_hit {
+                has_bvh = pool.sw_bvh_state.expect("sw bvh").1;
+                (false, false)
+            } else {
+                pool.sw_bvh_state = None;
+                let bvh = Bvh::new(
+                    world
+                        .parts
+                        .iter()
+                        .flat_map(|part| {
+                            world.corners[part.corners.clone()].iter().map(|&[v0, v1, v2]| {
+                                [
+                                    world.positions[v0 as usize],
+                                    world.positions[v1 as usize],
+                                    world.positions[v2 as usize],
+                                ]
+                            })
+                        })
+                        .collect(),
+                );
+                let depth = bvh.max_depth();
+                if depth > GPU_BVH_STACK_CAP {
+                    return Err(Error::new(format!(
+                        "Scene3D: BVH depth {depth} exceeds GPU traversal stack capacity {GPU_BVH_STACK_CAP}"
+                    )));
+                }
+                has_bvh = !bvh.nodes().is_empty();
+                let bvh_nodes: Vec<GpuBvhNode> = bvh
+                    .nodes()
                     .iter()
-                    .map(|face| {
-                        [
-                            world.positions[face.v0 as usize],
-                            world.positions[face.v1 as usize],
-                            world.positions[face.v2 as usize],
-                        ]
+                    .map(|node| GpuBvhNode {
+                        low: node.low.to_array(),
+                        first: node.first,
+                        high: node.high.to_array(),
+                        count: node.count,
                     })
-                    .collect(),
-            );
-            let depth = bvh.max_depth();
-            if depth > GPU_BVH_STACK_CAP {
-                return Err(Error::new(format!(
-                    "Scene3D: BVH depth {depth} exceeds GPU traversal stack capacity {GPU_BVH_STACK_CAP}"
-                )));
-            }
-            has_bvh = !bvh.nodes().is_empty();
-            let bvh_nodes: Vec<GpuBvhNode> = bvh
-                .nodes()
-                .iter()
-                .map(|node| GpuBvhNode {
-                    low: node.low.to_array(),
-                    first: node.first,
-                    high: node.high.to_array(),
-                    count: node.count,
-                })
-                .collect();
-            let bvh_tris: Vec<GpuBvhTri> = bvh
-                .triangles()
-                .iter()
-                .map(|tri| GpuBvhTri {
-                    a: tri.a.to_array(),
-                    tri_idx: tri.id,
-                    ab: tri.ab.to_array(),
-                    pad0: 0,
-                    ac: tri.ac.to_array(),
-                    pad1: 0,
-                })
-                .collect();
-            let nodes_changed = PooledBuffer::upload(
-                &mut pool.nodes_buf,
-                device,
-                queue,
-                "supermotion-3d path bvh nodes",
-                &bvh_nodes,
-                storage_rw,
-                max_storage,
-            )?;
-            let tris_changed = PooledBuffer::upload(
-                &mut pool.tris_buf,
-                device,
-                queue,
-                "supermotion-3d path bvh tris",
-                &bvh_tris,
-                storage_rw,
-                max_storage,
-            )?;
+                    .collect();
+                let bvh_tris: Vec<GpuBvhTri> = bvh
+                    .triangles()
+                    .iter()
+                    .map(|tri| GpuBvhTri {
+                        a: tri.a.to_array(),
+                        tri_idx: tri.id,
+                        ab: tri.ab.to_array(),
+                        pad0: 0,
+                        ac: tri.ac.to_array(),
+                        pad1: 0,
+                    })
+                    .collect();
+                let nodes_changed = PooledBuffer::upload(
+                    &mut pool.nodes_buf,
+                    device,
+                    queue,
+                    "supermotion-3d path bvh nodes",
+                    &bvh_nodes,
+                    storage_rw,
+                    max_storage,
+                )?;
+                let tris_changed = PooledBuffer::upload(
+                    &mut pool.tris_buf,
+                    device,
+                    queue,
+                    "supermotion-3d path bvh tris",
+                    &bvh_tris,
+                    storage_rw,
+                    max_storage,
+                )?;
+                pool.sw_bvh_state = Some((accel_key, has_bvh));
+                (nodes_changed, tris_changed)
+            };
             if common_changed || nodes_changed || tris_changed || pool.trace_group.is_none() {
                 pool.trace_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("supermotion-3d path tracer"),
@@ -1876,6 +2012,7 @@ impl GpuPathTracer {
                     };
                     let tlas = pool.rt_tlas.as_ref().expect("tlas");
                     encoder.build_acceleration_structures([&blas_entry], [tlas]);
+                    pool.rt_accel_state = Some(accel_key);
                     rt_build_needed = false;
                 }
                 {
@@ -2041,14 +2178,17 @@ impl GpuPathTracer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("supermotion-3d path render") });
         let accum_bytes = self.trace_into_pool(pool, device, queue, Some(&mut encoder), inputs)?;
         let max_buffer = device.limits().max_buffer_size;
-        PooledBuffer::ensure(
+        if let Err(err) = PooledBuffer::ensure(
             &mut pool.readback,
             device,
             "supermotion-3d path readback",
             accum_bytes,
             wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             max_buffer,
-        )?;
+        ) {
+            pool.rt_accel_state = None;
+            return Err(err);
+        }
         let accum = &pool.accum.as_ref().expect("accum").buffer;
         let readback = &pool.readback.as_ref().expect("readback").buffer;
         encoder.copy_buffer_to_buffer(accum, 0, readback, 0, accum_bytes);
@@ -2448,5 +2588,31 @@ mod tests {
         .expect("rt device");
         assert!(ray_query_supported(&device));
         run_parity_suite(&device, &queue, "hw-rt");
+    }
+
+    #[test]
+    fn path_geometry_hashes_invalidate_on_pose_attribute_and_material_changes() {
+        let mesh = primitive("box", &[1.0, 1.0, 1.0]).expect("box");
+        let build = |matrix: Mat4, mat_idx: u32, tint: Vec4| {
+            let mut world = World::default();
+            world.add_mesh(&mesh, &matrix, false, tint, mat_idx, true).expect("add");
+            world
+        };
+        let base = build(Mat4::IDENTITY, 0, Vec4::ONE);
+        let same = build(Mat4::IDENTITY, 0, Vec4::ONE);
+        assert_eq!(hash_world_faces(&base), hash_world_faces(&same));
+        assert_eq!(hash_world_vertices(&base), hash_world_vertices(&same));
+
+        let moved = build(Mat4::from_translation(Vec3::new(0.01, 0.0, 0.0)), 0, Vec4::ONE);
+        assert_ne!(hash_world_vertices(&base).0, hash_world_vertices(&moved).0);
+        assert_ne!(hash_world_vertices(&base).1, hash_world_vertices(&moved).1);
+
+        let tinted = build(Mat4::IDENTITY, 0, Vec4::new(0.5, 1.0, 1.0, 1.0));
+        assert_eq!(hash_world_vertices(&base).0, hash_world_vertices(&tinted).0);
+        assert_ne!(hash_world_vertices(&base).1, hash_world_vertices(&tinted).1);
+
+        let re_mat = build(Mat4::IDENTITY, 1, Vec4::ONE);
+        assert_ne!(hash_world_faces(&base).0, hash_world_faces(&re_mat).0);
+        assert_eq!(hash_world_faces(&base).1, hash_world_faces(&re_mat).1);
     }
 }

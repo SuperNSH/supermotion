@@ -133,6 +133,10 @@ impl SurfaceMaps {
         self.0[map as usize].as_ref()
     }
 
+    pub(crate) fn get_mut(&mut self, map: SurfaceMap) -> Option<&mut Arc<Texture>> {
+        self.0[map as usize].as_mut()
+    }
+
     pub fn set(&mut self, map: SurfaceMap, texture: Option<Arc<Texture>>) {
         self.0[map as usize] = texture;
     }

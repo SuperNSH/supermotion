@@ -205,9 +205,20 @@ impl std::str::FromStr for TimePoint {
 }
 
 fn looks_numeric(text: &str) -> bool {
+    if text.is_empty() || text.contains(char::is_whitespace) {
+        return false;
+    }
     let stem = ["ms", "s", "%"].iter().find_map(|unit| text.strip_suffix(unit)).unwrap_or(text);
-    text.starts_with(|character: char| character.is_ascii_digit() || matches!(character, '-' | '+' | '.'))
-        || stem.parse::<f64>().is_ok()
+    if stem.parse::<f64>().is_ok() {
+        return true;
+    }
+    let body = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let numeric_end = body
+        .find(|character: char| !(character.is_ascii_digit() || matches!(character, '.' | ':')))
+        .unwrap_or(body.len());
+    let (head, tail) = body.split_at(numeric_end);
+    head.bytes().any(|byte| byte.is_ascii_digit())
+        && tail.bytes().all(|byte| byte.is_ascii_alphabetic() || byte == b'%')
 }
 
 fn parse_offset(text: &str) -> Option<Offset> {
@@ -350,16 +361,39 @@ impl std::str::FromStr for TimeRange {
             }
             return Ok(range);
         }
-        if let Some((start, end)) = text.split_once('-')
-            && let (Ok(first), Ok(last)) = (start.trim().parse::<u32>(), end.trim().parse::<u32>())
-        {
-            if last < first {
-                return Err(format!("{text:?} ends before it starts"));
+        if let Some((start, end)) = text.split_once('-') {
+            let (start, end) = (start.trim(), end.trim());
+            if is_plain_frame(start)
+                && is_plain_frame(end)
+                && let (Ok(first), Ok(last)) = (start.parse::<u32>(), end.parse::<u32>())
+            {
+                if last < first {
+                    return Err(format!("{text:?} ends before it starts"));
+                }
+                return Ok(Self::Span(
+                    Some(TimePoint::At(Offset::Frame(first))),
+                    Some(TimePoint::At(Offset::Frame(last))),
+                ));
             }
-            return Ok(Self::Span(Some(TimePoint::At(Offset::Frame(first))), Some(TimePoint::At(Offset::Frame(last)))));
+            if let (Some(first), Some(last)) = (parse_offset(start), parse_offset(end)) {
+                let ordered = match (first, last) {
+                    (Offset::Seconds(a), Offset::Seconds(b)) | (Offset::Percent(a), Offset::Percent(b)) => Some(b >= a),
+                    _ => None,
+                };
+                if let Some(valid) = ordered {
+                    if !valid {
+                        return Err(format!("{text:?} ends before it starts"));
+                    }
+                    return Ok(Self::Span(Some(TimePoint::At(first)), Some(TimePoint::At(last))));
+                }
+            }
         }
         Ok(Self::Only(text.parse()?))
     }
+}
+
+fn is_plain_frame(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) && !(text.len() > 1 && text.starts_with('0'))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -604,6 +638,17 @@ mod tests {
             assert!(text.parse::<TimePoint>().is_err(), "{text} is refused");
         }
         assert_eq!("Act 1".parse::<TimePoint>(), Ok(TimePoint::Scene(SceneRef::Name("Act 1".to_owned(), 0), None)));
+        assert_eq!(
+            "3D Intro".parse::<TimePoint>(),
+            Ok(TimePoint::Scene(SceneRef::Name("3D Intro".to_owned(), 0), None))
+        );
+        assert_eq!(
+            "2024-05".parse::<TimeRange>(),
+            Ok(TimeRange::Only(TimePoint::Scene(SceneRef::Name("2024-05".to_owned(), 0), None)))
+        );
+        assert_eq!(range("10-20"), (10, 20));
+        assert_eq!(range("1s-2s"), (30, 60));
+        assert!("2s-1s".parse::<TimeRange>().is_err());
     }
 
     #[test]

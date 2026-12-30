@@ -1,19 +1,13 @@
 use serde_json::{Map, Value};
 
-use super::{Rule, Scene, list, over_disc, refused, whole};
+use super::{
+    Rule, Scene, list, over_disc, refused,
+    smoke::{parallel_chunks, worker_count},
+    whole,
+};
 use crate::Error;
 
 pub(super) const FIELDS: &[&str] = &["birth", "survive", "wrap"];
-
-const PARALLEL_CELLS: usize = 131_072;
-const MAX_WORKERS: usize = 8;
-
-fn worker_count(width: usize, height: usize) -> usize {
-    if width * height < PARALLEL_CELLS {
-        return 1;
-    }
-    std::thread::available_parallelism().map_or(1, |count| count.get()).min(MAX_WORKERS).min(height)
-}
 
 pub(super) struct Life {
     birth: u16,
@@ -131,13 +125,8 @@ impl Life {
         } else {
             let band_rows = height.div_ceil(workers);
             let band_words = band_rows * words_per_row;
-            std::thread::scope(|scope| {
-                for (index, dst) in next.chunks_mut(band_words).enumerate() {
-                    let start_row = index * band_rows;
-                    scope.spawn(move || {
-                        step_row_band(now, dst, width, height, words_per_row, start_row, birth, survive, wrap);
-                    });
-                }
+            parallel_chunks(next, band_words, |index, dst| {
+                step_row_band(now, dst, width, height, words_per_row, index * band_rows, birth, survive, wrap);
             });
         }
         std::mem::swap(&mut self.now, &mut self.next);

@@ -1,4 +1,4 @@
-use super::{RADIANCE, TONE_BYTES, init_buffer};
+use super::{RADIANCE, TONE_BYTES};
 use crate::rays::{Beam, GLOW_RADIUS};
 
 pub(super) const RAYS_BYTES: usize = 32;
@@ -19,6 +19,14 @@ pub(super) fn uniform(beam: Beam) -> [u8; RAYS_BYTES] {
         *bytes = word.to_le_bytes();
     }
     out
+}
+
+#[derive(Default)]
+pub(super) struct RayState {
+    tone_buffer: Option<wgpu::Buffer>,
+    rays_buffer: Option<wgpu::Buffer>,
+    march_group: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    add_group: Option<(wgpu::TextureView, wgpu::BindGroup)>,
 }
 
 pub(super) struct RayPasses {
@@ -131,25 +139,41 @@ impl RayPasses {
 
     pub(super) fn encode(
         &self,
-        device: &wgpu::Device,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
         encoder: &mut wgpu::CommandEncoder,
+        state: &mut RayState,
         (tone, rays): &([u8; TONE_BYTES], [u8; RAYS_BYTES]),
         env: &wgpu::BindGroup,
         radiance: &wgpu::TextureView,
         beams: &wgpu::TextureView,
     ) {
-        let buffer = |contents: &[u8]| {
-            init_buffer(
-                device,
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("supermotion-3d god rays"),
-                    contents,
-                    usage: wgpu::BufferUsages::UNIFORM,
-                },
-            )
-        };
-        let tone_buffer = buffer(tone);
-        let rays_buffer = (!self.use_immediates).then(|| buffer(rays));
+        let tone_buffer = state
+            .tone_buffer
+            .get_or_insert_with(|| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("supermotion-3d god rays tone"),
+                    size: TONE_BYTES as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+            .clone();
+        queue.write_buffer(&tone_buffer, 0, tone);
+        let rays_buffer = (!self.use_immediates).then(|| {
+            let buffer = state
+                .rays_buffer
+                .get_or_insert_with(|| {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("supermotion-3d god rays"),
+                        size: RAYS_BYTES as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    })
+                })
+                .clone();
+            queue.write_buffer(&buffer, 0, rays);
+            buffer
+        });
         let group = |layout, entries: &[wgpu::BindGroupEntry<'_>]| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("supermotion-3d god rays"),
@@ -157,28 +181,42 @@ impl RayPasses {
                 entries,
             })
         };
-        let march = if let Some(rays_buffer) = &rays_buffer {
-            group(
-                &self.layout,
-                &[
-                    wgpu::BindGroupEntry { binding: 0, resource: tone_buffer.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
-                    wgpu::BindGroupEntry { binding: 4, resource: rays_buffer.as_entire_binding() },
-                ],
-            )
-        } else {
-            group(
-                &self.layout,
-                &[
-                    wgpu::BindGroupEntry { binding: 0, resource: tone_buffer.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
-                ],
-            )
+        let march = match &state.march_group {
+            Some((held, cached)) if held == radiance => cached.clone(),
+            _ => {
+                let built = if let Some(rays_buffer) = &rays_buffer {
+                    group(
+                        &self.layout,
+                        &[
+                            wgpu::BindGroupEntry { binding: 0, resource: tone_buffer.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
+                            wgpu::BindGroupEntry { binding: 4, resource: rays_buffer.as_entire_binding() },
+                        ],
+                    )
+                } else {
+                    group(
+                        &self.layout,
+                        &[
+                            wgpu::BindGroupEntry { binding: 0, resource: tone_buffer.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
+                        ],
+                    )
+                };
+                state.march_group = Some((radiance.clone(), built.clone()));
+                built
+            }
         };
-        let add = group(
-            &self.add_layout,
-            &[wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(beams) }],
-        );
+        let add = match &state.add_group {
+            Some((held, cached)) if held == beams => cached.clone(),
+            _ => {
+                let built = group(
+                    &self.add_layout,
+                    &[wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(beams) }],
+                );
+                state.add_group = Some((beams.clone(), built.clone()));
+                built
+            }
+        };
         let passes = [
             (beams, &self.march, &march, Some(env), wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), true),
             (radiance, &self.add, &add, None, wgpu::LoadOp::Load, false),

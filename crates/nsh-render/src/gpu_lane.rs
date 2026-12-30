@@ -1,4 +1,3 @@
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::collections::VecDeque;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::atomic::AtomicBool;
@@ -30,6 +29,7 @@ use crate::{
 const RESOURCE_CACHE_BYTES: usize = 512 << 20;
 const POOLED_TEXTURES: usize = 16;
 const POOLED_SHADER_TARGETS: usize = 8;
+const MAX_TRACKED_LAYOUTS: usize = 256;
 const DEFERRED_DROP_FRAMES: u64 = 2;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_ASYNC_IN_FLIGHT_FRAMES: usize = 4;
@@ -121,21 +121,73 @@ pub(crate) enum ImageLayout {
     ShaderReadOnly,
 }
 
-#[derive(Default)]
 struct LayoutTracker {
-    entries: FxHashMap<u64, ImageLayout>,
+    entries: FxHashMap<u64, (u64, ImageLayout)>,
+    order: VecDeque<(u64, u64)>,
+    clock: u64,
+    limit: usize,
+}
+
+impl Default for LayoutTracker {
+    fn default() -> Self {
+        Self::new(MAX_TRACKED_LAYOUTS)
+    }
 }
 
 impl LayoutTracker {
+    fn new(limit: usize) -> Self {
+        Self { entries: FxHashMap::default(), order: VecDeque::new(), clock: 0, limit: limit.max(1) }
+    }
+
     fn get(&self, key: u64) -> ImageLayout {
-        self.entries.get(&key).copied().unwrap_or(ImageLayout::ColorAttachment)
+        self.entries.get(&key).map_or(ImageLayout::ColorAttachment, |(_, layout)| *layout)
+    }
+
+    fn remove(&mut self, key: u64) {
+        self.entries.remove(&key);
     }
 
     fn set(&mut self, key: u64, layout: ImageLayout) {
         if layout == ImageLayout::ColorAttachment {
             self.entries.remove(&key);
-        } else {
-            self.entries.insert(key, layout);
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            *entry = (stamp, layout);
+            self.order.push_back((stamp, key));
+            self.maybe_compact();
+            return;
+        }
+        while self.entries.len() >= self.limit {
+            if !self.evict_one() {
+                break;
+            }
+        }
+        self.entries.insert(key, (stamp, layout));
+        self.order.push_back((stamp, key));
+        self.maybe_compact();
+    }
+
+    fn evict_one(&mut self) -> bool {
+        while let Some((stamp, old_key)) = self.order.pop_front() {
+            if self.entries.get(&old_key).is_some_and(|(current, _)| *current == stamp) {
+                self.entries.remove(&old_key);
+                return true;
+            }
+        }
+        if let Some(arbitrary) = self.entries.keys().next().copied() {
+            self.entries.remove(&arbitrary);
+            return true;
+        }
+        false
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.order.len() > self.limit.saturating_mul(2) {
+            let entries = &self.entries;
+            self.order.retain(|(stamp, key)| entries.get(key).is_some_and(|(current, _)| *current == *stamp));
         }
     }
 }
@@ -676,13 +728,15 @@ impl GpuLane {
     fn reclaim_async_entry(&mut self, entry: AsyncInFlight) {
         for texture in entry.pooled {
             if self.pool.len() >= POOLED_TEXTURES {
-                self.pool.remove(0);
+                let evicted = self.pool.remove(0);
+                self.forget_texture_layout(&evicted);
             }
             self.pool.push(texture);
         }
         for texture in entry.shader_targets {
             if self.shader_target_pool.len() >= POOLED_SHADER_TARGETS {
-                self.shader_target_pool.remove(0);
+                let evicted = self.shader_target_pool.remove(0);
+                self.forget_texture_layout(&evicted);
             }
             self.shader_target_pool.push(texture);
         }
@@ -849,6 +903,12 @@ impl GpuLane {
         }
     }
 
+    fn forget_texture_layout(&mut self, texture: &wgpu::Texture) {
+        if let Some(key) = texture_layout_key(texture) {
+            self.layouts.remove(key);
+        }
+    }
+
     pub(crate) fn texture_image(&mut self, texture: &wgpu::Texture, premultiplied: bool) -> Option<Image> {
         let index = match self.borrowed.iter().position(|borrowed| !borrowed.readonly && borrowed.texture == *texture) {
             Some(index) => index,
@@ -956,24 +1016,35 @@ impl GpuLane {
         }
         self.restoring.clear();
         self.held.clear();
-        for texture in self.pooled.drain(..) {
+        let pooled = std::mem::take(&mut self.pooled);
+        for texture in pooled {
             if self.pool.len() >= POOLED_TEXTURES {
-                self.pool.remove(0);
+                let evicted = self.pool.remove(0);
+                self.forget_texture_layout(&evicted);
             }
             self.pool.push(texture);
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.reclaim_async_in_flight();
-        for texture in self.shader_targets_used.drain(..) {
+        let shader_targets = std::mem::take(&mut self.shader_targets_used);
+        for texture in shader_targets {
             if self.shader_target_pool.len() >= POOLED_SHADER_TARGETS {
-                self.shader_target_pool.remove(0);
+                let evicted = self.shader_target_pool.remove(0);
+                self.forget_texture_layout(&evicted);
             }
             self.shader_target_pool.push(texture);
         }
         if !self.deferred_drops.is_empty() {
             let _ = self.shared.device().poll(wgpu::PollType::Poll);
             let frame = self.frame;
-            self.deferred_drops.retain(|(retired_at, _)| frame.saturating_sub(*retired_at) < DEFERRED_DROP_FRAMES);
+            let deferred = std::mem::take(&mut self.deferred_drops);
+            for (retired_at, texture) in deferred {
+                if frame.saturating_sub(retired_at) < DEFERRED_DROP_FRAMES {
+                    self.deferred_drops.push((retired_at, texture));
+                } else {
+                    self.forget_texture_layout(&texture);
+                }
+            }
         }
     }
 
@@ -1082,8 +1153,18 @@ impl GpuLane {
     }
 
     pub(crate) fn prepare_filter_atlas(&mut self, size: (u32, u32)) -> wgpu::Texture {
+        let prev_keys: [Option<u64>; 3] = self
+            .filter_atlas
+            .as_ref()
+            .map_or([None; 3], |atlas| std::array::from_fn(|i| texture_layout_key(&atlas.textures()[i])));
         let (atlas, clear_sync) = gpu_filter::prepare_atlas(self.shared, &mut self.filter_atlas, size);
+        let current_keys: [Option<u64>; 3] = std::array::from_fn(|i| texture_layout_key(&atlas.textures()[i]));
         let src = atlas.src_texture().clone();
+        for key in prev_keys.into_iter().flatten() {
+            if !current_keys.contains(&Some(key)) {
+                self.layouts.remove(key);
+            }
+        }
         if let Some(sync) = clear_sync {
             self.set_texture_layout(&src, ImageLayout::ColorAttachment);
             self.pending_skia_waits.push(sync);
@@ -1274,6 +1355,22 @@ mod tests {
         tracker.set(1, ImageLayout::ColorAttachment);
         assert_eq!(tracker.get(1), ImageLayout::ColorAttachment);
         assert_eq!(tracker.entries.len(), 1);
+        tracker.remove(2);
+        assert_eq!(tracker.get(2), ImageLayout::ColorAttachment);
+        assert!(tracker.entries.is_empty());
+    }
+
+    #[test]
+    fn layout_tracker_evicts_oldest_entries_past_limit() {
+        let mut tracker = LayoutTracker::new(2);
+        tracker.set(1, ImageLayout::General);
+        tracker.set(2, ImageLayout::ShaderReadOnly);
+        tracker.set(1, ImageLayout::ShaderReadOnly);
+        tracker.set(3, ImageLayout::General);
+        assert_eq!(tracker.entries.len(), 2);
+        assert_eq!(tracker.get(1), ImageLayout::ShaderReadOnly);
+        assert_eq!(tracker.get(2), ImageLayout::ColorAttachment);
+        assert_eq!(tracker.get(3), ImageLayout::General);
     }
 
     #[test]

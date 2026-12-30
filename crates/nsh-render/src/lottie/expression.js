@@ -800,17 +800,19 @@
     },
     $bm_isInstanceOfArray: Array.isArray,
   };
+  const defineShadowable = (target, key, get) => {
+    Object.defineProperty(target, key, {
+      get,
+      set(value) {
+        Object.defineProperty(this, key, { value, writable: true, configurable: true });
+      },
+      configurable: true,
+    });
+  };
   const shadowable = (members) => {
     const scope = {};
     for (const [key, member] of Object.entries(Object.getOwnPropertyDescriptors(members))) {
-      const get = member.get ?? (() => member.value);
-      Object.defineProperty(scope, key, {
-        get,
-        set(value) {
-          Object.defineProperty(this, key, { value, writable: true, configurable: true });
-        },
-        configurable: true,
-      });
+      defineShadowable(scope, key, member.get ?? (() => member.value));
     }
     return scope;
   };
@@ -819,70 +821,135 @@
   const OWN = ["valueAtTime", "velocityAtTime", "speedAtTime", "velocity", "speed", "numKeys", "key", "nearestKey", "loopIn", "loopOut", "loopInDuration", "loopOutDuration", "wiggle", "smooth", "propertyGroup"];
   const LAYER = ["index", "inPoint", "outPoint", "startTime", "width", "height", "source", "parent", "hasParent", "text", "transform", "effect", "mask", "content", "toComp", "fromComp", "toWorld", "fromWorld", "toCompVec", "fromCompVec", "toWorldVec", "fromWorldVec", ...Object.keys(TRANSFORM)];
 
+  const scopeStates = new WeakMap();
+  const nextRandom = (state) => {
+    state.seed.drawn += 1;
+    const moment = state.seed.timeless ? 0 : Math.round(state.frame * 1000);
+    return hash(
+      Math.imul(state.id + 1, 104729) ^
+        Math.imul(state.seed.offset + 1, 1299709) ^
+        Math.imul(moment + 1, 15485863) ^
+        Math.imul(state.seed.drawn, 32452843),
+    );
+  };
+  const spread = (draw) => (low, high) => {
+    const [from, to] = low === undefined ? [0, 1] : high === undefined ? [mul(low, 0), plain(low)] : [plain(low), plain(high)];
+    const between = (a, b) => a + (b - a) * draw();
+    return Array.isArray(from) || Array.isArray(to) ? zip(from, to, between) : between(from, to);
+  };
+  const scopeProto = Object.create(shared);
+  defineShadowable(scopeProto, "time", function () {
+    const s = scopeStates.get(this);
+    return s ? s.frame / fps : undefined;
+  });
+  defineShadowable(scopeProto, "value", function () {
+    const s = scopeStates.get(this);
+    return s ? rawAt(s.id, s.frame) : undefined;
+  });
+  defineShadowable(scopeProto, "thisProperty", function () {
+    const s = scopeStates.get(this);
+    return s ? wrap(s.id, s.frame, s.seed) : undefined;
+  });
+  defineShadowable(scopeProto, "thisLayer", function () {
+    const s = scopeStates.get(this);
+    return s ? layerOf(s.layer, s.comp, s.frame) : undefined;
+  });
+  defineShadowable(scopeProto, "thisComp", function () {
+    const s = scopeStates.get(this);
+    return s ? compAt(s.comp, s.frame) : undefined;
+  });
+  defineShadowable(scopeProto, "$bm_transform", function () {
+    const s = scopeStates.get(this);
+    return s ? layerOf(s.layer, s.comp, s.frame).transform : undefined;
+  });
+  defineShadowable(scopeProto, "comp", function () {
+    const s = scopeStates.get(this);
+    if (!s) return undefined;
+    return (name) => {
+      const found = [...comps.values()].find((entry) => entry.name === plain(name));
+      return found ? compAt(found, s.frame) : fail("the composition " + JSON.stringify(plain(name)) + " is not in the animation");
+    };
+  });
+  defineShadowable(scopeProto, "name", function () {
+    const s = scopeStates.get(this);
+    return s ? (s.prop.nm ?? s.layer.nm ?? "") : undefined;
+  });
+  defineShadowable(scopeProto, "posterizeTime", function () {
+    const s = scopeStates.get(this);
+    if (!s) return undefined;
+    return (rate) => {
+      s.frame = (Math.floor((s.frame / fps) * plain(rate)) / plain(rate)) * fps;
+      return s.frame / fps;
+    };
+  });
+  defineShadowable(scopeProto, "timeToFrames", function () {
+    const s = scopeStates.get(this);
+    if (!s) return undefined;
+    return (seconds = s.frame / fps, rate = fps) => Math.floor(plain(seconds) * rate + 1e-9);
+  });
+  defineShadowable(scopeProto, "seedRandom", function () {
+    const s = scopeStates.get(this);
+    if (!s) return undefined;
+    return (offset, timeless = false) => {
+      [s.seed.offset, s.seed.timeless, s.seed.drawn] = [plain(offset), timeless, 0];
+    };
+  });
+  defineShadowable(scopeProto, "random", function () {
+    const s = scopeStates.get(this);
+    return s ? spread(() => nextRandom(s)) : undefined;
+  });
+  defineShadowable(scopeProto, "gaussRandom", function () {
+    const s = scopeStates.get(this);
+    return s ? spread(() => (nextRandom(s) + nextRandom(s) + nextRandom(s) + nextRandom(s) + nextRandom(s) + nextRandom(s)) / 6) : undefined;
+  });
+  defineShadowable(scopeProto, "$bm_rt", () => undefined);
+  for (const name of OWN) {
+    defineShadowable(scopeProto, name, function () {
+      const s = scopeStates.get(this);
+      return s ? members(s.id, s.frame, s.seed)[name] : undefined;
+    });
+  }
+  for (const name of LAYER) {
+    defineShadowable(scopeProto, name, function () {
+      const s = scopeStates.get(this);
+      return s ? layerOf(s.layer, s.comp, s.frame)[name] : undefined;
+    });
+  }
+  const textScopeProto = Object.create(scopeProto);
+  for (const key of ["textIndex", "textTotal", "selectorValue"]) {
+    defineShadowable(textScopeProto, key, function () {
+      const s = scopeStates.get(this);
+      return s ? s.extra[key] : undefined;
+    });
+  }
+
   const scopeOf = (id, startFrame, extra) => {
     const { prop, layer, comp } = owners.get(id);
-    const seed = { offset: 0, timeless: false, drawn: 0 };
-    let frame = startFrame;
-    const next = () => {
-      seed.drawn += 1;
-      const moment = seed.timeless ? 0 : Math.round(frame * 1000);
-      return hash(Math.imul(id + 1, 104729) ^ Math.imul(seed.offset + 1, 1299709) ^ Math.imul(moment + 1, 15485863) ^ Math.imul(seed.drawn, 32452843));
-    };
-    const spread = (draw) => (low, high) => {
-      const [from, to] = low === undefined ? [0, 1] : high === undefined ? [mul(low, 0), plain(low)] : [plain(low), plain(high)];
-      const between = (a, b) => a + (b - a) * draw();
-      return Array.isArray(from) || Array.isArray(to) ? zip(from, to, between) : between(from, to);
-    };
-    const gauss = () => (next() + next() + next() + next() + next() + next()) / 6;
-    const own = (name) => members(id, frame, seed)[name];
-    const thisLayer = () => layerOf(layer, comp, frame);
-    const scope = {
-      get time() {
-        return frame / fps;
-      },
-      get value() {
-        return rawAt(id, frame);
-      },
-      get thisProperty() {
-        return wrap(id, frame, seed);
-      },
-      get thisLayer() {
-        return thisLayer();
-      },
-      get thisComp() {
-        return compAt(comp, frame);
-      },
-      get $bm_transform() {
-        return thisLayer().transform;
-      },
-      comp: (name) => {
-        const found = [...comps.values()].find((entry) => entry.name === plain(name));
-        return found ? compAt(found, frame) : fail("the composition " + JSON.stringify(plain(name)) + " is not in the animation");
-      },
-      name: prop.nm ?? layer.nm ?? "",
-      posterizeTime: (rate) => {
-        frame = Math.floor((frame / fps) * plain(rate)) / plain(rate) * fps;
-        return frame / fps;
-      },
-      timeToFrames: (seconds = frame / fps, rate = fps) => Math.floor(plain(seconds) * rate + 1e-9),
-      seedRandom: (offset, timeless = false) => {
-        [seed.offset, seed.timeless, seed.drawn] = [plain(offset), timeless, 0];
-      },
-      random: spread(next),
-      gaussRandom: spread(gauss),
-      $bm_rt: undefined,
-      ...extra,
-    };
-    for (const name of OWN) Object.defineProperty(scope, name, { get: () => own(name), configurable: true });
-    for (const name of LAYER) Object.defineProperty(scope, name, { get: () => thisLayer()[name], configurable: true });
-    return Object.setPrototypeOf(shadowable(scope), shared);
+    const scope = Object.create(extra.selectorValue === undefined ? scopeProto : textScopeProto);
+    scopeStates.set(scope, { id, frame: startFrame, seed: { offset: 0, timeless: false, drawn: 0 }, prop, layer, comp, extra });
+    return scope;
   };
 
   const compile = (id, source) => {
     if (!compiled.has(id)) {
       const keepsResult = /\$bm_rt\b/.test(source);
-      const body = keepsResult ? source : "return eval(" + JSON.stringify(source) + ")";
-      compiled.set(id, { keepsResult, body: frozen(new Function("$scope", "with ($scope) { " + body + "\n}")) });
+      let fn;
+      if (keepsResult) {
+        fn = new Function("$scope", "with ($scope) { " + source + "\n}");
+      } else {
+        const expr = source.replace(/;\s*$/, "");
+        if (expr.trim().length > 0 && !/^\s*(?:\{|(?:async\s+)?function\b|class\b)/.test(expr)) {
+          try {
+            fn = new Function("$scope", "with ($scope) { return (\n" + expr + "\n);\n}");
+          } catch (_) {
+            fn = null;
+          }
+        }
+        if (!fn) {
+          fn = new Function("$scope", "with ($scope) { return eval(" + JSON.stringify(source) + ")\n}");
+        }
+      }
+      compiled.set(id, { keepsResult, body: frozen(fn) });
     }
     return compiled.get(id);
   };
@@ -967,7 +1034,7 @@
   };
   const iterators = [[], "", new Map(), new Set()].map((list) => list[Symbol.iterator]());
   const hiddenKinds = [function* () {}, async function () {}, async function* () {}, "".matchAll(/a/g), Iterator.from({ next() {} })];
-  [...iterators, iterators[0].map((entry) => entry), ...hiddenKinds].forEach(frozen);
+  [...iterators, iterators[0].map((entry) => entry), ...hiddenKinds, shared, scopeProto, textScopeProto].forEach(frozen);
   for (const key of Object.getOwnPropertyNames(globalThis)) {
     if (key !== "globalThis") frozen(globalThis[key]);
     baseline.add(key);

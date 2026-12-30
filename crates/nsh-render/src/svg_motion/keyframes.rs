@@ -287,8 +287,10 @@ impl Animations {
         for (name, value) in values {
             changes.put(name, value.text());
         }
-        if let Some(place) = &self.place {
-            changes.place(place.matrix(&matrices));
+        if !matrices.is_empty()
+            && let Some(place) = &self.place
+        {
+            changes.place(place.matrix(&matrices, changes.placed.is_some()));
         }
     }
 }
@@ -345,7 +347,7 @@ fn placed(property: &str, text: &str) -> Option<Vec<Step>> {
     if property == "transform" || text == "none" {
         return steps(text);
     }
-    let arguments = text.split_ascii_whitespace().collect::<Vec<_>>().join(",");
+    let arguments = words(text).join(",");
     steps(&format!("{property}({arguments})"))
 }
 
@@ -354,11 +356,15 @@ fn own_steps(node: Node, property: &str, page: &Page) -> Option<Vec<Step>> {
 }
 
 fn origin_of(text: &str) -> Option<(Length, Length)> {
+    let parts = words(text);
+    if parts.is_empty() {
+        return None;
+    }
     let mut across = None;
     let mut down = None;
     let mut free = Vec::new();
-    for word in text.split_ascii_whitespace().take(2) {
-        match word {
+    for word in parts.into_iter().take(2) {
+        match word.to_ascii_lowercase().as_str() {
             "left" => across = Some(Length::share(0.0)),
             "right" => across = Some(Length::share(1.0)),
             "top" => down = Some(Length::share(0.0)),
@@ -397,11 +403,17 @@ impl Place {
         Self { corner, lengths, origin, own, unit, view: if root { page.view_corner } else { (0.0, 0.0) } }
     }
 
-    fn matrix(&self, moving: &BTreeMap<&str, Matrix>) -> Matrix {
+    fn matrix(&self, moving: &BTreeMap<&str, Matrix>, has_smil: bool) -> Matrix {
         let x = self.corner.0 + self.origin.0.of(self.lengths.width);
         let y = self.corner.1 + self.origin.1.of(self.lengths.height);
         let placed = PLACED.iter().fold(moved(x, y), |matrix, name| {
-            let own = || self.own.get(name).map_or(IDENTITY, |steps| whole(steps, self.lengths));
+            let own = || {
+                if has_smil && *name == "transform" {
+                    IDENTITY
+                } else {
+                    self.own.get(name).map_or(IDENTITY, |steps| whole(steps, self.lengths))
+                }
+            };
             product(matrix, moving.get(name).copied().unwrap_or_else(own))
         });
         let placed = product(placed, moved(-x, -y));
@@ -409,5 +421,20 @@ impl Place {
         let out_of_view =
             [1.0 / self.unit, 0.0, 0.0, 1.0 / self.unit, -self.view.0 / self.unit, -self.view.1 / self.unit];
         product(product(into_view, placed), out_of_view)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Length, origin_of};
+
+    #[test]
+    fn transform_origin_splits_outside_parentheses() {
+        assert_eq!(origin_of("left top"), Some((Length::share(0.0), Length::share(0.0))));
+        assert_eq!(origin_of("bottom right"), Some((Length::share(1.0), Length::share(1.0))));
+        assert_eq!(origin_of("50% 50% 10px"), Some((Length::share(0.5), Length::share(0.5))));
+        assert_eq!(origin_of("calc(50% + 10px) top"), None);
+        assert_eq!(origin_of("left calc(50% + 10px)"), None);
+        assert_eq!(origin_of(""), None);
     }
 }

@@ -161,22 +161,68 @@ pub(super) struct Reach {
     pub(super) target: Vector,
 }
 
-pub(super) fn reach(world: &mut PhysicsWorld, reaches: &[(Reach, &Goal)], step: f32) {
-    let mut planned: Vec<(RigidBodyHandle, DVector)> = Vec::new();
+pub(super) struct ArmScratch {
+    roots: Vec<RigidBodyHandle>,
+    displacements: Vec<DVector>,
+    moved: Vec<bool>,
+    jacobian: Jacobian<f32>,
+    turned: Jacobian<f32>,
+    tried: DVector,
+}
+
+impl Default for ArmScratch {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            displacements: Vec::new(),
+            moved: Vec::new(),
+            jacobian: Jacobian::zeros(0),
+            turned: Jacobian::zeros(0),
+            tried: DVector::zeros(0),
+        }
+    }
+}
+
+struct SolveScratch<'a> {
+    moved: &'a mut Vec<bool>,
+    jacobian: &'a mut Jacobian<f32>,
+    turned: &'a mut Jacobian<f32>,
+    tried: &'a mut DVector,
+}
+
+pub(super) fn reach(world: &mut PhysicsWorld, reaches: &[(Reach, &Goal)], step: f32, scratch: &mut ArmScratch) {
+    scratch.roots.clear();
     for (reach, goal) in reaches {
         world.bodies[reach.body].wake_up(true);
         let Some((multibody, link)) = world.multibody_joints.get_mut(reach.joint) else { continue };
         multibody.forward_kinematics(&world.bodies, true);
         let Some(root) = multibody.link(0).map(|link| link.rigid_body_handle()) else { continue };
         let fixed = if world.bodies[root].is_dynamic() { 6 } else { 0 };
-        let found = planned.iter().position(|(of, _)| *of == root).unwrap_or_else(|| {
-            planned.push((root, DVector::zeros(multibody.ndofs())));
-            planned.len() - 1
+        let ndofs = multibody.ndofs();
+        let found = scratch.roots.iter().position(|&of| of == root).unwrap_or_else(|| {
+            let index = scratch.roots.len();
+            scratch.roots.push(root);
+            if index < scratch.displacements.len() {
+                if scratch.displacements[index].as_slice().len() != ndofs {
+                    scratch.displacements[index] = DVector::zeros(ndofs);
+                } else {
+                    scratch.displacements[index].fill(0.0);
+                }
+            } else {
+                scratch.displacements.push(DVector::zeros(ndofs));
+            }
+            index
         });
-        let displacement = &mut planned[found].1;
-        let moved = solve(multibody, &world.bodies, link, reach, goal.anchor, fixed, displacement);
+        let displacement = &mut scratch.displacements[found];
+        let mut solve_scratch = SolveScratch {
+            moved: &mut scratch.moved,
+            jacobian: &mut scratch.jacobian,
+            turned: &mut scratch.turned,
+            tried: &mut scratch.tried,
+        };
+        solve(multibody, &world.bodies, link, reach, goal.anchor, fixed, displacement, &mut solve_scratch);
         let mut velocity = multibody.generalized_velocity_mut();
-        for dof in (0..moved.len()).filter(|&dof| moved[dof]) {
+        for dof in (0..scratch.moved.len()).filter(|&dof| scratch.moved[dof]) {
             velocity[dof] = displacement[dof] / step;
         }
     }
@@ -190,10 +236,19 @@ fn solve(
     anchor: Vector,
     fixed: usize,
     displacement: &mut DVector,
-) -> Vec<bool> {
+    scratch: &mut SolveScratch<'_>,
+) {
     let branch = multibody.kinematic_branch(link);
     let centre = bodies[reach.body].mass_properties().local_mprops.local_com;
-    let mut moved = vec![false; multibody.ndofs()];
+    let ndofs = multibody.ndofs();
+    scratch.moved.clear();
+    scratch.moved.resize(ndofs, false);
+    if scratch.tried.as_slice().len() != displacement.as_slice().len() {
+        *scratch.tried = displacement.clone();
+    } else {
+        scratch.tried.copy_from(displacement);
+    }
+    let moved = &mut *scratch.moved;
     let mut aim = |displacement: &DVector, jacobian: &mut Jacobian<f32>| {
         jacobian.fill(0.0);
         let pose =
@@ -211,10 +266,7 @@ fn solve(
         }
         reach.target - point
     };
-    let mut jacobian = Jacobian::zeros(0);
-    let mut turned = Jacobian::zeros(0);
-    let mut tried = displacement.clone();
-    let mut off = aim(displacement, &mut jacobian);
+    let mut off = aim(displacement, scratch.jacobian);
     let mut damping = DAMPING;
     for _ in 0..ITERATIONS {
         if off.length() <= REACHED {
@@ -222,18 +274,17 @@ fn solve(
         }
         let step = off * (STRIDE / off.length()).min(1.0);
         let wanted = SVector::<f32, 6>::from([step.x, step.y, step.z, 0.0, 0.0, 0.0]);
-        tried.copy_from(displacement);
-        Multibody::inverse_kinematics_delta_with_jacobian(&jacobian, &wanted, damping, &mut tried);
-        let left = aim(&tried, &mut turned);
+        scratch.tried.copy_from(displacement);
+        Multibody::inverse_kinematics_delta_with_jacobian(scratch.jacobian, &wanted, damping, scratch.tried);
+        let left = aim(scratch.tried, scratch.turned);
         // why: near a straight arm an undamped step overshoots and swings it from side to side.
         if left.length() < off.length() {
-            displacement.copy_from(&tried);
+            displacement.copy_from(scratch.tried);
             off = left;
-            std::mem::swap(&mut jacobian, &mut turned);
+            std::mem::swap(scratch.jacobian, scratch.turned);
             damping = (damping / 4.0).max(DAMPING);
         } else {
             damping *= 4.0;
         }
     }
-    moved
 }

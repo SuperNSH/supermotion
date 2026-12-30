@@ -91,17 +91,27 @@ impl Blend {
     }
 }
 
-pub(super) fn color_filter_of(source: &str, uniforms: &[f32]) -> ColorFilter {
-    let bytes: Vec<u8> = uniforms.iter().flat_map(|value| value.to_ne_bytes()).collect();
-    RuntimeEffect::make_for_color_filter(source, None)
-        .expect("the colour filter compiles")
-        .make_color_filter(Data::new_copy(&bytes), None)
-        .expect("the uniforms fit the colour filter")
+pub(super) fn color_filter_from(effect: &RuntimeEffect, uniforms: &[f32]) -> ColorFilter {
+    let mut stack = [0u8; 64];
+    let data = if uniforms.len() <= 16 {
+        for (chunk, value) in stack.chunks_exact_mut(4).zip(uniforms) {
+            chunk.copy_from_slice(&value.to_ne_bytes());
+        }
+        Data::new_copy(&stack[..uniforms.len() * 4])
+    } else {
+        let bytes: Vec<u8> = uniforms.iter().flat_map(|value| value.to_ne_bytes()).collect();
+        Data::new_copy(&bytes)
+    };
+    effect.make_color_filter(data, None).expect("the uniforms fit the colour filter")
 }
 
 pub(super) fn luma_filter() -> ColorFilter {
     thread_local! {
-        static LUMA: ColorFilter = color_filter_of(LUMA_SKSL, &[]);
+        static LUMA: ColorFilter = {
+            let effect =
+                RuntimeEffect::make_for_color_filter(LUMA_SKSL, None).expect("the luma colour filter compiles");
+            color_filter_from(&effect, &[])
+        };
     }
     LUMA.with(ColorFilter::clone)
 }

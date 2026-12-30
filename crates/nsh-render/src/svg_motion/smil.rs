@@ -386,7 +386,15 @@ pub(super) fn change(
                 let Value::Numbers(share) = accumulated(keys, phase, false) else {
                     continue;
                 };
-                let own = place(path, share[0].number, *turn);
+                let mut own = place(path, share[0].number, *turn);
+                if smil.accumulate && phase.iteration > 0.0 {
+                    let end_share = match keys.last() {
+                        Value::Numbers(numbers) if !numbers.is_empty() => numbers[0].number,
+                        _ => 1.0,
+                    };
+                    let end = place(path, end_share, Turn::Fixed(0.0));
+                    own = product(moved(end[4] * phase.iteration, end[5] * phase.iteration), own);
+                }
                 travelled = Some(match travelled.filter(|_| smil.additive) {
                     Some(under) => product(under, own),
                     None => own,
@@ -402,7 +410,11 @@ pub(super) fn change(
         matrices.insert("transform", product(travelled, own));
     }
     for (name, matrix) in matrices {
-        changes.attributes.insert(name.to_owned(), matrix_text(matrix));
+        if name == "transform" {
+            changes.place(matrix);
+        } else {
+            changes.attributes.insert(name.to_owned(), matrix_text(matrix));
+        }
     }
 }
 

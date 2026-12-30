@@ -926,6 +926,12 @@ impl Lens {
             .ortho_height
             .map_or_else(|| (camera.fov_y_degrees.to_radians() * 0.5).tan(), |ortho_height| ortho_height * 0.5);
         let ortho = camera.ortho_height.is_some();
+        let aspect = camera.aspect_ratio.unwrap_or(width as f32 / height as f32);
+        let half_width = if ortho {
+            camera.ortho_width.map_or(half_height * aspect, |ortho_width| ortho_width * 0.5)
+        } else {
+            half_height * aspect
+        };
         let (focus, radius, aperture) = dof.filter(|_| !ortho).map_or((0.0, 0.0, 0.0), |dof| {
             let radius = 2.0 * dof.aperture * dof.max_blur * dof.focus_distance * half_height;
             (dof.focus_distance, radius, dof.aperture)
@@ -935,7 +941,7 @@ impl Lens {
             forward,
             right,
             up,
-            spread: Vec2::new(half_height * width as f32 / height as f32, half_height),
+            spread: Vec2::new(half_width, half_height),
             ortho,
             near: camera.near,
             far: camera.far,
@@ -1159,6 +1165,8 @@ mod tests {
             up: Vec3::Y,
             fov_y_degrees: 50.0,
             ortho_height: None,
+            ortho_width: None,
+            aspect_ratio: None,
             near: 0.1,
             far: 100.0,
             equirect: false,

@@ -309,6 +309,7 @@ pub struct GpuRenderer {
     readbacks: Mutex<Vec<(wgpu::Buffer, u64)>>,
     direct_mappable_ring: bool,
     bypass_staging_belt: bool,
+    is_vulkan: bool,
     staging_chunk_bytes: u64,
     pipeline_cache: Option<wgpu::PipelineCache>,
     pipeline_cache_path: Option<PathBuf>,
@@ -327,6 +328,9 @@ enum PipelineKind {
     OpaquePlainBack,
     OpaquePlainFront,
     OpaquePlainDouble,
+    OpaqueNoCoatBack,
+    OpaqueNoCoatFront,
+    OpaqueNoCoatDouble,
     OpaqueBack,
     OpaqueFront,
     OpaqueDouble,
@@ -534,6 +538,9 @@ struct Lane {
     post_mids: FxHashMap<(u32, u32), wgpu::TextureView>,
     post_buffer: Option<wgpu::Buffer>,
     post_groups: FxHashMap<PostGroupKey, PostGroupEntry>,
+    ray_state: rays::RayState,
+    volume_state: volume::VolumeState,
+    lens_state: lens::LensState,
     staging_belt: Option<wgpu::util::StagingBelt>,
     bypass_staging_belt: bool,
     staging_chunk_bytes: u64,
@@ -834,6 +841,7 @@ impl GpuRenderer {
             && features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
         // why: wgpu's encoder.map_buffer_on_submit triggers DX12/WARP heap corruption (0xc0000374/0xc0000005).
         let bypass_staging_belt = adapter_info.backend == wgpu::Backend::Dx12;
+        let is_vulkan = adapter_info.backend == wgpu::Backend::Vulkan;
         let staging_chunk_bytes = if adapter_info.backend == wgpu::Backend::Vulkan
             && adapter_info.device_type == wgpu::DeviceType::DiscreteGpu
         {
@@ -1525,6 +1533,7 @@ impl GpuRenderer {
             readbacks: Mutex::new(Vec::new()),
             direct_mappable_ring,
             bypass_staging_belt,
+            is_vulkan,
             staging_chunk_bytes,
             pipeline_cache,
             pipeline_cache_path,
@@ -1715,10 +1724,8 @@ impl GpuRenderer {
     fn ssao_pipelines(&self) -> &[wgpu::RenderPipeline; 4] {
         self.ssao_pipelines.get_or_init(|| {
             let use_imm = self.supports_immediates(SSAO_BYTES);
-            // why: Metal quadSwapX/quadSwapY in fs_ssao drops GPU/CPU parity to 5.96 dB, so subgroups stay Vulkan-only.
-            let use_subgroups = self.device.adapter_info().backend == wgpu::Backend::Vulkan
-                && self.device.features().contains(wgpu::Features::SUBGROUP);
-            let source = ssao_wgsl(use_imm, use_subgroups);
+            // why: Naga in wgpu 30 rejects enable subgroups even when the adapter exposes Features::SUBGROUP.
+            let source = ssao_wgsl(use_imm, false);
             let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("supermotion-3d ssao"),
                 source: wgpu::ShaderSource::Wgsl(source),
@@ -1896,7 +1903,7 @@ impl GpuRenderer {
 
     fn lens_pass(&self) -> &lens::LensPass {
         self.lens_pass.get_or_init(|| {
-            let pass = lens::LensPass::new(&self.device, self.pipeline_cache.as_ref());
+            let pass = lens::LensPass::new(&self.device, self.max_immediate_size, self.pipeline_cache.as_ref());
             self.save_pipeline_cache();
             pass
         })
@@ -2407,7 +2414,8 @@ impl GpuRenderer {
         (width, height): (u32, u32),
     ) -> Result<GpuImage> {
         let center = scenes[scenes.len() / 2];
-        let bent = Bent::new(center, bend, (width, height))?;
+        let wide_size = self.lens_pass().wide_for(center, bend, (width, height))?;
+        let bent = Bent { wide: wide_size, map: Vec::new() };
         let wide: Vec<Scene> = scenes.iter().map(|scene| bent.widen(scene, height)).collect();
         let wide: Vec<&Scene> = wide.iter().collect();
         let drawn = self.encode_and_submit_scenes(&wide, bent.wide.0, bent.wide.1)?;
@@ -2425,7 +2433,10 @@ impl GpuRenderer {
         self.lens_pass().encode(
             (&self.device, &self.queue),
             &mut encoder,
-            &bent,
+            &mut lane.lens_state,
+            center,
+            bend,
+            wide_size,
             (width, height),
             &drawn.texture,
             source.as_ref().unwrap_or(&output.1),
@@ -2776,6 +2787,7 @@ impl GpuRenderer {
         let mut custom_shaders: Vec<(CustomPipelineKey, &ShaderMaterial)> = Vec::new();
         let has_normal_transparent = scene_has_normal_transparent(scene);
         let has_stencil = scene_has_stencil(scene);
+        let scene_clipped = !scene.clip_planes.is_empty();
         let depth_format = if has_stencil { DEPTH_STENCIL } else { DEPTH };
         let mut cache_hit_all = true;
         {
@@ -2839,7 +2851,7 @@ impl GpuRenderer {
                             cache_hit_all = false;
                             break;
                         };
-                        let pipeline_key = draw_pipeline_key(samples, pipeline, material, depth_format);
+                        let pipeline_key = draw_pipeline_key(samples, pipeline, material, scene_clipped, depth_format);
                         let (custom, shader_maps) = if let Some(shader) = &material.shader {
                             let key =
                                 custom_pipeline_key(shader, material, samples, mirrored, false, false, depth_format);
@@ -2889,7 +2901,7 @@ impl GpuRenderer {
                             stencil_ref: material.stencil().map(|s| s.ref_value),
                             render_order: material.render_order(),
                             casts_shadow,
-                            clipped: pipeline_key.clipped,
+                            clipped: material_clipped(material),
                             draw_offset,
                             custom,
                             camera_dist_sq,
@@ -3014,7 +3026,7 @@ impl GpuRenderer {
                             }
                             (Some(pair), sm)
                         } else {
-                            let pkey = draw_pipeline_key(samples, pipeline, material, depth_format);
+                            let pkey = draw_pipeline_key(samples, pipeline, material, scene_clipped, depth_format);
                             if let std::collections::hash_map::Entry::Vacant(slot) = pipelines.entry(pkey) {
                                 let Some(pipe) = cache.pipelines.get(&pkey).cloned() else {
                                     cache_hit_all = false;
@@ -3032,6 +3044,7 @@ impl GpuRenderer {
                             maps,
                             shader_maps,
                             samples,
+                            scene_clipped,
                             depth_format,
                             pipeline,
                             custom_batch,
@@ -3146,7 +3159,7 @@ impl GpuRenderer {
                         );
                         let camera_dist_sq = draw_dist_sq(geometry.local_bounds, matrix, camera.position);
                         let maps = cache.draw_maps(&self.device, &self.queue, material);
-                        let pipeline_key = draw_pipeline_key(samples, pipeline, material, depth_format);
+                        let pipeline_key = draw_pipeline_key(samples, pipeline, material, scene_clipped, depth_format);
                         let (custom, shader_maps) = if let Some(shader) = &material.shader {
                             let key =
                                 custom_pipeline_key(shader, material, samples, mirrored, false, false, depth_format);
@@ -3185,7 +3198,7 @@ impl GpuRenderer {
                             stencil_ref: material.stencil().map(|s| s.ref_value),
                             render_order: material.render_order(),
                             casts_shadow,
-                            clipped: pipeline_key.clipped,
+                            clipped: material_clipped(material),
                             draw_offset,
                             custom,
                             camera_dist_sq,
@@ -3288,7 +3301,7 @@ impl GpuRenderer {
                             }
                             (Some(pair), sm)
                         } else {
-                            let pkey = draw_pipeline_key(samples, pipeline, material, depth_format);
+                            let pkey = draw_pipeline_key(samples, pipeline, material, scene_clipped, depth_format);
                             pipelines.entry(pkey).or_insert_with(|| cache.pipeline(self, pkey));
                             (None, None)
                         };
@@ -3300,6 +3313,7 @@ impl GpuRenderer {
                             maps,
                             shader_maps,
                             samples,
+                            scene_clipped,
                             depth_format,
                             pipeline,
                             custom_batch,
@@ -3485,7 +3499,7 @@ impl GpuRenderer {
                         world_hit_all = false;
                         break;
                     };
-                    let pipeline_key = draw_pipeline_key(samples, pipeline, mat, depth_format);
+                    let pipeline_key = draw_pipeline_key(samples, pipeline, mat, scene_clipped, depth_format);
                     let (custom, shader_maps) = if let Some(shader) = &mat.shader {
                         let key = custom_pipeline_key(shader, mat, samples, false, transparent, false, depth_format);
                         let Some(idx) = lookup_custom_cached(
@@ -3548,7 +3562,7 @@ impl GpuRenderer {
                     let (mat, matrix) = &world.materials[material_idx];
                     let pipeline = pipeline_kind(mat, false, false, true, transparent);
                     let maps = cache.draw_maps(&self.device, &self.queue, mat);
-                    let pipeline_key = draw_pipeline_key(samples, pipeline, mat, depth_format);
+                    let pipeline_key = draw_pipeline_key(samples, pipeline, mat, scene_clipped, depth_format);
                     let (custom, shader_maps) = if let Some(shader) = &mat.shader {
                         let key = custom_pipeline_key(shader, mat, samples, false, transparent, false, depth_format);
                         let idx = resolve_custom_pipeline(
@@ -5030,7 +5044,14 @@ impl GpuRenderer {
                 depth.clone()
             };
             let gpu = (&self.device, &self.queue);
-            self.volume_pass().encode(gpu, encoder, &prepared.volumes, &depth_1x, &radiance_view);
+            self.volume_pass().encode(
+                gpu,
+                encoder,
+                &mut lane.volume_state,
+                &prepared.volumes,
+                &depth_1x,
+                &radiance_view,
+            );
         }
         let scene_radiance = if let Some(ssr_bytes) = &prepared.ssr_bytes {
             let ssao_imm = self.supports_immediates(SSAO_BYTES);
@@ -5149,7 +5170,15 @@ impl GpuRenderer {
         if let Some(rays) = &prepared.rays {
             let beams = lane.ray_radiance(&self.device, full_size);
             let env = prepared.env.as_ref().map_or(&self.env_dummy_group, |env| &env.tone_group);
-            self.ray_passes().encode(&self.device, encoder, rays, env, &post_radiance, &beams);
+            self.ray_passes().encode(
+                (&self.device, &self.queue),
+                encoder,
+                &mut lane.ray_state,
+                rays,
+                env,
+                &post_radiance,
+                &beams,
+            );
         }
         let radiance_source = if dof_active {
             2
@@ -5261,6 +5290,33 @@ impl GpuRenderer {
             PipelineKind::OpaquePlainDouble => {
                 ("vs_plain", plain_vertex_layout(), false, "fs_plain_double", None, true, None)
             }
+            PipelineKind::OpaqueNoCoatBack => (
+                "vs_opaque_no_coat",
+                opaque_no_coat_vertex_layout(),
+                false,
+                "fs_opaque_no_coat",
+                Some(wgpu::Face::Back),
+                true,
+                None,
+            ),
+            PipelineKind::OpaqueNoCoatFront => (
+                "vs_opaque_no_coat",
+                opaque_no_coat_vertex_layout(),
+                false,
+                "fs_opaque_no_coat",
+                Some(wgpu::Face::Front),
+                true,
+                None,
+            ),
+            PipelineKind::OpaqueNoCoatDouble => (
+                "vs_opaque_no_coat",
+                opaque_no_coat_vertex_layout(),
+                false,
+                "fs_opaque_no_coat_double",
+                None,
+                true,
+                None,
+            ),
             PipelineKind::OpaqueBack => {
                 ("vs_main", vertex_layout(), false, "fs_opaque", Some(wgpu::Face::Back), true, None)
             }
@@ -5380,8 +5436,9 @@ impl GpuRenderer {
         } else {
             fs_entry
         };
+        let allow_unclipped = samples == 1 || (self.is_vulkan && !kind.is_transparent());
         // why: Metal diverges along MSAA quad diagonals between fragment shaders with and without discard.
-        let fs_entry = if !clipped && !reflected && samples == 1 { unclipped_fs_entry(fs_entry) } else { fs_entry };
+        let fs_entry = if !clipped && !reflected && allow_unclipped { unclipped_fs_entry(fs_entry) } else { fs_entry };
         let write_mask = if key.color_write { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::empty() };
         let color_target = wgpu::ColorTargetState { format: RADIANCE, blend, write_mask };
         let focus_target = if kind.is_layer() {
@@ -8956,6 +9013,9 @@ fn default_kind_depth_write(kind: PipelineKind) -> bool {
             | PipelineKind::OpaquePlainBack
             | PipelineKind::OpaquePlainFront
             | PipelineKind::OpaquePlainDouble
+            | PipelineKind::OpaqueNoCoatBack
+            | PipelineKind::OpaqueNoCoatFront
+            | PipelineKind::OpaqueNoCoatDouble
             | PipelineKind::OpaqueBack
             | PipelineKind::OpaqueFront
             | PipelineKind::OpaqueDouble
@@ -8965,17 +9025,22 @@ fn default_kind_depth_write(kind: PipelineKind) -> bool {
     )
 }
 
+fn material_clipped(material: &Material) -> bool {
+    material.clip_plane.is_some() || !material.clip_planes().is_empty()
+}
+
 fn draw_pipeline_key(
     samples: u32,
     kind: PipelineKind,
     material: &Material,
+    scene_clipped: bool,
     depth_format: wgpu::TextureFormat,
 ) -> PipelineKey {
     let default_depth_write = default_kind_depth_write(kind);
     PipelineKey {
         samples,
         kind,
-        clipped: material.clip_plane.is_some() || !material.clip_planes().is_empty(),
+        clipped: scene_clipped || material_clipped(material),
         depth_write: material.depth_write().unwrap_or(default_depth_write),
         color_write: material.color_write(),
         polygon_offset: material_polygon_offset(material),
@@ -9009,6 +9074,20 @@ fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
 
 fn plain_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     const ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
+    wgpu::VertexBufferLayout {
+        array_stride: (VERTEX_FLOATS * 4) as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &ATTRIBUTES,
+    }
+}
+
+fn opaque_no_coat_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Float32x3,
+        2 => Float32x2,
+        3 => Float32x4
+    ];
     wgpu::VertexBufferLayout {
         array_stride: (VERTEX_FLOATS * 4) as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
@@ -9120,6 +9199,7 @@ fn push_instanced_draws(
     maps: DrawMaps,
     shader_maps: Option<Box<ShaderMapBindings>>,
     samples: u32,
+    scene_clipped: bool,
     depth_format: wgpu::TextureFormat,
     pipeline: PipelineKind,
     custom_batch: Option<[Option<(usize, u32)>; 2]>,
@@ -9178,7 +9258,7 @@ fn push_instanced_draws(
         let draw_offset = draw_bytes.len() as u32;
         push_draw(draw_bytes, material, &Mat4::IDENTITY, mirrored, alignment);
         let draw_maps = maps_opt.take().unwrap_or_else(|| draws.last().expect("previous batch").maps.clone());
-        let pipeline_key = draw_pipeline_key(samples, pipeline, material, depth_format);
+        let pipeline_key = draw_pipeline_key(samples, pipeline, material, scene_clipped, depth_format);
         draws.push(PreparedDraw {
             mesh: DrawMesh::Instanced { geometry: geometry.clone(), instances: start..end },
             range: 0..count,
@@ -9189,7 +9269,7 @@ fn push_instanced_draws(
             stencil_ref: material.stencil().map(|s| s.ref_value),
             render_order: material.render_order(),
             casts_shadow,
-            clipped: pipeline_key.clipped,
+            clipped: material_clipped(material),
             draw_offset,
             custom: custom_batch.and_then(|pair| pair[batch_idx]),
             camera_dist_sq: 0.0,
@@ -9419,12 +9499,16 @@ fn pipeline_kind(
         && material.toon_steps == 0
         && material.anisotropy <= 0.0
         && material.iridescence <= 0.0
-        && material.subsurface <= 0.0;
+        && material.subsurface <= 0.0
+        && material.transmission <= 0.0;
+    let opaque_no_coat = no_coat && material.triplanar.is_none();
     if material.double_sided {
         if plain && no_coat {
             PipelineKind::OpaquePlainNoCoatDouble
         } else if plain {
             PipelineKind::OpaquePlainDouble
+        } else if opaque_no_coat {
+            PipelineKind::OpaqueNoCoatDouble
         } else {
             PipelineKind::OpaqueDouble
         }
@@ -9433,6 +9517,8 @@ fn pipeline_kind(
             PipelineKind::OpaquePlainNoCoatFront
         } else if plain {
             PipelineKind::OpaquePlainFront
+        } else if opaque_no_coat {
+            PipelineKind::OpaqueNoCoatFront
         } else {
             PipelineKind::OpaqueFront
         }
@@ -9440,6 +9526,8 @@ fn pipeline_kind(
         PipelineKind::OpaquePlainNoCoatBack
     } else if plain {
         PipelineKind::OpaquePlainBack
+    } else if opaque_no_coat {
+        PipelineKind::OpaqueNoCoatBack
     } else {
         PipelineKind::OpaqueBack
     }
@@ -9691,6 +9779,8 @@ fn unclipped_fs_entry(entry: &'static str) -> &'static str {
         "fs_plain_no_coat_double" => "fs_plain_no_coat_double_unclipped",
         "fs_plain" => "fs_plain_unclipped",
         "fs_plain_double" => "fs_plain_double_unclipped",
+        "fs_opaque_no_coat" => "fs_opaque_no_coat_unclipped",
+        "fs_opaque_no_coat_double" => "fs_opaque_no_coat_double_unclipped",
         "fs_opaque" => "fs_opaque_unclipped",
         "fs_opaque_double" => "fs_opaque_double_unclipped",
         "fs_transparent" => "fs_transparent_unclipped",
@@ -11986,7 +12076,29 @@ mod tests {
         let renderer = GpuRenderer::new(&device, &queue).expect("renderer");
         let prepared = renderer.prepare(&scene, (64, 64), 1, 1).expect("prepare");
         assert_eq!(prepared.draws.len(), 1);
-        assert_eq!(prepared.draws[0].pipeline, super::PipelineKind::OpaqueDouble);
+        assert_eq!(prepared.draws[0].pipeline, super::PipelineKind::OpaqueNoCoatDouble);
+    }
+
+    #[test]
+    fn opaque_textured_and_vertex_colored_meshes_use_no_coat_pipeline() {
+        let tex = Arc::new(crate::Texture::from_srgb_rgba8(1, 1, &[255, 255, 255, 255]).expect("tex"));
+        let plain_tex = Material { texture: Some(tex), ..Material::default() };
+        assert_eq!(super::pipeline_kind(&plain_tex, false, false, false, false), super::PipelineKind::OpaqueNoCoatBack);
+        assert_eq!(super::pipeline_kind(&plain_tex, true, false, false, false), super::PipelineKind::OpaqueNoCoatFront);
+        let double_tex = Material { double_sided: true, ..plain_tex.clone() };
+        assert_eq!(
+            super::pipeline_kind(&double_tex, false, false, false, false),
+            super::PipelineKind::OpaqueNoCoatDouble
+        );
+        let vcol = Material::default();
+        assert_eq!(super::pipeline_kind(&vcol, false, false, true, false), super::PipelineKind::OpaqueNoCoatBack);
+        let coated = Material { clearcoat: 0.5, ..plain_tex.clone() };
+        assert_eq!(super::pipeline_kind(&coated, false, false, false, false), super::PipelineKind::OpaqueBack);
+        let triplanar = Material { triplanar: Some(1.0), ..plain_tex };
+        assert_eq!(super::pipeline_kind(&triplanar, false, false, false, false), super::PipelineKind::OpaqueBack);
+        let key_global_clip =
+            super::draw_pipeline_key(4, super::PipelineKind::OpaqueNoCoatBack, &vcol, true, super::DEPTH);
+        assert!(key_global_clip.clipped);
     }
 
     #[test]
@@ -12243,6 +12355,8 @@ mod tests {
             "fs_plain_no_coat_double_unclipped",
             "fs_plain_unclipped",
             "fs_plain_double_unclipped",
+            "fs_opaque_no_coat_unclipped",
+            "fs_opaque_no_coat_double_unclipped",
             "fs_opaque_unclipped",
             "fs_opaque_double_unclipped",
             "fs_transparent_unclipped",
@@ -12261,6 +12375,26 @@ mod tests {
                 !block_has_kill(&entry.function.body, &module, &mut seen),
                 "entry point {name} must not contain Kill/discard"
             );
+        }
+    }
+
+    #[test]
+    fn optimized_post_and_effect_shaders_validate_in_naga() {
+        let lens_imm = include_str!("lens.wgsl").replacen(
+            "@group(0) @binding(1) var<uniform> lens: Lens;",
+            "var<immediate> lens: Lens;",
+            1,
+        );
+        for (label, source, caps) in [
+            ("dof.wgsl", include_str!("dof.wgsl"), wgpu::naga::valid::Capabilities::empty()),
+            ("volume.wgsl", include_str!("volume.wgsl"), wgpu::naga::valid::Capabilities::empty()),
+            ("lens.wgsl", include_str!("lens.wgsl"), wgpu::naga::valid::Capabilities::empty()),
+            ("lens_imm.wgsl", lens_imm.as_str(), wgpu::naga::valid::Capabilities::all()),
+            ("ssao.wgsl", include_str!("ssao.wgsl"), wgpu::naga::valid::Capabilities::empty()),
+        ] {
+            let module = wgpu::naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{label}: {e}"));
+            let mut validator = wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), caps);
+            validator.validate(&module).unwrap_or_else(|e| panic!("{label} validate: {e}"));
         }
     }
 

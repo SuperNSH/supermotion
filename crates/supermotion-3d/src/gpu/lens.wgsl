@@ -1,5 +1,11 @@
+struct Lens {
+    params0: vec4f,
+    params1: vec4f,
+    info: vec4u,
+}
+
 @group(0) @binding(0) var picture: texture_2d<f32>;
-@group(0) @binding(1) var source: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> lens: Lens;
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
@@ -12,9 +18,32 @@ fn texel(at: vec2i) -> vec4f {
     return vec4f(color.rgb * color.a, color.a);
 }
 
+fn source_point(at: vec2f) -> vec2f {
+    if lens.info.x == 0u {
+        let r2 = dot(at, at) / lens.params1.w;
+        return at * (1.0 + r2 * (lens.params1.x + r2 * lens.params1.y));
+    }
+    let d = lens.params1.x;
+    if d == 0.0 {
+        return at;
+    }
+    let focal = lens.params1.z;
+    let projected = at / focal;
+    let k = projected.x * projected.x / ((d + 1.0) * (d + 1.0));
+    let under = k * k * d * d - (k + 1.0) * (k * d * d - 1.0);
+    let c = (-k * d + sqrt(max(under, 0.0))) / (k + 1.0);
+    let stretch = (d + 1.0) / (d + c);
+    let s = projected.x / stretch;
+    return vec2f(s / c, projected.y / stretch / c) * focal;
+}
+
 @fragment
 fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let from_point = textureLoad(source, vec2i(position.xy), 0).xy;
+    let at = floor(position.xy) - lens.params0.xy;
+    var from_point = source_point(at) + lens.params0.zw;
+    if lens.info.y != 0u {
+        from_point = sign(from_point) * floor(abs(from_point) + vec2f(0.5));
+    }
     let base = floor(from_point);
     let t = from_point - base;
     let corner = vec2i(base);

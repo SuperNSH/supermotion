@@ -39,6 +39,7 @@ impl SunDisc {
     }
 }
 
+#[cfg(any(feature = "gpu", test))]
 pub(crate) fn pack_rgb9e5(rgb: Vec3) -> u32 {
     const N: i32 = 9;
     const B: i32 = 15;

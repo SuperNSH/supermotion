@@ -19,6 +19,8 @@ pub struct Camera {
     pub up: Vec3,
     pub fov_y_degrees: f32,
     pub ortho_height: Option<f32>,
+    pub ortho_width: Option<f32>,
+    pub aspect_ratio: Option<f32>,
     pub near: f32,
     pub far: f32,
     pub equirect: bool,
@@ -34,6 +36,8 @@ impl Default for Camera {
             up: Vec3::Y,
             fov_y_degrees: 45.0,
             ortho_height: None,
+            ortho_width: None,
+            aspect_ratio: None,
             near: 0.1,
             far: 100.0,
             equirect: false,
@@ -50,9 +54,10 @@ impl Camera {
         }
         let mut matrix = if let Some(height) = self.ortho_height {
             let half_h = height * 0.5;
-            let half_w = half_h * aspect;
+            let half_w = self.ortho_width.map_or(half_h * aspect, |width| width * 0.5);
             glam::camera::rh::proj::directx::orthographic(-half_w, half_w, -half_h, half_h, self.near, self.far)
         } else {
+            let aspect = self.aspect_ratio.unwrap_or(aspect);
             glam::camera::rh::proj::directx::perspective(self.fov_y_degrees.to_radians(), aspect, self.near, self.far)
         };
         if self.lens_shift != Vec2::ZERO {
@@ -263,6 +268,18 @@ impl Mesh {
         }
         if let Some(index) = self.indices.iter().find(|index| **index as usize >= count) {
             return Err(Error::new(format!("a mesh index {index} is past its {count} vertices")));
+        }
+        if self.positions.iter().any(|v| !v.is_finite()) {
+            return Err(Error::new("a mesh has non-finite positions"));
+        }
+        if self.normals.iter().any(|v| !v.is_finite()) {
+            return Err(Error::new("a mesh has non-finite normals"));
+        }
+        if self.uvs.iter().any(|v| !v.is_finite()) || self.uvs1.iter().any(|v| !v.is_finite()) {
+            return Err(Error::new("a mesh has non-finite uvs"));
+        }
+        if self.colors.iter().any(|v| !v.is_finite()) {
+            return Err(Error::new("a mesh has non-finite colors"));
         }
         Ok(())
     }
@@ -2847,5 +2864,51 @@ mod tests {
         mat.set_alpha_map(None);
         assert!(mat.extras.is_none(), "clearing back to defaults should compact MaterialExtras");
         assert!(!mat.is_transparent());
+    }
+
+    #[test]
+    fn mesh_check_rejects_non_finite_attributes() {
+        let base = Mesh {
+            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            normals: vec![Vec3::Z; 3],
+            uvs: vec![Vec2::ZERO; 3],
+            uvs1: vec![Vec2::ZERO; 3],
+            colors: vec![Vec4::ONE; 3],
+            indices: vec![0, 1, 2],
+            laid_on: Vec::new(),
+        };
+        assert!(base.check().is_ok());
+
+        let mut bad_pos = base.clone();
+        bad_pos.positions[1].x = f32::NAN;
+        assert!(bad_pos.check().unwrap_err().message().contains("positions"));
+
+        let mut bad_norm = base.clone();
+        bad_norm.normals[0].y = f32::INFINITY;
+        assert!(bad_norm.check().unwrap_err().message().contains("normals"));
+
+        let mut bad_uv = base.clone();
+        bad_uv.uvs[2].x = f32::NEG_INFINITY;
+        assert!(bad_uv.check().unwrap_err().message().contains("uvs"));
+
+        let mut bad_uv1 = base.clone();
+        bad_uv1.uvs1[0].y = f32::NAN;
+        assert!(bad_uv1.check().unwrap_err().message().contains("uvs"));
+
+        let mut bad_color = base;
+        bad_color.colors[0].w = f32::NAN;
+        assert!(bad_color.check().unwrap_err().message().contains("colors"));
+    }
+
+    #[test]
+    fn camera_projection_respects_ortho_width_and_aspect_ratio() {
+        let ortho =
+            Camera { ortho_height: Some(2.0), ortho_width: Some(6.0), near: 0.0, far: 10.0, ..Camera::default() };
+        let expected_ortho = glam::camera::rh::proj::directx::orthographic(-3.0, 3.0, -1.0, 1.0, 0.0, 10.0);
+        assert_eq!(ortho.projection(1.0), expected_ortho);
+
+        let persp = Camera { fov_y_degrees: 60.0, aspect_ratio: Some(2.0), near: 0.1, far: 50.0, ..Camera::default() };
+        let expected_persp = glam::camera::rh::proj::directx::perspective(60.0f32.to_radians(), 2.0, 0.1, 50.0);
+        assert_eq!(persp.projection(1.0), expected_persp);
     }
 }

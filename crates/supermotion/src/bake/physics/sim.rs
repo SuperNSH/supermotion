@@ -13,13 +13,13 @@ use rapier3d::{
 
 use super::{
     Body, Group, Scene,
-    arm::{self, Reach},
+    arm::{self, ArmScratch, Goal, Reach},
     events::Contacts,
     joints, refused,
     soft::Kind,
     stand_in,
     tear::Pieces,
-    wind::Air,
+    wind::{Air, WindScratch},
 };
 use crate::Error;
 
@@ -39,6 +39,11 @@ pub(super) struct Sim<'a> {
     attachments: Vec<(usize, u32, usize)>,
     hanging: Vec<Option<MultibodyJointHandle>>,
     car: Option<DynamicRayCastVehicleController>,
+    events: ChannelEventCollector,
+    torn: mpsc::Receiver<SoftBodyTearEvent>,
+    wind_scratch: WindScratch,
+    reaches: Vec<(Reach, &'a Goal)>,
+    arm_scratch: ArmScratch,
     pub(super) contacts: Contacts,
     pub(super) step: u64,
 }
@@ -87,6 +92,10 @@ impl<'a> Sim<'a> {
         for joint in scene.joints.iter().filter(|joint| joint.multibody) {
             (chained[joint.a], chained[joint.b]) = (true, true);
         }
+        let (collisions, _) = mpsc::channel();
+        let (forces, _) = mpsc::channel();
+        let (tears, torn) = mpsc::channel();
+        let events = ChannelEventCollector::new(collisions, forces, tears);
         Self {
             scene,
             fps,
@@ -95,6 +104,11 @@ impl<'a> Sim<'a> {
             stand_ins: vec![None; bodies.len()],
             hanging: vec![None; bodies.len()],
             car: None,
+            events,
+            torn,
+            wind_scratch: WindScratch::default(),
+            reaches: Vec::new(),
+            arm_scratch: ArmScratch::default(),
             bodies,
             waiting,
             held,
@@ -220,9 +234,9 @@ impl<'a> Sim<'a> {
         self.drive();
         self.aim();
         self.contacts.before_step(&self.world);
-        let tears = self.world_step();
+        self.world.step_with_events(&(), &self.events);
         self.contacts.after_step(&self.world, self.step);
-        self.record(tears);
+        self.record_tears();
         self.step += 1;
         if self.scene.space.plane.is_some() {
             self.flatten();
@@ -230,16 +244,8 @@ impl<'a> Sim<'a> {
         Ok(())
     }
 
-    fn world_step(&mut self) -> Vec<SoftBodyTearEvent> {
-        let (collisions, _) = mpsc::channel();
-        let (forces, _) = mpsc::channel();
-        let (tears, torn) = mpsc::channel();
-        self.world.step_with_events(&(), &ChannelEventCollector::new(collisions, forces, tears));
-        torn.try_iter().collect()
-    }
-
-    fn record(&mut self, tears: Vec<SoftBodyTearEvent>) {
-        for tear in tears {
+    fn record_tears(&mut self) {
+        while let Ok(tear) = self.torn.try_recv() {
             let Some(index) = self.soft.iter().position(|pieces| pieces.handles.contains(&tear.soft_body)) else {
                 continue;
             };
@@ -276,7 +282,7 @@ impl<'a> Sim<'a> {
                 if soft.drag > 0.0
                     && let Some(body) = self.world.soft_bodies.get_mut(handle)
                 {
-                    air.push_soft(body, soft.kind, soft.drag);
+                    air.push_soft(body, soft.kind, soft.drag, &mut self.wind_scratch);
                 }
             }
         }
@@ -344,19 +350,17 @@ impl<'a> Sim<'a> {
     }
 
     fn reach(&mut self, frame: f64) {
-        let reaches: Vec<_> = self
-            .bodies
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (group, _, _))| {
-                let goal = group.goal.as_ref()?;
-                let (joint, body) = (self.hanging[index]?, self.handles[index]?);
-                let target = goal.path.at(frame).0.translation;
-                Some((Reach { joint, body, target }, goal))
-            })
-            .collect();
-        let step = self.world.integration_parameters.dt;
-        arm::reach(&mut self.world, &reaches, step);
+        self.reaches.clear();
+        for (index, &(group, _, _)) in self.bodies.iter().enumerate() {
+            let Some(goal) = group.goal.as_ref() else { continue };
+            let (Some(joint), Some(body)) = (self.hanging[index], self.handles[index]) else { continue };
+            let target = goal.path.at(frame).0.translation;
+            self.reaches.push((Reach { joint, body, target }, goal));
+        }
+        if !self.reaches.is_empty() {
+            let step = self.world.integration_parameters.dt;
+            arm::reach(&mut self.world, &self.reaches, step, &mut self.arm_scratch);
+        }
     }
 
     fn flatten(&mut self) {

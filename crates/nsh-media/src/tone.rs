@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+};
 
 use supermotion_3d::{ToneMapping as Operator, map_tone};
 
@@ -19,7 +22,7 @@ pub enum ToneMapping {
     Neutral,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Transfer {
     Sdr,
     Pq,
@@ -56,19 +59,29 @@ struct Curves {
     encode: Table,
 }
 
+const MAX_CACHED_CURVES: usize = 64;
+
 impl ToneCurve {
     pub(crate) fn new(transfer: Transfer, peak_nits: f32, tone: ToneMapping) -> Self {
+        type CurveKey = (Transfer, u32, ToneMapping);
+        static CACHE: OnceLock<Mutex<HashMap<CurveKey, ToneCurve>>> = OnceLock::new();
+
+        let peak_nits = match transfer {
+            Transfer::Sdr => SDR_WHITE_NITS,
+            Transfer::Pq => peak_nits.clamp(SDR_WHITE_NITS, PQ_PEAK_NITS as f32),
+            Transfer::Hlg => HLG_PEAK_NITS,
+        };
+        let key = (transfer, peak_nits.to_bits(), tone);
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(cached) = cache.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+            return cached.clone();
+        }
         let operator = match tone {
             ToneMapping::Aces => Some(Operator::Aces),
             ToneMapping::Neutral => Some(Operator::Neutral),
             ToneMapping::Auto | ToneMapping::None => None,
         };
         let white = f64::from(SDR_WHITE_NITS);
-        let peak_nits = match transfer {
-            Transfer::Sdr => SDR_WHITE_NITS,
-            Transfer::Pq => peak_nits.clamp(SDR_WHITE_NITS, PQ_PEAK_NITS as f32),
-            Transfer::Hlg => HLG_PEAK_NITS,
-        };
         let linear = match transfer {
             Transfer::Sdr => Table::new(srgb_to_linear),
             Transfer::Pq => Table::new(|code| pq_to_nits(code) / white),
@@ -82,14 +95,24 @@ impl ToneCurve {
             let nits = (fourth_root.powi(4) * peak).max(1e-6);
             bt2390(nits, peak, white) / nits
         });
-        Self(Arc::new(Curves {
+        let built = Self(Arc::new(Curves {
             linear,
             hlg_system_gain,
             peak: peak_nits / SDR_WHITE_NITS,
             operator,
             gain,
             encode: Table::new(|root| linear_to_srgb(root * root) * 255.0),
-        }))
+        }));
+        let mut map = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if map.len() >= MAX_CACHED_CURVES {
+            map.clear();
+        }
+        map.entry(key).or_insert_with(|| built.clone()).clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_tables(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     #[inline(always)]

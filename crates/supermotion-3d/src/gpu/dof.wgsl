@@ -53,21 +53,26 @@ fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
     return vec4f(corner * 2.0 - 1.0, 0.0, 1.0);
 }
 
-fn linearize_depth(d_in: f32) -> f32 {
+fn linearize_depth_pre(d_in: f32, near: f32, far: f32, span: f32, near_far: f32, is_ortho: bool) -> f32 {
     let d = clamp(d_in, 0.0, 1.0);
+    if is_ortho {
+        return near + d * span;
+    }
+    return near_far / max(far - d * span, 1e-6);
+}
+
+fn compute_coc_pre(linear_depth: f32, focus_distance: f32, aperture: f32, max_blur_px: f32) -> f32 {
+    return clamp(abs(linear_depth - focus_distance) * aperture / max(linear_depth, 1e-4), 0.0, 1.0) * max_blur_px;
+}
+
+fn linearize_depth(d_in: f32) -> f32 {
     let near = dof.params0.w;
     let far = dof.params1.x;
-    if dof.params1.y > 0.5 {
-        return near + d * (far - near);
-    }
-    return (near * far) / max(far - d * (far - near), 1e-6);
+    return linearize_depth_pre(d_in, near, far, far - near, near * far, dof.params1.y > 0.5);
 }
 
 fn compute_coc(linear_depth: f32) -> f32 {
-    let focus_distance = dof.params0.x;
-    let aperture = dof.params0.y;
-    let max_blur_px = dof.params0.z;
-    return clamp(abs(linear_depth - focus_distance) * aperture / max(linear_depth, 1e-4), 0.0, 1.0) * max_blur_px;
+    return compute_coc_pre(linear_depth, dof.params0.x, dof.params0.y, dof.params0.z);
 }
 
 fn focus_at_layered(coord: vec2i) -> vec2f {
@@ -89,11 +94,11 @@ fn nearer(a: vec2f, b: vec2f) -> vec2f {
     return select(a, b, b.x < a.x);
 }
 
-fn tap_weight(center_z: f32, center_coc: f32, r: f32, sample_z: f32, sample_coc: f32) -> f32 {
+fn tap_weight_pre(center_z: f32, center_coc: f32, depth_edge: f32, r: f32, sample_z: f32, sample_coc: f32) -> f32 {
     if sample_z >= center_z {
         return 1.0;
     }
-    let depth_blend = smoothstep(0.0, 0.05 * max(center_z, 1e-4), center_z - sample_z);
+    let depth_blend = smoothstep(0.0, depth_edge, center_z - sample_z);
     let dist = r * center_coc;
     let fg_w = smoothstep(0.0, 1.0, sample_coc / max(dist, 1.0));
     return mix(1.0, fg_w, depth_blend);
@@ -106,11 +111,20 @@ fn fs_single(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let inv_size = vec2f(1.0) / vec2f(size_i);
     let center_coord = clamp(vec2i(floor(position.xy)), vec2i(0), max_coord);
     let center_col = textureLoad(radiance, center_coord, 0);
-    let center_z = linearize_depth(textureLoad(depth_single, center_coord, 0));
-    let center_coc = compute_coc(center_z);
+    let near = dof.params0.w;
+    let far = dof.params1.x;
+    let span = far - near;
+    let near_far = near * far;
+    let is_ortho = dof.params1.y > 0.5;
+    let focus_distance = dof.params0.x;
+    let aperture = dof.params0.y;
+    let max_blur_px = dof.params0.z;
+    let center_z = linearize_depth_pre(textureLoad(depth_single, center_coord, 0), near, far, span, near_far, is_ortho);
+    let center_coc = compute_coc_pre(center_z, focus_distance, aperture, max_blur_px);
     if center_coc <= 1e-4 {
         return center_col;
     }
+    let depth_edge = 0.05 * max(center_z, 1e-4);
     let custom_taps = dof.params1.z > 0.5;
     var acc = max(center_col, vec4f(0.0));
     var total_w = 1.0;
@@ -128,9 +142,14 @@ fn fs_single(@builtin(position) position: vec4f) -> @location(0) vec4f {
         let d10 = textureLoad(depth_single, vec2i(p1.x, p0.y), 0);
         let d01 = textureLoad(depth_single, vec2i(p0.x, p1.y), 0);
         let d11 = textureLoad(depth_single, p1, 0);
-        let near_z = linearize_depth(min(min(d00, d10), min(d01, d11)));
-        let near_coc = compute_coc(near_z);
-        let w = tap_weight(center_z, center_coc, r, near_z, near_coc);
+        let near_z = linearize_depth_pre(min(min(d00, d10), min(d01, d11)), near, far, span, near_far, is_ortho);
+        var w = 1.0;
+        if near_z < center_z {
+            let near_coc = compute_coc_pre(near_z, focus_distance, aperture, max_blur_px);
+            let depth_blend = smoothstep(0.0, depth_edge, center_z - near_z);
+            let fg_w = smoothstep(0.0, 1.0, near_coc / max(r * center_coc, 1.0));
+            w = mix(1.0, fg_w, depth_blend);
+        }
         acc += sample_col * w;
         total_w += w;
     }
@@ -157,6 +176,7 @@ fn fs_single_layered(@builtin(position) position: vec4f) -> @location(0) vec4f {
     if center_coc <= 1e-4 {
         return center_col;
     }
+    let depth_edge = 0.05 * max(center_z, 1e-4);
     let custom_taps = dof.params1.z > 0.5;
     var acc = max(center_col, vec4f(0.0));
     var total_w = 1.0;
@@ -179,7 +199,7 @@ fn fs_single_layered(@builtin(position) position: vec4f) -> @location(0) vec4f {
             textureLoad(focus_map, p1, 0).xy,
         );
         let near_tap = nearer(top, bottom);
-        let w = tap_weight(center_z, center_coc, r, near_tap.x, near_tap.y);
+        let w = tap_weight_pre(center_z, center_coc, depth_edge, r, near_tap.x, near_tap.y);
         acc += sample_col * w;
         total_w += w;
     }

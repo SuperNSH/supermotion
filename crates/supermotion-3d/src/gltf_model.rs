@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::gltf_buffers::{self, is_fallback_buffer, list};
-use crate::gltf_material::{ReadMaterial, TextureCache, UvSets, read_material};
+use crate::gltf_material::{ReadMaterial, SURFACE_TEXTURES, TextureCache, UvSets, read_material};
 use crate::json::{ModelPart, PartNames};
 use crate::model::{
     AnimationClip, AssetCamera, AssetLight, AssetNode, AssetPart, Channel, Keys, Look, ModelAsset, MorphTargets,
@@ -67,7 +67,7 @@ pub fn load_asset(bytes: &[u8]) -> Result<ModelAsset> {
 }
 
 pub fn load_asset_with(bytes: &[u8], read: &mut ReadFile<'_>) -> Result<ModelAsset> {
-    let (mut root, blob) = parse_root(bytes)?;
+    let (mut root, blob, fallbacks) = parse_root(bytes)?;
     let mut buffers = read_buffers(&root, blob, read)?;
     gltf_buffers::unpack(&mut root, &mut buffers)?;
     let raw_animations = take_pointer_animations(&mut root);
@@ -76,6 +76,7 @@ pub fn load_asset_with(bytes: &[u8], read: &mut ReadFile<'_>) -> Result<ModelAss
         document: &document,
         buffers: &buffers,
         read,
+        fallbacks,
         decoded: HashMap::new(),
         sampled: HashMap::new(),
         warnings: Vec::new(),
@@ -124,22 +125,22 @@ pub fn load_asset_with(bytes: &[u8], read: &mut ReadFile<'_>) -> Result<ModelAss
             }
         }
     }
+    let mut warnings = cache.warnings;
     let clips = document
         .animations()
         .map(|animation| {
             let raw = raw_animations.get(animation.index());
             AnimationClip {
                 name: animation.name().map(str::to_owned),
-                motion: parse_motion(animation, raw, &document, &buffers, &morph_targets),
+                motion: parse_motion(animation, raw, &document, &buffers, &morph_targets, &mut warnings),
             }
         })
         .collect();
-    let warnings = cache.warnings;
     Ok(ModelAsset { nodes, order, parts, skins, clips, variants, lights, cameras, warnings })
 }
 
 pub fn external_files(bytes: &[u8]) -> Result<Vec<String>> {
-    let (root, _) = parse_root(bytes)?;
+    let (root, _, _) = parse_root(bytes)?;
     let buffers = list(&root, "buffers").iter().filter(|buffer| !is_fallback_buffer(buffer));
     let uris = buffers.chain(list(&root, "images")).filter_map(|holder| holder.get("uri")?.as_str());
     let mut files: Vec<String> =
@@ -192,7 +193,7 @@ fn typed_document(root: Value) -> Result<gltf::Document> {
     gltf::Document::from_json(root).map_err(unreadable)
 }
 
-fn parse_root(bytes: &[u8]) -> Result<(Value, Option<Cow<'_, [u8]>>)> {
+fn parse_root(bytes: &[u8]) -> Result<(Value, Option<Cow<'_, [u8]>>, HashMap<usize, Vec<usize>>)> {
     let (json, blob) = if bytes.starts_with(b"glTF") {
         // why: the gltf crate subtracts the 12 bytes of the header from the length in it without a check
         let length = bytes.as_chunks::<4>().0.get(2).map_or(0, |length| u32::from_le_bytes(*length));
@@ -216,13 +217,26 @@ fn parse_root(bytes: &[u8]) -> Result<(Value, Option<Cow<'_, [u8]>>)> {
             )));
         }
     }
-    for texture in root.get_mut("textures").and_then(Value::as_array_mut).into_iter().flatten() {
-        let source = TEXTURE_SOURCES
+    let mut fallbacks: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (tex_index, texture) in root.get_mut("textures").and_then(Value::as_array_mut).into_iter().flatten().enumerate()
+    {
+        let mut sources: Vec<Value> = TEXTURE_SOURCES
             .iter()
-            .find_map(|name| texture.get("extensions")?.get(name)?.get("source").cloned())
-            .or_else(|| texture.get("source").cloned());
-        if let Some(source) = source {
-            texture["source"] = source;
+            .filter_map(|name| texture.get("extensions")?.get(name)?.get("source").cloned())
+            .collect();
+        if let Some(base) = texture.get("source").cloned() {
+            sources.push(base);
+        }
+        if let Some(primary) = sources.first().cloned() {
+            let rest: Vec<usize> = sources[1..]
+                .iter()
+                .filter_map(|v| v.as_u64().and_then(|i| usize::try_from(i).ok()))
+                .filter(|&i| Some(i as u64) != primary.as_u64())
+                .collect();
+            if !rest.is_empty() {
+                fallbacks.insert(tex_index, rest);
+            }
+            texture["source"] = primary;
         }
     }
     for (index, image) in root.get_mut("images").and_then(Value::as_array_mut).into_iter().flatten().enumerate() {
@@ -236,7 +250,7 @@ fn parse_root(bytes: &[u8]) -> Result<(Value, Option<Cow<'_, [u8]>>)> {
         }
     }
     check_links(&root)?;
-    Ok((root, blob))
+    Ok((root, blob, fallbacks))
 }
 
 // why: the gltf crate checks every other link of a file, and panics on these ones
@@ -377,12 +391,26 @@ fn skeleton(skin: gltf::Skin, buffers: &[Cow<'_, [u8]>]) -> Result<Skeleton> {
     Ok(Skeleton { joints, inverse_bind })
 }
 
+fn read_keyframe_times(accessor: &gltf::Accessor, buffers: &[Cow<'_, [u8]>], label: &str) -> Result<Vec<f32>> {
+    let times = vectors::<1>(accessor, buffers)
+        .ok_or_else(|| Error::new(format!("a model animation {label} has an unreadable or empty input sampler")))?;
+    let times: Vec<f32> = times.into_iter().map(|[time]| time).collect();
+    if !times.iter().all(|t| t.is_finite() && *t >= 0.0) {
+        return Err(Error::new(format!("a model animation {label} has non-finite or negative keyframe times")));
+    }
+    if times.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(Error::new(format!("a model animation {label} has keyframe times out of order")));
+    }
+    Ok(times)
+}
+
 fn parse_motion(
     animation: gltf::Animation,
     raw_animation: Option<&Value>,
     document: &gltf::Document,
     buffers: &[Cow<'_, [u8]>],
     morph_targets: &[usize],
+    warnings: &mut Vec<String>,
 ) -> Result<Motion> {
     let label = || animation.name().map_or_else(|| format!("#{}", animation.index()), str::to_owned);
     let mut channels = Vec::new();
@@ -391,13 +419,7 @@ fn parse_motion(
     for channel in animation.channels() {
         let (node, property) = (channel.target().node().index(), channel.target().property());
         let sampler = channel.sampler();
-        let Some(times) = vectors::<1>(&sampler.input(), buffers) else {
-            continue;
-        };
-        let times: Vec<f32> = times.into_iter().map(|[time]| time).collect();
-        if times.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return Err(Error::new(format!("a model animation {} has keyframe times out of order", label())));
-        }
+        let times = read_keyframe_times(&sampler.input(), buffers, &label())?;
         duration = duration.max(times[times.len() - 1]);
         let keys = match property {
             gltf::animation::Property::MorphTargetWeights => {
@@ -415,6 +437,15 @@ fn parse_motion(
     }
     if let Some(raw_channels) = raw_animation.and_then(|anim| anim.get("channels")?.as_array()) {
         let raw_samplers = raw_animation.and_then(|anim| anim.get("samplers")?.as_array());
+        let lights_count = document
+            .extension_value("KHR_lights_punctual")
+            .and_then(|ext| ext.get("lights")?.as_array())
+            .map_or(0, Vec::len);
+        let bounds = PointerBounds {
+            materials: document.materials().len(),
+            lights: lights_count,
+            cameras: document.cameras().len(),
+        };
         for raw_channel in raw_channels {
             let target = raw_channel.get("target").unwrap_or(&Value::Null);
             if target.get("path").and_then(Value::as_str) != Some("pointer") {
@@ -454,25 +485,10 @@ fn parse_motion(
             let output = document.accessors().nth(output_idx).ok_or_else(|| {
                 Error::new(format!("a model animation {} names missing output accessor {output_idx}", label()))
             })?;
-            let Some(times) = vectors::<1>(&input, buffers) else {
-                continue;
-            };
-            let times: Vec<f32> = times.into_iter().map(|[time]| time).collect();
-            if times.iter().any(|t| !t.is_finite()) || times.windows(2).any(|pair| pair[0] >= pair[1]) {
-                return Err(Error::new(format!("a model animation {} has keyframe times out of order", label())));
-            }
-            duration = duration.max(times[times.len() - 1]);
+            let times = read_keyframe_times(&input, buffers, &label())?;
+            let last_time = times[times.len() - 1];
             let interpolation = raw_sampler.get("interpolation").and_then(Value::as_str).unwrap_or("LINEAR");
-            let lights_count = document
-                .extension_value("KHR_lights_punctual")
-                .and_then(|ext| ext.get("lights")?.as_array())
-                .map_or(0, Vec::len);
-            let bounds = PointerBounds {
-                materials: document.materials().len(),
-                lights: lights_count,
-                cameras: document.cameras().len(),
-            };
-            parse_pointer_channel(
+            if parse_pointer_channel(
                 pointer,
                 interpolation,
                 times,
@@ -483,7 +499,10 @@ fn parse_motion(
                 &label(),
                 &mut channels,
                 &mut pointers,
-            )?;
+                warnings,
+            )? {
+                duration = duration.max(last_time);
+            }
         }
     }
     Ok(Motion { duration, channels, pointers })
@@ -507,7 +526,8 @@ fn parse_pointer_channel(
     label: &str,
     channels: &mut Vec<Channel>,
     pointers: &mut Vec<PointerChannel>,
-) -> Result<()> {
+    warnings: &mut Vec<String>,
+) -> Result<bool> {
     let spline = interpolation == "CUBICSPLINE";
     let step = interpolation == "STEP";
     let keys = times.len();
@@ -536,7 +556,7 @@ fn parse_pointer_channel(
                     Keys::Scale { step, values: vec3s }
                 };
                 channels.push(Channel { node, times, keys });
-                return Ok(());
+                return Ok(true);
             }
             "rotation" => {
                 let vec4s: Vec<Vec4> = values::<4>(output, buffers, expected, label, "values")?
@@ -549,7 +569,7 @@ fn parse_pointer_channel(
                     Keys::Rotation { step, values: vec4s.into_iter().map(|v| Quat::from_vec4(v).normalize()).collect() }
                 };
                 channels.push(Channel { node, times, keys });
-                return Ok(());
+                return Ok(true);
             }
             "weights" => {
                 let targets = morph_targets[node];
@@ -579,12 +599,18 @@ fn parse_pointer_channel(
                     Keys::Weights { step, values: vals.chunks_exact(targets).map(<[f32]>::to_vec).collect() }
                 };
                 channels.push(Channel { node, times, keys });
-                return Ok(());
+                return Ok(true);
             }
             _ => {}
         }
     }
-    let (target, components) = parse_pointer_target(&segments, bounds, label, pointer)?;
+    let Some((target, components)) = parse_pointer_target(&segments, bounds, label, pointer)? else {
+        let warning = format!("animation {label} ignores unsupported KHR_animation_pointer target {pointer:?}");
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+        return Ok(false);
+    };
     let pointer_keys = match components {
         1 => {
             let vals: Vec<f32> =
@@ -634,7 +660,7 @@ fn parse_pointer_channel(
         _ => unreachable!(),
     };
     pointers.push(PointerChannel { target, times, keys: pointer_keys });
-    Ok(())
+    Ok(true)
 }
 
 fn parse_pointer_target(
@@ -642,119 +668,132 @@ fn parse_pointer_target(
     bounds: PointerBounds,
     label: &str,
     pointer: &str,
-) -> Result<(PointerTarget, usize)> {
-    let unsupported =
-        || Error::new(format!("a model animation {label} has unsupported KHR_animation_pointer target {pointer:?}"));
+) -> Result<Option<(PointerTarget, usize)>> {
     let out_of_bounds =
         || Error::new(format!("a model animation {label} has out-of-bounds KHR_animation_pointer target {pointer:?}"));
     match segments {
         ["materials", idx, rest @ ..] => {
-            let idx = idx.parse::<usize>().map_err(|_| unsupported())?;
+            let Ok(idx) = idx.parse::<usize>() else {
+                return Ok(None);
+            };
             if idx >= bounds.materials {
                 return Err(out_of_bounds());
             }
             match rest {
-                ["pbrMetallicRoughness", "baseColorFactor"] => Ok((PointerTarget::MaterialBaseColor(idx), 4)),
-                ["pbrMetallicRoughness", "metallicFactor"] => Ok((PointerTarget::MaterialMetallic(idx), 1)),
-                ["pbrMetallicRoughness", "roughnessFactor"] => Ok((PointerTarget::MaterialRoughness(idx), 1)),
-                ["emissiveFactor"] => Ok((PointerTarget::MaterialEmissive(idx), 3)),
-                ["normalTexture", "scale"] => Ok((PointerTarget::MaterialNormalScale(idx), 1)),
-                ["occlusionTexture", "strength"] => Ok((PointerTarget::MaterialOcclusionStrength(idx), 1)),
-                ["alphaCutoff"] => Ok((PointerTarget::MaterialAlphaCutoff(idx), 1)),
+                ["pbrMetallicRoughness", "baseColorFactor"] => Ok(Some((PointerTarget::MaterialBaseColor(idx), 4))),
+                ["pbrMetallicRoughness", "metallicFactor"] => Ok(Some((PointerTarget::MaterialMetallic(idx), 1))),
+                ["pbrMetallicRoughness", "roughnessFactor"] => Ok(Some((PointerTarget::MaterialRoughness(idx), 1))),
+                ["emissiveFactor"] => Ok(Some((PointerTarget::MaterialEmissive(idx), 3))),
+                ["normalTexture", "scale"] => Ok(Some((PointerTarget::MaterialNormalScale(idx), 1))),
+                ["occlusionTexture", "strength"] => Ok(Some((PointerTarget::MaterialOcclusionStrength(idx), 1))),
+                ["alphaCutoff"] => Ok(Some((PointerTarget::MaterialAlphaCutoff(idx), 1))),
                 ["extensions", "KHR_materials_emissive_strength", "emissiveStrength"] => {
-                    Ok((PointerTarget::MaterialEmissiveStrength(idx), 1))
+                    Ok(Some((PointerTarget::MaterialEmissiveStrength(idx), 1)))
                 }
-                ["extensions", "KHR_materials_ior", "ior"] => Ok((PointerTarget::MaterialIor(idx), 1)),
+                ["extensions", "KHR_materials_ior", "ior"] => Ok(Some((PointerTarget::MaterialIor(idx), 1))),
                 ["extensions", "KHR_materials_transmission", "transmissionFactor"] => {
-                    Ok((PointerTarget::MaterialTransmission(idx), 1))
+                    Ok(Some((PointerTarget::MaterialTransmission(idx), 1)))
                 }
                 ["extensions", "KHR_materials_clearcoat", "clearcoatFactor"] => {
-                    Ok((PointerTarget::MaterialClearcoat(idx), 1))
+                    Ok(Some((PointerTarget::MaterialClearcoat(idx), 1)))
                 }
                 ["extensions", "KHR_materials_clearcoat", "clearcoatRoughnessFactor"] => {
-                    Ok((PointerTarget::MaterialClearcoatRoughness(idx), 1))
+                    Ok(Some((PointerTarget::MaterialClearcoatRoughness(idx), 1)))
                 }
                 ["extensions", "KHR_materials_sheen", "sheenColorFactor"] => {
-                    Ok((PointerTarget::MaterialSheenColor(idx), 3))
+                    Ok(Some((PointerTarget::MaterialSheenColor(idx), 3)))
                 }
                 ["extensions", "KHR_materials_sheen", "sheenRoughnessFactor"] => {
-                    Ok((PointerTarget::MaterialSheenRoughness(idx), 1))
+                    Ok(Some((PointerTarget::MaterialSheenRoughness(idx), 1)))
                 }
                 ["extensions", "KHR_materials_specular", "specularFactor"] => {
-                    Ok((PointerTarget::MaterialSpecular(idx), 1))
+                    Ok(Some((PointerTarget::MaterialSpecular(idx), 1)))
                 }
                 ["extensions", "KHR_materials_specular", "specularColorFactor"] => {
-                    Ok((PointerTarget::MaterialSpecularColor(idx), 3))
+                    Ok(Some((PointerTarget::MaterialSpecularColor(idx), 3)))
                 }
                 ["extensions", "KHR_materials_anisotropy", "anisotropyStrength"] => {
-                    Ok((PointerTarget::MaterialAnisotropy(idx), 1))
+                    Ok(Some((PointerTarget::MaterialAnisotropy(idx), 1)))
                 }
                 ["extensions", "KHR_materials_anisotropy", "anisotropyRotation"] => {
-                    Ok((PointerTarget::MaterialAnisotropyRotation(idx), 1))
+                    Ok(Some((PointerTarget::MaterialAnisotropyRotation(idx), 1)))
                 }
                 ["extensions", "KHR_materials_iridescence", "iridescenceFactor"] => {
-                    Ok((PointerTarget::MaterialIridescence(idx), 1))
+                    Ok(Some((PointerTarget::MaterialIridescence(idx), 1)))
                 }
                 ["extensions", "KHR_materials_dispersion", "dispersion"] => {
-                    Ok((PointerTarget::MaterialDispersion(idx), 1))
+                    Ok(Some((PointerTarget::MaterialDispersion(idx), 1)))
                 }
                 ["extensions", "KHR_materials_volume", "thicknessFactor"] => {
-                    Ok((PointerTarget::MaterialThickness(idx), 1))
+                    Ok(Some((PointerTarget::MaterialThickness(idx), 1)))
                 }
                 ["extensions", "KHR_materials_volume", "attenuationColor"] => {
-                    Ok((PointerTarget::MaterialAttenuationColor(idx), 3))
+                    Ok(Some((PointerTarget::MaterialAttenuationColor(idx), 3)))
                 }
                 ["extensions", "KHR_materials_volume", "attenuationDistance"] => {
-                    Ok((PointerTarget::MaterialAttenuationDistance(idx), 1))
+                    Ok(Some((PointerTarget::MaterialAttenuationDistance(idx), 1)))
                 }
                 ["pbrMetallicRoughness", "baseColorTexture", "extensions", "KHR_texture_transform", prop] => {
-                    tex_transform_target(idx, TextureSlot::BaseColor, prop).ok_or_else(unsupported)
+                    Ok(tex_transform_target(idx, TextureSlot::BaseColor, prop))
                 }
                 ["pbrMetallicRoughness", "metallicRoughnessTexture", "extensions", "KHR_texture_transform", prop] => {
-                    tex_transform_target(idx, TextureSlot::MetallicRoughness, prop).ok_or_else(unsupported)
+                    Ok(tex_transform_target(idx, TextureSlot::MetallicRoughness, prop))
                 }
                 ["normalTexture", "extensions", "KHR_texture_transform", prop] => {
-                    tex_transform_target(idx, TextureSlot::Normal, prop).ok_or_else(unsupported)
+                    Ok(tex_transform_target(idx, TextureSlot::Normal, prop))
                 }
                 ["emissiveTexture", "extensions", "KHR_texture_transform", prop] => {
-                    tex_transform_target(idx, TextureSlot::Emissive, prop).ok_or_else(unsupported)
+                    Ok(tex_transform_target(idx, TextureSlot::Emissive, prop))
                 }
                 ["occlusionTexture", "extensions", "KHR_texture_transform", prop] => {
-                    tex_transform_target(idx, TextureSlot::Occlusion, prop).ok_or_else(unsupported)
+                    Ok(tex_transform_target(idx, TextureSlot::Occlusion, prop))
                 }
-                _ => Err(unsupported()),
+                ["extensions", ext_name, slot_name, "extensions", "KHR_texture_transform", prop] => {
+                    let map = SURFACE_TEXTURES
+                        .iter()
+                        .find(|&&(_, ext, slot)| ext == *ext_name && slot == *slot_name)
+                        .map(|&(map, _, _)| map);
+                    Ok(map.and_then(|map| tex_transform_target(idx, TextureSlot::Surface(map), prop)))
+                }
+                _ => Ok(None),
             }
         }
         ["extensions", "KHR_lights_punctual", "lights", idx, rest @ ..] => {
-            let idx = idx.parse::<usize>().map_err(|_| unsupported())?;
+            let Ok(idx) = idx.parse::<usize>() else {
+                return Ok(None);
+            };
             if idx >= bounds.lights {
                 return Err(out_of_bounds());
             }
             match rest {
-                ["color"] => Ok((PointerTarget::LightColor(idx), 3)),
-                ["intensity"] => Ok((PointerTarget::LightIntensity(idx), 1)),
-                ["range"] => Ok((PointerTarget::LightRange(idx), 1)),
-                ["spot", "innerConeAngle"] => Ok((PointerTarget::LightInnerCone(idx), 1)),
-                ["spot", "outerConeAngle"] => Ok((PointerTarget::LightOuterCone(idx), 1)),
-                _ => Err(unsupported()),
+                ["color"] => Ok(Some((PointerTarget::LightColor(idx), 3))),
+                ["intensity"] => Ok(Some((PointerTarget::LightIntensity(idx), 1))),
+                ["range"] => Ok(Some((PointerTarget::LightRange(idx), 1))),
+                ["spot", "innerConeAngle"] => Ok(Some((PointerTarget::LightInnerCone(idx), 1))),
+                ["spot", "outerConeAngle"] => Ok(Some((PointerTarget::LightOuterCone(idx), 1))),
+                _ => Ok(None),
             }
         }
         ["cameras", idx, rest @ ..] => {
-            let idx = idx.parse::<usize>().map_err(|_| unsupported())?;
+            let Ok(idx) = idx.parse::<usize>() else {
+                return Ok(None);
+            };
             if idx >= bounds.cameras {
                 return Err(out_of_bounds());
             }
             match rest {
-                ["perspective", "yfov"] => Ok((PointerTarget::CameraFov(idx), 1)),
-                ["perspective", "znear"] => Ok((PointerTarget::CameraNear(idx), 1)),
-                ["perspective", "zfar"] => Ok((PointerTarget::CameraFar(idx), 1)),
-                ["orthographic", "ymag"] => Ok((PointerTarget::CameraOrthoYmag(idx), 1)),
-                ["orthographic", "znear"] => Ok((PointerTarget::CameraNear(idx), 1)),
-                ["orthographic", "zfar"] => Ok((PointerTarget::CameraFar(idx), 1)),
-                _ => Err(unsupported()),
+                ["perspective", "yfov"] => Ok(Some((PointerTarget::CameraFov(idx), 1))),
+                ["perspective", "aspectRatio"] => Ok(Some((PointerTarget::CameraAspectRatio(idx), 1))),
+                ["perspective", "znear"] => Ok(Some((PointerTarget::CameraNear(idx), 1))),
+                ["perspective", "zfar"] => Ok(Some((PointerTarget::CameraFar(idx), 1))),
+                ["orthographic", "xmag"] => Ok(Some((PointerTarget::CameraOrthoXmag(idx), 1))),
+                ["orthographic", "ymag"] => Ok(Some((PointerTarget::CameraOrthoYmag(idx), 1))),
+                ["orthographic", "znear"] => Ok(Some((PointerTarget::CameraNear(idx), 1))),
+                ["orthographic", "zfar"] => Ok(Some((PointerTarget::CameraFar(idx), 1))),
+                _ => Ok(None),
             }
         }
-        _ => Err(unsupported()),
+        _ => Ok(None),
     }
 }
 
@@ -1355,14 +1394,39 @@ fn lens(camera: &gltf::Camera<'_>) -> Result<Camera> {
         gltf::camera::Projection::Perspective(view) => {
             let far = view.zfar().unwrap_or_else(|| ENDLESS_FAR.max(view.znear() * ENDLESS_FAR));
             let fov_y_degrees = view.yfov().to_degrees();
-            let lens = Camera { fov_y_degrees, near: view.znear(), far, ..Camera::default() };
-            (lens, fov_y_degrees > 0.0 && fov_y_degrees < 180.0 && view.znear() > 0.0)
+            let aspect_ratio = view.aspect_ratio();
+            let aspect_ok = aspect_ratio.is_none_or(|ar| ar.is_finite() && ar > 0.0);
+            let lens = Camera { fov_y_degrees, aspect_ratio, near: view.znear(), far, ..Camera::default() };
+            (
+                lens,
+                aspect_ok
+                    && fov_y_degrees.is_finite()
+                    && fov_y_degrees > 0.0
+                    && fov_y_degrees < 180.0
+                    && view.znear().is_finite()
+                    && view.znear() > 0.0,
+            )
         }
         gltf::camera::Projection::Orthographic(view) => {
+            let width = 2.0 * view.xmag().abs();
             let height = 2.0 * view.ymag().abs();
-            let near = view.znear().max(1e-3);
-            let lens = Camera { ortho_height: Some(height), near, far: view.zfar(), ..Camera::default() };
-            (lens, height > 0.0)
+            let near = view.znear();
+            let lens = Camera {
+                ortho_width: Some(width),
+                ortho_height: Some(height),
+                near,
+                far: view.zfar(),
+                ..Camera::default()
+            };
+            (
+                lens,
+                width.is_finite()
+                    && width > 0.0
+                    && height.is_finite()
+                    && height > 0.0
+                    && near.is_finite()
+                    && near >= 0.0,
+            )
         }
     };
     if !valid || !lens.far.is_finite() || lens.far <= lens.near {
@@ -1393,10 +1457,21 @@ fn primitive_mesh(
     };
     let uvs = uv_set(uv_sets.first().copied().unwrap_or(0))?;
     let uvs1 = uv_sets.get(1).copied().map(uv_set).transpose()?.unwrap_or_default();
-    let colors = primitive.get(&Semantic::Colors(0)).and_then(|colors| vertex_colors(&colors, buffers));
-    let colors = colors.unwrap_or_default();
-    let normals: Option<Vec<[f32; 3]>> =
-        primitive.get(&Semantic::Normals).and_then(|accessor| vectors(&accessor, buffers));
+    let colors = primitive
+        .get(&Semantic::Colors(0))
+        .map(|colors| {
+            vertex_colors(&colors, buffers)
+                .ok_or_else(|| Error::new("a model primitive has an unreadable COLOR_0 attribute"))
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let normals: Option<Vec<[f32; 3]>> = primitive
+        .get(&Semantic::Normals)
+        .map(|accessor| {
+            vectors(&accessor, buffers)
+                .ok_or_else(|| Error::new("a model primitive has an unreadable NORMAL attribute"))
+        })
+        .transpose()?;
     let flat = normals.is_none();
     let morph = morph_targets(primitive, buffers, positions.len(), flat.then_some(indices.as_slice()))?;
     let mesh = match normals {
@@ -1592,80 +1667,91 @@ fn skin_weights(
     buffers: &[Cow<'_, [u8]>],
     vertices: usize,
 ) -> Result<Option<SkinWeights>> {
-    let (Some(joints), Some(weights)) = (primitive.get(&Semantic::Joints(0)), primitive.get(&Semantic::Weights(0)))
-    else {
-        return Ok(None);
-    };
-    let broken = |what: &str| Error::new(format!("a model primitive has {what} that are not VEC4 numbers"));
-    if joints.dimensions() != Dimensions::Vec4 {
-        return Err(broken("joint sets"));
-    }
-    let joints = integers(&joints, buffers).ok_or_else(|| broken("joint sets"))?;
-    let mut joints: Vec<[u16; 4]> =
-        joints.as_chunks::<4>().0.iter().map(|set| set.map(|joint| u16::try_from(joint).unwrap_or(u16::MAX))).collect();
-    let normalized = weights.data_type() != DataType::F32;
-    let raw_weights: Vec<Vec4> = scaled_vectors(&weights, buffers, normalized)
-        .ok_or_else(|| broken("weight sets"))?
-        .into_iter()
-        .map(Vec4::from_array)
+    let mut sets: Vec<u32> = primitive
+        .attributes()
+        .filter_map(|(semantic, _)| match semantic {
+            Semantic::Joints(set) | Semantic::Weights(set) => Some(set),
+            _ => None,
+        })
         .collect();
-    if joints.len() != raw_weights.len() {
-        return Err(Error::new(format!(
-            "a model primitive has {} joint sets and {} weight sets",
-            joints.len(),
-            raw_weights.len()
-        )));
+    sets.sort_unstable();
+    sets.dedup();
+    if sets.is_empty() {
+        return Ok(None);
     }
-    let mut weights: Vec<Vec4> = match (primitive.get(&Semantic::Joints(1)), primitive.get(&Semantic::Weights(1))) {
-        (Some(j1_acc), Some(w1_acc)) => {
-            if j1_acc.dimensions() != Dimensions::Vec4 {
-                return Err(broken("secondary joint sets"));
-            }
-            let j1_raw = integers(&j1_acc, buffers).ok_or_else(|| broken("secondary joint sets"))?;
-            let j1: Vec<[u16; 4]> = j1_raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|set| set.map(|joint| u16::try_from(joint).unwrap_or(u16::MAX)))
-                .collect();
-            let w1_norm = w1_acc.data_type() != DataType::F32;
-            let w1: Vec<Vec4> = scaled_vectors(&w1_acc, buffers, w1_norm)
-                .ok_or_else(|| broken("secondary weight sets"))?
-                .into_iter()
-                .map(Vec4::from_array)
-                .collect();
-            if j1.len() != joints.len() || w1.len() != joints.len() {
-                return Err(Error::new(format!(
-                    "a model primitive has mismatched JOINTS_1 ({}) / WEIGHTS_1 ({}) for {} vertices",
-                    j1.len(),
-                    w1.len(),
-                    joints.len()
-                )));
-            }
-            let mut out_weights = Vec::with_capacity(joints.len());
-            for ((j0, w0), (j1, w1)) in joints.iter_mut().zip(raw_weights.iter()).zip(j1.iter().zip(w1.iter())) {
-                let mut influences = [
-                    (j0[0], w0.x),
-                    (j0[1], w0.y),
-                    (j0[2], w0.z),
-                    (j0[3], w0.w),
-                    (j1[0], w1.x),
-                    (j1[1], w1.y),
-                    (j1[2], w1.z),
-                    (j1[3], w1.w),
-                ];
-                influences.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                *j0 = [influences[0].0, influences[1].0, influences[2].0, influences[3].0];
-                out_weights.push(normalized_weights(Vec4::new(
-                    influences[0].1,
-                    influences[1].1,
-                    influences[2].1,
-                    influences[3].1,
-                )));
-            }
-            out_weights
+    let broken = |what: &str| Error::new(format!("a model primitive has {what} that are not VEC4 numbers"));
+    let mut pairs: Vec<(Vec<[u16; 4]>, Vec<Vec4>)> = Vec::with_capacity(sets.len());
+    for set in sets {
+        let (Some(joints_acc), Some(weights_acc)) =
+            (primitive.get(&Semantic::Joints(set)), primitive.get(&Semantic::Weights(set)))
+        else {
+            return Err(Error::new(format!(
+                "a model primitive has JOINTS_{set} without matching WEIGHTS_{set} (or vice versa)"
+            )));
+        };
+        if joints_acc.dimensions() != Dimensions::Vec4 {
+            return Err(broken("joint sets"));
         }
-        _ => raw_weights.into_iter().map(normalized_weights).collect(),
+        let raw_joints = integers(&joints_acc, buffers).ok_or_else(|| broken("joint sets"))?;
+        let j: Vec<[u16; 4]> = raw_joints
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| chunk.map(|joint| u16::try_from(joint).unwrap_or(u16::MAX)))
+            .collect();
+        let normalized = weights_acc.data_type() != DataType::F32;
+        let w: Vec<Vec4> = scaled_vectors(&weights_acc, buffers, normalized)
+            .ok_or_else(|| broken("weight sets"))?
+            .into_iter()
+            .map(Vec4::from_array)
+            .collect();
+        if j.len() != w.len() {
+            return Err(Error::new(format!(
+                "a model primitive has {} joint sets and {} weight sets",
+                j.len(),
+                w.len()
+            )));
+        }
+        if let Some((first_j, _)) = pairs.first()
+            && j.len() != first_j.len()
+        {
+            return Err(Error::new(format!(
+                "a model primitive has mismatched JOINTS_{set} ({}) / WEIGHTS_{set} ({}) for {} vertices",
+                j.len(),
+                w.len(),
+                first_j.len()
+            )));
+        }
+        if w.iter().any(|v| !v.is_finite()) {
+            return Err(Error::new(format!("a model primitive has non-finite WEIGHTS_{set}")));
+        }
+        pairs.push((j, w));
+    }
+    let count = pairs[0].0.len();
+    let (mut joints, mut weights) = if pairs.len() == 1 {
+        let (j, w) = pairs.pop().unwrap();
+        (j, w.into_iter().map(normalized_weights).collect())
+    } else {
+        let mut out_joints = Vec::with_capacity(count);
+        let mut out_weights = Vec::with_capacity(count);
+        let mut influences = Vec::with_capacity(pairs.len() * 4);
+        for vertex in 0..count {
+            influences.clear();
+            for (j, w) in &pairs {
+                let j = j[vertex];
+                let w = w[vertex];
+                influences.extend([(j[0], w.x), (j[1], w.y), (j[2], w.z), (j[3], w.w)]);
+            }
+            influences.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            out_joints.push([influences[0].0, influences[1].0, influences[2].0, influences[3].0]);
+            out_weights.push(normalized_weights(Vec4::new(
+                influences[0].1,
+                influences[1].1,
+                influences[2].1,
+                influences[3].1,
+            )));
+        }
+        (out_joints, out_weights)
     };
     if joints.len() != vertices
         && let corners = triangle_indices(primitive, buffers, joints.len())?
@@ -3510,6 +3596,233 @@ mod tests {
             assert!((tangent - expected).length() < 1e-5, "{tangent:?}");
         }
         assert!(asset.morphed_tangents(0, &[Vec3::X; 2], &crate::model::Posing::default()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_pointer_warns_and_preserves_valid_channels_ortho_xmag_and_ext_textures() -> Result<()> {
+        let mut bin = Bin::new();
+        let png = png_bytes(1, 1, &[255, 255, 255, 255]);
+        let img_view = bin.views.len();
+        bin.views.push(json!({"buffer": 0, "byteOffset": bin.bytes.len(), "byteLength": png.len()}));
+        bin.bytes.extend_from_slice(&png);
+        let uvs = bin.f32("VEC2", &[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+        let quad = quad(&mut bin, &QUAD_POSITIONS, &[("TEXCOORD_0", uvs)]);
+        let times = bin.f32("SCALAR", &[0.0, 1.0]);
+        let roughs = bin.f32("SCALAR", &[0.2, 0.8]);
+        let xmags = bin.f32("SCALAR", &[2.0, 4.0]);
+        let offsets = bin.f32("VEC2", &[0.0, 0.0, 0.5, 0.25]);
+        let glb = bin.glb(json!({
+            "asset": {"version": "2.0"},
+            "extensionsUsed": ["KHR_animation_pointer", "KHR_materials_clearcoat", "KHR_texture_transform"],
+            "scene": 0,
+            "scenes": [{"nodes": [0, 1]}],
+            "nodes": [{"mesh": 0}, {"camera": 0}],
+            "cameras": [{"name": "Ortho", "type": "orthographic", "orthographic": {"xmag": 2.0, "ymag": 1.0, "znear": 0.0, "zfar": 10.0}}],
+            "meshes": [quad],
+            "images": [{"bufferView": img_view, "mimeType": "image/png"}],
+            "textures": [{"source": 0}],
+            "materials": [{
+                "pbrMetallicRoughness": {"roughnessFactor": 0.2},
+                "extensions": {
+                    "KHR_materials_clearcoat": {
+                        "clearcoatFactor": 1.0,
+                        "clearcoatTexture": {"index": 0, "extensions": {"KHR_texture_transform": {"offset": [0.0, 0.0]}}}
+                    }
+                }
+            }],
+            "animations": [{
+                "name": "Mixed",
+                "samplers": [
+                    {"input": times, "interpolation": "LINEAR", "output": roughs},
+                    {"input": times, "interpolation": "LINEAR", "output": xmags},
+                    {"input": times, "interpolation": "LINEAR", "output": offsets}
+                ],
+                "channels": [
+                    {"sampler": 0, "target": {"path": "pointer", "extensions": {"KHR_animation_pointer": {"pointer": "/materials/0/extensions/KHR_unknown/foo"}}}},
+                    {"sampler": 0, "target": {"path": "pointer", "extensions": {"KHR_animation_pointer": {"pointer": "/materials/0/pbrMetallicRoughness/roughnessFactor"}}}},
+                    {"sampler": 1, "target": {"path": "pointer", "extensions": {"KHR_animation_pointer": {"pointer": "/cameras/0/orthographic/xmag"}}}},
+                    {"sampler": 2, "target": {"path": "pointer", "extensions": {"KHR_animation_pointer": {"pointer": "/materials/0/extensions/KHR_materials_clearcoat/clearcoatTexture/extensions/KHR_texture_transform/offset"}}}}
+                ]
+            }]
+        }));
+        let asset = load_asset(&glb)?;
+        assert!(asset.warnings().iter().any(|w| w.contains("KHR_unknown")), "{:?}", asset.warnings());
+        let parts = asset.evaluate(Some(Selector::Name("Mixed")), 0.5, false)?;
+        assert!((parts[0].material.roughness - 0.5).abs() < 1e-5);
+        let coat_tex = parts[0].material.surface_map(crate::surface_maps::SurfaceMap::Clearcoat).expect("coat tex");
+        assert!((coat_tex.offset - Vec2::new(0.25, 0.125)).length() < 1e-5);
+        let layer = crate::model::ClipLayer::new(Selector::Name("Mixed"), 0.5, false);
+        let posing = crate::model::Posing { layers: std::slice::from_ref(&layer), ..crate::model::Posing::default() };
+        let cam = asset.posed_camera(Selector::Name("Ortho"), &posing, Mat4::IDENTITY)?;
+        assert_eq!(cam.near, 0.0);
+        assert_eq!(cam.ortho_width, Some(6.0));
+        assert_eq!(cam.ortho_height, Some(2.0));
+        Ok(())
+    }
+
+    #[test]
+    fn camera_lens_preserves_aspect_ratio_and_pointer_updates_near_far_atomically() -> Result<()> {
+        let mut bin = Bin::new();
+        let quad = quad(&mut bin, &QUAD_POSITIONS, &[]);
+        let times = bin.f32("SCALAR", &[0.0, 1.0]);
+        let nears = bin.f32("SCALAR", &[0.5, 0.05]);
+        let fars = bin.f32("SCALAR", &[10.0, 0.4]);
+        let glb = bin.glb(json!({
+            "asset": {"version": "2.0"},
+            "extensionsUsed": ["KHR_animation_pointer"],
+            "scene": 0,
+            "scenes": [{"nodes": [0, 1]}],
+            "nodes": [{"mesh": 0}, {"camera": 0}],
+            "cameras": [{"name": "Persp", "type": "perspective", "perspective": {"yfov": 0.5, "aspectRatio": 1.75, "znear": 0.5, "zfar": 10.0}}],
+            "meshes": [quad],
+            "materials": [red_material()],
+            "animations": [{
+                "name": "Clip",
+                "samplers": [
+                    {"input": times, "interpolation": "LINEAR", "output": fars},
+                    {"input": times, "interpolation": "LINEAR", "output": nears}
+                ],
+                "channels": [
+                    {"sampler": 0, "target": {"path": "pointer", "extensions": {"KHR_animation_pointer": {"pointer": "/cameras/0/perspective/zfar"}}}},
+                    {"sampler": 1, "target": {"path": "pointer", "extensions": {"KHR_animation_pointer": {"pointer": "/cameras/0/perspective/znear"}}}}
+                ]
+            }]
+        }));
+        let asset = load_asset(&glb)?;
+        let rest_cam = asset.posed_camera(Selector::Name("Persp"), &crate::model::Posing::default(), Mat4::IDENTITY)?;
+        assert_eq!(rest_cam.aspect_ratio, Some(1.75));
+        let layer = crate::model::ClipLayer::new(Selector::Name("Clip"), 1.0, false);
+        let posing = crate::model::Posing { layers: std::slice::from_ref(&layer), ..crate::model::Posing::default() };
+        let anim_cam = asset.posed_camera(Selector::Name("Persp"), &posing, Mat4::IDENTITY)?;
+        assert!((anim_cam.near - 0.05).abs() < 1e-5 && (anim_cam.far - 0.4).abs() < 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn additive_pointer_layer_adds_delta_over_base_layer() -> Result<()> {
+        let mut bin = Bin::new();
+        let quad = quad(&mut bin, &QUAD_POSITIONS, &[]);
+        let times = bin.f32("SCALAR", &[0.0, 1.0]);
+        let base_vals = bin.f32("SCALAR", &[0.2, 0.4]);
+        let add_vals = bin.f32("SCALAR", &[0.1, 0.5]);
+        let glb = bin.glb(json!({
+            "asset": {"version": "2.0"},
+            "extensionsUsed": ["KHR_animation_pointer"],
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}],
+            "meshes": [quad],
+            "materials": [red_material()],
+            "animations": [
+                {
+                    "name": "Base",
+                    "samplers": [{"input": times, "interpolation": "LINEAR", "output": base_vals}],
+                    "channels": [{"sampler": 0, "target": {"path": "pointer", "extensions": {"KHR_animation_pointer": {"pointer": "/materials/0/pbrMetallicRoughness/roughnessFactor"}}}}]
+                },
+                {
+                    "name": "Add",
+                    "samplers": [{"input": times, "interpolation": "LINEAR", "output": add_vals}],
+                    "channels": [{"sampler": 0, "target": {"path": "pointer", "extensions": {"KHR_animation_pointer": {"pointer": "/materials/0/pbrMetallicRoughness/roughnessFactor"}}}}]
+                }
+            ]
+        }));
+        let asset = load_asset(&glb)?;
+        let layers = [
+            crate::model::ClipLayer::new(Selector::Name("Base"), 0.5, false),
+            crate::model::ClipLayer {
+                weight: 0.5,
+                additive: true,
+                ..crate::model::ClipLayer::new(Selector::Name("Add"), 1.0, false)
+            },
+        ];
+        let parts = asset.pose(&crate::model::Posing { layers: &layers, ..crate::model::Posing::default() })?;
+        assert!(
+            (parts[0].material.roughness - 0.5).abs() < 1e-5,
+            "0.3 + (0.5 - 0.1) * 0.5 = 0.5, got {}",
+            parts[0].material.roughness
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unreadable_normal_color_bad_times_and_single_sided_skin_weights() -> Result<()> {
+        let mut bin = Bin::new();
+        let bad_normal = bin.f32("VEC2", &[0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
+        let bad_n_mesh = quad(&mut bin, &QUAD_POSITIONS, &[("NORMAL", bad_normal)]);
+        let glb = glb_of(bin, json!([{"mesh": 0}]), bad_n_mesh, None);
+        assert!(error_of(load(&glb)).contains("NORMAL"));
+
+        let mut bin = Bin::new();
+        let bad_color = bin.f32("VEC2", &[1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
+        let bad_c_mesh = quad(&mut bin, &QUAD_POSITIONS, &[("COLOR_0", bad_color)]);
+        let glb = glb_of(bin, json!([{"mesh": 0}]), bad_c_mesh, None);
+        assert!(error_of(load(&glb)).contains("COLOR_0"));
+
+        let mut bin = Bin::new();
+        let neg_times = bin.f32("SCALAR", &[-0.5, 1.0]);
+        let vals = bin.f32("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let mesh = quad(&mut bin, &QUAD_POSITIONS, &[]);
+        let glb = glb_of(
+            bin,
+            json!([{"mesh": 0}]),
+            mesh,
+            Some(
+                json!([{"name": "Neg", "samplers": [{"input": neg_times, "output": vals}], "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]}]),
+            ),
+        );
+        let asset = load_asset(&glb)?;
+        assert!(error_of(asset.evaluate(Some(Selector::Name("Neg")), 0.0, false)).contains("negative"));
+
+        let mut bin = Bin::new();
+        let j0 = bin.u16("VEC4", &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mesh = quad(&mut bin, &QUAD_POSITIONS, &[("JOINTS_0", j0)]);
+        let glb = bin.glb(json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0, 1]}],
+            "nodes": [{"mesh": 0, "skin": 0}, {}],
+            "meshes": [mesh],
+            "skins": [{"joints": [1]}],
+            "materials": [red_material()]
+        }));
+        assert!(error_of(load_asset(&glb)).contains("JOINTS_0"));
+
+        let mut bin = Bin::new();
+        let j0 = bin.u16("VEC4", &[0u16, 1, 2, 3].repeat(4));
+        let w0 = bin.f32("VEC4", &[0.05f32, 0.05, 0.05, 0.05].repeat(4));
+        let j1 = bin.u16("VEC4", &[4u16, 5, 6, 7].repeat(4));
+        let w1 = bin.f32("VEC4", &[0.1f32, 0.2, 0.01, 0.01].repeat(4));
+        let j2 = bin.u16("VEC4", &[8u16, 9, 10, 11].repeat(4));
+        let w2 = bin.f32("VEC4", &[0.3f32, 0.4, 0.0, 0.0].repeat(4));
+        let mesh = quad(
+            &mut bin,
+            &QUAD_POSITIONS,
+            &[
+                ("JOINTS_0", j0),
+                ("WEIGHTS_0", w0),
+                ("JOINTS_1", j1),
+                ("WEIGHTS_1", w1),
+                ("JOINTS_2", j2),
+                ("WEIGHTS_2", w2),
+            ],
+        );
+        let mut nodes = vec![json!({"mesh": 0, "skin": 0})];
+        nodes.extend((0..12).map(|_| json!({})));
+        let joints: Vec<usize> = (1..=12).collect();
+        let glb = bin.glb(json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": nodes,
+            "meshes": [mesh],
+            "skins": [{"joints": joints}],
+            "materials": [red_material()]
+        }));
+        let asset = load_asset(&glb)?;
+        let skin = asset.parts[0].skin.as_ref().expect("skin");
+        assert_eq!(skin.joints[0], [9, 8, 5, 4]);
+        assert!((skin.weights[0].x - 0.4).abs() < 1e-5 && (skin.weights[0].y - 0.3).abs() < 1e-5);
         Ok(())
     }
 }

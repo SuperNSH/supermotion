@@ -7,6 +7,7 @@ use crate::model::ModelAsset;
 use crate::scene::{Material, Mesh, Texture};
 
 pub(crate) fn is_ply(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     bytes.starts_with(b"ply\n") || bytes.starts_with(b"ply\r")
 }
 
@@ -138,24 +139,29 @@ impl Body<'_> {
     }
 
     fn number(&mut self, scalar: Scalar) -> Result<f64> {
-        if self.encoding == Encoding::Ascii {
+        let value = if self.encoding == Encoding::Ascii {
             let word = self.bytes.trim_ascii_start();
             let end = word.iter().position(u8::is_ascii_whitespace).unwrap_or(word.len());
             let (word, rest) = word.split_at(end);
             self.bytes = rest;
-            let number = std::str::from_utf8(word).ok().and_then(|word| word.parse().ok());
-            return number.ok_or_else(|| Error::new("a PLY model ends early or has a word where a number is needed"));
+            let number = std::str::from_utf8(word).ok().and_then(|word| word.parse::<f64>().ok());
+            number.ok_or_else(|| Error::new("a PLY model ends early or has a word where a number is needed"))?
+        } else {
+            match scalar {
+                Scalar::I8 => f64::from(i8::from_le_bytes(self.take()?)),
+                Scalar::U8 => f64::from(u8::from_le_bytes(self.take()?)),
+                Scalar::I16 => f64::from(i16::from_le_bytes(self.take()?)),
+                Scalar::U16 => f64::from(u16::from_le_bytes(self.take()?)),
+                Scalar::I32 => f64::from(i32::from_le_bytes(self.take()?)),
+                Scalar::U32 => f64::from(u32::from_le_bytes(self.take()?)),
+                Scalar::F32 => f64::from(f32::from_le_bytes(self.take()?)),
+                Scalar::F64 => f64::from_le_bytes(self.take()?),
+            }
+        };
+        if !value.is_finite() {
+            return Err(Error::new("a PLY model has a non-finite number"));
         }
-        Ok(match scalar {
-            Scalar::I8 => f64::from(i8::from_le_bytes(self.take()?)),
-            Scalar::U8 => f64::from(u8::from_le_bytes(self.take()?)),
-            Scalar::I16 => f64::from(i16::from_le_bytes(self.take()?)),
-            Scalar::U16 => f64::from(u16::from_le_bytes(self.take()?)),
-            Scalar::I32 => f64::from(i32::from_le_bytes(self.take()?)),
-            Scalar::U32 => f64::from(u32::from_le_bytes(self.take()?)),
-            Scalar::F32 => f64::from(f32::from_le_bytes(self.take()?)),
-            Scalar::F64 => f64::from_le_bytes(self.take()?),
-        })
+        Ok(value)
     }
 
     fn list(&mut self, count: Scalar, scalar: Scalar) -> Result<Vec<f64>> {
@@ -196,24 +202,38 @@ fn read_vertices(element: &Element, body: &mut Body<'_>, mesh: &mut Mesh) -> Res
             };
         }
         let at = |index: usize| row[index] as f32;
-        mesh.positions.push(Vec3::new(at(x), at(y), at(z)));
+        let pos = Vec3::new(at(x), at(y), at(z));
+        if !pos.is_finite() {
+            return Err(Error::new("a PLY model has a non-finite vertex"));
+        }
+        mesh.positions.push(pos);
         if let [Some(x), Some(y), Some(z)] = normal {
-            mesh.normals.push(Vec3::new(at(x), at(y), at(z)).normalize_or(Vec3::Y));
+            let norm = Vec3::new(at(x), at(y), at(z));
+            if !norm.is_finite() {
+                return Err(Error::new("a PLY model has a non-finite normal"));
+            }
+            mesh.normals.push(norm.normalize_or(Vec3::Y));
         }
         if let [Some(red), Some(green), Some(blue), alpha] = color {
             let channel = |index: usize| (row[index] / element.properties[index].scalar.full_scale()) as f32;
             let channels = [channel(red), channel(green), channel(blue), alpha.map_or(1.0, channel)];
+            if !channels.iter().all(|c| c.is_finite()) {
+                return Err(Error::new("a PLY model has a non-finite vertex color"));
+            }
             mesh.colors.push(vertex_color(channels));
         }
         if let Some([Some(u), Some(v)]) = uv {
-            mesh.uvs.push(Vec2::new(at(u), 1.0 - at(v)));
+            let uv = Vec2::new(at(u), 1.0 - at(v));
+            if !uv.is_finite() {
+                return Err(Error::new("a PLY model has a non-finite UV"));
+            }
+            mesh.uvs.push(uv);
         }
     }
     Ok(())
 }
 
-fn read_faces(element: &Element, body: &mut Body<'_>, mesh: &mut Mesh) -> Result<()> {
-    let mut triangles = Vec::new();
+fn read_faces(element: &Element, body: &mut Body<'_>, faces: &mut Vec<Vec<f64>>) -> Result<()> {
     let rows = if element.properties.is_empty() { 0 } else { element.rows };
     for _ in 0..rows {
         for property in &element.properties {
@@ -222,17 +242,9 @@ fn read_faces(element: &Element, body: &mut Body<'_>, mesh: &mut Mesh) -> Result
                 continue;
             };
             let list = body.list(count, property.scalar)?;
-            if !matches!(property.name.as_str(), "vertex_indices" | "vertex_index") {
-                continue;
+            if matches!(property.name.as_str(), "vertex_indices" | "vertex_index") {
+                faces.push(list);
             }
-            let vertices = mesh.positions.len();
-            if let Some(index) = list.iter().find(|&&index| !(index >= 0.0 && index < vertices as f64)) {
-                return Err(Error::new(format!("a PLY face names vertex {index} of {vertices}")));
-            }
-            let corners: Vec<Vec3> = list.iter().map(|&index| mesh.positions[index as usize]).collect();
-            triangles.clear();
-            triangulate(&corners, &mut triangles);
-            mesh.indices.extend(triangles.iter().flatten().map(|&corner| list[corner] as u32));
         }
     }
     Ok(())
@@ -242,10 +254,11 @@ pub(crate) fn load(bytes: &[u8], read: &mut ReadFile<'_>) -> Result<ModelAsset> 
     let Header { encoding, elements, texture, body } = header(bytes)?;
     let mut body = Body { bytes: &bytes[body..], encoding };
     let mut mesh = Mesh::default();
+    let mut faces = Vec::new();
     for element in &elements {
         match element.name.as_str() {
             "vertex" => read_vertices(element, &mut body, &mut mesh)?,
-            "face" => read_faces(element, &mut body, &mut mesh)?,
+            "face" => read_faces(element, &mut body, &mut faces)?,
             _ => {
                 for property in
                     element.properties.iter().cycle().take(element.properties.len().saturating_mul(element.rows))
@@ -258,6 +271,22 @@ pub(crate) fn load(bytes: &[u8], read: &mut ReadFile<'_>) -> Result<ModelAsset> 
             }
         }
     }
+    let mut triangles = Vec::new();
+    let vertices = mesh.positions.len();
+    for list in faces {
+        if let Some(index) =
+            list.iter().find(|&&index| !(index >= 0.0 && index < vertices as f64 && index.fract() == 0.0))
+        {
+            return Err(Error::new(format!("a PLY face names vertex {index} of {vertices}")));
+        }
+        if list.len() < 3 {
+            continue;
+        }
+        let corners: Vec<Vec3> = list.iter().map(|&index| mesh.positions[index as usize]).collect();
+        triangles.clear();
+        triangulate(&corners, &mut triangles);
+        mesh.indices.extend(triangles.iter().flatten().map(|&corner| list[corner] as u32));
+    }
     if mesh.normals.is_empty() {
         mesh.normals = smooth_normals(&mesh.positions, &mesh.indices);
     }
@@ -266,4 +295,23 @@ pub(crate) fn load(bytes: &[u8], read: &mut ReadFile<'_>) -> Result<ModelAsset> 
         material.texture = Some(std::sync::Arc::new(Texture::from_encoded(&read(&name)?)?));
     }
     single_part("a PLY model", None, mesh, material)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ply_handles_bom_face_before_vertex_and_rejects_non_finite() {
+        let bom_face_first = "\u{feff}ply\nformat ascii 1.0\nelement face 1\nproperty list uchar int vertex_indices\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nend_header\n3 0 1 2\n0 0 0\n1 0 0\n0 1 0\n";
+        assert!(is_ply(bom_face_first.as_bytes()));
+        let asset = load(bom_face_first.as_bytes(), &mut |_| unreachable!()).expect("face before vertex loads");
+        let parts = asset.evaluate(None, 0.0, false).expect("evaluates");
+        assert_eq!(parts[0].mesh.indices, [0, 1, 2]);
+
+        let nan_ply = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 NaN 0\n1 0 0\n0 1 0\n3 0 1 2\n";
+        assert!(
+            load(nan_ply.as_bytes(), &mut |_| unreachable!()).err().expect("error").message().contains("non-finite")
+        );
+    }
 }

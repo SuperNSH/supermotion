@@ -43,6 +43,18 @@ pub fn prepare_vulkan_icd() {
 }
 
 #[cfg(target_os = "linux")]
+extern "C" fn prepare_vulkan_icd_before_main() {
+    prepare_vulkan_icd();
+}
+
+// why: Rust's test harness spawns worker threads before running tests, so VK_DRIVER_FILES must be set pre-main while Threads == 1.
+// SAFETY: prepare_vulkan_icd_before_main takes no args, returns nothing, and runs once single-threaded before main.
+#[cfg(target_os = "linux")]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static PREPARE_VULKAN_ICD_INIT: extern "C" fn() = prepare_vulkan_icd_before_main;
+
+#[cfg(target_os = "linux")]
 fn is_at_secure() -> bool {
     // SAFETY: getauxval has no preconditions and returns 0 when AT_SECURE is absent.
     unsafe { libc::getauxval(libc::AT_SECURE) != 0 }

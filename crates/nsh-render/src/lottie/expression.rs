@@ -401,6 +401,10 @@ mod tests {
     fn a_plain_expression_gives_its_last_value() {
         assert_eq!(at("gain = 3; value * gain", 0.0).unwrap(), [12.0]);
         assert_eq!(at("if (time > 1) { 8 } else { 2 }", 20.0).unwrap(), [8.0]);
+        assert_eq!(at("value + 1;", 0.0).unwrap(), [5.0]);
+        assert_eq!(at("{ a: 7 }", 0.0).unwrap(), [7.0]);
+        assert_eq!(at("time = 10; time", 0.0).unwrap(), [10.0]);
+        assert_eq!(at("posterizeTime(2); time", 7.0).unwrap(), [0.5]);
     }
 
     #[test]

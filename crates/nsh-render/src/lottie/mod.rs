@@ -249,6 +249,8 @@ impl LottieScene {
             .surface(width as i32, height as i32)
             .ok_or_else(|| format!("Lottie: cannot allocate {width}x{height} GPU surface"))?;
         self.render_into(&mut surface)?;
+        #[cfg(target_os = "macos")]
+        ctx.flush_surface_submit(&mut surface);
         Ok(surface.image_snapshot())
     }
 
@@ -483,6 +485,15 @@ pub fn hold_for_gpu(pixels: &Arc<Pixels>, scene: LottieScene) {
         scenes.prune_at = (scenes.held.len() * 2).max(FIRST_PRUNE);
     }
     scenes.held.insert(Arc::as_ptr(pixels) as usize, (Arc::downgrade(pixels), Arc::new(scene)));
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn has_gpu_scene(pixels: &Arc<Pixels>) -> bool {
+    let scenes = LOTTIE_SCENES.lock().unwrap_or_else(PoisonError::into_inner);
+    scenes
+        .held
+        .get(&(Arc::as_ptr(pixels) as usize))
+        .is_some_and(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
 }
 
 pub struct LottieImages;

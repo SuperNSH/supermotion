@@ -52,6 +52,7 @@ use crate::{
 };
 
 const PARAGRAPH_CACHE_LIMIT: usize = 1024;
+const SKIA_RESIDENT_LIMIT: usize = 32;
 // why: SkPicture culls glyphs, strokes and shadows outside the recording bounds.
 const TEXT_PICTURE_CULL: f32 = 1e6;
 const SVG_DOM_CACHE_LIMIT: usize = 64;
@@ -243,6 +244,11 @@ impl SkiaImageContext<'_> {
     pub fn upload_pixels(&mut self, pixels: &Arc<Pixels>) -> Option<Image> {
         self.lane.texture(pixels, false, || pixel_image(pixels))
     }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn flush_surface_submit(&mut self, surface: &mut Surface) {
+        self.lane.flush_surface_submit(surface);
+    }
 }
 
 pub trait SkiaImageSource: Send + Sync {
@@ -309,6 +315,26 @@ impl<K: Copy + Eq + std::hash::Hash, V> LruCache<K, V> {
         self.entries.insert(key, (stamp, value));
         self.order.push_back((stamp, key));
         self.maybe_compact();
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        self.entries.remove(key).map(|(_, value)| value)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
+        self.entries.retain(|key, (_, value)| keep(key, value));
+        let entries = &self.entries;
+        self.order.retain(|(stamp, key)| entries.get(key).is_some_and(|(current, _)| *current == *stamp));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     fn evict_one(&mut self) -> bool {
@@ -384,7 +410,7 @@ pub struct Painter {
     prefix_hits: usize,
     prefix_snapshots: usize,
     shader_readbacks: usize,
-    skia_resident: HashMap<usize, (Weak<Pixels>, Image)>,
+    skia_resident: LruCache<usize, (Weak<Pixels>, Image)>,
     lane: Option<GpuLane>,
     texture_source: Option<Arc<dyn TextureSource>>,
     skia_image_source: Option<Arc<dyn SkiaImageSource>>,
@@ -435,7 +461,7 @@ impl Painter {
             prefix_hits: 0,
             prefix_snapshots: 0,
             shader_readbacks: 0,
-            skia_resident: HashMap::default(),
+            skia_resident: LruCache::new(SKIA_RESIDENT_LIMIT),
             lane: None,
             texture_source: None,
             skia_image_source: None,
@@ -1086,7 +1112,6 @@ impl Painter {
         self.lane.as_mut().expect("a GPU painter's lane")
     }
 
-    // why: a resolved Lottie or shader picture keeps its Arc<Pixels>, so its Skia image is cached only within one lane frame.
     fn load_pixels(&mut self, list: &DisplayList) -> Result<(), RenderError> {
         self.resident.clear();
         let texture_source = self.texture_source.as_ref();
@@ -1094,7 +1119,6 @@ impl Painter {
         let lane = &mut self.lane;
         let resident = &mut self.resident;
         let skia_resident = &mut self.skia_resident;
-        let mut seen_skia = HashSet::default();
         let mut failure = None;
         list.visit(&mut |item| {
             let DisplayItem::Image(image) = item else {
@@ -1111,17 +1135,17 @@ impl Painter {
                 .get(&key)
                 .is_some_and(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
             {
-                seen_skia.insert(key);
                 return;
             }
             skia_resident.remove(&key);
             if let (Some(lane), Some(source)) = (lane.as_mut(), skia_source) {
+                #[cfg(target_os = "macos")]
+                let _metal = if crate::lottie::has_gpu_scene(pixels) { lane.lock_metal_canvas() } else { None };
                 let _queue = lane.lock_ganesh_queue();
                 let mut ctx = SkiaImageContext { lane };
                 match source.image(pixels, &mut ctx) {
                     Some(Ok(img)) => {
                         skia_resident.insert(key, (Arc::downgrade(pixels), img));
-                        seen_skia.insert(key);
                         return;
                     }
                     Some(Err(message)) => {
@@ -1147,13 +1171,12 @@ impl Painter {
                 }
             }
         });
-        skia_resident.retain(|key, _| seen_skia.contains(key));
         failure.map_or(Ok(()), Err)
     }
 
     // why: every exit of a composition frame, failed or not, must let go of the textures it borrowed.
     fn end_lane_frame(&mut self) {
-        self.skia_resident.clear();
+        self.skia_resident.retain(|_, (held, _)| held.strong_count() > 0);
         self.resident.clear();
         if let Some(lane) = &mut self.lane {
             if let Some(shared) = &self.shared_layers {
@@ -2724,7 +2747,7 @@ impl Painter {
         }
         let resident = item.pixels.as_ref().and_then(|pixels| {
             let key = pixels_key(pixels);
-            if let Some((held, image)) = self.skia_resident.get(&key)
+            if let Some((held, image)) = self.skia_resident.peek(&key)
                 && held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels))
             {
                 return Some(image.clone());
@@ -5308,15 +5331,39 @@ mod tests {
     use crate::SkiaTextEngine;
 
     #[test]
-    fn end_lane_frame_drops_resident_skia_images() {
+    fn end_lane_frame_prunes_expired_and_bounds_resident_skia_images() {
         let mut painter = Painter::new();
-        let pixels =
-            Arc::new(Pixels { width: 1, height: 1, rgba: Arc::new(vec![255, 0, 0, 255]).into(), premultiplied: true });
         let info = ImageInfo::new((1, 1), ColorType::RGBA8888, AlphaType::Premul, None);
-        let image = images::raster_from_data(&info, Data::new_copy(&[255, 0, 0, 255]), 4).expect("image");
-        painter.skia_resident.insert(1, (Arc::downgrade(&pixels), image));
+        let make = || {
+            let pixels = Arc::new(Pixels {
+                width: 1,
+                height: 1,
+                rgba: Arc::new(vec![255, 0, 0, 255]).into(),
+                premultiplied: true,
+            });
+            let image = images::raster_from_data(&info, Data::new_copy(&[255, 0, 0, 255]), 4).expect("image");
+            (pixels, image)
+        };
+        let (live, image) = make();
+        painter.skia_resident.insert(1, (Arc::downgrade(&live), image));
         painter.end_lane_frame();
-        assert!(painter.skia_resident.is_empty(), "resident Skia images are released at the end of every lane frame");
+        assert_eq!(painter.skia_resident.len(), 1);
+        drop(live);
+        painter.end_lane_frame();
+        assert!(painter.skia_resident.is_empty());
+
+        let mut held = Vec::new();
+        for key in 0..(SKIA_RESIDENT_LIMIT + 4) {
+            let (pixels, img) = make();
+            painter.skia_resident.insert(key, (Arc::downgrade(&pixels), img));
+            if key == 1 {
+                let _ = painter.skia_resident.get(&0);
+            }
+            held.push(pixels);
+        }
+        assert_eq!(painter.skia_resident.len(), SKIA_RESIDENT_LIMIT);
+        assert!(painter.skia_resident.peek(&1).is_none());
+        assert!(painter.skia_resident.peek(&(SKIA_RESIDENT_LIMIT + 3)).is_some());
     }
 
     fn paint_fresh(list: &DisplayList, premul: bool) -> Vec<u8> {

@@ -614,6 +614,7 @@ impl State {
 
 enum Shape {
     Path(Path),
+    WorldPath(Path),
     Rect(SkRect),
 }
 
@@ -687,6 +688,18 @@ impl<'a> Replay<'a> {
         self.canvas.concat(&self.device());
     }
 
+    fn enter_root(&self) {
+        self.canvas.reset_matrix();
+        self.canvas.concat(&self.root);
+    }
+
+    fn enter_shape(&self, shape: &Shape) {
+        match shape {
+            Shape::WorldPath(_) => self.enter_root(),
+            Shape::Path(_) | Shape::Rect(_) => self.enter(),
+        }
+    }
+
     fn n(&self, value: Num) -> f32 {
         number(self.slots, value)
     }
@@ -741,16 +754,21 @@ impl<'a> Replay<'a> {
                 path_op(&mut self.path, &transform, op, |v| number(slots, v));
             }
             CanvasOp::Fill(path, rule) => {
-                let shape = self.shape(path.as_ref(), *rule);
+                let allow_world = matches!(self.state.fill, Ink::Color(_)) && self.shadow().is_none();
+                let shape = self.shape(path.as_ref(), *rule, allow_world);
                 self.draw(shape, false);
             }
             CanvasOp::Stroke(path) => {
-                let shape = self.shape(path.as_ref(), FillRule::NonZero);
+                let shape = self.shape(path.as_ref(), FillRule::NonZero, false);
                 self.draw(shape, true);
             }
-            CanvasOp::Clip(path, rule) => match self.shape(path.as_ref(), *rule) {
+            CanvasOp::Clip(path, rule) => match self.shape(path.as_ref(), *rule, true) {
                 Shape::Path(path) => {
                     self.enter();
+                    self.canvas.clip_path(&path, ClipOp::Intersect, true);
+                }
+                Shape::WorldPath(path) => {
+                    self.enter_root();
                     self.canvas.clip_path(&path, ClipOp::Intersect, true);
                 }
                 Shape::Rect(rect) => {
@@ -857,14 +875,18 @@ impl<'a> Replay<'a> {
         }
     }
 
-    fn shape(&self, path: Option<&Arc<[PathOp]>>, rule: FillRule) -> Shape {
+    fn shape(&self, path: Option<&Arc<[PathOp]>>, rule: FillRule, allow_world: bool) -> Shape {
         if let Some([PathOp::Rect(values)]) = path.map(Arc::as_ref) {
             let v = read(&|num| number(self.slots, num), values);
             if all_finite(&v) && v[2] >= 0.0 && v[3] >= 0.0 {
                 return Shape::Rect(SkRect::new(v[0], v[1], v[0] + v[2], v[1] + v[3]));
             }
         }
-        let mut shape = match path {
+        let fill_type = match rule {
+            FillRule::NonZero => PathFillType::Winding,
+            FillRule::EvenOdd => PathFillType::EvenOdd,
+        };
+        let (mut shape, world) = match path {
             Some(ops) => {
                 let mut sub = Sub::new();
                 let identity = Matrix::new_identity();
@@ -872,18 +894,24 @@ impl<'a> Replay<'a> {
                 for op in ops.iter() {
                     path_op(&mut sub, &identity, op, |v| number(slots, v));
                 }
-                sub.builder.snapshot()
+                (sub.builder.snapshot(), false)
+            }
+            None if self.path.last.is_none() => (Path::default(), false),
+            None if self.state.transform.is_identity() => (self.path.builder.snapshot(), false),
+            None if allow_world => {
+                if is_affine_invertible(&self.state.transform) {
+                    (self.path.builder.snapshot(), true)
+                } else {
+                    (Path::default(), false)
+                }
             }
             None => match self.state.transform.invert() {
-                Some(inverse) if self.path.last.is_some() => self.path.builder.snapshot().make_transform(&inverse),
-                _ => Path::default(),
+                Some(inverse) => (self.path.builder.snapshot().make_transform(&inverse), false),
+                None => (Path::default(), false),
             },
         };
-        shape.set_fill_type(match rule {
-            FillRule::NonZero => PathFillType::Winding,
-            FillRule::EvenOdd => PathFillType::EvenOdd,
-        });
-        Shape::Path(shape)
+        shape.set_fill_type(fill_type);
+        if world { Shape::WorldPath(shape) } else { Shape::Path(shape) }
     }
 
     fn draw(&mut self, shape: Shape, stroke: bool) {
@@ -926,7 +954,7 @@ impl<'a> Replay<'a> {
             self.canvas.translate(shadow.offset);
             emit(self.canvas, &shape, &shadow_paint);
         }
-        self.enter();
+        self.enter_shape(&shape);
         emit(self.canvas, &shape, &paint);
     }
 
@@ -1327,9 +1355,15 @@ fn or_default(value: f32, default: f32) -> f32 {
     if value.is_nan() { default } else { value }
 }
 
+fn is_affine_invertible(matrix: &Matrix) -> bool {
+    let det = f64::from(matrix.scale_x()) * f64::from(matrix.scale_y())
+        - f64::from(matrix.skew_x()) * f64::from(matrix.skew_y());
+    det.is_finite() && det.abs() > 1e-12
+}
+
 fn emit(canvas: &Canvas, shape: &Shape, paint: &Paint) {
     match shape {
-        Shape::Path(path) => {
+        Shape::Path(path) | Shape::WorldPath(path) => {
             canvas.draw_path(path, paint);
         }
         Shape::Rect(rect) => {
@@ -1546,10 +1580,12 @@ fn arc_to(sub: &mut Sub, t: &Matrix, v: [f32; 5]) {
         move_to(sub, map(t, p1.0, p1.1));
         return;
     };
-    let Some(inverse) = t.invert() else {
-        return;
-    };
-    let p0 = {
+    let p0 = if t.is_identity() {
+        (last.x, last.y)
+    } else {
+        let Some(inverse) = t.invert() else {
+            return;
+        };
         let q = inverse.map_point((last.x, last.y));
         (q.x, q.y)
     };

@@ -140,6 +140,21 @@ struct VertexOutPlain {
     @location(1) @interpolate(perspective, centroid) normal: vec3f,
 }
 
+struct VertexOpaqueNoCoatIn {
+    @location(0) position: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) uv: vec2f,
+    @location(3) color: vec4f,
+}
+
+struct VertexOutOpaqueNoCoat {
+    @builtin(position) clip: vec4f,
+    @location(0) @interpolate(perspective, centroid) world: vec3f,
+    @location(1) @interpolate(perspective, centroid) normal: vec3f,
+    @location(2) @interpolate(perspective, centroid) uv: vec2f,
+    @location(3) @interpolate(perspective, centroid) color: vec4f,
+}
+
 struct VertexShadowCatcherIn {
     @location(0) position: vec3f,
     @location(1) normal: vec3f,
@@ -186,6 +201,19 @@ fn vs_plain(vertex: VertexPlainIn) -> VertexOutPlain {
     out.clip = frame.view_projection * world;
     out.world = world.xyz;
     out.normal = normalize_or(normal_matrix * vertex.normal, vec3f(0.0, 1.0, 0.0));
+    return out;
+}
+
+@vertex
+fn vs_opaque_no_coat(vertex: VertexOpaqueNoCoatIn) -> VertexOutOpaqueNoCoat {
+    var out: VertexOutOpaqueNoCoat;
+    let world = draw.model * vec4f(vertex.position, 1.0);
+    let normal_matrix = mat3x3f(draw.normal[0].xyz, draw.normal[1].xyz, draw.normal[2].xyz);
+    out.clip = frame.view_projection * world;
+    out.world = world.xyz;
+    out.normal = normalize_or(normal_matrix * vertex.normal, vec3f(0.0, 1.0, 0.0));
+    out.uv = vertex.uv;
+    out.color = vertex.color;
     return out;
 }
 
@@ -799,6 +827,9 @@ fn shadow_mask(position: vec3f, normal: vec3f) -> f32 {
         let light = frame.lights[index];
         if light.shadow.x >= 0.0 {
             mask *= shadow_factor(position, normal, light);
+            if mask <= 0.0 {
+                return 0.0;
+            }
         }
     }
     return mask;
@@ -1448,16 +1479,32 @@ fn shade(
         let reflected = normalize_or(2.0 * nv * normal - view, normal);
         let env_reflected = rotate_env(reflected);
         let env_blur = max(irradiance_div_pi(env_reflected), vec3f(0.0)) * env_scale;
-        var env_spec = vec3f(0.0);
+        var prefiltered = env_blur;
         var coat_env = vec3f(0.0);
         if coat > 0.0 {
-            let pair = sky_pair(env_reflected, roughness, coat_roughness);
-            env_spec = pair.base * env_scale;
-            coat_env = pair.coat * env_scale;
-        } else {
-            env_spec = env_radiance(env_reflected, roughness) * env_scale;
+            if roughness < 1.0 && coat_roughness < 1.0 {
+                let pair = sky_pair(env_reflected, roughness, coat_roughness);
+                prefiltered = mix(pair.base * env_scale, env_blur, roughness * roughness * roughness);
+                coat_env = pair.coat * env_scale;
+            } else {
+                if roughness < 1.0 {
+                    prefiltered = mix(
+                        env_radiance(env_reflected, roughness) * env_scale,
+                        env_blur,
+                        roughness * roughness * roughness,
+                    );
+                }
+                if coat_roughness < 1.0 {
+                    coat_env = env_radiance(env_reflected, coat_roughness) * env_scale;
+                }
+            }
+        } else if roughness < 1.0 {
+            prefiltered = mix(
+                env_radiance(env_reflected, roughness) * env_scale,
+                env_blur,
+                roughness * roughness * roughness,
+            );
         }
-        let prefiltered = mix(env_spec, env_blur, roughness * roughness * roughness);
         let specular_ibl = fss_ess * prefiltered + fms * ems * diffuse_light;
         let diffuse_ibl = max(vec3f(1.0) - fss_ess - fms * ems, vec3f(0.0)) * diffuse_albedo * diffuse_light * diffuse_scale;
         ibl += diffuse_ibl + specular_ibl;
@@ -1467,7 +1514,11 @@ fn shade(
         if coat > 0.0 {
             let coat_brdf = env_brdf(coat_roughness, max(dot(layers.coat_normal, view), 1e-4));
             coat_f = (0.04 * coat_brdf.x + coat_brdf.y) * coat;
-            coat_prefiltered = mix(coat_env, env_blur, coat_roughness * coat_roughness * coat_roughness);
+            coat_prefiltered = select(
+                env_blur,
+                mix(coat_env, env_blur, coat_roughness * coat_roughness * coat_roughness),
+                coat_roughness < 1.0,
+            );
             has_coat_ibl = true;
         }
     }
@@ -1790,8 +1841,11 @@ fn shade_no_coat(
         let reflected = normalize_or(2.0 * nv * normal - view, normal);
         let env_reflected = rotate_env(reflected);
         let env_blur = max(irradiance_div_pi(env_reflected), vec3f(0.0)) * env_scale;
-        let env_spec = env_radiance(env_reflected, roughness) * env_scale;
-        let prefiltered = mix(env_spec, env_blur, roughness * roughness * roughness);
+        var prefiltered = env_blur;
+        if roughness < 1.0 {
+            let env_spec = env_radiance(env_reflected, roughness) * env_scale;
+            prefiltered = mix(env_spec, env_blur, roughness * roughness * roughness);
+        }
         let specular_ibl = fss_ess * prefiltered + fms * ems * diffuse_light;
         let diffuse_ibl = max(vec3f(1.0) - fss_ess - fms * ems, vec3f(0.0)) * diffuse_albedo * diffuse_light;
         ibl += diffuse_ibl + specular_ibl;
@@ -1925,6 +1979,72 @@ fn fs_plain_double_unclipped(input: VertexOutPlain, @builtin(front_facing) front
         normal = -normal;
     }
     return shade_plain(input.world, normal);
+}
+
+fn shade_opaque_no_coat(input: VertexOutOpaqueNoCoat, normal: vec3f) -> vec4f {
+    var albedo = draw.color.xyz * input.color.xyz;
+    if (draw.flags.w & 1u) != 0u {
+        let safe_uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
+        let texel = textureSampleLevel(
+            albedo_map,
+            albedo_sampler,
+            transform_uv(safe_uv, draw.uv_repeat_0.xy, draw.uv_xform_albedo),
+            0.0,
+        );
+        albedo *= texel.xyz;
+    }
+    let receive = (draw.flags.w & 4u) == 0u;
+    var shaded = shade_no_coat(
+        input.world,
+        normal,
+        albedo,
+        draw.surface.x,
+        draw.surface.y,
+        draw.emissive.xyz + albedo * draw.extra.w,
+        receive,
+    );
+    if frame.fog.w > 0.0 {
+        shaded = mix(shaded, frame.fog.xyz, fog_amount(input.world));
+    }
+    return vec4f(shaded, 1.0);
+}
+
+@fragment
+fn fs_opaque_no_coat(input: VertexOutOpaqueNoCoat) -> @location(0) vec4f {
+    if clipped_by_scene(input.world) {
+        discard;
+    }
+    let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    return shade_opaque_no_coat(input, normal);
+}
+
+@fragment
+fn fs_opaque_no_coat_unclipped(input: VertexOutOpaqueNoCoat) -> @location(0) vec4f {
+    let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    return shade_opaque_no_coat(input, normal);
+}
+
+@fragment
+fn fs_opaque_no_coat_double(input: VertexOutOpaqueNoCoat, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    if clipped_by_scene(input.world) {
+        discard;
+    }
+    let mirrored = (draw.flags.w & 2u) != 0u;
+    var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    if front_facing == mirrored {
+        normal = -normal;
+    }
+    return shade_opaque_no_coat(input, normal);
+}
+
+@fragment
+fn fs_opaque_no_coat_double_unclipped(input: VertexOutOpaqueNoCoat, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    let mirrored = (draw.flags.w & 2u) != 0u;
+    var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    if front_facing == mirrored {
+        normal = -normal;
+    }
+    return shade_opaque_no_coat(input, normal);
 }
 
 @fragment
@@ -2147,12 +2267,28 @@ fn positive_modulo(value: i32, size: i32) -> i32 {
 }
 
 fn wrapped_index(index: i32, size: i32, wrap: u32) -> i32 {
+    if index >= 0 && index < size {
+        return index;
+    }
     if wrap == 1u {
         return clamp(index, 0, size - 1);
     }
     if wrap == 2u {
-        let position = positive_modulo(index, size * 2);
-        return select(2 * size - 1 - position, position, position < size);
+        let period = size * 2;
+        if index >= size && index < period {
+            return period - 1 - index;
+        }
+        if index == -1 || index == period {
+            return 0;
+        }
+        let position = positive_modulo(index, period);
+        return select(period - 1 - position, position, position < size);
+    }
+    if index == -1 {
+        return size - 1;
+    }
+    if index == size {
+        return 0;
     }
     return positive_modulo(index, size);
 }
@@ -2205,10 +2341,18 @@ fn sample_placed(textures: texture_2d_array<f32>, map: SurfaceMap, at: vec2f) ->
     let base = floor(position - vec2f(0.5));
     let blend = position - vec2f(0.5) - base;
     let low = vec2i(base);
-    let x0 = wrapped_index(low.x, size.x, wraps.x);
-    let x1 = wrapped_index(low.x + 1, size.x, wraps.x);
-    let y0 = wrapped_index(low.y, size.y, wraps.y);
-    let y1 = wrapped_index(low.y + 1, size.y, wraps.y);
+    var x0 = low.x;
+    var x1 = low.x + 1;
+    if low.x < 0 || x1 >= size.x {
+        x0 = wrapped_index(low.x, size.x, wraps.x);
+        x1 = wrapped_index(x1, size.x, wraps.x);
+    }
+    var y0 = low.y;
+    var y1 = low.y + 1;
+    if low.y < 0 || y1 >= size.y {
+        y0 = wrapped_index(low.y, size.y, wraps.y);
+        y1 = wrapped_index(y1, size.y, wraps.y);
+    }
     let top = mix(placed_texel(textures, map.place, x0, y0), placed_texel(textures, map.place, x1, y0), blend.x);
     let bottom = mix(placed_texel(textures, map.place, x0, y1), placed_texel(textures, map.place, x1, y1), blend.x);
     return mix(top, bottom, blend.y);
@@ -2252,19 +2396,48 @@ struct ShadedMain {
 }
 
 fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
-    let dp1 = dpdx(input.world);
-    let dp2 = dpdy(input.world);
+    let wireframe = draw.flags.y != 0u;
+    let mapped = (draw.flags.w & 0x200000u) != 0u;
     let safe_uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
     let safe_uv1 = select(vec2f(0.0), input.uv1, input.uv1 == input.uv1 & abs(input.uv1) < vec2f(3.0e38));
     let emissive_uv = select(safe_uv, safe_uv1, (draw.flags.w & 0x20000u) != 0u);
     let normal_uv = select(safe_uv, safe_uv1, (draw.flags.w & 0x40000u) != 0u);
     let roughness_uv = select(safe_uv, safe_uv1, (draw.flags.w & 0x80000u) != 0u);
     let ao_uv = select(safe_uv, safe_uv1, (draw.flags.w & 0x100000u) != 0u);
-    let duv1 = dpdx(safe_uv);
-    let duv2 = dpdy(safe_uv);
-    let second_duv1 = dpdx(safe_uv1);
-    let second_duv2 = dpdy(safe_uv1);
-    let wireframe = draw.flags.y != 0u;
+    let no_pbr_deriv = wireframe || (draw.flags.w & 8u) != 0u;
+    let need_normal_deriv = !no_pbr_deriv
+        && (draw.flags.w & 64u) != 0u
+        && ((draw.flags.w & 16u) == 0u || (draw.flags.w & 0x1000000u) != 0u);
+    let is_pbr_path = !no_pbr_deriv && (draw.flags.w & 16u) == 0u && (draw.flags.w & 0x1000000u) == 0u;
+    let coat_normal_bits = select(0u, surface_maps[CLEARCOAT_NORMAL_MAP].place.w, mapped);
+    let need_coat_deriv = is_pbr_path && coat_normal_bits != 0u;
+    let aniso_bits = select(0u, surface_maps[ANISOTROPY_MAP].place.w, mapped);
+    let need_aniso_deriv = is_pbr_path && draw.aniso.x > 0.0 && (aniso_bits != 0u || (draw.flags.w & 0x800000u) != 0u);
+    let need_dp = need_normal_deriv || need_coat_deriv || need_aniso_deriv;
+    let need_uv0_deriv = (need_normal_deriv && (draw.flags.w & 0x40000u) == 0u)
+        || (need_coat_deriv && (coat_normal_bits & MAP_SECOND_UV) == 0u)
+        || (need_aniso_deriv && (aniso_bits & MAP_SECOND_UV) == 0u);
+    let need_uv1_deriv = (need_normal_deriv && (draw.flags.w & 0x40000u) != 0u)
+        || (need_coat_deriv && (coat_normal_bits & MAP_SECOND_UV) != 0u)
+        || (need_aniso_deriv && (aniso_bits & MAP_SECOND_UV) != 0u);
+    var dp1 = vec3f(0.0);
+    var dp2 = vec3f(0.0);
+    if need_dp {
+        dp1 = dpdx(input.world);
+        dp2 = dpdy(input.world);
+    }
+    var duv1 = vec2f(0.0);
+    var duv2 = vec2f(0.0);
+    if need_uv0_deriv {
+        duv1 = dpdx(safe_uv);
+        duv2 = dpdy(safe_uv);
+    }
+    var second_duv1 = vec2f(0.0);
+    var second_duv2 = vec2f(0.0);
+    if need_uv1_deriv {
+        second_duv1 = dpdx(safe_uv1);
+        second_duv2 = dpdy(safe_uv1);
+    }
     let double_sided = draw.flags.z != 0u;
     let mirrored = (draw.flags.w & 2u) != 0u;
     let back = front_facing == mirrored;
@@ -2287,7 +2460,6 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
         let t = clamp((0.5 - d) / (0.5 - 0.32), 0.0, 1.0);
         alpha *= t * t * (3.0 - 2.0 * t);
     }
-    let mapped = (draw.flags.w & 0x200000u) != 0u;
     if (draw.flags.w & 1u) != 0u {
         let texel = projected_texel(albedo_map, albedo_sampler, input, safe_uv, draw.uv_repeat_0.xy, draw.uv_xform_albedo);
         albedo *= texel.xyz;

@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell, RefMut},
+    collections::VecDeque,
     rc::Rc,
     sync::{
         Arc,
@@ -78,10 +79,79 @@ impl std::fmt::Debug for SkiaPrepared {
     }
 }
 
+struct ShapedCache {
+    entries: FxHashMap<u64, (u64, Rc<ShapedParagraph>)>,
+    order: VecDeque<(u64, u64)>,
+    clock: u64,
+    limit: usize,
+}
+
+impl ShapedCache {
+    fn new(limit: usize) -> Self {
+        Self { entries: FxHashMap::default(), order: VecDeque::new(), clock: 0, limit: limit.max(1) }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.clock = 0;
+    }
+
+    fn get(&mut self, key: u64) -> Option<Rc<ShapedParagraph>> {
+        let (stamp, value) = self.entries.get_mut(&key)?;
+        self.clock = self.clock.wrapping_add(1);
+        *stamp = self.clock;
+        let out = Rc::clone(value);
+        self.order.push_back((self.clock, key));
+        self.maybe_compact();
+        Some(out)
+    }
+
+    fn insert(&mut self, key: u64, value: Rc<ShapedParagraph>) {
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            *entry = (stamp, value);
+            self.order.push_back((stamp, key));
+            self.maybe_compact();
+            return;
+        }
+        while self.entries.len() >= self.limit {
+            if !self.evict_one() {
+                break;
+            }
+        }
+        self.entries.insert(key, (stamp, value));
+        self.order.push_back((stamp, key));
+        self.maybe_compact();
+    }
+
+    fn evict_one(&mut self) -> bool {
+        while let Some((stamp, old_key)) = self.order.pop_front() {
+            if self.entries.get(&old_key).is_some_and(|(current, _)| *current == stamp) {
+                self.entries.remove(&old_key);
+                return true;
+            }
+        }
+        if let Some(arbitrary) = self.entries.keys().next().copied() {
+            self.entries.remove(&arbitrary);
+            return true;
+        }
+        false
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.order.len() > self.limit.saturating_mul(2) {
+            let entries = &self.entries;
+            self.order.retain(|(stamp, key)| entries.get(key).is_some_and(|(current, _)| *current == *stamp));
+        }
+    }
+}
+
 pub struct SkiaTextEngine {
     registry: Arc<FontRegistry>,
     fonts: RefCell<FontSet>,
-    shaped: RefCell<FxHashMap<u64, Rc<ShapedParagraph>>>,
+    shaped: RefCell<ShapedCache>,
     warn: bool,
     warned: RefCell<Vec<String>>,
 }
@@ -110,7 +180,7 @@ impl SkiaTextEngine {
         Self {
             registry,
             fonts: RefCell::new(fonts),
-            shaped: RefCell::default(),
+            shaped: RefCell::new(ShapedCache::new(MAX_SHAPED)),
             warn: true,
             warned: RefCell::new(Vec::new()),
         }
@@ -189,25 +259,22 @@ impl TextEngine for SkiaTextEngine {
         self.sync_fonts();
         let fonts = self.fonts.borrow();
         let ascents = attachment_ascents(&fonts, text, alignments);
-        let spec = ParagraphSpec::from_attributed(text).with_ascents(&ascents);
-        let mut hash = Fnv::new();
-        spec.hash_into(&mut hash);
-        let mut shaped = self.shaped.borrow_mut();
-        if shaped.len() >= MAX_SHAPED {
-            shaped.clear();
+        let key = hash_attributed(text, &ascents);
+        if let Some(paragraph) = self.shaped.borrow_mut().get(key) {
+            return SkiaPrepared(paragraph);
         }
-        let paragraph = shaped.entry(hash.finish()).or_insert_with(|| {
-            self.warn_unknown(&spec, &fonts);
-            self.warn_fallback(&spec, &fonts);
-            Rc::new(ShapedParagraph {
-                paragraph: RefCell::new(build_paragraph(&fonts, &spec)),
-                spec,
-                wrapped_at: Cell::new(None),
-                natural_size: Cell::new(None),
-                laid_out: RefCell::new(None),
-            })
+        let spec = ParagraphSpec::from_attributed(text).with_ascents(&ascents);
+        self.warn_unknown(&spec, &fonts);
+        self.warn_fallback(&spec, &fonts);
+        let paragraph = Rc::new(ShapedParagraph {
+            paragraph: RefCell::new(build_paragraph(&fonts, &spec)),
+            spec,
+            wrapped_at: Cell::new(None),
+            natural_size: Cell::new(None),
+            laid_out: RefCell::new(None),
         });
-        SkiaPrepared(Rc::clone(paragraph))
+        self.shaped.borrow_mut().insert(key, Rc::clone(&paragraph));
+        SkiaPrepared(paragraph)
     }
 
     fn measure(&self, SkiaPrepared(prepared): &SkiaPrepared, max_width: Option<Points>) -> Size<Points> {
@@ -557,6 +624,128 @@ impl RunStyle {
             hash.bytes(tag);
             hash.f32(*value);
         }
+    }
+}
+
+fn hash_attributed(text: &AttributedText, ascents: &[f32]) -> u64 {
+    let mut hash = Fnv::new();
+    hash.str(&text.text);
+    let total = utf16_len(&text.text);
+    let mut run_count = 0u32;
+    let mut at = 0u32;
+    for span in &text.spans {
+        let end = span.end.min(total);
+        let start = span.start.min(end).max(at);
+        if start > at {
+            run_count += 1;
+        }
+        if end > start {
+            run_count += 1;
+        }
+        at = end.max(at);
+    }
+    if at < total {
+        run_count += 1;
+    }
+    hash.u32(run_count);
+    let default_style = ResolvedTextStyle::default();
+    let mut at = 0u32;
+    for span in &text.spans {
+        let end = span.end.min(total);
+        let start = span.start.min(end).max(at);
+        if start > at {
+            hash.u32(at);
+            hash.u32(start);
+            hash_resolved_style(&default_style, &mut hash);
+        }
+        if end > start {
+            hash.u32(start);
+            hash.u32(end);
+            hash_resolved_style(&span.style, &mut hash);
+        }
+        at = end.max(at);
+    }
+    if at < total {
+        hash.u32(at);
+        hash.u32(total);
+        hash_resolved_style(&default_style, &mut hash);
+    }
+    hash.u8(text.align as u8);
+    hash.u32(text.max_lines);
+    hash.u8(text.ellipsize as u8);
+    hash.u8(u8::from(text.no_wrap));
+    hash.u8(u8::from(text.rtl || text.writing_direction == Some(true)));
+    hash.u32(text.attachments.len() as u32);
+    for (index, attachment) in text.attachments.iter().enumerate() {
+        let ascent = ascents.get(index).copied().unwrap_or(attachment.height.0);
+        hash.u32(attachment.index);
+        hash.f32(attachment.width.0);
+        hash.f32(attachment.height.0);
+        hash.f32(ascent);
+    }
+    match text.locale {
+        Some(locale) => hash.str(locale.as_str()),
+        None => hash.str(""),
+    }
+    match &text.shadow {
+        Some(shadow) => {
+            hash.u8(1);
+            hash.u32(shadow.color.0);
+            hash.f32(shadow.offset_x.0);
+            hash.f32(shadow.offset_y.0);
+            hash.f32(shadow.radius.0 * 0.5);
+        }
+        None => hash.u8(0),
+    }
+    match &text.paragraph_strut {
+        Some(strut) => {
+            hash.u8(1);
+            hash_resolved_style(strut, &mut hash);
+        }
+        None => hash.u8(0),
+    }
+    hash.u8(0);
+    hash.finish()
+}
+
+fn hash_resolved_style(style: &ResolvedTextStyle, hash: &mut Fnv) {
+    hash.u8(u8::from(style.hidden));
+    hash.u32(style.color.0);
+    hash.f32(style.font_size.0);
+    hash.u16(style.font_weight);
+    match style.font_family {
+        Some(family) => hash.str(&family.name()),
+        None => hash.str(""),
+    }
+    hash.u8(u8::from(style.italic));
+    hash.f32(style.letter_spacing.0);
+    hash.f32(style.line_height.0);
+    hash.f32(style.line_height_multiple);
+    hash.u8(u8::from(style.decoration.underline));
+    hash.u8(u8::from(style.decoration.line_through));
+    match style.decoration_color {
+        Some(color) => {
+            hash.u8(1);
+            hash.u32(color.0);
+        }
+        None => hash.u8(0),
+    }
+    hash.u8(style.decoration_style as u8);
+    match style.decoration_thickness {
+        Some(thickness) => {
+            hash.u8(1);
+            hash.f32(thickness.0);
+        }
+        None => hash.u8(0),
+    }
+    for (tag, value) in style.font_feature_settings.effective(style.font_variant) {
+        hash.bytes(&tag);
+        hash.u32(value);
+    }
+    hash.f32(style.baseline_shift.0);
+    for (tag, value) in style.font_variation_settings.axes() {
+        hash.bytes(tag);
+        hash.f32(*value);
     }
 }
 
@@ -932,20 +1121,33 @@ pub(crate) fn utf16_len(text: &str) -> u32 {
 }
 
 pub(crate) fn utf16_slice(text: &str, start: u32, end: u32) -> &str {
-    let start = byte_at(text, start);
-    let end = byte_at(text, end).max(start);
-    &text[start..end]
-}
-
-fn byte_at(text: &str, offset: u32) -> usize {
+    if end <= start {
+        return "";
+    }
+    if text.is_ascii() {
+        let len = text.len();
+        let start = (start as usize).min(len);
+        let end = (end as usize).min(len).max(start);
+        return &text[start..end];
+    }
+    let mut start_byte = None;
+    let mut end_byte = None;
     let mut utf16 = 0;
     for (byte, character) in text.char_indices() {
-        if utf16 >= offset {
-            return byte;
+        if start_byte.is_none() && utf16 >= start {
+            start_byte = Some(byte);
+        }
+        if end_byte.is_none() && utf16 >= end {
+            end_byte = Some(byte);
+            if start_byte.is_some() {
+                break;
+            }
         }
         utf16 += character.len_utf16() as u32;
     }
-    text.len()
+    let start_byte = start_byte.unwrap_or(text.len());
+    let end_byte = end_byte.unwrap_or(text.len()).max(start_byte);
+    &text[start_byte..end_byte]
 }
 
 #[derive(Clone, Debug)]
@@ -1240,8 +1442,83 @@ mod tests {
         let text = "a\u{1F600}b";
         assert_eq!(utf16_slice(text, 0, 1), "a");
         assert_eq!(utf16_slice(text, 1, 3), "\u{1F600}");
+        assert_eq!(utf16_slice(text, 2, 3), "");
         assert_eq!(utf16_slice(text, 3, 4), "b");
         assert_eq!(utf16_slice(text, 3, 99), "b");
+        assert_eq!(utf16_slice(text, 4, 1), "");
+        let ascii = "hello world";
+        assert_eq!(utf16_slice(ascii, 0, 5), "hello");
+        assert_eq!(utf16_slice(ascii, 6, 99), "world");
+        assert_eq!(utf16_slice(ascii, 5, 2), "");
+        assert_eq!(utf16_slice("", 0, 5), "");
+    }
+
+    #[test]
+    fn hash_attributed_matches_paragraph_spec_hash() {
+        use nsh_core::{Color, FontFamily, TextShadow, TextSpan};
+        let style_a = ResolvedTextStyle {
+            color: Color::rgba(10, 20, 30, 255),
+            font_size: px(18.0),
+            font_weight: 600,
+            font_family: Some(FontFamily::new("Inter")),
+            italic: true,
+            ..Default::default()
+        };
+        let style_b = ResolvedTextStyle { font_size: px(24.0), hidden: true, ..Default::default() };
+        let text = AttributedText {
+            text: "ab\u{FFFC}cd\u{1F600}ef".to_owned(),
+            spans: vec![TextSpan { start: 1, end: 4, style: style_a }, TextSpan { start: 6, end: 8, style: style_b }],
+            attachments: vec![TextAttachment { index: 2, width: px(12.0), height: px(10.0) }],
+            align: TextAlign::Center,
+            max_lines: 2,
+            ellipsize: EllipsizeMode::Tail,
+            no_wrap: true,
+            rtl: true,
+            shadow: Some(TextShadow {
+                color: Color::rgba(0, 0, 0, 128),
+                offset_x: px(1.0),
+                offset_y: px(2.0),
+                radius: px(4.0),
+            }),
+            paragraph_strut: Some(style_a),
+            ..Default::default()
+        };
+        let ascents = [8.5f32];
+        let spec = ParagraphSpec::from_attributed(&text).with_ascents(&ascents);
+        let mut expected = Fnv::new();
+        spec.hash_into(&mut expected);
+        assert_eq!(hash_attributed(&text, &ascents), expected.finish());
+    }
+
+    #[test]
+    fn shaped_cache_lru_evicts_cold_entries_and_preserves_hot_entries() {
+        let engine = SkiaTextEngine::new();
+        let make = |label: &str| {
+            let text = plain_text(label);
+            let spec = ParagraphSpec::from_attributed(&text);
+            let fonts = engine.fonts.borrow();
+            Rc::new(ShapedParagraph {
+                paragraph: RefCell::new(build_paragraph(&fonts, &spec)),
+                spec,
+                wrapped_at: Cell::new(None),
+                natural_size: Cell::new(None),
+                laid_out: RefCell::new(None),
+            })
+        };
+        let mut cache = ShapedCache::new(3);
+        let a = make("a");
+        let b = make("b");
+        let c = make("c");
+        let d = make("d");
+        cache.insert(1, Rc::clone(&a));
+        cache.insert(2, Rc::clone(&b));
+        cache.insert(3, Rc::clone(&c));
+        assert!(cache.get(1).is_some_and(|hit| Rc::ptr_eq(&hit, &a)));
+        cache.insert(4, Rc::clone(&d));
+        assert!(cache.get(1).is_some_and(|hit| Rc::ptr_eq(&hit, &a)));
+        assert!(cache.get(2).is_none());
+        assert!(cache.get(3).is_some_and(|hit| Rc::ptr_eq(&hit, &c)));
+        assert!(cache.get(4).is_some_and(|hit| Rc::ptr_eq(&hit, &d)));
     }
 
     fn shape(text: &str, size: f32, max_width: Option<f32>) -> TextShape {

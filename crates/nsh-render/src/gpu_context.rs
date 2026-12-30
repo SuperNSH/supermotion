@@ -21,6 +21,8 @@ use crate::{
 };
 
 pub const NO_GANESH: &str = "the GPU renderer needs a Metal or Vulkan device";
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const MAX_CACHED_SEMAPHORES: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuAdapterInfo {
@@ -468,7 +470,6 @@ impl SharedGpuContext {
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(crate) fn recycle_unused_sync(&self, sync: QueueSync) {
-        const MAX_CACHED_SEMAPHORES: usize = 128;
         if let Some(native) = &self.native {
             let mut pool = native.pool.free_semaphores.lock().unwrap_or_else(PoisonError::into_inner);
             if pool.len() < MAX_CACHED_SEMAPHORES {
@@ -595,8 +596,23 @@ impl SharedGpuContext {
             && let Some(native) = &self.native
         {
             let pool = Arc::clone(&native.pool.free_semaphores);
+            let device = native.device.clone();
             self.queue.on_submitted_work_done(move || {
-                pool.lock().unwrap_or_else(PoisonError::into_inner).extend(consumed_waits);
+                let mut overflow = Vec::new();
+                {
+                    let mut guard = pool.lock().unwrap_or_else(PoisonError::into_inner);
+                    for sem in consumed_waits {
+                        if guard.len() < MAX_CACHED_SEMAPHORES {
+                            guard.push(sem);
+                        } else {
+                            overflow.push(sem);
+                        }
+                    }
+                }
+                for sem in overflow {
+                    // SAFETY: submitted work waiting on `sem` has completed and pool reached capacity.
+                    unsafe { device.destroy_semaphore(sem, None) };
+                }
                 if let Some(done) = done {
                     done.store(true, Ordering::Release);
                 }
@@ -950,12 +966,21 @@ impl QueuePool {
 pub(crate) struct Native {
     entry: ash::Entry,
     instance: ash::Instance,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     instance_api_version: u32,
     physical: ash::vk::PhysicalDevice,
     device: ash::Device,
     pool: QueuePool,
     family: u32,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn skia_vk_version(instance_api_version: u32) -> skia_safe::gpu::vk::Version {
+    let version = if instance_api_version == 0 { ash::vk::API_VERSION_1_1 } else { instance_api_version };
+    skia_safe::gpu::vk::Version::new(
+        ash::vk::api_version_major(version) as usize,
+        ash::vk::api_version_minor(version) as usize,
+        ash::vk::api_version_patch(version) as usize,
+    )
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1015,7 +1040,7 @@ impl Native {
                 (queue.as_raw() as usize as _, self.family as usize),
                 &get_proc,
                 // why: passing None lets Skia query vkEnumerateInstanceVersion above wgpu's instance version and reject the device.
-                Some(vk::Version::new(1, 1, 0)),
+                Some(skia_vk_version(self.instance_api_version)),
             )
             .build()
         };
@@ -1349,5 +1374,18 @@ mod tests {
         assert_eq!(shared.tracked_vram_bytes.load(Ordering::Relaxed), before);
         shared.record_vram_deallocation(u64::MAX);
         assert_eq!(shared.tracked_vram_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn skia_vk_version_derives_major_minor_patch_from_instance_api_version() {
+        let v11 = skia_vk_version(ash::vk::API_VERSION_1_1);
+        assert_eq!((v11.major(), v11.minor(), v11.patch()), (1, 1, 0));
+        let v13 = skia_vk_version(ash::vk::API_VERSION_1_3);
+        assert_eq!((v13.major(), v13.minor(), v13.patch()), (1, 3, 0));
+        let custom = skia_vk_version(ash::vk::make_api_version(0, 1, 2, 175));
+        assert_eq!((custom.major(), custom.minor(), custom.patch()), (1, 2, 175));
+        let fallback = skia_vk_version(0);
+        assert_eq!((fallback.major(), fallback.minor(), fallback.patch()), (1, 1, 0));
     }
 }

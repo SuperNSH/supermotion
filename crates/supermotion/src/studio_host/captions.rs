@@ -48,7 +48,7 @@ struct Cue {
 pub(super) fn read(bytes: &[u8], format: Format, fps: f64) -> Result<Value, HostError> {
     let text = decode(bytes);
     let cues = match format {
-        Format::Srt => subtitle_cues(blocks(&text))?,
+        Format::Srt => subtitle_cues(blocks(&text), Format::Srt)?,
         Format::Vtt => vtt_cues(&text)?,
         Format::Json => chunk(transcript_words(&text)?),
     };
@@ -61,6 +61,17 @@ pub(super) fn read(bytes: &[u8], format: Format, fps: f64) -> Result<Value, Host
 
 fn bad(message: impl Into<String>) -> HostError {
     HostError::new(BAD_CAPTIONS, message)
+}
+
+const WINDOWS_1252_HIGH: [char; 32] = [
+    '\u{20ac}', '\u{0081}', '\u{201a}', '\u{0192}', '\u{201e}', '\u{2026}', '\u{2020}', '\u{2021}', '\u{02c6}',
+    '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008d}', '\u{017d}', '\u{008f}', '\u{0090}', '\u{2018}',
+    '\u{2019}', '\u{201c}', '\u{201d}', '\u{2022}', '\u{2013}', '\u{2014}', '\u{02dc}', '\u{2122}', '\u{0161}',
+    '\u{203a}', '\u{0153}', '\u{009d}', '\u{017e}', '\u{0178}',
+];
+
+fn windows_1252(byte: u8) -> char {
+    if (0x80..=0x9f).contains(&byte) { WINDOWS_1252_HIGH[(byte - 0x80) as usize] } else { char::from(byte) }
 }
 
 fn decode(bytes: &[u8]) -> String {
@@ -76,8 +87,8 @@ fn decode(bytes: &[u8]) -> String {
     }
     match std::str::from_utf8(bytes) {
         Ok(text) => text.trim_start_matches('\u{feff}').to_owned(),
-        // why: older SRT files are Latin-1, where every byte is its own code point.
-        Err(_) => bytes.iter().map(|byte| char::from(*byte)).collect(),
+        // why: legacy SRT files use Windows-1252, where 0x80..=0x9F map to punctuation rather than C1 controls.
+        Err(_) => bytes.iter().map(|byte| windows_1252(*byte)).collect(),
     }
 }
 
@@ -106,7 +117,7 @@ fn vtt_cues(text: &str) -> Result<Vec<Cue>, HostError> {
     }
     blocks.remove(0);
     blocks.retain(|block| !["NOTE", "STYLE", "REGION"].iter().any(|word| starts_with_word(block[0].1, word)));
-    subtitle_cues(blocks)
+    subtitle_cues(blocks, Format::Vtt)
 }
 
 struct Timed<'a> {
@@ -116,7 +127,7 @@ struct Timed<'a> {
     lines: Vec<&'a str>,
 }
 
-fn subtitle_cues(blocks: Vec<Vec<Line<'_>>>) -> Result<Vec<Cue>, HostError> {
+fn subtitle_cues(blocks: Vec<Vec<Line<'_>>>, format: Format) -> Result<Vec<Cue>, HostError> {
     let mut timed: Vec<Timed<'_>> = Vec::new();
     for block in blocks.iter().flat_map(|block| split_cues(block)) {
         let Some(at) = block.iter().position(|(_, text)| text.contains("-->")) else {
@@ -130,14 +141,22 @@ fn subtitle_cues(blocks: Vec<Vec<Line<'_>>>) -> Result<Vec<Cue>, HostError> {
         };
         let (line, text) = block[at];
         let Some((start, end)) = time_tokens(text) else {
+            let example = match format {
+                Format::Vtt => "00:00:01.000 --> 00:00:02.000",
+                Format::Srt | Format::Json => "00:00:01,000 --> 00:00:02,000",
+            };
             return Err(bad(format!(
-                "line {line}: \"{}\" is not a time line; write \"start --> end\", such as 00:00:01,000 --> 00:00:02,000",
+                "line {line}: \"{}\" is not a time line; write \"start --> end\", such as {example}",
                 text.trim()
             )));
         };
         let time = |token: &str| {
             milliseconds(token).ok_or_else(|| {
-                bad(format!("line {line}: \"{token}\" is not a time; write it as HH:MM:SS,mmm or MM:SS.mmm"))
+                let expected = match format {
+                    Format::Vtt => "HH:MM:SS.mmm or MM:SS.mmm",
+                    Format::Srt | Format::Json => "HH:MM:SS,mmm or MM:SS.mmm",
+                };
+                bad(format!("line {line}: \"{token}\" is not a time; write it as {expected}"))
             })
         };
         let (start, end) = (time(start)?, time(end)?);
@@ -480,7 +499,8 @@ fn chunk(words: Vec<Word>) -> Vec<Cue> {
 
 fn continues(cue: &Cue, word: &Word) -> bool {
     let Some(last) = cue.words.last() else { return false };
-    let same_speaker = match (&word.speaker, &last.speaker) {
+    let previous_speaker = cue.words.iter().rev().find_map(|entry| entry.speaker.as_deref());
+    let same_speaker = match (word.speaker.as_deref(), previous_speaker) {
         (Some(speaker), Some(before)) => speaker == before,
         _ => true,
     };
@@ -645,8 +665,34 @@ mod tests {
     fn latin_1_and_utf_16_files_are_read() {
         let latin = b"00:00:00,000 --> 00:00:01,000\ncaf\xe9";
         assert_eq!(read(latin, Format::Srt, 10.0).unwrap()["cues"][0]["text"], "café");
+        let cp1252 = b"00:00:00,000 --> 00:00:01,000\n\x93it\x92s \x805 \x97 ok\x94";
+        assert_eq!(read(cp1252, Format::Srt, 10.0).unwrap()["cues"][0]["text"], "“it’s €5 — ok”");
+        let utf8 = "00:00:00,000 --> 00:00:01,000\ncafé — €5".as_bytes();
+        assert_eq!(read(utf8, Format::Srt, 10.0).unwrap()["cues"][0]["text"], "café — €5");
         let mut wide = vec![0xff, 0xfe];
         wide.extend("00:00:00,000 --> 00:00:01,000\n東京".encode_utf16().flat_map(u16::to_le_bytes));
         assert_eq!(read(&wide, Format::Srt, 10.0).unwrap()["cues"][0]["text"], "東京");
+    }
+
+    #[test]
+    fn an_unlabeled_word_between_two_speakers_does_not_merge_them() {
+        let text = json!({ "words": [
+            { "word": "Hi", "start": 0.0, "end": 0.3, "speaker": "a" },
+            { "word": "um", "start": 0.3, "end": 0.6 },
+            { "word": "hey", "start": 0.6, "end": 0.9, "speaker": "b" },
+        ] });
+        let cues = cues(&text.to_string(), Format::Json, 10.0);
+        assert_eq!(cues.as_array().unwrap().len(), 2);
+        assert_eq!(cues[0]["text"], "Hi um");
+        assert_eq!(cues[1]["text"], "hey");
+    }
+
+    #[test]
+    fn vtt_errors_use_dot_milliseconds() {
+        let bad_line = message("WEBVTT\n\n-->\nhi", Format::Vtt);
+        assert!(bad_line.contains("00:00:01.000 --> 00:00:02.000"), "{bad_line}");
+        let bad_time = message("WEBVTT\n\n00:00:01 --> 00:00:02.000\nhi", Format::Vtt);
+        assert!(bad_time.contains("HH:MM:SS.mmm"), "{bad_time}");
+        assert!(!bad_time.contains("HH:MM:SS,mmm"), "{bad_time}");
     }
 }

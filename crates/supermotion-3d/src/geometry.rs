@@ -1,4 +1,4 @@
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use glam::{Vec2, Vec3, Vec4};
 use rustc_hash::FxHashMap;
@@ -85,6 +85,13 @@ pub fn primitive(kind: &str, args: &[f32]) -> Result<Mesh> {
             }
             cuboid(width, height, depth, radius)
         }
+        "chamferBox" => chamfer_box(
+            args.positive(0, 1.0)?,
+            args.positive(1, 1.0)?,
+            args.positive(2, 1.0)?,
+            args.non_negative(3, 0.1)?,
+            args.count(4, 1)?,
+        )?,
         "plane" => plane(args.positive(0, 1.0)?, args.positive(1, 1.0)?),
         "sphere" => sphere(args.positive(0, 1.0)?),
         "cylinder" => cylinder(args.positive(0, 0.5)?, args.positive(1, 1.0)?),
@@ -1311,6 +1318,155 @@ fn cuboid(width: f32, height: f32, depth: f32, radius: f32) -> Mesh {
     finish(mesh)
 }
 
+pub fn chamfer_box(width: f32, height: f32, depth: f32, chamfer: f32, segments: u32) -> Result<Mesh> {
+    if !(width.is_finite() && width > 0.0) {
+        return Err(Error::new(format!("geometry \"chamferBox\" needs a positive width, not {width}")));
+    }
+    if !(height.is_finite() && height > 0.0) {
+        return Err(Error::new(format!("geometry \"chamferBox\" needs a positive height, not {height}")));
+    }
+    if !(depth.is_finite() && depth > 0.0) {
+        return Err(Error::new(format!("geometry \"chamferBox\" needs a positive depth, not {depth}")));
+    }
+    if !(chamfer.is_finite() && chamfer >= 0.0) {
+        return Err(Error::new(format!("geometry \"chamferBox\" needs a non-negative chamfer, not {chamfer}")));
+    }
+    let limit = width.min(height).min(depth) * 0.5;
+    if chamfer > limit {
+        return Err(Error::new(format!(
+            "geometry \"chamferBox\" chamfer {chamfer} is more than half its smallest side"
+        )));
+    }
+    if chamfer <= 1e-6 {
+        let mesh = cuboid(width, height, depth, 0.0);
+        mesh.check()?;
+        return Ok(mesh);
+    }
+    let segs = segments.clamp(1, 32);
+    let half = Vec3::new(width, height, depth) * 0.5;
+    let inner = (half - Vec3::splat(chamfer)).max(Vec3::ZERO);
+    let mut mesh = Mesh::default();
+
+    let faces = [
+        (Vec3::X * half.x, Vec3::NEG_Z, Vec3::Y, Vec3::X, inner.z, inner.y, half.z, half.y),
+        (Vec3::NEG_X * half.x, Vec3::Z, Vec3::Y, Vec3::NEG_X, inner.z, inner.y, half.z, half.y),
+        (Vec3::Y * half.y, Vec3::X, Vec3::NEG_Z, Vec3::Y, inner.x, inner.z, half.x, half.z),
+        (Vec3::NEG_Y * half.y, Vec3::X, Vec3::Z, Vec3::NEG_Y, inner.x, inner.z, half.x, half.z),
+        (Vec3::Z * half.z, Vec3::X, Vec3::Y, Vec3::Z, inner.x, inner.y, half.x, half.y),
+        (Vec3::NEG_Z * half.z, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Z, inner.x, inner.y, half.x, half.y),
+    ];
+    for (center, u_axis, v_axis, normal, hu, hv, full_u, full_v) in faces {
+        if hu <= 1e-7 || hv <= 1e-7 {
+            continue;
+        }
+        let u0 = (chamfer / (2.0 * full_u)).clamp(0.0, 0.5);
+        let u1 = 1.0 - u0;
+        let v0 = (chamfer / (2.0 * full_v)).clamp(0.0, 0.5);
+        let v1 = 1.0 - v0;
+        let base = mesh.positions.len() as u32;
+        for (su, sv, tu, tv) in [(-1.0, -1.0, u0, v0), (1.0, -1.0, u1, v0), (1.0, 1.0, u1, v1), (-1.0, 1.0, u0, v1)] {
+            mesh.positions.push(center + u_axis * (su * hu) + v_axis * (sv * hv));
+            mesh.normals.push(normal);
+            mesh.uvs.push(Vec2::new(tu, tv));
+        }
+        push_quad(&mut mesh, base, base + 1, base + 2, base + 3);
+    }
+
+    let strips = [
+        (Vec3::X, Vec3::Y, Vec3::Z, inner.x, inner.y, inner.z, half.z),
+        (Vec3::Y, Vec3::NEG_X, Vec3::Z, inner.y, inner.x, inner.z, half.z),
+        (Vec3::NEG_X, Vec3::NEG_Y, Vec3::Z, inner.x, inner.y, inner.z, half.z),
+        (Vec3::NEG_Y, Vec3::X, Vec3::Z, inner.y, inner.x, inner.z, half.z),
+        (Vec3::Y, Vec3::Z, Vec3::X, inner.y, inner.z, inner.x, half.x),
+        (Vec3::Z, Vec3::NEG_Y, Vec3::X, inner.z, inner.y, inner.x, half.x),
+        (Vec3::NEG_Y, Vec3::NEG_Z, Vec3::X, inner.y, inner.z, inner.x, half.x),
+        (Vec3::NEG_Z, Vec3::Y, Vec3::X, inner.z, inner.y, inner.x, half.x),
+        (Vec3::Z, Vec3::X, Vec3::Y, inner.z, inner.x, inner.y, half.y),
+        (Vec3::X, Vec3::NEG_Z, Vec3::Y, inner.x, inner.z, inner.y, half.y),
+        (Vec3::NEG_Z, Vec3::NEG_X, Vec3::Y, inner.z, inner.x, inner.y, half.y),
+        (Vec3::NEG_X, Vec3::Z, Vec3::Y, inner.x, inner.z, inner.y, half.y),
+    ];
+    for (n0, n1, axis, in0, in1, half_len, full_half) in strips {
+        if half_len <= 1e-7 {
+            continue;
+        }
+        let v0 = (chamfer / (2.0 * full_half)).clamp(0.0, 0.5);
+        let v1 = 1.0 - v0;
+        let flat_normal = (n0 + n1).normalize();
+        let anchor = n0 * in0 + n1 * in1;
+        let base = mesh.positions.len() as u32;
+        for step in 0..=segs {
+            let t = step as f32 / segs as f32;
+            let (sin, cos) = (t * FRAC_PI_2).sin_cos();
+            let dir = n0 * cos + n1 * sin;
+            let normal = if segs == 1 { flat_normal } else { dir };
+            let mid = anchor + dir * chamfer;
+            mesh.positions.push(mid - axis * half_len);
+            mesh.normals.push(normal);
+            mesh.uvs.push(Vec2::new(t, v0));
+            mesh.positions.push(mid + axis * half_len);
+            mesh.normals.push(normal);
+            mesh.uvs.push(Vec2::new(t, v1));
+        }
+        for step in 0..segs {
+            let a = base + step * 2;
+            push_quad(&mut mesh, a, a + 2, a + 3, a + 1);
+        }
+    }
+
+    for sx in [-1.0f32, 1.0] {
+        for sy in [-1.0f32, 1.0] {
+            for sz in [-1.0f32, 1.0] {
+                let anchor = Vec3::new(sx * inner.x, sy * inner.y, sz * inner.z);
+                let flat_normal = Vec3::new(sx, sy, sz).normalize();
+                let flip = sx * sy * sz > 0.0;
+                let base = mesh.positions.len() as u32;
+                for row in 0..=segs {
+                    let phi = row as f32 / segs as f32 * FRAC_PI_2;
+                    let (sin_phi, cos_phi) = phi.sin_cos();
+                    for col in 0..=row {
+                        let theta = if row == 0 { 0.0 } else { col as f32 / row as f32 * FRAC_PI_2 };
+                        let (sin_theta, cos_theta) = theta.sin_cos();
+                        let dir = Vec3::new(sx * sin_phi * cos_theta, sy * cos_phi, sz * sin_phi * sin_theta);
+                        let normal = if segs == 1 { flat_normal } else { dir };
+                        let u = if row == 0 { 0.5 } else { col as f32 / row as f32 };
+                        let v = row as f32 / segs as f32;
+                        mesh.positions.push(anchor + dir * chamfer);
+                        mesh.normals.push(normal);
+                        mesh.uvs.push(Vec2::new(u, v));
+                    }
+                }
+                let mut row_start = base;
+                for row in 0..segs {
+                    let next_start = row_start + row + 1;
+                    for col in 0..=row {
+                        let a = row_start + col;
+                        let b0 = next_start + col;
+                        let b1 = next_start + col + 1;
+                        if flip {
+                            mesh.indices.extend_from_slice(&[a, b1, b0]);
+                        } else {
+                            mesh.indices.extend_from_slice(&[a, b0, b1]);
+                        }
+                        if col < row {
+                            let a1 = row_start + col + 1;
+                            if flip {
+                                mesh.indices.extend_from_slice(&[a, a1, b1]);
+                            } else {
+                                mesh.indices.extend_from_slice(&[a, b1, a1]);
+                            }
+                        }
+                    }
+                    row_start = next_start;
+                }
+            }
+        }
+    }
+
+    mesh.check()?;
+    Ok(mesh)
+}
+
 fn plane(width: f32, height: f32) -> Mesh {
     let mut mesh = Mesh::default();
     face(&mut mesh, Vec3::ZERO, (Vec3::X * width / 2.0, Vec3::Y * height / 2.0), Vec3::Z, 1, &|p, n| (p, n));
@@ -1887,7 +2043,9 @@ fn seam_free(mut uvs: [Vec2; 3]) -> [Vec2; 3] {
 mod tests {
     use glam::{Vec2, Vec3, Vec3Swizzles, Vec4};
 
-    use super::{Mesh, RING, SubdivisionPlan, TUBE_RINGS, TUBE_SIDES, edges, primitive, subdivide, topology};
+    use super::{
+        Mesh, RING, SubdivisionPlan, TUBE_RINGS, TUBE_SIDES, chamfer_box, edges, primitive, subdivide, topology,
+    };
 
     #[test]
     fn lathe_shapes_carry_a_vertical_texture_coordinate() {
@@ -1916,8 +2074,10 @@ mod tests {
 
     #[test]
     fn every_closed_shape_winds_its_front_faces_outward() {
-        let shapes: [(&str, &[f32]); 11] = [
+        let shapes: [(&str, &[f32]); 13] = [
             ("box", &[1.0, 1.0, 1.0]),
+            ("chamferBox", &[1.0, 0.8, 0.6, 0.1, 1.0]),
+            ("chamferBox", &[1.0, 0.8, 0.6, 0.1, 3.0]),
             ("sphere", &[1.0]),
             ("cylinder", &[0.5, 1.0]),
             ("cone", &[0.5, 1.0]),
@@ -2240,6 +2400,48 @@ mod tests {
                     assert_bit_eq(&via_plan, &fresh, &format!("{kind} level {levels} frame {frame}"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn chamfer_box_builds_crisp_and_smooth_bevels_with_zero_chamfer_fallback() {
+        let crisp = primitive("chamferBox", &[1.2, 0.8, 0.6, 0.1]).expect("chamferBox default segments");
+        assert_outward_closed_mesh(&crisp, "chamferBox segs=1");
+        assert_eq!(crisp.triangle_count(), 44);
+        let (min, max) = crisp
+            .positions
+            .iter()
+            .fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+        assert!((min - Vec3::new(-0.6, -0.4, -0.3)).length() < 1e-5, "min {min:?}");
+        assert!((max - Vec3::new(0.6, 0.4, 0.3)).length() < 1e-5, "max {max:?}");
+        assert!(crisp.normals.iter().any(|n| (*n - Vec3::X).length() < 1e-5), "flat +X face normal");
+        let bevel_45 = Vec3::new(1.0, 1.0, 0.0).normalize();
+        assert!(crisp.normals.iter().any(|n| (*n - bevel_45).length() < 1e-5), "crisp 45 deg bevel normal");
+        let corner_n = Vec3::ONE.normalize();
+        assert!(crisp.normals.iter().any(|n| (*n - corner_n).length() < 1e-5), "corner tri normal");
+
+        let smooth = primitive("chamferBox", &[1.2, 0.8, 0.6, 0.1, 3.0]).expect("chamferBox segs=3");
+        assert_outward_closed_mesh(&smooth, "chamferBox segs=3");
+        assert_eq!(smooth.triangle_count(), 12 + 12 * 3 * 2 + 8 * 9);
+        assert!(smooth.triangle_count() > crisp.triangle_count());
+
+        let zero = chamfer_box(1.2, 0.8, 0.6, 0.0, 1).expect("zero chamfer fallback");
+        assert_outward_closed_mesh(&zero, "chamferBox zero chamfer");
+        assert_eq!(zero.triangle_count(), 12);
+
+        let full_bevel = chamfer_box(1.0, 1.0, 1.0, 0.5, 1).expect("full chamfer octahedron");
+        assert_outward_closed_mesh(&full_bevel, "chamferBox full chamfer");
+        assert_eq!(full_bevel.triangle_count(), 8);
+
+        for bad in [
+            &[0.0, 1.0, 1.0, 0.1][..],
+            &[1.0, -1.0, 1.0, 0.1][..],
+            &[1.0, 1.0, f32::NAN, 0.1][..],
+            &[1.0, 1.0, 1.0, -0.05][..],
+            &[1.0, 0.4, 1.0, 0.25][..],
+            &[1.0, 1.0, 1.0, 0.1, 0.0][..],
+        ] {
+            assert!(primitive("chamferBox", bad).is_err(), "chamferBox rejects {bad:?}");
         }
     }
 }

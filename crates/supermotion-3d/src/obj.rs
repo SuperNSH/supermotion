@@ -13,13 +13,50 @@ use crate::surface_maps::normal_from_height;
 
 const LEADING_LINES: usize = 4096;
 
-pub(crate) fn is_obj(bytes: &[u8]) -> bool {
-    let start = &bytes[..bytes.len().min(1 << 20)];
-    let is_vertex = |line: &[u8]| {
-        let line = line.trim_ascii_start();
-        line.starts_with(b"v ") || line.starts_with(b"v\t")
+fn is_directive(line: &[u8], keyword: &[u8]) -> bool {
+    line.strip_prefix(keyword).is_some_and(|rest| rest.first().is_some_and(|&byte| byte == b' ' || byte == b'\t'))
+}
+
+fn is_face_directive(line: &[u8]) -> bool {
+    let Some(rest) = line.strip_prefix(b"f") else {
+        return false;
     };
-    start.split(|byte| *byte == b'\n').take(LEADING_LINES).any(is_vertex)
+    if !rest.first().is_some_and(|&byte| byte == b' ' || byte == b'\t') {
+        return false;
+    }
+    rest.trim_ascii_start().first().is_some_and(|&byte| byte.is_ascii_digit() || byte == b'-')
+}
+
+pub(crate) fn is_obj(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let mut non_comment_lines = 0usize;
+    let mut seen_grouping = false;
+    for raw in bytes.split(|byte| *byte == b'\n') {
+        if raw.contains(&0) {
+            return false;
+        }
+        let line = raw.trim_ascii_start();
+        if line.is_empty() || line.starts_with(b"#") {
+            continue;
+        }
+        if is_directive(line, b"v")
+            || is_directive(line, b"vt")
+            || is_directive(line, b"vn")
+            || is_directive(line, b"mtllib")
+            || is_directive(line, b"usemtl")
+            || is_face_directive(line)
+        {
+            return true;
+        }
+        if is_directive(line, b"o") || is_directive(line, b"g") {
+            seen_grouping = true;
+        }
+        non_comment_lines += 1;
+        if non_comment_lines >= LEADING_LINES {
+            return seen_grouping;
+        }
+    }
+    seen_grouping
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,6 +75,7 @@ enum CornerNormal {
 
 struct Group {
     object: Option<Arc<str>>,
+    group_name: Option<Arc<str>>,
     material: Option<Arc<str>>,
     corners: Vec<Corner>,
 }
@@ -46,6 +84,7 @@ struct Group {
 struct Source {
     positions: Vec<Vec3>,
     colors: Vec<Vec4>,
+    has_colors: bool,
     uvs: Vec<Vec2>,
     normals: Vec<Vec3>,
     facets: Vec<Vec3>,
@@ -127,7 +166,7 @@ impl Source {
         let mut mesh = Mesh::default();
         let mut vertices: FxHashMap<Corner, u32> = FxHashMap::default();
         let textured = corners.iter().any(|corner| corner.uv.is_some());
-        let colored = self.colors.len() == self.positions.len();
+        let colored = self.has_colors;
         for &corner in corners {
             let vertex = *vertices.entry(corner).or_insert_with(|| {
                 mesh.positions.push(self.positions[corner.position as usize]);
@@ -160,12 +199,39 @@ fn numbers<const N: usize>(words: &[&str]) -> Option<[f32; N]> {
     Some(out)
 }
 
-type GroupKey = (Option<Arc<str>>, Option<Arc<str>>);
+fn parse_vertex(words: &[&str]) -> Option<(Vec3, Option<Vec4>)> {
+    let scaled = |x: f32, y: f32, z: f32, w: f32| -> Option<Vec3> {
+        if w == 0.0 {
+            return None;
+        }
+        let pos = Vec3::new(x / w, y / w, z / w);
+        pos.is_finite().then_some(pos)
+    };
+    match words.len() {
+        3 => Some((Vec3::from_array(numbers::<3>(words)?), None)),
+        4 => {
+            let [x, y, z, w] = numbers::<4>(words)?;
+            Some((scaled(x, y, z, w)?, None))
+        }
+        6 => {
+            let [x, y, z, r, g, b] = numbers::<6>(words)?;
+            Some((Vec3::new(x, y, z), Some(vertex_color([r, g, b, 1.0]))))
+        }
+        7 => {
+            let [x, y, z, w, r, g, b] = numbers::<7>(words)?;
+            Some((scaled(x, y, z, w)?, Some(vertex_color([r, g, b, 1.0]))))
+        }
+        _ => None,
+    }
+}
+
+type GroupKey = (Option<Arc<str>>, Option<Arc<str>>, Option<Arc<str>>);
 
 pub(crate) fn load(bytes: &[u8], read: &mut ReadFile<'_>) -> Result<ModelAsset> {
     let mut source = Source::default();
     let mut library = Library::default();
     let mut object: Option<Arc<str>> = None;
+    let mut group_name: Option<Arc<str>> = None;
     let mut material: Option<Arc<str>> = None;
     let mut smoothing = 0;
     let mut group = None;
@@ -179,9 +245,16 @@ pub(crate) fn load(bytes: &[u8], read: &mut ReadFile<'_>) -> Result<ModelAsset> 
         let broken = || Error::new(format!("an OBJ model has a broken {keyword:?} on line {number}"));
         match keyword {
             "v" => {
-                source.positions.push(Vec3::from_array(numbers(&words).ok_or_else(broken)?));
-                if let Some([r, g, b]) = words.get(3..).and_then(numbers) {
-                    source.colors.push(vertex_color([r, g, b, 1.0]));
+                let (pos, color) = parse_vertex(&words).ok_or_else(broken)?;
+                source.positions.push(pos);
+                if let Some(color) = color {
+                    if !source.has_colors {
+                        source.colors.resize(source.positions.len() - 1, Vec4::ONE);
+                        source.has_colors = true;
+                    }
+                    source.colors.push(color);
+                } else if source.has_colors {
+                    source.colors.push(Vec4::ONE);
                 }
             }
             "vt" => {
@@ -198,16 +271,21 @@ pub(crate) fn load(bytes: &[u8], read: &mut ReadFile<'_>) -> Result<ModelAsset> 
                     return Err(broken());
                 }
                 let index = *group.get_or_insert_with(|| {
-                    *group_indexes.entry((object.clone(), material.clone())).or_insert_with(|| {
-                        let (object, material) = (object.clone(), material.clone());
-                        source.groups.push(Group { object, material, corners: Vec::new() });
+                    *group_indexes.entry((object.clone(), group_name.clone(), material.clone())).or_insert_with(|| {
+                        let (object, group_name, material) = (object.clone(), group_name.clone(), material.clone());
+                        source.groups.push(Group { object, group_name, material, corners: Vec::new() });
                         source.groups.len() - 1
                     })
                 });
                 source.face(&words, smoothing, index).ok_or_else(broken)?;
             }
-            "o" | "g" => {
+            "o" => {
                 object = (!rest.is_empty()).then(|| Arc::from(rest));
+                group_name = None;
+                group = None;
+            }
+            "g" => {
+                group_name = (!rest.is_empty()).then(|| Arc::from(rest));
                 group = None;
             }
             "usemtl" => {
@@ -227,10 +305,15 @@ pub(crate) fn load(bytes: &[u8], read: &mut ReadFile<'_>) -> Result<ModelAsset> 
         library.warnings.push("the model has points or lines, which are not drawn".to_owned());
     }
     let mut looks = Vec::with_capacity(source.groups.len());
-    for Group { object, material, corners } in &source.groups {
+    for Group { object, group_name, material, corners } in &source.groups {
         let mesh = source.mesh(corners);
         mesh.check()?;
-        let names = PartNames { material: material.clone(), node: object.clone(), mesh: None };
+        let (node, mesh_name) = match (object, group_name) {
+            (Some(object), group_name) => (Some(object.clone()), group_name.clone()),
+            (None, Some(group_name)) => (Some(group_name.clone()), None),
+            (None, None) => (None, None),
+        };
+        let names = PartNames { material: material.clone(), node, mesh: mesh_name };
         let found = material.as_deref().and_then(|name| library.materials.get(name));
         let material = found.cloned().unwrap_or_default();
         material.check()?;
@@ -242,7 +325,7 @@ pub(crate) fn load(bytes: &[u8], read: &mut ReadFile<'_>) -> Result<ModelAsset> 
 #[derive(Default)]
 struct Library {
     materials: FxHashMap<String, Material>,
-    textures: FxHashMap<(String, bool), Arc<Texture>>,
+    textures: FxHashMap<(String, String, bool), Arc<Texture>>,
     warnings: Vec<String>,
 }
 
@@ -252,6 +335,8 @@ struct Entry {
     name: String,
     roughness_file: Option<String>,
     color_file: Option<String>,
+    alpha_map_rest: Option<String>,
+    metalness_file: Option<String>,
 }
 
 struct MapLine {
@@ -297,8 +382,69 @@ fn map_line(rest: &str) -> MapLine {
         }
         rest = tail.trim_start();
     }
-    map.file = rest.replace('\\', "/");
+    let file = strip_quotes(rest);
+    map.file = file.replace('\\', "/");
     map
+}
+
+fn strip_quotes(text: &str) -> &str {
+    text.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| text.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(text)
+}
+
+fn split_quoted(rest: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in rest.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+            }
+            Some(_) => current.push(ch),
+            None if ch == '"' || ch == '\'' => {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+                quote = Some(ch);
+            }
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+fn resolve_mtl_path(mtl_dir: Option<&str>, file: &str) -> String {
+    let Some(dir) = mtl_dir.filter(|dir| !dir.is_empty()) else {
+        return file.to_owned();
+    };
+    if file.starts_with('/') {
+        return file.to_owned();
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in dir.split('/').chain(file.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|&prev| prev != "..") => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
 }
 
 fn is_coloured(texture: &Texture) -> bool {
@@ -309,35 +455,96 @@ fn is_coloured(texture: &Texture) -> bool {
 }
 
 impl Library {
-    fn read(&mut self, name: &str, read: &mut ReadFile<'_>) {
-        let bytes = match read(&name.replace('\\', "/")) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                self.warnings.push(format!("materials of {name} are missing: {}", error.message()));
-                return;
+    fn read(&mut self, rest: &str, read: &mut ReadFile<'_>) {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return;
+        }
+        if rest.contains('"') || rest.contains('\'') {
+            for name in split_quoted(rest) {
+                self.read_one(&name, read);
             }
-        };
+            return;
+        }
+        if !rest.chars().any(char::is_whitespace) {
+            self.read_one(rest, read);
+            return;
+        }
+        let normalized = rest.replace('\\', "/");
+        match read(&normalized) {
+            Ok(bytes) => self.parse_mtl(&normalized, &bytes, read),
+            Err(full_err) => {
+                let mut loaded = Vec::new();
+                let mut missing = Vec::new();
+                for name in rest.split_whitespace() {
+                    let norm = name.replace('\\', "/");
+                    match read(&norm) {
+                        Ok(bytes) => loaded.push((norm, bytes)),
+                        Err(error) => missing.push((name, error)),
+                    }
+                }
+                if loaded.is_empty() {
+                    self.warnings.push(format!("materials of {rest} are missing: {}", full_err.message()));
+                } else {
+                    for (norm, bytes) in loaded {
+                        self.parse_mtl(&norm, &bytes, read);
+                    }
+                    for (name, error) in missing {
+                        self.warnings.push(format!("materials of {name} are missing: {}", error.message()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_one(&mut self, name: &str, read: &mut ReadFile<'_>) {
+        let normalized = name.replace('\\', "/");
+        match read(&normalized) {
+            Ok(bytes) => self.parse_mtl(&normalized, &bytes, read),
+            Err(error) => self.warnings.push(format!("materials of {name} are missing: {}", error.message())),
+        }
+    }
+
+    fn parse_mtl(&mut self, mtl_path: &str, bytes: &[u8], read: &mut ReadFile<'_>) {
+        let mtl_dir = mtl_path.rsplit_once('/').map(|(dir, _)| dir).filter(|dir| !dir.is_empty());
         let mut entry: Option<Entry> = None;
-        for (_, line) in joined_lines(&text(&bytes)) {
+        for (_, line) in joined_lines(&text(bytes)) {
             let line = line.split('#').next().unwrap_or("").trim();
             let (keyword, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
             if keyword == "newmtl" {
-                self.store(entry.take());
+                self.store(entry.take(), mtl_dir, read);
                 entry = Some(Entry { name: rest.trim().to_owned(), ..Entry::default() });
             } else if let Some(entry) = &mut entry {
-                self.apply(entry, keyword, rest.trim(), read);
+                self.apply(entry, keyword, rest.trim(), mtl_dir, read);
             }
         }
-        self.store(entry);
+        self.store(entry, mtl_dir, read);
     }
 
-    fn store(&mut self, entry: Option<Entry>) {
-        if let Some(entry) = entry {
-            self.materials.insert(entry.name, entry.material);
+    fn store(&mut self, entry: Option<Entry>, mtl_dir: Option<&str>, read: &mut ReadFile<'_>) {
+        let Some(mut entry) = entry else {
+            return;
+        };
+        if let Some(rest) = entry.alpha_map_rest.take() {
+            let resolved = resolve_mtl_path(mtl_dir, &map_line(&rest).file);
+            if entry.color_file.as_deref() == Some(resolved.as_str()) {
+                entry.material.alpha_mode = AlphaMode::Blend;
+            } else if let Some(alpha_tex) = self.texture(mtl_dir, &rest, true, read) {
+                entry.material.set_alpha_map(Some(alpha_tex));
+            }
         }
+        if let Some(metal_file) = entry.metalness_file.take() {
+            if entry.roughness_file.as_deref() == Some(metal_file.as_str()) {
+                entry.material.metalness = 1.0;
+                entry.material.metalness_from_roughness = true;
+            } else {
+                self.warnings.push(format!("material {:?} ignores map_Pm", entry.name));
+            }
+        }
+        self.materials.insert(entry.name, entry.material);
     }
 
-    fn apply(&mut self, entry: &mut Entry, keyword: &str, rest: &str, read: &mut ReadFile<'_>) {
+    fn apply(&mut self, entry: &mut Entry, keyword: &str, rest: &str, mtl_dir: Option<&str>, read: &mut ReadFile<'_>) {
         let words: Vec<&str> = rest.split_whitespace().collect();
         let number = numbers::<1>(&words).map(|[number]| number);
         let color = || numbers::<3>(&words).or_else(|| number.map(|grey| [grey; 3])).map(Vec3::from_array);
@@ -356,7 +563,14 @@ impl Library {
             // why: Blinn-Phong exponent n matches a GGX alpha of sqrt(2 / (n + 2)), and alpha is roughness squared
             "Ns" => material.roughness = (2.0 / (number.unwrap_or(0.0).max(0.0) + 2.0)).powf(0.25).max(0.04),
             "Ni" => material.ior = number.filter(|ior| (1.0..=2.5).contains(ior)).unwrap_or(material.ior),
-            "d" => set_opacity(material, unit(1.0)),
+            "d" => {
+                let factor = if words.first() == Some(&"-halo") {
+                    numbers::<1>(words.get(1..).unwrap_or(&[])).map(|[n]| n)
+                } else {
+                    number
+                };
+                set_opacity(material, factor.unwrap_or(1.0).clamp(0.0, 1.0));
+            }
             "Tr" => set_opacity(material, 1.0 - unit(0.0)),
             "Pr" => material.roughness = unit(1.0).max(0.04),
             "Pm" => material.metalness = unit(0.0),
@@ -364,37 +578,28 @@ impl Library {
             "Pcr" => material.clearcoat_roughness = unit(0.0),
             "Ps" => material.sheen = unit(0.0),
             "map_Kd" => {
-                entry.color_file = Some(map_line(rest).file);
-                material.texture = self.texture(rest, false, read);
+                entry.color_file = Some(resolve_mtl_path(mtl_dir, &map_line(rest).file));
+                material.texture = self.texture(mtl_dir, rest, false, read);
             }
             "map_Ke" => {
-                material.emissive_map = self.texture(rest, false, read);
+                material.emissive_map = self.texture(mtl_dir, rest, false, read);
                 if material.emissive_map.is_some() && material.emissive == Vec3::ZERO {
                     material.emissive = Vec3::ONE;
                 }
             }
             "map_d" => {
-                if entry.color_file.as_ref() == Some(&map_line(rest).file) {
-                    material.alpha_mode = AlphaMode::Blend;
-                } else {
-                    self.warnings.push(format!("material {:?} ignores map_d", entry.name));
-                }
+                entry.alpha_map_rest = Some(rest.to_owned());
             }
             "map_Pr" => {
-                entry.roughness_file = Some(map_line(rest).file);
+                entry.roughness_file = Some(resolve_mtl_path(mtl_dir, &map_line(rest).file));
                 material.roughness = 1.0;
-                material.roughness_map = self.texture(rest, true, read);
+                material.roughness_map = self.texture(mtl_dir, rest, true, read);
             }
             "map_Pm" => {
-                if entry.roughness_file.as_ref() == Some(&map_line(rest).file) {
-                    material.metalness = 1.0;
-                    material.metalness_from_roughness = true;
-                } else {
-                    self.warnings.push(format!("material {:?} ignores map_Pm", entry.name));
-                }
+                entry.metalness_file = Some(resolve_mtl_path(mtl_dir, &map_line(rest).file));
             }
             "norm" | "map_Bump" | "map_bump" | "bump" => {
-                let map = self.texture(rest, true, read);
+                let map = self.texture(mtl_dir, rest, true, read);
                 if keyword == "norm" || map.as_deref().is_some_and(is_coloured) {
                     material.normal_scale = map_line(rest).strength;
                     material.normal_map = map;
@@ -414,14 +619,26 @@ impl Library {
         }
     }
 
-    fn texture(&mut self, rest: &str, linear: bool, read: &mut ReadFile<'_>) -> Option<Arc<Texture>> {
+    fn texture(
+        &mut self,
+        mtl_dir: Option<&str>,
+        rest: &str,
+        linear: bool,
+        read: &mut ReadFile<'_>,
+    ) -> Option<Arc<Texture>> {
         let map = map_line(rest);
-        let key = (rest.to_owned(), linear);
+        let resolved = resolve_mtl_path(mtl_dir, &map.file);
+        let key = (resolved.clone(), rest.to_owned(), linear);
         if let Some(texture) = self.textures.get(&key) {
             return Some(texture.clone());
         }
         let decode = if linear { Texture::from_encoded_linear } else { Texture::from_encoded };
-        match read(&map.file).and_then(|bytes| decode(&bytes)) {
+        let loaded = match read(&resolved) {
+            Ok(bytes) => Ok(bytes),
+            Err(err) if resolved != map.file => read(&map.file).map_err(|_| err),
+            Err(err) => Err(err),
+        };
+        match loaded.and_then(|bytes| decode(&bytes)) {
             Ok(mut texture) => {
                 texture.repeat = map.repeat;
                 // why: MTL offsets count from the bottom of the image, and v here grows down from its top
@@ -435,7 +652,7 @@ impl Library {
                 Some(texture)
             }
             Err(error) => {
-                self.warnings.push(format!("the texture {} is missing: {}", map.file, error.message()));
+                self.warnings.push(format!("the texture {} is missing: {}", resolved, error.message()));
                 None
             }
         }
@@ -445,4 +662,94 @@ impl Library {
 fn set_opacity(material: &mut Material, opacity: f32) {
     material.color.w = opacity;
     material.alpha_mode = if opacity < 1.0 { AlphaMode::Blend } else { AlphaMode::Auto };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png_1x1(rgba: [u8; 4]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header().unwrap().write_image_data(&rgba).unwrap();
+        out
+    }
+
+    #[test]
+    fn is_obj_recognizes_long_headers_bom_and_non_v_directives() {
+        let mut big = String::new();
+        for i in 0..5000 {
+            big.push_str(&format!("# comment line {i}\n"));
+        }
+        big.push_str("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+        assert!(is_obj(big.as_bytes()));
+        assert!(is_obj(b"\xEF\xBB\xBFmtllib a.mtl\n"));
+        assert!(is_obj(b"vt 0 0\n"));
+        assert!(!is_obj(b"neither"));
+    }
+
+    #[test]
+    fn obj_handles_multi_mtllib_quoted_relative_maps_halo_order_groups_w_and_partial_colors() {
+        let obj = "\
+mtllib mats/a.mtl mats/b.mtl
+v 0 0 0 1 0 0
+v 2 0 0 2
+v 0 2 0 2 0 1 0
+vt 0 0
+vt 1 0
+vt 0 1
+o Car
+g Wheel
+usemtl M1
+f 1/1 2/2 3/3
+g Door
+usemtl M2
+f 1/1 2/2 3/3
+";
+        let mtl_a = "\
+newmtl M1
+map_d \"tex/albedo.png\"
+map_Kd \"tex/albedo.png\"
+map_Pm orm.png
+map_Pr orm.png
+d -halo 0.5
+";
+        let mtl_b = "\
+newmtl M2
+map_d mask.png
+";
+        let white = png_1x1([255, 255, 255, 255]);
+        let asset = load(obj.as_bytes(), &mut |path| match path {
+            "mats/a.mtl" => Ok(mtl_a.as_bytes().to_vec()),
+            "mats/b.mtl" => Ok(mtl_b.as_bytes().to_vec()),
+            "mats/tex/albedo.png" | "mats/orm.png" | "mats/mask.png" => Ok(white.clone()),
+            other => Err(Error::new(format!("missing {other}"))),
+        })
+        .expect("loads");
+        assert!(asset.warnings().is_empty(), "{:?}", asset.warnings());
+        let parts = asset.evaluate(None, 0.0, false).expect("evaluates");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].names.node.as_deref(), Some("Car"));
+        assert_eq!(parts[0].names.mesh.as_deref(), Some("Wheel"));
+        assert_eq!(parts[1].names.node.as_deref(), Some("Car"));
+        assert_eq!(parts[1].names.mesh.as_deref(), Some("Door"));
+
+        assert_eq!(parts[0].mesh.positions[1], Vec3::new(1.0, 0.0, 0.0));
+        assert_eq!(parts[0].mesh.positions[2], Vec3::new(0.0, 1.0, 0.0));
+        assert_eq!(parts[0].mesh.colors.len(), 3);
+        assert_eq!(parts[0].mesh.colors[1], Vec4::ONE);
+        assert!(parts[0].mesh.colors[2].y > 0.9);
+
+        let m1 = &parts[0].material;
+        assert_eq!(m1.color.w, 0.5);
+        assert_eq!(m1.alpha_mode, AlphaMode::Blend);
+        assert!(m1.metalness_from_roughness);
+        assert_eq!(m1.metalness, 1.0);
+        assert!(m1.texture.is_some());
+
+        let m2 = &parts[1].material;
+        assert!(m2.alpha_map().is_some());
+    }
 }

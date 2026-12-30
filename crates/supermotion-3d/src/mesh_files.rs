@@ -95,11 +95,11 @@ pub(crate) fn load_model_asset_with_options(
 ) -> Result<ModelAsset> {
     if ply::is_ply(bytes) {
         ply::load(bytes, read)
-    } else if stl::is_stl(bytes) {
-        stl::load(bytes)
     } else if let Some(format) = detect_external_format(bytes) {
         let glb = convert_to_glb_cached(bytes, format, options)?;
         gltf_model::load_asset_with(&glb, read)
+    } else if !bytes.starts_with(b"glTF") && !starts_with_json(bytes) && stl::is_stl(bytes) {
+        stl::load(bytes)
     } else if !bytes.starts_with(b"glTF") && !starts_with_json(bytes) && obj::is_obj(bytes) {
         obj::load(bytes, read)
     } else {

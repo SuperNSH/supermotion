@@ -2,6 +2,7 @@ import { mount } from "nsh";
 import {
   AbsoluteFill,
   Composition,
+  ContactShadows3D,
   Easing,
   Light,
   MechaRig,
@@ -13,6 +14,8 @@ import {
   useCurrentFrame,
   useVideoConfig,
   type Camera3D,
+  type Dof3D,
+  type Material3D,
   type MechaPoseMap,
 } from "supermotion";
 
@@ -21,46 +24,104 @@ const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 90;
 
-const RING_MAT = mechaTitaniumMaterial({ color: "#38bdf8", accent: "#e0f2fe", panelScale: 0.4, roughness: 0.18, metalness: 0.92 });
+const FLOOR_MAT: Material3D = {
+  color: "#d4e0f0",
+  metalness: 0.42,
+  roughness: 0.62,
+  clearcoat: 0.36,
+  clearcoatRoughness: 0.16,
+  projection: "triplanar",
+  projectionScale: 0.38,
+  map: { procedural: "concrete", seed: 7, size: 512, colors: ["#060b14", "#121b2d"], wrap: "repeat" },
+  roughnessMap: { procedural: "concrete", seed: 19, size: 512, colors: ["#323232", "#949494"], wrap: "repeat" },
+};
+
+const RING_TRIM_MAT = mechaTitaniumMaterial({
+  color: "#152033",
+  accent: "#38bdf8",
+  panelScale: 0.5,
+  roughness: 0.26,
+  metalness: 0.9,
+});
+
+const RING_INNER_MAT: Material3D = {
+  color: "#10283d",
+  emissive: "#38bdf8",
+  emissiveIntensity: 1.45,
+  metalness: 0.85,
+  roughness: 0.2,
+};
+
+const RING_OUTER_MAT: Material3D = {
+  color: "#0e2236",
+  emissive: "#38bdf8",
+  emissiveIntensity: 1.15,
+  metalness: 0.85,
+  roughness: 0.22,
+};
 
 function MechaShowcase() {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
   const progress = () => frame() / (DURATION - 1);
   const smooth = () => Easing.inOut(Easing.cubic)(progress());
+  const azimuth = () => interpolate(smooth(), [0, 1], [-0.82, 0.88]);
   const camera = (): Camera3D => {
-    const az = interpolate(smooth(), [0, 1], [-0.95, 1.05]);
-    const radius = interpolate(smooth(), [0, 0.5, 1], [6.75, 6.3, 6.65]);
-    const height = interpolate(smooth(), [0, 1], [1.2, 1.82]);
+    const az = azimuth();
+    const radius = interpolate(smooth(), [0, 0.5, 1], [7.6, 7.15, 7.45]);
+    const height = interpolate(smooth(), [0, 1], [0.82, 1.24]);
     return {
       position: [Math.sin(az) * radius, height, Math.cos(az) * radius],
-      target: [0, 0.44, 0],
-      fov: 37,
+      target: [0, 0.58, 0],
+      fov: 34,
     };
   };
+  const dof = (): Dof3D => {
+    const cam = camera();
+    const dx = cam.position[0] - cam.target[0];
+    const dy = cam.position[1] - cam.target[1];
+    const dz = cam.position[2] - cam.target[2];
+    return {
+      focusDistance: Math.hypot(dx, dy, dz),
+      aperture: 0.45,
+      maxBlur: 0.006,
+      blades: 6,
+    };
+  };
+  const spool = () =>
+    Easing.inOut(Easing.cubic)(
+      interpolate(frame(), [10, 54], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" }),
+    );
   const pose = (): MechaPoseMap => {
     const t = frame() / fps;
     const ready = Easing.inOut(Easing.quad)(Math.min(1, frame() / 42));
+    const thrust = spool();
     const breath = Math.sin(t * 2.4);
+    const torsoYaw = -7 * ready;
+    const trackYaw = ((azimuth() * 180) / Math.PI) * 0.46 - torsoYaw * 0.65;
     return {
-      root: { position: [0, breath * 0.03, 0] },
-      torso: { rotation: [breath * 1.8 - 5 * ready, -8 * ready, 0] },
-      head: { rotation: [-4 + Math.sin(t * 1.8) * 3, interpolate(smooth(), [0, 1], [-18, 20]), 0] },
-      rightShoulder: { rotation: [-16 * ready, 0, -14 - 14 * ready] },
-      rightUpperArm: { rotation: [-22 * ready, 12 * ready, -8] },
-      rightForearm: { rotation: [-46 * ready, 0, 14 * ready] },
-      leftShoulder: { rotation: [10 * ready, 0, 12 + 8 * ready] },
+      root: { position: [0, breath * 0.025, 0] },
+      torso: { rotation: [breath * 1.6 - 4.5 * ready - 1.5 * thrust, torsoYaw, 0] },
+      head: { rotation: [-4 - 2 * ready + Math.sin(t * 1.8) * 2.2, trackYaw, 0] },
+      rightShoulder: { rotation: [-14 * ready, 0, -12 - 14 * ready] },
+      rightUpperArm: { rotation: [-20 * ready, 12 * ready, -8] },
+      rightForearm: { rotation: [-44 * ready, 0, 14 * ready] },
+      leftShoulder: { rotation: [8 * ready, 0, 12 + 8 * ready] },
       leftUpperArm: { rotation: [-12 * ready, -8 * ready, 8] },
-      leftForearm: { rotation: [-30 * ready, 0, -10] },
-      leftThigh: { rotation: [-8 * ready, 6, -6] },
-      leftShin: { rotation: [12 * ready, 0, 0] },
-      rightThigh: { rotation: [10 * ready, -8, 6] },
-      rightShin: { rotation: [8 * ready, 0, 0] },
-      leftThruster: { rotation: [12 + 8 * ready, -12, -8] },
-      rightThruster: { rotation: [12 + 8 * ready, 12, 8] },
+      leftForearm: { rotation: [-28 * ready, 0, -10] },
+      leftThigh: { rotation: [-6 * ready, 6, -5] },
+      leftShin: { rotation: [10 * ready, 0, 0] },
+      rightThigh: { rotation: [8 * ready, -7, 5] },
+      rightShin: { rotation: [7 * ready, 0, 0] },
+      leftThruster: { rotation: [10 + 14 * thrust, -10 - 6 * thrust, -6 - 8 * thrust] },
+      rightThruster: { rotation: [10 + 14 * thrust, 10 + 6 * thrust, 6 + 8 * thrust] },
     };
   };
-  const thrusterPower = () => interpolate(frame(), [0, 35, 70, 89], [2.2, 3.8, 3.2, 3.6]);
+  const thrusterPower = () => {
+    const t = frame() / fps;
+    const base = interpolate(frame(), [0, 18, 44, 72, 89], [1.6, 2.5, 4.3, 3.7, 4.0]);
+    return base + Math.sin(t * 9.5) * 0.22 * spool();
+  };
   const time = () => frame() / fps;
   return (
     <AbsoluteFill style={{ backgroundColor: "#060a14" }}>
@@ -81,20 +142,70 @@ function MechaShowcase() {
         shadows
         antialias={4}
         toneMapping="aces"
-        exposure={1.08}
-        fog={{ type: "exp2", density: 0.02, color: "#060a14" }}
-        bloom={{ threshold: 0.96, intensity: 0.44, radius: 0.026 }}
+        exposure={1.12}
+        fog={{ type: "exp2", density: 0.014, color: "#060a14" }}
+        bloom={{ threshold: 1.0, intensity: 0.6, radius: 0.028 }}
+        ssao={{ radius: 0.42, intensity: 0.55, bias: 0.025 }}
+        dof={dof}
         post={{
           aa: "smaa",
           vignette: 0.34,
         }}
       >
-        <Light type="directional" color="#e0f2fe" intensity={2.5} position={[4, 7, 5]} castShadow shadowMapSize={2048} />
-        <Light type="directional" color="#fb923c" intensity={2.1} position={[-5, 3.5, -4]} castShadow={false} />
-        <Light type="point" color="#38bdf8" intensity={5.2} position={[0, 0.35, 2.4]} distance={9} castShadow={false} />
-        <Mesh geometry="cylinder" args={[6.2, 0.14]} position={[0, -1.26, 0]} material={{ color: "#0c1322", metalness: 0.65, roughness: 0.36 }} />
-        <Ring3D innerRadius={1.75} outerRadius={1.84} segments={64} position={[0, -1.18, 0]} rotation={[-90, 0, 0]} material={RING_MAT} />
-        <Ring3D innerRadius={2.65} outerRadius={2.71} segments={64} position={[0, -1.18, 0]} rotation={[-90, 0, 0]} material={RING_MAT} />
+        <Light type="directional" color="#e0f2fe" intensity={3.1} position={[4.2, 6.8, 5.2]} castShadow shadowMapSize={2048} />
+        <Light type="directional" color="#fb923c" intensity={3.2} position={[-5.2, 3.6, -4.4]} castShadow={false} />
+        <Light type="directional" color="#60a5fa" intensity={2.5} position={[5.0, 4.0, -4.8]} castShadow={false} />
+        <Light type="point" color="#38bdf8" intensity={4.2} position={[0, 0.35, 2.5]} distance={9.5} castShadow={false} />
+        <Light type="hemisphere" color="#1e3a5f" groundColor="#0a1628" intensity={0.55} />
+        <Mesh
+          geometry="cylinder"
+          args={[18, 0.14]}
+          position={[0, -1.26, 0]}
+          castShadow={false}
+          receiveShadow
+          material={FLOOR_MAT}
+        />
+        <ContactShadows3D position={[0, -1.186, 0]} size={4.6} height={2.4} blur={0.65} opacity={0.55} color="#02050b" />
+        <Ring3D
+          innerRadius={1.71}
+          outerRadius={1.88}
+          segments={96}
+          position={[0, -1.185, 0]}
+          rotation={[-90, 0, 0]}
+          castShadow={false}
+          receiveShadow
+          material={RING_TRIM_MAT}
+        />
+        <Ring3D
+          innerRadius={1.765}
+          outerRadius={1.825}
+          segments={96}
+          position={[0, -1.181, 0]}
+          rotation={[-90, 0, 0]}
+          castShadow={false}
+          receiveShadow={false}
+          material={RING_INNER_MAT}
+        />
+        <Ring3D
+          innerRadius={2.61}
+          outerRadius={2.75}
+          segments={96}
+          position={[0, -1.185, 0]}
+          rotation={[-90, 0, 0]}
+          castShadow={false}
+          receiveShadow
+          material={RING_TRIM_MAT}
+        />
+        <Ring3D
+          innerRadius={2.655}
+          outerRadius={2.705}
+          segments={96}
+          position={[0, -1.181, 0]}
+          rotation={[-90, 0, 0]}
+          castShadow={false}
+          receiveShadow={false}
+          material={RING_OUTER_MAT}
+        />
         <MechaRig
           position={[0, 0, 0]}
           pose={pose}

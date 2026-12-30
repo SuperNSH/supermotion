@@ -43,8 +43,9 @@ fn noise_at(point: vec3f) -> f32 {
     let at = point * (f32(SIDE) / PERIOD);
     let low = floor(at);
     let part = at - low;
-    let a = ((vec3i(low) % SIDE) + SIDE) % SIDE;
-    let b = (a + 1) % SIDE;
+    let mask = vec3i(SIDE - 1);
+    let a = vec3i(low) & mask;
+    let b = (a + vec3i(1)) & mask;
     let near = mix(mix(load(a.x, a.y, a.z), load(b.x, a.y, a.z), part.x), mix(load(a.x, b.y, a.z), load(b.x, b.y, a.z), part.x), part.y);
     let far = mix(mix(load(a.x, a.y, b.z), load(b.x, a.y, b.z), part.x), mix(load(a.x, b.y, b.z), load(b.x, b.y, b.z), part.x), part.y);
     return mix(near, far, part.z);
@@ -62,26 +63,47 @@ fn thickness(q: vec3f) -> f32 {
     }
     let point = q * volume.stretch.xyz * 2.0 + volume.offset.xyz;
     let time = volume.offset.w;
+    if volume.info.x == CLOUD {
+        let radius = length(q);
+        let edge = 1.0 - ramp(0.75, 1.0, radius);
+        if edge <= 0.0 {
+            return 0.0;
+        }
+        let n = fbm(point - vec3f(time * 0.25, 0.0, 0.0));
+        let body = 1.0 - ramp(0.3, 1.0, radius);
+        return clamp(body * 1.4 + n * 2.0 - 0.5, 0.0, 1.0) * edge;
+    }
+    let sides = 1.0 - ramp(0.85, 1.0, max(abs(q.x), abs(q.z)));
+    if sides <= 0.0 {
+        return 0.0;
+    }
     let height = q.y * 0.5 + 0.5;
     let across = length(q.xz);
-    let sides = 1.0 - ramp(0.85, 1.0, max(abs(q.x), abs(q.z)));
-    if volume.info.x == CLOUD {
-        let n = fbm(point - vec3f(time * 0.25, 0.0, 0.0));
-        let radius = length(q);
-        let body = 1.0 - ramp(0.3, 1.0, radius);
-        return clamp(body * 1.4 + n * 2.0 - 0.5, 0.0, 1.0) * (1.0 - ramp(0.75, 1.0, radius));
-    }
     if volume.info.x == SMOKE {
-        let n = fbm(point - vec3f(0.0, time * 1.2, 0.0));
-        let radius = across / (0.25 + 0.7 * height);
-        let body = 1.0 - ramp(0.2, 1.2, radius + n * 1.2);
         let ends = ramp(0.0, 0.08, height) * (1.0 - ramp(0.55, 1.0, height));
+        if ends <= 0.0 {
+            return 0.0;
+        }
+        let radius = across / (0.25 + 0.7 * height);
+        if radius >= 4.6 {
+            return 0.0;
+        }
+        let n = fbm(point - vec3f(0.0, time * 1.2, 0.0));
+        let body = 1.0 - ramp(0.2, 1.2, radius + n * 1.2);
         return body * sides * ends * clamp(0.6 + n * 1.8, 0.0, 1.0);
     }
-    let n = fbm(point - vec3f(0.0, time * 3.0, 0.0));
+    let low_end = ramp(0.0, 0.06, height);
+    let high_end = 1.0 - ramp(0.75, 1.0, height);
+    if low_end <= 0.0 || high_end <= 0.0 {
+        return 0.0;
+    }
     let radius = across / (0.75 - 0.6 * height);
+    if 1.1 - radius - height * 0.8 + 5.1 <= 0.0 {
+        return 0.0;
+    }
+    let n = fbm(point - vec3f(0.0, time * 3.0, 0.0));
     let flame = clamp(1.1 - radius - height * 0.8 + n * 1.8, 0.0, 1.0);
-    return flame * sides * ramp(0.0, 0.06, height) * (1.0 - ramp(0.75, 1.0, height));
+    return flame * sides * low_end * high_end;
 }
 
 fn extinction() -> f32 {

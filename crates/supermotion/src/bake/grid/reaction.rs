@@ -1,20 +1,21 @@
 use serde_json::{Map, Value};
 
-use super::{Rule, Scene, number, over_disc};
+use super::{
+    Rule, Scene, number, over_disc,
+    smoke::{parallel_chunks2, worker_count},
+};
 use crate::Error;
 
 pub(super) const FIELDS: &[&str] = &["feed", "kill"];
 
 pub(super) const SEEDED: f32 = 0.5;
 pub(super) const SHOWN: f32 = 2.5;
-const PARALLEL_CELLS: usize = 131_072;
-const MAX_WORKERS: usize = 8;
 
-fn worker_count(width: usize, height: usize) -> usize {
-    if width * height < PARALLEL_CELLS {
-        return 1;
-    }
-    std::thread::available_parallelism().map_or(1, |count| count.get()).min(MAX_WORKERS).min(height)
+#[inline(always)]
+fn laplacian(up: &[f32], mid: &[f32], down: &[f32], left: usize, col: usize, right: usize) -> f32 {
+    let sides = up[col] + down[col] + mid[left] + mid[right];
+    let corners = up[left] + up[right] + down[left] + down[right];
+    0.2 * sides + 0.05 * corners - mid[col]
 }
 
 fn step_band(
@@ -29,23 +30,46 @@ fn step_band(
     kill: f32,
 ) {
     let rows = next_u.len() / width;
+    let feed_kill = feed + kill;
     for local_row in 0..rows {
         let row = start_row + local_row;
         let (up, down) = (row.saturating_sub(1) * width, (row + 1).min(height - 1) * width);
         let middle = row * width;
         let dst = local_row * width;
-        for column in 0..width {
-            let (left, right) = (column.saturating_sub(1), (column + 1).min(width - 1));
-            let at = middle + column;
-            let spread = |field: &[f32]| {
-                let sides = field[up + column] + field[down + column] + field[middle + left] + field[middle + right];
-                let corners = field[up + left] + field[up + right] + field[down + left] + field[down + right];
-                0.2 * sides + 0.05 * corners - field[at]
-            };
-            let react = u[at] * v[at] * v[at];
-            next_u[dst + column] = (u[at] + spread(u) - react + feed * (1.0 - u[at])).clamp(0.0, 1.0);
-            next_v[dst + column] = (v[at] + 0.5 * spread(v) + react - (feed + kill) * v[at]).clamp(0.0, 1.0);
+        let dst_u = &mut next_u[dst..dst + width];
+        let dst_v = &mut next_v[dst..dst + width];
+        let (u_up, u_mid, u_dn) = (&u[up..up + width], &u[middle..middle + width], &u[down..down + width]);
+        let (v_up, v_mid, v_dn) = (&v[up..up + width], &v[middle..middle + width], &v[down..down + width]);
+        if width < 2 {
+            for col in 0..width {
+                let (u_at, v_at) = (u_mid[col], v_mid[col]);
+                let react = u_at * v_at * v_at;
+                dst_u[col] =
+                    (u_at + laplacian(u_up, u_mid, u_dn, col, col, col) - react + feed * (1.0 - u_at)).clamp(0.0, 1.0);
+                dst_v[col] = (v_at + 0.5 * laplacian(v_up, v_mid, v_dn, col, col, col) + react - feed_kill * v_at)
+                    .clamp(0.0, 1.0);
+            }
+            continue;
         }
+        let (u0, v0) = (u_mid[0], v_mid[0]);
+        let react0 = u0 * v0 * v0;
+        dst_u[0] = (u0 + laplacian(u_up, u_mid, u_dn, 0, 0, 1) - react0 + feed * (1.0 - u0)).clamp(0.0, 1.0);
+        dst_v[0] = (v0 + 0.5 * laplacian(v_up, v_mid, v_dn, 0, 0, 1) + react0 - feed_kill * v0).clamp(0.0, 1.0);
+        for col in 1..width - 1 {
+            let (u_at, v_at) = (u_mid[col], v_mid[col]);
+            let react = u_at * v_at * v_at;
+            dst_u[col] = (u_at + laplacian(u_up, u_mid, u_dn, col - 1, col, col + 1) - react + feed * (1.0 - u_at))
+                .clamp(0.0, 1.0);
+            dst_v[col] = (v_at + 0.5 * laplacian(v_up, v_mid, v_dn, col - 1, col, col + 1) + react - feed_kill * v_at)
+                .clamp(0.0, 1.0);
+        }
+        let last = width - 1;
+        let (ul, vl) = (u_mid[last], v_mid[last]);
+        let react_l = ul * vl * vl;
+        dst_u[last] =
+            (ul + laplacian(u_up, u_mid, u_dn, last - 1, last, last) - react_l + feed * (1.0 - ul)).clamp(0.0, 1.0);
+        dst_v[last] =
+            (vl + 0.5 * laplacian(v_up, v_mid, v_dn, last - 1, last, last) + react_l - feed_kill * vl).clamp(0.0, 1.0);
     }
 }
 
@@ -81,12 +105,8 @@ impl Rule for Reaction {
         } else {
             let band_rows = height.div_ceil(workers);
             let band_len = band_rows * width;
-            std::thread::scope(|scope| {
-                for (index, (dst_u, dst_v)) in next_u.chunks_mut(band_len).zip(next_v.chunks_mut(band_len)).enumerate()
-                {
-                    let start_row = index * band_rows;
-                    scope.spawn(move || step_band(u, v, dst_u, dst_v, width, height, start_row, feed, kill));
-                }
+            parallel_chunks2(next_u, next_v, band_len, |index, dst_u, dst_v| {
+                step_band(u, v, dst_u, dst_v, width, height, index * band_rows, feed, kill);
             });
         }
         std::mem::swap(&mut self.now, &mut self.next);

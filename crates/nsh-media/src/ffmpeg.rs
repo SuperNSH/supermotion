@@ -1170,6 +1170,8 @@ impl EncoderConfig {
                     |candidate, encoder, pix_fmt| {
                         if candidate == Hardware::Nvenc {
                             nvenc_usable(encoder, pix_fmt)
+                        } else if !linux_auto_dri_candidate_available(candidate) {
+                            false
                         } else {
                             hw_encoder_usable(candidate, encoder, pix_fmt)
                         }
@@ -1805,7 +1807,7 @@ pub fn resolve_hardware(codec: Codec, requested: Hardware) -> Result<Hardware, M
                         })
                     }
                     other => choose_auto_hardware_with(hw_encoder_for(codec, other), listed, other, |encoder| {
-                        hw_encoder_usable(other, encoder, "nv12")
+                        linux_auto_dri_candidate_available(other) && hw_encoder_usable(other, encoder, "nv12")
                     }),
                 };
                 if selected != Hardware::Software {
@@ -1915,6 +1917,27 @@ fn vaapi_device() -> String {
         }
     }
     "/dev/dri/renderD128".to_owned()
+}
+
+fn has_dri_render_device_in(env_override: Option<&str>, dri_dir: &Path) -> bool {
+    if env_override.is_some_and(|path| !path.is_empty()) {
+        return true;
+    }
+    std::fs::read_dir(dri_dir).ok().is_some_and(|entries| {
+        entries
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_str().is_some_and(|name| name.starts_with("renderD")))
+    })
+}
+
+// why: Linux VAAPI and QSV both require a DRM render node; probing without /dev/dri emits spurious MFX errors on headless NVIDIA containers.
+fn linux_auto_dri_candidate_available(hardware: Hardware) -> bool {
+    if cfg!(target_os = "linux") && matches!(hardware, Hardware::Vaapi | Hardware::Qsv) {
+        let env_override = std::env::var("SUPERMOTION_VAAPI_DEVICE").ok();
+        has_dri_render_device_in(env_override.as_deref(), Path::new("/dev/dri"))
+    } else {
+        true
+    }
 }
 
 fn nvenc_supports_pix_fmt(codec: Codec, pix_fmt: PixelFormat) -> bool {
@@ -5338,6 +5361,21 @@ mod tests {
         let mut spherical_mp4 = config(Codec::H264, "out.mp4");
         spherical_mp4.spherical = Some(SphericalProjection::Equirectangular);
         assert!(spherical_mp4.validate().is_ok());
+    }
+
+    #[test]
+    fn dri_render_device_gate_checks_env_override_and_render_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_dri_render_device_in(None, dir.path()));
+        assert!(!has_dri_render_device_in(Some(""), dir.path()));
+        assert!(has_dri_render_device_in(Some("/dev/dri/renderD129"), dir.path()));
+        std::fs::write(dir.path().join("card0"), b"").unwrap();
+        assert!(!has_dri_render_device_in(None, dir.path()));
+        std::fs::write(dir.path().join("renderD128"), b"").unwrap();
+        assert!(has_dri_render_device_in(None, dir.path()));
+        let missing = dir.path().join("nonexistent");
+        assert!(!has_dri_render_device_in(None, &missing));
+        assert!(has_dri_render_device_in(Some("/custom/renderD128"), &missing));
     }
 }
 

@@ -529,7 +529,7 @@ fn still_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<
     let mut crop = None;
     let view = optional_text(arguments, "crop")?.map(parse_crop_text).transpose()?;
     if let Some(area) = view {
-        let meta = Loader::open(&source, None).map_err(|error| error.to_string())?.loaded().meta;
+        let meta = Loader::open(&source, source.fps).map_err(|error| error.to_string())?.loaded().meta;
         if arguments.get("scale").is_none_or(Value::is_null) {
             scale = crate::cli::zoom_for(area.width, meta.width, meta.height);
         }
@@ -856,13 +856,18 @@ pub(crate) fn inspect_composition(source: &ReviewSource, frame: &TimePoint, elem
         return Err(Error::invalid(format!("scale must be a positive number, got {scale}")));
     }
     let frame = match frame {
-        TimePoint::Scene(..) => Loader::open(source, None)?.resolve(|timeline| frame.resolve(timeline))?,
+        TimePoint::Scene(..) => Loader::open(source, source.fps)?.resolve(|timeline| frame.resolve(timeline))?,
         _ => {
-            let meta = Loader::open(source, None)?.loaded().meta;
+            let meta = Loader::open(source, source.fps)?.loaded().meta;
             frame.resolve(&Timeline::new(meta.fps, meta.duration_in_frames, &[]))?
         }
     };
-    let options = CompileOptions { extensions: source.extensions.clone(), studio: true, ..CompileOptions::default() };
+    let options = CompileOptions {
+        extensions: source.extensions.clone(),
+        studio: true,
+        fps: source.fps,
+        ..CompileOptions::default()
+    };
     let bundle = compile_with(&source.entry, &options)?;
     let props = props_over_studio(source.studio.as_ref(), source.props.clone());
     let decoders = DecoderKill::default();

@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use glam::Mat4;
 use wgpu::util::DeviceExt;
 
-use super::{RADIANCE, extent, init_buffer};
+use super::{RADIANCE, extent};
 use crate::noise::{self, TABLE_SIDE};
 use crate::volume::{Marched, Rays, VolumeKind};
 
@@ -36,14 +36,24 @@ pub(super) fn uniform(rays: &Rays, volume: &Marched) -> [u8; VOLUME_BYTES] {
     out
 }
 
+#[derive(Default)]
+pub(super) struct VolumeState {
+    buffer: Option<(wgpu::Buffer, u64)>,
+    group: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    staging: Vec<u8>,
+}
+
 pub(super) struct VolumePass {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     noise: OnceLock<wgpu::TextureView>,
+    stride: u64,
 }
 
 impl VolumePass {
     pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
+        let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
+        let stride = (VOLUME_BYTES as u64).next_multiple_of(alignment);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("supermotion-3d volume"),
             source: wgpu::ShaderSource::Wgsl(include_str!("volume.wgsl").into()),
@@ -61,8 +71,8 @@ impl VolumePass {
         };
         let buffer = wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
+            has_dynamic_offset: true,
+            min_binding_size: wgpu::BufferSize::new(VOLUME_BYTES as u64),
         };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("supermotion-3d volume"),
@@ -103,7 +113,7 @@ impl VolumePass {
             multiview_mask: None,
             cache,
         });
-        Self { layout, pipeline, noise: OnceLock::new() }
+        Self { layout, pipeline, noise: OnceLock::new(), stride }
     }
 
     fn noise(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> &wgpu::TextureView {
@@ -134,33 +144,59 @@ impl VolumePass {
         &self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         encoder: &mut wgpu::CommandEncoder,
+        state: &mut VolumeState,
         volumes: &[[u8; VOLUME_BYTES]],
         depth: &wgpu::TextureView,
         radiance: &wgpu::TextureView,
     ) {
+        if volumes.is_empty() {
+            return;
+        }
         let noise = self.noise(device, queue);
-        let groups: Vec<wgpu::BindGroup> = volumes
-            .iter()
-            .map(|contents| {
-                let buffer = init_buffer(
-                    device,
-                    &wgpu::util::BufferInitDescriptor {
-                        label: Some("supermotion-3d volume"),
-                        contents,
-                        usage: wgpu::BufferUsages::UNIFORM,
-                    },
-                );
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let stride = self.stride as usize;
+        let needed = volumes.len() as u64 * self.stride;
+        if state.buffer.as_ref().is_none_or(|(_, cap)| *cap < needed) {
+            let cap = needed.checked_next_power_of_two().unwrap_or(needed).max(self.stride);
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("supermotion-3d volume"),
+                size: cap,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            state.buffer = Some((buffer, cap));
+            state.group = None;
+        }
+        let buffer = state.buffer.as_ref().expect("volume buffer allocated").0.clone();
+        let total_bytes = needed as usize;
+        state.staging.resize(total_bytes, 0);
+        for (index, contents) in volumes.iter().enumerate() {
+            let start = index * stride;
+            state.staging[start..start + VOLUME_BYTES].copy_from_slice(contents);
+        }
+        queue.write_buffer(&buffer, 0, &state.staging[..total_bytes]);
+        let group = match &state.group {
+            Some((held, cached)) if held == depth => cached.clone(),
+            _ => {
+                let built = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("supermotion-3d volume"),
                     layout: &self.layout,
                     entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &buffer,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(VOLUME_BYTES as u64),
+                            }),
+                        },
                         wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
                         wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(noise) },
                     ],
-                })
-            })
-            .collect();
+                });
+                state.group = Some((depth.clone(), built.clone()));
+                built
+            }
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("supermotion-3d volume"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -175,8 +211,9 @@ impl VolumePass {
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);
-        for group in &groups {
-            pass.set_bind_group(0, group, &[]);
+        for index in 0..volumes.len() {
+            let offset = (index as u64 * self.stride) as u32;
+            pass.set_bind_group(0, &group, &[offset]);
             pass.draw(0..3, 0..1);
         }
     }

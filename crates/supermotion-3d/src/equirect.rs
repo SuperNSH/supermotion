@@ -67,6 +67,8 @@ pub(crate) fn render(
     let mut face = scene.clone();
     face.camera.equirect = false;
     face.camera.ortho_height = None;
+    face.camera.ortho_width = None;
+    face.camera.aspect_ratio = None;
     face.layout_height = scene.layout_height_drawn_at(side, height);
     face.camera.fov_y_degrees = (2.0 * reach.atan()).to_degrees();
     let faces = FACES

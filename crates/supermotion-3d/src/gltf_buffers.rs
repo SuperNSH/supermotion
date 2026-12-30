@@ -337,7 +337,13 @@ fn slice<'a>(buffers: &'a [Cow<'_, [u8]>], view: &Value) -> Result<&'a [u8]> {
 }
 
 fn element_bytes(accessor: &Value) -> Result<u64> {
-    Ok(component_bytes(size(accessor, "componentType")?)? * component_count(accessor)?)
+    let width = component_bytes(size(accessor, "componentType")?)?;
+    // why: glTF 2.0 pads each column of MAT2 and MAT3 accessors to a 4-byte boundary
+    match accessor.get("type").and_then(Value::as_str).unwrap_or_default() {
+        "MAT2" => Ok(2 * (2 * width).next_multiple_of(4)),
+        "MAT3" => Ok(3 * (3 * width).next_multiple_of(4)),
+        _ => Ok(width * component_count(accessor)?),
+    }
 }
 
 fn component_bytes(component: u64) -> Result<u64> {
@@ -371,4 +377,34 @@ fn size(holder: &Value, key: &str) -> Result<u64> {
 
 fn optional_size(holder: &Value, key: &str) -> Result<u64> {
     if holder.get(key).is_none() { Ok(0) } else { size(holder, key) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mat2_and_mat3_element_bytes_follow_gltf_4_byte_column_alignment() {
+        assert_eq!(element_bytes(&json!({"componentType": 5121, "type": "MAT2"})).unwrap(), 8);
+        assert_eq!(element_bytes(&json!({"componentType": 5123, "type": "MAT2"})).unwrap(), 8);
+        assert_eq!(element_bytes(&json!({"componentType": 5126, "type": "MAT2"})).unwrap(), 16);
+        assert_eq!(element_bytes(&json!({"componentType": 5121, "type": "MAT3"})).unwrap(), 12);
+        assert_eq!(element_bytes(&json!({"componentType": 5123, "type": "MAT3"})).unwrap(), 24);
+        assert_eq!(element_bytes(&json!({"componentType": 5126, "type": "MAT3"})).unwrap(), 36);
+        assert_eq!(element_bytes(&json!({"componentType": 5121, "type": "MAT4"})).unwrap(), 16);
+
+        let too_small = json!({
+            "buffers": [{"byteLength": 18}],
+            "bufferViews": [{"buffer": 0, "byteLength": 18}],
+            "accessors": [{"bufferView": 0, "componentType": 5123, "type": "MAT3", "count": 1}]
+        });
+        assert!(check_accessors(&too_small, &[Cow::Borrowed(&[0u8; 18])]).is_err());
+
+        let aligned = json!({
+            "buffers": [{"byteLength": 24}],
+            "bufferViews": [{"buffer": 0, "byteLength": 24}],
+            "accessors": [{"bufferView": 0, "componentType": 5123, "type": "MAT3", "count": 1}]
+        });
+        assert!(check_accessors(&aligned, &[Cow::Borrowed(&[0u8; 24])]).is_ok());
+    }
 }

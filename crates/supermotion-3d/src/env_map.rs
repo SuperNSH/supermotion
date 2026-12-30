@@ -184,6 +184,7 @@ impl EnvMap {
         Ok(Self { width, height, texels, sh, mips, sun_disc })
     }
 
+    #[cfg(any(feature = "gpu", test))]
     pub(crate) fn sun_disc(&self) -> Option<SunDisc> {
         self.sun_disc
     }

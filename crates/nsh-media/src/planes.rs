@@ -1,4 +1,12 @@
-use std::{cell::RefCell, ops::Range, thread};
+use std::{
+    any::Any,
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    ops::Range,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    sync::{Arc, Condvar, Mutex, OnceLock, PoisonError},
+    thread,
+};
 
 use crate::tone::{DEFAULT_PEAK_NITS, ToneCurve, ToneMapping, Transfer};
 
@@ -7,9 +15,190 @@ pub(crate) const MAX_LEVEL: u32 = 4;
 const FRACTION_BITS: u32 = 4;
 const PIXELS_PER_THREAD: usize = 1 << 19;
 const MAX_THREADS: usize = 6;
+const MAX_CACHED_CONVERTERS: usize = 64;
+
+struct RowScratch {
+    luma: Vec<i32>,
+    cb: Vec<i32>,
+    cr: Vec<i32>,
+    chroma_cb: Vec<i32>,
+    chroma_cr: Vec<i32>,
+}
 
 thread_local! {
     static AVERAGE_SCRATCH: RefCell<(Vec<u8>, Vec<u32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+    static ROW_SCRATCH: RefCell<RowScratch> = const {
+        RefCell::new(RowScratch {
+            luma: Vec::new(),
+            cb: Vec::new(),
+            cr: Vec::new(),
+            chroma_cb: Vec::new(),
+            chroma_cr: Vec::new(),
+        })
+    };
+}
+
+struct Latch {
+    remaining: Mutex<usize>,
+    done: Condvar,
+    panic: Mutex<Option<Box<dyn Any + Send>>>,
+}
+
+impl Latch {
+    fn new(count: usize) -> Self {
+        Self { remaining: Mutex::new(count), done: Condvar::new(), panic: Mutex::new(None) }
+    }
+
+    fn wait(&self) {
+        let mut rem = self.remaining.lock().unwrap_or_else(PoisonError::into_inner);
+        while *rem > 0 {
+            rem = self.done.wait(rem).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn finish(&self, result: thread::Result<()>) {
+        if let Err(payload) = result {
+            let mut slot = self.panic.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(payload);
+            }
+        }
+        let mut rem = self.remaining.lock().unwrap_or_else(PoisonError::into_inner);
+        *rem -= 1;
+        if *rem == 0 {
+            self.done.notify_one();
+        }
+    }
+}
+
+struct LatchGuard<'a>(&'a Latch);
+
+impl Drop for LatchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.wait();
+    }
+}
+
+struct PoolJob {
+    run: unsafe fn(*const (), usize),
+    ctx: *const (),
+    index: usize,
+    latch: *const Latch,
+}
+
+// SAFETY: `ctx` points to a `Sync` closure alive until `latch` reaches 0, and `latch` outlives the job.
+unsafe impl Send for PoolJob {}
+
+struct PoolState {
+    queue: Mutex<VecDeque<PoolJob>>,
+    wake: Condvar,
+}
+
+struct WorkerPool {
+    state: Arc<PoolState>,
+    workers: usize,
+}
+
+impl WorkerPool {
+    fn new(max_workers: usize) -> Self {
+        let state = Arc::new(PoolState { queue: Mutex::new(VecDeque::new()), wake: Condvar::new() });
+        let mut workers = 0;
+        for id in 0..max_workers {
+            let shared = Arc::clone(&state);
+            let spawned = thread::Builder::new().name(format!("nsh-media-planes-{id}")).spawn(move || {
+                loop {
+                    let job = {
+                        let mut queue = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                        while queue.is_empty() {
+                            queue = shared.wake.wait(queue).unwrap_or_else(PoisonError::into_inner);
+                        }
+                        queue.pop_front()
+                    };
+                    let Some(job) = job else { continue };
+                    // SAFETY: caller's `LatchGuard` keeps `job.ctx` alive until `finish` decrements `remaining`.
+                    let result = catch_unwind(AssertUnwindSafe(|| unsafe { (job.run)(job.ctx, job.index) }));
+                    // SAFETY: `job.latch` stays alive on the caller's stack until `finish` signals `remaining == 0`.
+                    unsafe { (*job.latch).finish(result) };
+                }
+            });
+            if spawned.is_ok() {
+                workers += 1;
+            }
+        }
+        Self { state, workers }
+    }
+
+    fn dispatch<F: Fn(usize) + Sync>(&self, count: usize, f: &F) {
+        if count <= 1 || self.workers == 0 {
+            for index in 0..count {
+                f(index);
+            }
+            return;
+        }
+        unsafe fn run_fn<F: Fn(usize) + Sync>(ctx: *const (), index: usize) {
+            // SAFETY: `ctx` was created from `f: &F` which outlives `LatchGuard`.
+            let f = unsafe { &*ctx.cast::<F>() };
+            f(index);
+        }
+        let latch = Latch::new(count - 1);
+        let ctx = std::ptr::from_ref(f).cast::<()>();
+        let latch_ptr = std::ptr::from_ref(&latch);
+        {
+            let mut queue = self.state.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            queue.reserve(count - 1);
+            for index in 1..count {
+                queue.push_back(PoolJob { run: run_fn::<F>, ctx, index, latch: latch_ptr });
+            }
+            self.state.wake.notify_all();
+        }
+        let guard = LatchGuard(&latch);
+        let local = catch_unwind(AssertUnwindSafe(|| f(0)));
+        drop(guard);
+        if let Err(payload) = local {
+            resume_unwind(payload);
+        }
+        if let Some(payload) = latch.panic.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            resume_unwind(payload);
+        }
+    }
+}
+
+fn worker_pool() -> &'static WorkerPool {
+    static POOL: OnceLock<WorkerPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        WorkerPool::new(cores.min(MAX_THREADS).saturating_sub(1))
+    })
+}
+
+struct SendMutPtr<T>(*mut T);
+
+impl<T> SendMutPtr<T> {
+    fn ptr(&self) -> *mut T {
+        self.0
+    }
+}
+
+// SAFETY: each worker operates on a strictly disjoint sub-slice.
+unsafe impl<T: Send> Send for SendMutPtr<T> {}
+// SAFETY: concurrent accesses are strictly to disjoint indices; no aliasing occurs.
+unsafe impl<T: Send> Sync for SendMutPtr<T> {}
+
+fn parallel_chunks<T: Send>(out: &mut [T], chunk_len: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let total = out.len();
+    if total == 0 || chunk_len == 0 || chunk_len >= total {
+        f(0, out);
+        return;
+    }
+    let count = total.div_ceil(chunk_len);
+    let base = SendMutPtr(out.as_mut_ptr());
+    worker_pool().dispatch(count, &|index| {
+        let start = index * chunk_len;
+        let len = (total - start).min(chunk_len);
+        // SAFETY: each `index` in `0..count` produces a disjoint range within `0..total`.
+        let slice = unsafe { std::slice::from_raw_parts_mut(base.ptr().add(start), len) };
+        f(index, slice);
+    });
 }
 
 const BAYER: [[u8; 8]; 8] = [
@@ -23,21 +212,21 @@ const BAYER: [[u8; 8]; 8] = [
     [63, 31, 55, 23, 61, 29, 53, 21],
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Chroma {
     Yuv420,
     Yuv422,
     Yuv444,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PlanePacking {
     Planar,
     Biplanar,
     P010,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PlaneFormat {
     pub(crate) chroma: Chroma,
     pub(crate) depth: u32,
@@ -104,7 +293,7 @@ impl PlaneFormat {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum YuvMatrix {
     Bt601,
     Bt709,
@@ -125,7 +314,7 @@ impl YuvMatrix {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Siting {
     pub(crate) left: bool,
     pub(crate) top: bool,
@@ -210,6 +399,41 @@ struct RealMatrix {
     blue_cb: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ConverterKey {
+    format: PlaneFormat,
+    matrix: YuvMatrix,
+    full_range: bool,
+    transfer: Transfer,
+    wide_gamut: bool,
+    siting: Siting,
+    peak_nits_bits: u32,
+    premultiplied: bool,
+    width: usize,
+    height: usize,
+    tone: ToneMapping,
+    packing: PlanePacking,
+}
+
+impl ConverterKey {
+    fn of(planes: Planes, tone: ToneMapping, packing: PlanePacking) -> Self {
+        Self {
+            format: planes.format,
+            matrix: planes.colour.matrix,
+            full_range: planes.colour.full_range,
+            transfer: planes.colour.transfer,
+            wide_gamut: planes.colour.wide_gamut,
+            siting: planes.colour.siting,
+            peak_nits_bits: planes.colour.peak_nits.to_bits(),
+            premultiplied: planes.premultiplied,
+            width: planes.width,
+            height: planes.height,
+            tone,
+            packing,
+        }
+    }
+}
+
 impl Converter {
     pub(crate) fn new(planes: Planes, tone: ToneMapping) -> Self {
         Self::new_packed(planes, tone, PlanePacking::Planar)
@@ -220,6 +444,12 @@ impl Converter {
     }
 
     pub(crate) fn new_packed(planes: Planes, tone: ToneMapping, packing: PlanePacking) -> Self {
+        static CACHE: OnceLock<Mutex<HashMap<ConverterKey, Converter>>> = OnceLock::new();
+        let key = ConverterKey::of(planes, tone, packing);
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(cached) = cache.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+            return cached.clone();
+        }
         let colour = planes.colour;
         let curve = (tone != ToneMapping::None && planes.is_tone_mapped())
             .then(|| ToneCurve::new(colour.transfer, colour.peak_nits, tone));
@@ -238,7 +468,7 @@ impl Converter {
         let blue_cb = (1.0 - kb) * chroma;
         let shift = 18 + (depth - 8).min(2);
         let fixed = |value: f64| (value * 255.0 * f64::from(1u32 << shift)).round() as i32;
-        Self {
+        let built = Self {
             planes,
             packing,
             curve,
@@ -259,7 +489,12 @@ impl Converter {
                 green_cr: green_cr as f32,
                 blue_cb: blue_cb as f32,
             },
+        };
+        let mut map = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if map.len() >= MAX_CACHED_CONVERTERS {
+            map.clear();
         }
+        map.entry(key).or_insert_with(|| built.clone()).clone()
     }
 
     pub(crate) fn output_len(&self, level: u32) -> usize {
@@ -272,16 +507,14 @@ impl Converter {
         assert_eq!(rgba.len(), self.output_len(level));
         let (width, height) = (self.planes.width >> level, self.planes.height >> level);
         let threads = (self.planes.width * self.planes.height / PIXELS_PER_THREAD).clamp(1, MAX_THREADS).min(height);
-        let rows = height.div_ceil(threads);
-        if threads == 1 {
+        if threads <= 1 {
             self.convert_rows(raw, level, 0..height, rgba);
             return;
         }
-        thread::scope(|scope| {
-            for (index, chunk) in rgba.chunks_mut(rows * width * 4).enumerate() {
-                let first = index * rows;
-                scope.spawn(move || self.convert_rows(raw, level, first..(first + rows).min(height), chunk));
-            }
+        let rows = height.div_ceil(threads);
+        parallel_chunks(rgba, rows * width * 4, |index, chunk| {
+            let first = index * rows;
+            self.convert_rows(raw, level, first..(first + rows).min(height), chunk);
         });
     }
 
@@ -348,28 +581,33 @@ impl Converter {
         let (chroma_width, chroma_height) = format.chroma_size(full_width, full_height);
         let (luma_plane, uv_plane) = raw.split_at(full_width * full_height);
         let width = full_width >> level;
-        let (mut luma, mut cb, mut cr) = (vec![0i32; width], vec![0i32; width], vec![0i32; width]);
-        let mut scratch_cb = vec![0i32; chroma_width + 1];
-        let mut scratch_cr = vec![0i32; chroma_width + 1];
-        for (y, out) in rows.zip(rgba.chunks_exact_mut(width * 4)) {
-            box_row_with(luma_plane, full_width, y, level, &mut luma, decode);
-            self.chroma_row_biplanar(
-                uv_plane,
-                (chroma_width, chroma_height),
-                y,
-                level,
-                &mut scratch_cb,
-                &mut scratch_cr,
-                &mut cb,
-                &mut cr,
-                decode,
-            );
-            let out = out.as_chunks_mut::<4>().0;
-            match &self.curve {
-                Some(curve) => self.tone_mapped_row(curve, &luma, &cb, &cr, y, out),
-                None => self.plain_row(&luma, &cb, &cr, y, out),
+        ROW_SCRATCH.with_borrow_mut(|scratch| {
+            scratch.luma.resize(width, 0);
+            scratch.cb.resize(width, 0);
+            scratch.cr.resize(width, 0);
+            scratch.chroma_cb.resize(chroma_width + 1, 0);
+            scratch.chroma_cr.resize(chroma_width + 1, 0);
+            let RowScratch { luma, cb, cr, chroma_cb, chroma_cr } = scratch;
+            for (y, out) in rows.zip(rgba.chunks_exact_mut(width * 4)) {
+                box_row_with(luma_plane, full_width, y, level, luma, decode);
+                self.chroma_row_biplanar(
+                    uv_plane,
+                    (chroma_width, chroma_height),
+                    y,
+                    level,
+                    chroma_cb,
+                    chroma_cr,
+                    cb,
+                    cr,
+                    decode,
+                );
+                let out = out.as_chunks_mut::<4>().0;
+                match &self.curve {
+                    Some(curve) => self.tone_mapped_row(curve, luma, cb, cr, y, out),
+                    None => self.plain_row(luma, cb, cr, y, out),
+                }
             }
-        }
+        });
     }
 
     fn chroma_row_biplanar<S: Copy>(
@@ -461,32 +699,37 @@ impl Converter {
         let (cb_plane, rest) = rest.split_at(chroma_width * chroma_height);
         let (cr_plane, alpha_plane) = rest.split_at(chroma_width * chroma_height);
         let width = full_width >> level;
-        let (mut luma, mut cb, mut cr) = (vec![0i32; width], vec![0i32; width], vec![0i32; width]);
-        let mut scratch = vec![0i32; chroma_width + 1];
-        for (y, out) in rows.zip(rgba.chunks_exact_mut(width * 4)) {
-            box_row(luma_plane, full_width, y, level, &mut luma);
-            for (plane, row) in [(cb_plane, &mut cb), (cr_plane, &mut cr)] {
-                if format.chroma == Chroma::Yuv444 {
-                    box_row(plane, full_width, y, level, row);
-                } else {
-                    self.chroma_row(plane, (chroma_width, chroma_height), y, level, &mut scratch, row);
+        ROW_SCRATCH.with_borrow_mut(|scratch| {
+            scratch.luma.resize(width, 0);
+            scratch.cb.resize(width, 0);
+            scratch.cr.resize(width, 0);
+            scratch.chroma_cb.resize(chroma_width + 1, 0);
+            let RowScratch { luma, cb, cr, chroma_cb, .. } = scratch;
+            for (y, out) in rows.zip(rgba.chunks_exact_mut(width * 4)) {
+                box_row(luma_plane, full_width, y, level, luma);
+                for (plane, row) in [(cb_plane, cb.as_mut_slice()), (cr_plane, cr.as_mut_slice())] {
+                    if format.chroma == Chroma::Yuv444 {
+                        box_row(plane, full_width, y, level, row);
+                    } else {
+                        self.chroma_row(plane, (chroma_width, chroma_height), y, level, chroma_cb, row);
+                    }
                 }
-            }
-            let out = out.as_chunks_mut::<4>().0;
-            match &self.curve {
-                Some(curve) => self.tone_mapped_row(curve, &luma, &cb, &cr, y, out),
-                None => self.plain_row(&luma, &cb, &cr, y, out),
-            }
-            if format.alpha {
-                let top = (1i32 << format.depth) - 1;
-                for (pixel, alpha) in out.iter_mut().zip(&alpha_plane[y * full_width..]) {
-                    pixel[3] = ((alpha.value() * 255 + top / 2) / top) as u8;
-                    if self.planes.premultiplied && pixel[3] > 0 {
-                        *pixel = straight(*pixel);
+                let out = out.as_chunks_mut::<4>().0;
+                match &self.curve {
+                    Some(curve) => self.tone_mapped_row(curve, luma, cb, cr, y, out),
+                    None => self.plain_row(luma, cb, cr, y, out),
+                }
+                if format.alpha {
+                    let top = (1i32 << format.depth) - 1;
+                    for (pixel, alpha) in out.iter_mut().zip(&alpha_plane[y * full_width..]) {
+                        pixel[3] = ((alpha.value() * 255 + top / 2) / top) as u8;
+                        if self.planes.premultiplied && pixel[3] > 0 {
+                            *pixel = straight(*pixel);
+                        }
                     }
                 }
             }
-        }
+        });
     }
 
     fn chroma_row<S: Sample>(
@@ -1138,5 +1381,21 @@ mod tests {
             PlaneFormat::from_hw_name("p010le"),
             Some((PlaneFormat { chroma: Chroma::Yuv420, depth: 10, alpha: false }, PlanePacking::P010))
         );
+    }
+
+    #[test]
+    fn converter_cache_reuses_tone_curve_tables_across_packings_and_sizes() {
+        let hdr = Colour {
+            matrix: YuvMatrix::Bt2020,
+            transfer: Transfer::Pq,
+            wide_gamut: true,
+            peak_nits: 1000.0,
+            ..Colour::default()
+        };
+        let a = Converter::new_packed(planes(Chroma::Yuv420, 10, 32, 16, hdr), ToneMapping::Auto, PlanePacking::Planar);
+        let b = Converter::new_packed(planes(Chroma::Yuv420, 10, 32, 16, hdr), ToneMapping::Auto, PlanePacking::Planar);
+        let c = Converter::new_packed(planes(Chroma::Yuv420, 10, 64, 32, hdr), ToneMapping::Auto, PlanePacking::P010);
+        assert!(a.curve.as_ref().unwrap().shares_tables(b.curve.as_ref().unwrap()));
+        assert!(a.curve.as_ref().unwrap().shares_tables(c.curve.as_ref().unwrap()));
     }
 }

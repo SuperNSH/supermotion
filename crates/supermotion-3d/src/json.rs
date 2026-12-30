@@ -1551,6 +1551,8 @@ fn camera(value: &Value, assets: &mut dyn Assets) -> Result<Camera> {
         up: vec3(fields.get("up"), "camera up")?,
         fov_y_degrees,
         ortho_height,
+        ortho_width: None,
+        aspect_ratio: None,
         near: positive(fields.get("near"), "camera near")?,
         far: positive(fields.get("far"), "camera far")?,
         equirect: match fields.get("projection").filter(|value| !value.is_null()) {
@@ -5052,6 +5054,31 @@ mod tests {
             r#"{{{SCENE_HEAD},"objects":[{{"kind":"model","src":"pair.glb","matrix":{IDENTITY_M},"nodeOverrides":{{"0":[0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}}}}]}}"#
         );
         assert!(parse_scene(&bad_override, &mut assets).is_err(), "singular node override should fail");
+        Ok(())
+    }
+
+    #[test]
+    fn json_parses_chamfer_box_with_default_and_explicit_segments() -> Result<()> {
+        let json = format!(
+            r#"{{{SCENE_HEAD},"objects":[
+                {{"kind":"mesh","geometry":"chamferBox","args":[1.0,0.8,0.6,0.08],"matrix":{IDENTITY_M}}},
+                {{"kind":"mesh","geometry":"chamferBox","args":[1.0,0.8,0.6,0.08,3],"matrix":{IDENTITY_M}}},
+                {{"kind":"mesh","geometry":"chamferBox","args":[1.0,0.8,0.6,0],"matrix":{IDENTITY_M}}}
+            ]}}"#
+        );
+        let scene = parse_scene(&json, &mut StubAssets)?;
+        assert_eq!(scene.objects.len(), 3);
+        let Object::Mesh { mesh: m0, .. } = &scene.objects[0] else { panic!("mesh 0") };
+        let Object::Mesh { mesh: m1, .. } = &scene.objects[1] else { panic!("mesh 1") };
+        let Object::Mesh { mesh: m2, .. } = &scene.objects[2] else { panic!("mesh 2") };
+        assert_eq!(m0.triangle_count(), 44);
+        assert_eq!(m1.triangle_count(), 156);
+        assert_eq!(m2.triangle_count(), 12);
+
+        let too_large = format!(
+            r#"{{{SCENE_HEAD},"objects":[{{"kind":"mesh","geometry":"chamferBox","args":[1.0,0.4,0.6,0.25],"matrix":{IDENTITY_M}}}]}}"#
+        );
+        assert!(parse_scene(&too_large, &mut StubAssets).is_err());
         Ok(())
     }
 }

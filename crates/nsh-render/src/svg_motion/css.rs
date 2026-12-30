@@ -32,7 +32,7 @@ struct Keyframes {
     frames: Vec<Keyframe>,
 }
 
-const INHERITED: [&str; 24] = [
+const INHERITED: [&str; 25] = [
     "clip-rule",
     "color",
     "fill",
@@ -41,6 +41,7 @@ const INHERITED: [&str; 24] = [
     "font-family",
     "font-size",
     "font-style",
+    "font-variant",
     "font-weight",
     "letter-spacing",
     "marker-end",

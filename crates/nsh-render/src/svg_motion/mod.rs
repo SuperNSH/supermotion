@@ -19,12 +19,12 @@ use clock::Clock;
 use css::{Sheet, split_top};
 use keyframes::Animations;
 use smil::{Bases, Smil};
-use transform::{Matrix, matrix_text};
+use transform::{Matrix, matrix_text, product};
 use value::{Lengths, Value, quantities};
 
 pub const MOVED_SVG: &str = "supermotion-svg:";
 const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
-const PRESENTATION: [&str; 29] = [
+const PRESENTATION: [&str; 34] = [
     "clip-path",
     "clip-rule",
     "color",
@@ -35,12 +35,17 @@ const PRESENTATION: [&str; 29] = [
     "filter",
     "flood-color",
     "flood-opacity",
+    "font-family",
     "font-size",
+    "font-style",
+    "font-variant",
     "font-weight",
     "letter-spacing",
     "lighting-color",
     "mask",
+    "mix-blend-mode",
     "opacity",
+    "paint-order",
     "stop-color",
     "stop-opacity",
     "stroke",
@@ -88,7 +93,7 @@ struct Target {
 struct Changes {
     attributes: BTreeMap<String, String>,
     style: BTreeMap<String, String>,
-    placed: Option<String>,
+    placed: Option<Matrix>,
     removed: bool,
 }
 
@@ -99,7 +104,10 @@ impl Changes {
     }
 
     fn place(&mut self, matrix: Matrix) {
-        self.placed = Some(matrix_text(matrix));
+        self.placed = Some(match self.placed {
+            Some(under) => product(under, matrix),
+            None => matrix,
+        });
     }
 }
 
@@ -116,6 +124,7 @@ fn base_value(node: Node, name: &str, page: &Page) -> Option<Value> {
         "visibility" => "visible",
         "display" => "inline",
         "stroke-miterlimit" => "4",
+        "font-style" | "font-variant" | "mix-blend-mode" | "paint-order" => "normal",
         "x2" if node.tag_name().name() == "linearGradient" => "100%",
         "cx" | "cy" | "r" if node.tag_name().name() == "radialGradient" => "50%",
         "x" | "y" | "x1" | "y1" | "x2" | "y2" | "cx" | "cy" | "r" | "rx" | "ry" | "width" | "height" | "dx" | "dy"
@@ -333,6 +342,7 @@ impl Target {
             return;
         }
         if let Some(placed) = changes.placed.take() {
+            let placed = matrix_text(placed);
             match &self.contents {
                 Some(inside) => {
                     edits.push((inside.start..inside.start, format!("<g transform=\"{placed}\">")));
@@ -554,6 +564,54 @@ mod tests {
         }
         let root = r#"<style>@keyframes k {to{transform:rotate(360deg)}} svg{animation:k 4s linear infinite}</style>"#;
         assert!(moving(root).at(1.0).contains(r#"<g transform="matrix(0 1 -1 0 10 0)">"#), "{}", moving(root).at(1.0));
+    }
+
+    #[test]
+    fn presentation_properties_animate_in_style() {
+        let text = |frames: &str| {
+            format!(r#"<style>@keyframes k {{{frames}}} text {{animation: k 2s linear}}</style><text id="a">hi</text>"#)
+        };
+        assert_eq!(story(&text("to{font-style:italic}"), "font-style", &[0.0, 1.5]), ["normal", "italic"]);
+        assert_eq!(
+            story(&text("from{font-family:serif}to{font-family:monospace}"), "font-family", &[0.25, 1.5]),
+            ["serif", "monospace"]
+        );
+        let multi = text("to{font-variant:small-caps;paint-order:stroke;mix-blend-mode:multiply}");
+        assert_eq!(story(&multi, "font-variant", &[1.5]), ["small-caps"]);
+        assert_eq!(story(&multi, "paint-order", &[1.5]), ["stroke"]);
+        assert_eq!(story(&multi, "mix-blend-mode", &[1.5]), ["multiply"]);
+    }
+
+    #[test]
+    fn animate_motion_accumulates_translation_across_iterations() {
+        assert_eq!(
+            story(
+                r#"<g id="a"><animateMotion path="M0 0H10" dur="1s" repeatCount="3" accumulate="sum"/></g>"#,
+                "transform",
+                &[0.5, 1.5, 2.5],
+            ),
+            ["matrix(1 0 0 1 5 0)", "matrix(1 0 0 1 15 0)", "matrix(1 0 0 1 25 0)"]
+        );
+        assert_eq!(
+            story(
+                r#"<g id="a"><animateMotion path="M0 0H10V10" dur="2s" rotate="auto" repeatCount="2" accumulate="sum"/></g>"#,
+                "transform",
+                &[3.5],
+            ),
+            ["matrix(0 1 -1 0 20 15)"]
+        );
+    }
+
+    #[test]
+    fn smil_and_css_transforms_preserve_and_compose() {
+        let inactive_css = r#"<style>@keyframes k {to{transform:scale(2)}} g {animation:k 1s linear 2s}</style><g id="a"><animateTransform attributeName="transform" type="translate" from="0 0" to="10 0" dur="2s"/></g>"#;
+        assert_eq!(story(inactive_css, "transform", &[1.0]), ["matrix(1 0 0 1 5 0)"]);
+
+        let both_active = r#"<style>@keyframes k {to{transform:scale(2)}} g {animation:k 2s linear}</style><g id="a"><animateTransform attributeName="transform" type="translate" from="0 0" to="10 0" dur="2s"/></g>"#;
+        assert_eq!(story(both_active, "transform", &[1.0]), ["matrix(1.5 0 0 1.5 5 0)"]);
+
+        let base_not_doubled = r#"<style>@keyframes k {from{scale:2}to{scale:2}} g {animation:k 2s linear}</style><g id="a" transform="translate(5 0)"><animateTransform attributeName="transform" type="rotate" values="90;90" dur="2s" additive="sum"/></g>"#;
+        assert_eq!(story(base_not_doubled, "transform", &[1.0]), ["matrix(0 2 -2 0 5 0)"]);
     }
 
     #[test]

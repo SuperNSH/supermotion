@@ -10,7 +10,7 @@ use super::{
     eval::{Cx, unit},
     geometry::{Mat, mat_mul, mat_rotation, mat_scaling, mat_skew, mat_translation},
     json::{Object, integer_of, name_of, rec_of},
-    paint::{Blend, FillStyle, NORMAL, Ramp, apply_style, color_filter_of, override_color},
+    paint::{Blend, FillStyle, NORMAL, Ramp, apply_style, color_filter_from, override_color},
     value::{VecProp, prop_or},
 };
 
@@ -224,11 +224,48 @@ pub(super) fn effects_of(raw: &Object, where_: &str) -> Result<Vec<Effect>, Stri
     Ok(effects)
 }
 
+fn tones_filter(uniforms: &[f32; 13]) -> ColorFilter {
+    thread_local! {
+        static EFFECT: RuntimeEffect =
+            RuntimeEffect::make_for_color_filter(TONES_SKSL, None).expect("the tones colour filter compiles");
+    }
+    EFFECT.with(|effect| color_filter_from(effect, uniforms))
+}
+
+fn coverage_in_color_filter(uniforms: &[f32; 8]) -> ColorFilter {
+    thread_local! {
+        static EFFECT: RuntimeEffect = RuntimeEffect::make_for_color_filter(COVERAGE_IN_COLOR_SKSL, None)
+            .expect("the coverage colour filter compiles");
+    }
+    EFFECT.with(|effect| color_filter_from(effect, uniforms))
+}
+
+fn outline_effect() -> RuntimeEffect {
+    thread_local! {
+        static EFFECT: RuntimeEffect =
+            RuntimeEffect::make_for_shader(OUTLINE_SKSL, None).expect("the outline shader compiles");
+    }
+    EFFECT.with(RuntimeEffect::clone)
+}
+
 fn tones(dark: &[f64], middle: &[f64], light: &[f64], amount: f64) -> ColorFilter {
-    let color = |rgb: &[f64]| [0, 1, 2, 3].map(|index| rgb.get(index).copied().unwrap_or(1.0) as f32);
-    let uniforms: Vec<f32> =
-        [color(dark), color(middle), color(light)].concat().into_iter().chain([amount as f32]).collect();
-    color_filter_of(TONES_SKSL, &uniforms)
+    let channel = |rgb: &[f64], index: usize| rgb.get(index).copied().unwrap_or(1.0) as f32;
+    let uniforms = [
+        channel(dark, 0),
+        channel(dark, 1),
+        channel(dark, 2),
+        channel(dark, 3),
+        channel(middle, 0),
+        channel(middle, 1),
+        channel(middle, 2),
+        channel(middle, 3),
+        channel(light, 0),
+        channel(light, 1),
+        channel(light, 2),
+        channel(light, 3),
+        amount as f32,
+    ];
+    tones_filter(&uniforms)
 }
 
 fn level_table(values: [f64; 5]) -> [u8; 256] {
@@ -271,7 +308,7 @@ impl Effect {
             }
             Self::Fill { color: fill, opacity } => {
                 let uniforms = in_color(color(fill), cx.num(opacity, time), [0.0, 1.0]);
-                filter(color_filter_of(COVERAGE_IN_COLOR_SKSL, &uniforms))
+                filter(coverage_in_color_filter(&uniforms))
             }
             Self::Levels { all, channels } => {
                 let table = |levels: &Levels| level_table(levels.0.each_ref().map(|prop| cx.num(prop, time)));
@@ -373,8 +410,8 @@ impl TransformEffect {
     }
 }
 
-fn in_color(rgb: [f32; 4], opacity: f64, [invert, gain]: [f32; 2]) -> Vec<f32> {
-    vec![rgb[0], rgb[1], rgb[2], 1.0, invert, gain, unit(opacity) as f32, 0.0]
+fn in_color(rgb: [f32; 4], opacity: f64, [invert, gain]: [f32; 2]) -> [f32; 8] {
+    [rgb[0], rgb[1], rgb[2], 1.0, invert, gain, unit(opacity) as f32, 0.0]
 }
 
 #[derive(Clone)]
@@ -557,8 +594,7 @@ impl Style {
         let radians = cx.num(&self.angle, time).to_radians();
         let distance = cx.num(&self.distance, time);
         let offset = Point::new((-distance * radians.cos()) as f32, (distance * radians.sin()) as f32);
-        let paint =
-            |invert: f32, gain: f32| color_filter_of(COVERAGE_IN_COLOR_SKSL, &in_color(color, opacity, [invert, gain]));
+        let paint = |invert: f32, gain: f32| coverage_in_color_filter(&in_color(color, opacity, [invert, gain]));
         let inside = |shade: Option<ImageFilter>| image_filters::blend(BlendMode::DstIn, shade?, None, None);
         let blurred = if sigma > 0.0 { image_filters::blur((sigma, sigma), TileMode::Decal, None, None) } else { None };
         let soft = |offset: Point| image_filters::offset(offset, blurred.clone(), None);
@@ -612,8 +648,7 @@ impl Style {
             }
             StyleKind::Outline if size <= 0.0 => None,
             StyleKind::Outline => {
-                let effect = RuntimeEffect::make_for_shader(OUTLINE_SKSL, None).expect("the outline shader compiles");
-                let mut builder = RuntimeShaderBuilder::new(effect);
+                let mut builder = RuntimeShaderBuilder::new(outline_effect());
                 let radius = size as f32;
                 let rings = (radius / pixel).ceil().clamp(1.0, OUTLINE_RINGS);
                 builder.set_uniform_float("radius", &[radius, radius]).expect("the outline shader has a radius");
@@ -697,5 +732,14 @@ mod tests {
         let noisy = parse(json!({"ty": 1, "nm": "Shade", "no": {"a": 0, "k": 20}})).err().unwrap();
         assert!(noisy.contains("noise"), "{noisy}");
         assert_eq!(parse(json!({"ty": 7, "nm": "Tone", "c": {"k": [1, 0, 0, 1]}})).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cached_runtime_effects_compile_and_reuse() {
+        let _ = tones(&[0.0, 0.0, 0.0, 1.0], &[0.5, 0.5, 0.5, 1.0], &[1.0, 1.0, 1.0, 1.0], 0.5);
+        let _ = coverage_in_color_filter(&in_color([1.0, 0.2, 0.1, 1.0], 0.8, [0.0, 1.0]));
+        let first = outline_effect();
+        let second = outline_effect();
+        assert_eq!(first.uniform_size(), second.uniform_size());
     }
 }

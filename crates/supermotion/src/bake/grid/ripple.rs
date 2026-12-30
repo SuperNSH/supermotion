@@ -1,22 +1,16 @@
 use serde_json::{Map, Value};
 use supermotion_3d::noise::{hash_seed, mulberry32};
 
-use super::{Obstacle, Rule, Scene, number, object, over_disc};
+use super::{
+    Obstacle, Rule, Scene, number, object, over_disc,
+    smoke::{parallel_chunks, worker_count},
+};
 use crate::Error;
 
 pub(super) const FIELDS: &[&str] = &["speed", "damping", "drops"];
 
 const DROP_RADIUS: f32 = 2.5;
 pub(super) const PUSH: f32 = 0.25;
-const PARALLEL_CELLS: usize = 131_072;
-const MAX_WORKERS: usize = 8;
-
-fn worker_count(width: usize, height: usize) -> usize {
-    if width * height < PARALLEL_CELLS {
-        return 1;
-    }
-    std::thread::available_parallelism().map_or(1, |count| count.get()).min(MAX_WORKERS).min(height)
-}
 
 fn spread_band(now: &[f32], last: &mut [f32], width: usize, height: usize, start_row: usize, pull: f32, keep: f32) {
     let rows = last.len() / width;
@@ -24,16 +18,30 @@ fn spread_band(now: &[f32], last: &mut [f32], width: usize, height: usize, start
         let row = start_row + local_row;
         let (up, down) = (row.saturating_sub(1) * width, (row + 1).min(height - 1) * width);
         let middle = row * width;
-        let dst = local_row * width;
-        for column in 0..width {
-            let at = middle + column;
-            let sides = now[up + column]
-                + now[down + column]
-                + now[middle + column.saturating_sub(1)]
-                + now[middle + (column + 1).min(width - 1)];
-            let centre = now[at];
-            last[dst + column] = (centre + (centre - last[dst + column]) + pull * (sides - 4.0 * centre)) * keep;
+        let dst = &mut last[local_row * width..(local_row + 1) * width];
+        let up_row = &now[up..up + width];
+        let mid_row = &now[middle..middle + width];
+        let down_row = &now[down..down + width];
+        if width < 2 {
+            for column in 0..width {
+                let sides = up_row[column] + down_row[column] + mid_row[column] + mid_row[column];
+                let centre = mid_row[column];
+                dst[column] = (centre + (centre - dst[column]) + pull * (sides - 4.0 * centre)) * keep;
+            }
+            continue;
         }
+        let sides0 = up_row[0] + down_row[0] + mid_row[0] + mid_row[1];
+        let centre0 = mid_row[0];
+        dst[0] = (centre0 + (centre0 - dst[0]) + pull * (sides0 - 4.0 * centre0)) * keep;
+        for column in 1..width - 1 {
+            let sides = up_row[column] + down_row[column] + mid_row[column - 1] + mid_row[column + 1];
+            let centre = mid_row[column];
+            dst[column] = (centre + (centre - dst[column]) + pull * (sides - 4.0 * centre)) * keep;
+        }
+        let last_col = width - 1;
+        let sides_last = up_row[last_col] + down_row[last_col] + mid_row[last_col - 1] + mid_row[last_col];
+        let centre_last = mid_row[last_col];
+        dst[last_col] = (centre_last + (centre_last - dst[last_col]) + pull * (sides_last - 4.0 * centre_last)) * keep;
     }
 }
 
@@ -99,11 +107,8 @@ impl Ripple {
         } else {
             let band_rows = height.div_ceil(workers);
             let band_len = band_rows * width;
-            std::thread::scope(|scope| {
-                for (index, dst) in last.chunks_mut(band_len).enumerate() {
-                    let start_row = index * band_rows;
-                    scope.spawn(move || spread_band(now, dst, width, height, start_row, pull, keep));
-                }
+            parallel_chunks(last, band_len, |index, dst| {
+                spread_band(now, dst, width, height, index * band_rows, pull, keep);
             });
         }
         std::mem::swap(&mut self.now, &mut self.last);

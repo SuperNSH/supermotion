@@ -30,6 +30,7 @@ export type Geometry =
   | "dodecahedron"
   | "torusKnot"
   | "roundedBox"
+  | "chamferBox"
   | "ring"
   | "convex";
 
@@ -942,6 +943,7 @@ const GEOMETRIES: readonly Geometry[] = [
   "dodecahedron",
   "torusKnot",
   "roundedBox",
+  "chamferBox",
   "ring",
   "convex",
 ];

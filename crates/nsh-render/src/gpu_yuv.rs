@@ -685,6 +685,7 @@ pub fn decode_to_rgba_texture(
     let upload_bytes = &raw_planes[..required];
     let padded_len = (required.next_multiple_of(4).max(4)) as u64;
 
+    let _queue = shared.lock_queue();
     let mut upload_guard = decode_upload_pool().lock().unwrap_or_else(PoisonError::into_inner);
     if upload_guard.as_ref().is_none_or(|existing| existing.src_capacity < padded_len) {
         let cap = padded_len.next_power_of_two().max(padded_len);

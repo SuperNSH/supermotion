@@ -8,6 +8,12 @@ use supermotion_3d::noise::{FieldSpec, Seed, field};
 use super::{refused, soft::Kind, stand_in::whole_mass};
 use crate::Error;
 
+#[derive(Default)]
+pub(super) struct WindScratch {
+    forces: Vec<Vector>,
+    drags: Vec<f32>,
+}
+
 pub(super) struct Air<'a> {
     pub(super) fields: &'a [FieldSpec],
     pub(super) plane: Option<f32>,
@@ -38,12 +44,14 @@ impl Air<'_> {
         body.add_force(force, true);
     }
 
-    pub(super) fn push_soft(&self, body: &mut SoftBody, kind: Kind, drag: f32) {
+    pub(super) fn push_soft(&self, body: &mut SoftBody, kind: Kind, drag: f32, scratch: &mut WindScratch) {
         let count = body.num_particles();
-        let mut forces = vec![Vector::ZERO; count];
-        let mut drags = vec![0.0; count];
+        scratch.forces.clear();
+        scratch.forces.resize(count, Vector::ZERO);
+        scratch.drags.clear();
+        scratch.drags.resize(count, 0.0);
         if kind == Kind::Rope {
-            for (particle, (force, held)) in forces.iter_mut().zip(&mut drags).enumerate() {
+            for (particle, (force, held)) in scratch.forces.iter_mut().zip(&mut scratch.drags).enumerate() {
                 *held = drag / count as f32;
                 *force = (self.at(body.particle_position(particle)) - body.particle_velocity(particle)) * *held;
             }
@@ -60,13 +68,13 @@ impl Air<'_> {
                 let relative = self.at((a + b + c) / 3.0) - (u + v + w) / 3.0;
                 let push = normal * (drag * relative.dot(normal) / twice_area / 6.0);
                 for corner in corners {
-                    forces[corner] += push;
-                    drags[corner] += drag * twice_area / 6.0;
+                    scratch.forces[corner] += push;
+                    scratch.drags[corner] += drag * twice_area / 6.0;
                 }
             }
         }
         body.reset_forces(false);
-        for (particle, (force, held)) in forces.into_iter().zip(drags).enumerate() {
+        for (particle, (&force, &held)) in scratch.forces.iter().zip(&scratch.drags).enumerate() {
             let force = self.settled(force, held, body.particles()[particle].mass());
             if force != Vector::ZERO {
                 body.add_particle_force(particle, force, true);
