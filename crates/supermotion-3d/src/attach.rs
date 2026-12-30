@@ -129,7 +129,8 @@ fn model_space(fields: &Map<String, Value>, level: usize, assets: &mut dyn Asset
     }
     let Some(matrix) = baked_placement(fields, assets)? else { return Ok(None) };
     let asset = hierarchy(text(fields.get("src"), "model src")?, assets)?;
-    let world = asset.world_matrices(&ModelRequest::read(fields, matrix)?.posing())?;
+    let request = ModelRequest::read(fields, matrix)?.with_baked(fields, assets)?;
+    let world = asset.world_matrices(&request.posing())?;
     let watch = fields.get("watch").and_then(Value::as_array).into_iter().flatten();
     let watch = watch.filter(|entry| entry.get("node").is_none()).cloned().collect();
     Ok(Some(Space { matrix, watch, level, rig: Some(Rig { asset, world }) }))

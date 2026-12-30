@@ -20,6 +20,7 @@ use self::progress::Progress;
 
 #[cfg(test)]
 mod arm_tests;
+mod bones;
 #[cfg(test)]
 mod collider_tests;
 #[cfg(test)]
@@ -34,10 +35,16 @@ mod physics;
 mod physics_tests;
 pub(crate) mod picture;
 pub(crate) mod progress;
+mod puppet;
 #[cfg(test)]
 mod release_tests;
 #[cfg(test)]
 mod report_tests;
+#[cfg(test)]
+mod rig_tests;
+mod springs;
+#[cfg(test)]
+mod springs_tests;
 #[cfg(test)]
 mod vehicle_tests;
 
@@ -66,6 +73,7 @@ pub(crate) struct Job<'a> {
 const KINDS: &[Kind] = &[
     physics::KIND,
     grid::KIND,
+    springs::KIND,
     #[cfg(test)]
     lines::KIND,
 ];
@@ -580,7 +588,7 @@ mod tests {
         let message = |spec: Value| run.get_at(&process(), &spec, 30.0).expect_err("fails").to_string();
         assert_eq!(
             message(json!({ "kind": "fluid" })),
-            "ERR_MOTION_INVALID: bake \"pile\": unknown kind \"fluid\"; this build has physics, gridSim, lines"
+            "ERR_MOTION_INVALID: bake \"pile\": unknown kind \"fluid\"; this build has physics, gridSim, springs, lines"
         );
         assert_eq!(message(json!({})), "ERR_MOTION_INVALID: bake \"pile\": it has no \"kind\"");
         let mut missing = spec("missing");

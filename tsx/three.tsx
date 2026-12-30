@@ -1,8 +1,8 @@
 import { Canvas, cleanup, computed, context, effect, Image, signal, Text, untracked, View, type CanvasRenderingContext2D, type JSX, type ViewStyle } from "nsh";
 
 import { parseColor, type Rgba } from "./color-parse";
-import type { LiveBaker } from "./bake";
-import { type BakedData, ConfigContext, isAudioPass, isLive, isPreview, rootFrame, send, wholeNumber, withSubframe } from "./host";
+import { bakeFinder, type LiveBaker } from "./bake";
+import { type BakedData, ConfigContext, FrameContext, isAudioPass, isLive, isPreview, rootFrame, send, wholeNumber, withSubframe } from "./host";
 import { useKit, useKitLive } from "./kit";
 import { hashSeed, shownNumber } from "./math";
 
@@ -674,6 +674,7 @@ type MeshValues = Solid3D &
     morphWeights?: Record<string, number>;
     subdivide?: number;
     baked?: Baked3D | null;
+    nodes?: BakedNodes3D;
     reach?: Reach3D[];
     lookAt?: LookAt3D[];
     floor?: number;
@@ -682,6 +683,8 @@ type MeshValues = Solid3D &
   };
 
 export type MeshProps = Reactive3D<MeshValues> & { children?: JSX.Element };
+
+export type BakedNodes3D = { baked: string; at?: number; rig?: string };
 
 export type Reach3D = { end: string; target: Vec3; pole?: Vec3; weight?: number; chain?: number };
 
@@ -3569,6 +3572,7 @@ const MODEL_ONLY = [
   "morphWeights",
   "materialOverrides",
   "nodeOverrides",
+  "nodes",
   "animation",
   "animations",
   "animationTime",
@@ -3585,9 +3589,30 @@ function refuseModelProps(component: string, values: Partial<Record<(typeof MODE
   throw new Error(`${component}: ${given.join(", ")} ${given.length === 1 ? "needs" : "need"} a model file (src); a geometry has no named parts, nodes or clips`);
 }
 
+function bakedNodesJson(
+  component: string,
+  nodes: BakedNodes3D,
+  find: (name: string) => BakedData | null,
+  frame: () => number,
+): Record<string, unknown> | null {
+  const bake = find(nodes.baked);
+  if (bake === null) return null;
+  const { rig } = nodes;
+  const holds = (track: string) =>
+    rig === undefined ? track === "nodes" || track.endsWith(".nodes") : track === `${rig}.nodes`;
+  const tracks = bake.tracks.filter((track) => track.type === "pose" && holds(track.name));
+  if (tracks.length !== 1) {
+    const why = tracks.length === 0 ? `has no nodes${rig === undefined ? "" : ` of a rig "${rig}"`}` : "has several rigs; name one with nodes.rig";
+    throw new Error(`${component}: the bake "${nodes.baked}" ${why}`);
+  }
+  return { key: bake.key, track: tracks[0].name, at: finite(component, "nodes.at", nodes.at ?? frame()) };
+}
+
 export function Mesh(props: MeshProps): JSX.Element {
   const component = "Mesh";
   const values = current<MeshValues>(props);
+  const findBake = bakeFinder(component);
+  const frame = FrameContext().frame;
   const { collector: inner, emitters } = collector(requireParent(component, Scene3DContext()).bump);
   const shape: Part = () => {
     const src = values.src;
@@ -3611,6 +3636,9 @@ export function Mesh(props: MeshProps): JSX.Element {
     if (values.decals !== undefined) pose.decals = decalsJson(component, values.decals);
     if (values.subdivide !== undefined) pose.subdivide = finite(component, "subdivide", values.subdivide);
     if (values.fur !== undefined) pose.fur = furJson(component, values.fur);
+    if (values.src !== undefined && values.nodes !== undefined) {
+      pose.nodes = bakedNodesJson(component, values.nodes, findBake, frame);
+    }
     if (values.src !== undefined) Object.assign(pose, solveJson(component, values), { hide: values.hide, only: values.only });
     const json = JSON.stringify({ nodeOverrides: null, ...pose }).slice(1, -1);
     if (baked === undefined) return json;

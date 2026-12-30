@@ -120,16 +120,22 @@ export function liveBaker(): LiveBaker | null {
 
 export const LiveBakeContext = context<{ names: string[]; bakes: Record<string, BakedData> | null } | null>(null);
 
-export function useBake(name: string): BakeHandle {
+export function bakeFinder(caller: string): (name: string) => BakedData | null {
   const live = isLive() ? LiveBakeContext() : undefined;
-  if (live === null) return NOT_READY;
-  const names = live === undefined ? Object.keys(bakedByName()) : live.names;
-  if (!names.includes(name)) {
-    throw new Error(`useBake: no bake named "${name}"; this composition declares ${quoted(names)}`);
-  }
-  const declared = live === undefined ? bakedByName() : live.bakes;
-  if (declared === null) return NOT_READY;
-  const bake = declared[name];
+  return (name) => {
+    if (live === null) return null;
+    const names = live === undefined ? Object.keys(bakedByName()) : live.names;
+    if (!names.includes(name)) {
+      throw new Error(`${caller}: no bake named "${name}"; this composition declares ${quoted(names)}`);
+    }
+    const declared = live === undefined ? bakedByName() : live.bakes;
+    return declared === null ? null : declared[name];
+  };
+}
+
+export function useBake(name: string): BakeHandle {
+  const bake = bakeFinder("useBake")(name);
+  if (bake === null) return NOT_READY;
   const track = (wanted: string) => {
     const found = bake.tracks.find((item) => item.name === wanted);
     if (found === undefined) {

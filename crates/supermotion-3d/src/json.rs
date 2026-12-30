@@ -33,6 +33,7 @@ use crate::sdf::{
     self, DEFAULT_SDF_RESOLUTION, MAX_SDF_RESOLUTION, MIN_SDF_RESOLUTION, SdfColor, SdfColorZone, SdfNode, SdfOptions,
     TwistAxis,
 };
+use crate::skeleton::NodeLocal;
 use crate::sky::Sky;
 use crate::surface_maps::{SurfaceMap, normal_from_height, texture_digest};
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
@@ -233,7 +234,7 @@ fn model_lights(value: &Value, assets: &mut dyn Assets, out: &mut Vec<Light>) ->
     };
     let src = text(fields.get("src"), "model src")?;
     let Some(matrix) = baked_placement(fields, assets)? else { return Ok(()) };
-    let request = ModelRequest::read(fields, matrix)?;
+    let request = ModelRequest::read(fields, matrix)?.with_baked(fields, assets)?;
     for mut light in hierarchy(src, assets)?.posed_lights(&request.posing(), matrix)? {
         light.intensity *= scale;
         out.push(light);
@@ -243,6 +244,7 @@ fn model_lights(value: &Value, assets: &mut dyn Assets, out: &mut Vec<Light>) ->
 
 pub(crate) struct ModelRequest<'a> {
     layers: Vec<ClipLayer<'a>>,
+    baked: Vec<NodeLocal>,
     nodes: Vec<(String, Mat4)>,
     morphs: Vec<(String, f32)>,
     variant: Option<Selector<'a>>,
@@ -285,6 +287,7 @@ impl<'a> ModelRequest<'a> {
         let placement = if solved { matrix } else { Mat4::IDENTITY };
         Ok(Self {
             layers,
+            baked: Vec::new(),
             nodes: parse_node_overrides(fields.get("nodeOverrides"))?,
             morphs: parse_morph_weights(fields.get("morphWeights"))?,
             variant: selector(fields.get("variant"), "model variant", "variant")?,
@@ -296,9 +299,28 @@ impl<'a> ModelRequest<'a> {
         })
     }
 
+    pub(crate) fn with_baked(mut self, fields: &Map<String, Value>, assets: &mut dyn Assets) -> Result<Self> {
+        let Some(value) = fields.get("nodes").filter(|value| !value.is_null()) else { return Ok(self) };
+        let poses = BakedPoses::read(object(value, "nodes")?, assets)?;
+        let track = poses.track(TrackKind::Pose)?;
+        if track.names.is_empty() {
+            return Err(Error::new(format!("track \"{}\" does not name the nodes it moves", track.name)));
+        }
+        let named = (0u32..).zip(&track.names);
+        self.baked = named
+            .filter_map(|(item, name)| {
+                let pose = poses.bake.pose(track, item, poses.at)?;
+                let (position, rotation) = (Vec3::from_array(pose.position), Quat::from_array(pose.rotation));
+                Some(NodeLocal { name: name.clone(), position, rotation })
+            })
+            .collect();
+        Ok(self)
+    }
+
     pub(crate) fn posing(&self) -> Posing<'_> {
         Posing {
             layers: &self.layers,
+            baked: &self.baked,
             nodes: &self.nodes,
             morphs: &self.morphs,
             variant: self.variant,
@@ -312,7 +334,7 @@ impl<'a> ModelRequest<'a> {
 
     fn parts(&self, src: &str, assets: &mut dyn Assets) -> Result<Arc<Vec<ModelPart>>> {
         let solved = !self.reach.is_empty() || !self.look_at.is_empty();
-        let still = self.layers.is_empty() && self.morphs.is_empty() && !solved;
+        let still = self.layers.is_empty() && self.baked.is_empty() && self.morphs.is_empty() && !solved;
         let held = still && self.variant.is_none() && self.cut.is_none();
         if held && self.nodes.is_empty() {
             return assets.model(src);
@@ -903,6 +925,7 @@ fn shapes(
         "model" => {
             let src = text(fields.get("src"), "model src").map_err(fail)?;
             let request = ModelRequest::read(fields, matrix).map_err(fail)?;
+            let request = request.with_baked(fields, assets).map_err(fail)?;
             let mut posed = request.parts(src, assets).map_err(fail)?;
             if levels > 0 {
                 posed = subdivided_parts(&posed, levels, assets).map_err(fail)?;

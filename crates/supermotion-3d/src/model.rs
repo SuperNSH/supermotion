@@ -11,6 +11,7 @@ use crate::ik::{LookAt, Reach, about, bend, check_chain, check_weight, turn, two
 use crate::json::{ModelPart, PartNames};
 use crate::node_pick::NodeShare;
 use crate::scene::{AlphaMode, Camera, Light, LightKind, Material, Mesh, Texture};
+use crate::skeleton::{NodeLocal, NodePoses, with_pose};
 use crate::surface_maps::SurfaceMap;
 
 pub struct ModelAsset {
@@ -62,6 +63,7 @@ impl<'a> ClipLayer<'a> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Posing<'a> {
     pub layers: &'a [ClipLayer<'a>],
+    pub baked: &'a [NodeLocal],
     pub nodes: &'a [(String, Mat4)],
     pub morphs: &'a [(String, f32)],
     pub variant: Option<Selector<'a>>,
@@ -321,7 +323,7 @@ pub(crate) enum Keys {
     WeightSpline { values: Vec<[Vec<f32>; 3]> },
 }
 
-type NodeWeights = Vec<Option<Vec<f32>>>;
+pub(crate) type NodeWeights = Vec<Option<Vec<f32>>>;
 
 #[cfg(test)]
 impl ModelAsset {
@@ -811,6 +813,10 @@ impl ModelAsset {
     }
 
     fn world(&self, posing: &Posing<'_>) -> Result<(Vec<Mat4>, NodeWeights)> {
+        self.placed(posing).map(|(poses, weights)| (poses.world, weights))
+    }
+
+    pub(crate) fn placed(&self, posing: &Posing<'_>) -> Result<(NodePoses, NodeWeights)> {
         let mut local: Vec<Mat4> = self.nodes.iter().map(|node| node.matrix).collect();
         let mut node_weights: NodeWeights = vec![None; self.nodes.len()];
         if !posing.layers.is_empty() {
@@ -828,6 +834,11 @@ impl ModelAsset {
                 }
             }
         }
+        for pose in posing.baked {
+            for node in self.named_nodes("nodes", &pose.name)? {
+                local[node] = with_pose(local[node], pose);
+            }
+        }
         for (key, transform) in posing.nodes {
             for node in self.named_nodes("nodeOverrides", key)? {
                 local[node] *= *transform;
@@ -836,10 +847,10 @@ impl ModelAsset {
         let mut world = self.compose(&local);
         self.look(posing, &mut local, &mut world)?;
         self.reach(posing, &mut local, &mut world)?;
-        Ok((world, node_weights))
+        Ok((NodePoses { local, world }, node_weights))
     }
 
-    fn compose(&self, local: &[Mat4]) -> Vec<Mat4> {
+    pub(crate) fn compose(&self, local: &[Mat4]) -> Vec<Mat4> {
         let mut world = vec![Mat4::ZERO; self.nodes.len()];
         for &node in &self.order {
             world[node] = self.parent_world(&world, node) * local[node];

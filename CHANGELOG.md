@@ -6,6 +6,8 @@
 - `supermotion`: `supermotion frame` searches for cameras that show the named 3D subjects of a frame, and prints the best as props to paste, with a contact sheet.
 - `supermotion`: `<Mesh src>` takes children, and `<Group3D node="Hand">` inside it puts objects and lights on a node of the model. `nodeScale="ignore"` leaves out the node's scale.
 - `supermotion`: `hide` and `only` on `<Mesh src>` pick the nodes that are drawn, skin included, and `useModelPose(src, posing)` returns the matrix of every named node.
+- `supermotion`: `springs()` bakes hair, tails and capes made of nodes: chains that trail behind a model's clips, with colliders, wind and angle limits. `nodes={{ baked: "hair" }}` on `<Mesh src>` shows it, and `playClips` gives the `Mesh` the same clips.
+- `supermotion`: `rig()` puts a capsule on each limb of a character for `physics()`. `release` lets it fall as a ragdoll at a frame or when something hits it, and `rise` brings it back to its clips.
 
 ## [0.2.1] - 2026-12-30
 

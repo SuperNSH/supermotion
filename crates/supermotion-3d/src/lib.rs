@@ -45,6 +45,7 @@ mod scene;
 mod sdf;
 mod shade;
 mod shadow;
+mod skeleton;
 mod sky;
 mod stl;
 mod surface_maps;
@@ -84,6 +85,7 @@ pub use sdf::{
     DEFAULT_SDF_RESOLUTION, MAX_SDF_RESOLUTION, MIN_SDF_RESOLUTION, SdfColor, SdfColorZone, SdfNode, SdfOptions,
     TwistAxis, sdf_to_mesh,
 };
+pub use skeleton::{NodeLocal, NodePoses};
 pub use surface_maps::{SurfaceMap, SurfaceMaps};
 pub use text3d::{FontBook, Glyph3D, Text3DOptions, TextAlign, text_contours, text_glyphs, text_mesh};
 pub use volume::{Volume, VolumeKind};

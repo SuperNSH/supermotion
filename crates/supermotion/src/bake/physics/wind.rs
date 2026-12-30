@@ -5,8 +5,7 @@ use rapier3d::{
 use serde_json::{Map, Value};
 use supermotion_3d::noise::{FieldSpec, Seed, field};
 
-use super::{refused, soft::Kind, stand_in::whole_mass};
-use crate::Error;
+use super::{soft::Kind, stand_in::whole_mass};
 
 #[derive(Default)]
 pub(super) struct WindScratch {
@@ -83,9 +82,9 @@ impl Air<'_> {
     }
 }
 
-pub(super) fn fields(value: Option<&Value>) -> Result<Option<Vec<FieldSpec>>, Error> {
+pub(in crate::bake) fn fields(value: Option<&Value>) -> Result<Option<Vec<FieldSpec>>, String> {
     let Some(value) = value else { return Ok(None) };
-    let listed = value.as_array().ok_or_else(|| refused(format!("wind must be a list of fields, got {value}")))?;
+    let listed = value.as_array().ok_or_else(|| format!("wind must be a list of fields, got {value}"))?;
     listed
         .iter()
         .enumerate()
@@ -94,27 +93,27 @@ pub(super) fn fields(value: Option<&Value>) -> Result<Option<Vec<FieldSpec>>, Er
         .map(Some)
 }
 
-fn one(at: &str, value: &Value) -> Result<FieldSpec, Error> {
-    let spec = value.as_object().ok_or_else(|| refused(format!("{at} must be an object")))?;
+fn one(at: &str, value: &Value) -> Result<FieldSpec, String> {
+    let spec = value.as_object().ok_or_else(|| format!("{at} must be an object"))?;
     let kind = spec.get("type").unwrap_or(&Value::Null);
     let (name, own): (&str, &[&str]) = match kind.as_str() {
         Some(name @ "wind") => (name, &["x", "y", "z"]),
         Some(name @ "noise") => (name, &["scale", "strength", "speed", "seed"]),
         Some(name @ "vortex") => (name, &["x", "y", "strength", "radius"]),
         Some(name @ "point") => (name, &["x", "y", "z", "strength", "radius"]),
-        _ => return Err(refused(format!("{at}.type must be wind, noise, vortex or point, got {kind}"))),
+        _ => return Err(format!("{at}.type must be wind, noise, vortex or point, got {kind}")),
     };
     if let Some(key) = spec.keys().find(|key| *key != "type" && !own.contains(&key.as_str())) {
-        return Err(refused(format!("{at}.{key} is not a field of a {name} field")));
+        return Err(format!("{at}.{key} is not a field of a {name} field"));
     }
     let number = |key: &str| {
-        let value = spec.get(key).ok_or_else(|| refused(format!("{at}.{key} is missing")))?;
-        value.as_f64().ok_or_else(|| refused(format!("{at}.{key} must be a number, got {value}")))
+        let value = spec.get(key).ok_or_else(|| format!("{at}.{key} is missing"))?;
+        value.as_f64().ok_or_else(|| format!("{at}.{key} must be a number, got {value}"))
     };
     let or_zero = |key: &str| if spec.contains_key(key) { number(key) } else { Ok(0.0) };
     let radius = || match number("radius")? {
         radius if radius > 0.0 => Ok(radius),
-        _ => Err(refused(format!("{at}.radius must be above 0, got {}", spec["radius"]))),
+        _ => Err(format!("{at}.radius must be above 0, got {}", spec["radius"])),
     };
     Ok(match name {
         "wind" => FieldSpec::Wind { x: number("x")?, y: number("y")?, z: or_zero("z")? },
@@ -137,10 +136,10 @@ fn one(at: &str, value: &Value) -> Result<FieldSpec, Error> {
     })
 }
 
-fn seed(at: &str, spec: &Map<String, Value>) -> Result<Seed, Error> {
+fn seed(at: &str, spec: &Map<String, Value>) -> Result<Seed, String> {
     let Some(value) = spec.get("seed") else { return Ok(Seed::default()) };
     let number = value.as_u64().and_then(|seed| u32::try_from(seed).ok()).map(Seed::from);
-    number.or_else(|| value.as_str().map(Seed::from)).ok_or_else(|| {
-        refused(format!("{at}.seed must be a string or a whole number from 0 to {}, got {value}", u32::MAX))
-    })
+    number
+        .or_else(|| value.as_str().map(Seed::from))
+        .ok_or_else(|| format!("{at}.seed must be a string or a whole number from 0 to {}, got {value}", u32::MAX))
 }

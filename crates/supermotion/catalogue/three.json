@@ -1485,6 +1485,15 @@
     "example": "<Mesh src=\"assets/laptop.glb\" nodeOverrides={{ Lid: composeMatrix({ rotation: [-90, 0, 0] }) }} />"
   },
   {
+    "name": "Mesh.nodes",
+    "kind": "setting",
+    "one_line": "Poses the nodes of a model from a springs or rig bake, over its clips.",
+    "plain": ["show the baked hair", "make the model follow its ragdoll", "put the fall on the character", "move bones from a simulation"],
+    "technical": ["baked skeleton pose", "node transforms from cache"],
+    "related": ["springs", "rig", "Mesh.animations"],
+    "example": "<Mesh src=\"assets/hero.glb\" nodes={{ baked: \"hair\" }} />"
+  },
+  {
     "name": "Mesh.hide",
     "kind": "setting",
     "one_line": "Leaves out the named nodes of a model, their children and the skin that follows them; they cast no shadow either.",
@@ -3985,6 +3994,33 @@
     "technical": ["rigid body", "collision", "gravity", "restitution", "friction", "continuous collision detection", "rapier", "contact event", "collision event", "closing speed", "joint", "hinge", "constraint", "motor", "kinematic body", "keyframed collider", "2d rigid body", "planar constraint", "soft body", "cloth simulation", "mass spring system", "pinned particles", "cloth tearing", "tear strain", "volume preservation", "pressure soft body", "wind field", "aerodynamic drag", "articulated joint", "multibody", "ragdoll", "inverse kinematics", "end effector", "ik", "ray cast vehicle", "suspension", "vehicle controller", "delayed activation", "fixed to dynamic", "convex hull collider", "mesh collider"],
     "related": ["useBake", "Mesh.baked", "Audio"],
     "example": "bakes={() => ({ pile: physics({ ground: true, bodies: { ball: { shape: \"sphere\", radius: 0.5, positions: [0, 3, 0] } } }) })}"
+  },
+  {
+    "name": "rig",
+    "kind": "function",
+    "one_line": "Puts a capsule on each limb of a character model, so it pushes things and can fall as a ragdoll and get up.",
+    "plain": ["character gets knocked over", "person falls down", "collapse when hit", "make my character go limp", "stand up again after falling", "walking model pushes boxes", "cape on a character", "limp falling body"],
+    "technical": ["skeleton ragdoll", "bone capsules", "kinematic to dynamic", "hit reaction"],
+    "related": ["physics", "Mesh.nodes", "playClips", "springs"],
+    "example": "bakes={() => ({ fall: physics({ ground: true, bodies: rig(\"assets/hero.glb\", { prefix: \"hero\", clips: [{ clip: \"Walk\" }], release: 40 }) }) })}"
+  },
+  {
+    "name": "springs",
+    "kind": "function",
+    "one_line": "Makes hair, tails and ears of a model trail behind its motion and swing back, worked out once and replayed.",
+    "plain": ["hair that moves", "ponytail swings when running", "wagging tail follows body", "floppy ears bounce", "dangling earrings", "loose straps on a character"],
+    "technical": ["spring bones", "secondary motion", "jiggle bones", "hair physics", "follow through"],
+    "related": ["Mesh.nodes", "playClips", "rig", "useBake"],
+    "example": "bakes={() => ({ hair: springs({ model: \"assets/hero.glb\", clips: [{ clip: \"Run\" }], chains: { tail: { from: \"Hair_01\", gravity: 0.3 } }, colliders: [\"Head\"] }) })}"
+  },
+  {
+    "name": "playClips",
+    "kind": "function",
+    "one_line": "Turns the clips of a springs or rig bake into the animations of a Mesh for one frame.",
+    "plain": ["same clip on model and hair", "keep mesh in step with bake", "crossfade two walks by frame", "play clips from frame zero"],
+    "technical": ["animation layers", "clip weights over time"],
+    "related": ["springs", "rig", "Mesh.animations"],
+    "example": "<Mesh src=\"assets/hero.glb\" animations={playClips([{ clip: \"Run\" }], frame(), 30)} nodes={{ baked: \"hair\" }} />"
   },
   {
     "name": "catenary",

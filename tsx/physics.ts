@@ -1,4 +1,5 @@
 import type { FieldSpec } from "./noise";
+import type { BakedModel } from "./springs";
 import type { Vec3 } from "./three";
 
 export type PhysicsPoint = Vec3 | [number, number];
@@ -35,6 +36,21 @@ export type PhysicsBodies = PhysicsShape & {
       }
     | { type: "kinematic"; path: PhysicsPathKey[] }
   );
+
+export type PhysicsRig = BakedModel & {
+  rig: string;
+  bones?: string[];
+  thickness?: number;
+  release?: number | { hit: string; minStrength?: number };
+  rise?: { after: number; frames?: number };
+  density?: number;
+  friction?: number;
+  restitution?: number;
+  drag?: number;
+  ccd?: boolean;
+};
+
+export type PhysicsRigOptions = Omit<PhysicsRig, "rig"> & { prefix: string };
 
 type Ends = { a: string; b: string; anchorA?: PhysicsPoint; anchorB?: PhysicsPoint };
 
@@ -113,7 +129,7 @@ export type PhysicsOptions = {
   walls?: false | { x?: [number, number]; y?: [number, number]; z?: [number, number] };
   wind?: FieldSpec[];
   plane?: { pixelsPerMetre: number };
-  bodies?: Record<string, PhysicsBodies>;
+  bodies?: Record<string, PhysicsBodies | PhysicsRig>;
   cloth?: Record<string, PhysicsCloth>;
   softRope?: Record<string, PhysicsRope>;
   jelly?: Record<string, PhysicsJelly>;
@@ -122,6 +138,11 @@ export type PhysicsOptions = {
   events?: PhysicsEvents;
   vehicle?: PhysicsVehicle;
 };
+
+export function rig(src: string, options: PhysicsRigOptions): Record<string, PhysicsRig> {
+  const { prefix, ...rest } = options;
+  return { [prefix]: { ...rest, rig: src } };
+}
 
 export function physics(options: PhysicsOptions): PhysicsOptions & { kind: "physics" } {
   return { ...options, kind: "physics" };

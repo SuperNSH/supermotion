@@ -99,7 +99,7 @@ Types: `AbsoluteFillProps`, `AnimatedImageProps`, `AnimatedNode`, `AudioProps`, 
 
 ## Bakes
 
-A bake runs a motion once, from frame 0 over the whole composition (or over its own `frames`), saves every frame of it, and frames then only read it. Two kinds ship: `physics` ([physics.md](physics.md)) and `gridSim` (grid simulations, below).
+A bake runs a motion once, from frame 0 over the whole composition (or over its own `frames`), saves every frame of it, and frames then only read it. Three kinds ship: `physics` ([physics.md](physics.md)), `springs` (hair and tails on a model, also in physics.md) and `gridSim` (grid simulations, below).
 
 `<Composition bakes>` is an object of specs, or a function of `(props, { width, height, fps, durationInFrames })` that returns one. A spec is plain data with a `kind`: functions and non-finite numbers are errors. A composition takes 16 bakes, and a spec up to 16 MiB of JSON.
 
