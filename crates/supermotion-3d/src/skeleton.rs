@@ -37,6 +37,16 @@ impl ModelAsset {
         self.nodes[node].parent
     }
 
+    pub fn rigid_points(&self, node: usize, stops: &[usize], world: &[Mat4]) -> Vec<Vec3> {
+        let held = |part: usize| {
+            std::iter::successors(Some(part), |&up| self.node_parent(up)).find(|up| *up == node || stops.contains(up))
+        };
+        let parts = self.parts.iter().filter(|part| part.skin.is_none() && held(part.node) == Some(node));
+        parts
+            .flat_map(|part| part.look.mesh.positions.iter().map(|&point| world[part.node].transform_point3(point)))
+            .collect()
+    }
+
     pub fn has_skin(&self) -> bool {
         !self.skins.is_empty()
     }

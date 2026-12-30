@@ -141,6 +141,27 @@ fn thickness(limb: Limb, length: f32, torso: Option<f32>) -> f32 {
     }
 }
 
+const REACH_PAST: f32 = 0.25;
+
+fn around(points: &[Vec3], from: Vec3, to: Vec3) -> Option<(Vec3, Vec3, f32)> {
+    let axis = (to - from).normalize();
+    let (side, front) = axis.any_orthonormal_pair();
+    let turned = points.iter().map(|point| Vec3::new(point.dot(side), point.dot(axis), point.dot(front)));
+    let (low, high) = turned.fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), at| (low.min(at), high.max(at)));
+    let (half, middle) = ((high - low) / 2.0, (high + low) / 2.0);
+    let radius = half.x.min(half.z);
+    if !(radius.is_finite() && radius > 1e-6) {
+        return None;
+    }
+    let past = (from.dot(axis) - low.y).max(high.y - to.dot(axis));
+    if past <= from.distance(to) * REACH_PAST {
+        return None;
+    }
+    let centre = side * middle.x + axis * middle.y + front * middle.z;
+    let reach = axis * (half.y - radius).max(radius * 1e-2);
+    Some((centre - reach, centre + reach, radius))
+}
+
 pub(super) fn fit(asset: &ModelAsset, world: &[Mat4], names: Option<&[String]>) -> Result<Fitted, String> {
     let nodes = match names {
         None => humanoid(asset),
@@ -195,7 +216,9 @@ pub(super) fn fit(asset: &ModelAsset, world: &[Mat4], names: Option<&[String]>) 
             let name = asset.node_name(node).unwrap_or_default();
             return Err(format!("the bone \"{name}\" has no length"));
         }
-        bones.push(Bone { node, limb, parent: parents[index], from, to, radius: thickness(limb, length, torso) });
+        let points = asset.rigid_points(node, &nodes, world);
+        let (from, to, radius) = around(&points, from, to).unwrap_or((from, to, thickness(limb, length, torso)));
+        bones.push(Bone { node, limb, parent: parents[index], from, to, radius });
     }
     Ok(Fitted { bones, front: across.cross(up).normalize_or(Vec3::Z) })
 }
