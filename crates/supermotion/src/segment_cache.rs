@@ -18,7 +18,7 @@ const OS_VERSION_FILE: &str = "/System/Library/CoreServices/SystemVersion.plist"
 const MAX_FONT_DIR_DEPTH: u32 = 3;
 const MMAP_HASH_THRESHOLD: u64 = 128 << 10;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Stamp {
     len: u64,
     modified: Option<SystemTime>,

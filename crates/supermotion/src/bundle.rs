@@ -739,7 +739,7 @@ fn prebundle_scan(
             tailored_ok = false;
         }
         if !gl_all
-            && gl_visited.insert(key)
+            && gl_visited.insert(key.clone())
             && (gl_visited.len() > MAX_GL_SCAN_FILES
                 || source.contains("GL_TRANSITIONS")
                 || !scan_gl_specifiers(&tokens, parent, &mut gl_queue)
@@ -1617,7 +1617,7 @@ fn scan_module_imports_tokens(
             i = from_idx + 1;
             continue;
         };
-        if spec == "supermotion" {
+        if *spec == "supermotion" {
             let clause = &tokens[start..from_idx];
             if clause.iter().any(|t| matches!(t, Token::Punct('*'))) {
                 return false;
