@@ -1,20 +1,6 @@
-use std::sync::Arc;
+use supermotion_3d::{Result, Scene, parse_scene};
 
-use supermotion_3d::{Assets, Error, ModelPart, Result, Scene, Texture, parse_scene};
-
-use crate::support::{assert_alike, both, cpu_one_and_four, gpu, pixel};
-
-struct NoAssets;
-
-impl Assets for NoAssets {
-    fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>> {
-        Err(Error::new(format!("no model {src}")))
-    }
-
-    fn texture(&mut self, src: &str) -> Result<Arc<Texture>> {
-        Err(Error::new(format!("no texture {src}")))
-    }
-}
+use crate::support::{NoAssets, assert_alike, both, cpu_one_and_four, gpu, pixel};
 
 fn smoky(antialias: u32) -> Result<Scene> {
     let json = format!(

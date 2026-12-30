@@ -82,7 +82,7 @@
   { "term": "depth pass", "aliases": [], "line": "A grey picture of how far away each point is.", "points_to": ["Scene3D.output"] },
   { "term": "surface shader", "aliases": [], "line": "Code that picks a surface's colour and shine before lights hit it.", "points_to": ["surfaceMaterial"] },
   { "term": "matcap", "aliases": [], "line": "A picture of a lit ball whose look is copied onto an object.", "points_to": ["material.matcap"] },
-  { "term": "particle emitter", "aliases": [], "line": "a source that keeps making small shapes", "points_to": ["Emitter"] },
+  { "term": "particle emitter", "aliases": [], "line": "a source that keeps making small shapes", "points_to": ["Emitter", "Emitter3D"] },
   { "term": "drag", "aliases": [], "line": "air resistance that slows things down", "points_to": ["Emitter", "ballistic"] },
   { "term": "fbm", "aliases": [], "line": "layered random noise that looks natural", "points_to": ["Fire", "Smoke", "Clouds", "NoiseFill"] },
   { "term": "curl noise", "aliases": [], "line": "random swirls where dots never pile up", "points_to": ["curlNoise2D", "curlNoise3D"] },

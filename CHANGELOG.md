@@ -11,6 +11,8 @@
 - `supermotion`: `dof` takes `samples`, 8 to 128. The default 32 draws the same bytes as before.
 - `supermotion-3d`: a wide `bloom` no longer shows stripes or dots, and the CPU and GPU renderers use the same blur weights. **Pixels change** with `bloom` wider than 16 px on both renderers, and slightly below that on the CPU.
 - `supermotion-3d`: the lists of Vulkan driver manifests are split and joined with `;` on Windows, so paths with a drive letter stay whole.
+- `supermotion`: `Emitter3D` throws particles inside a `Scene3D`: a rate, a burst, a moving `origin` that leaves a trail, gravity, drag, turbulence, a floor to bounce on, streaks, and colours over life. Up to 5000 particles; any frame renders alone.
+- `supermotion`, `supermotion-3d`: `soft` on `Points3D`, `Sprite3D`, `Emitter3D` and materials fades a see-through surface near the opaque one behind it, in place of a hard line. In `supermotion-3d`, `Object::Points` has the new fields `tails` and `soft`, and `Object::Sprite` has `soft`.
 - `supermotion`: `supermotion find` answers "light only some objects", "portal to another room", "bend a 3d model" and "attach a prop to a hand".
 
 ## [0.2.1] - 2026-12-30

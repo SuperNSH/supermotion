@@ -56,5 +56,7 @@
   ["round off a blocky model",["Mesh.subdivide"]],
   ["light only some objects",["Light.only"]],
   ["portal to another room",["Scene3D.output"]],
-  ["bend a 3d model",["shaderMaterial"]]
+  ["bend a 3d model",["shaderMaterial"]],
+  ["sparks that bounce on the ground in 3d",["Emitter3D"]],
+  ["smoke cut by the floor in 3d",["Emitter3D.soft","Sprite3D.soft"]]
 ]

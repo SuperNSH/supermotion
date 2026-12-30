@@ -291,6 +291,7 @@ fn the_gpu_renderer_matches_the_cpu_on_every_side_output() -> Result<()> {
             texture: None,
             matrix: Mat4::IDENTITY,
             axis_lock_y: false,
+            soft: 0.0,
         },
     ];
     scene.object_ids = vec![1, 2, 3, 4];
@@ -1318,6 +1319,7 @@ fn points_cloud_matches_cpu_and_is_deterministic_across_modes() -> Result<()> {
                 Vec3::new(0.1, 0.1, 1.1),
                 Vec3::new(0.8, -0.3, 0.4),
             ],
+            tails: Vec::new(),
             colors: vec![
                 Vec4::new(1.0, 0.2, 0.1, 0.9),
                 Vec4::new(0.1, 1.0, 0.2, 1.0),
@@ -1333,9 +1335,11 @@ fn points_cloud_matches_cpu_and_is_deterministic_across_modes() -> Result<()> {
             matrix: Mat4::from_rotation_y(0.15),
             shader: None,
             attributes: Vec::new(),
+            soft: 0.0,
         },
         Object::Points {
             positions: vec![Vec3::new(0.0, -0.5, 1.3), Vec3::new(0.1, -0.45, 1.35)],
+            tails: Vec::new(),
             colors: vec![Vec4::new(0.6, 0.2, 0.05, 1.0), Vec4::new(0.2, 0.5, 0.8, 1.0)],
             sizes: Vec::new(),
             size: 0.45,
@@ -1346,9 +1350,11 @@ fn points_cloud_matches_cpu_and_is_deterministic_across_modes() -> Result<()> {
             matrix: Mat4::IDENTITY,
             shader: None,
             attributes: Vec::new(),
+            soft: 0.0,
         },
         Object::Points {
             positions: vec![Vec3::new(-0.9, -0.55, 0.6)],
+            tails: Vec::new(),
             colors: Vec::new(),
             sizes: Vec::new(),
             size: 0.5,
@@ -1359,9 +1365,11 @@ fn points_cloud_matches_cpu_and_is_deterministic_across_modes() -> Result<()> {
             matrix: Mat4::IDENTITY,
             shader: None,
             attributes: Vec::new(),
+            soft: 0.0,
         },
         Object::Points {
             positions: vec![Vec3::new(1.0, 0.55, -1.0)],
+            tails: Vec::new(),
             colors: Vec::new(),
             sizes: Vec::new(),
             size: 18.0,
@@ -1372,6 +1380,7 @@ fn points_cloud_matches_cpu_and_is_deterministic_across_modes() -> Result<()> {
             matrix: Mat4::IDENTITY,
             shader: None,
             attributes: Vec::new(),
+            soft: 0.0,
         },
     ];
 
@@ -1396,6 +1405,7 @@ fn points_cloud_matches_cpu_and_is_deterministic_across_modes() -> Result<()> {
     let mut bad = Scene::default();
     bad.objects = vec![Object::Points {
         positions: vec![Vec3::ZERO],
+        tails: Vec::new(),
         colors: vec![Vec4::ONE, Vec4::ONE],
         sizes: Vec::new(),
         size: 0.1,
@@ -1406,6 +1416,7 @@ fn points_cloud_matches_cpu_and_is_deterministic_across_modes() -> Result<()> {
         matrix: Mat4::IDENTITY,
         shader: None,
         attributes: Vec::new(),
+        soft: 0.0,
     }];
     let err = render_gpu(&device, &queue, &bad, 32, 32).expect_err("GPU rejects invalid points");
     assert!(err.message().contains("Points3D"), "GPU error names Points3D: {}", err.message());
@@ -1844,10 +1855,12 @@ fn layers_of_glass_sprites_dots_and_caught_shadows_blur_alike_on_both_renderers(
                     texture: None,
                     matrix: Mat4::IDENTITY,
                     axis_lock_y: false,
+                    soft: 0.0,
                 });
             }
             scene.objects.push(Object::Points {
                 positions: vec![Vec3::new(1.0, -0.6, 1.0), Vec3::new(1.4, -0.4, -1.0)],
+                tails: Vec::new(),
                 colors: Vec::new(),
                 sizes: Vec::new(),
                 size: 0.4,
@@ -1858,6 +1871,7 @@ fn layers_of_glass_sprites_dots_and_caught_shadows_blur_alike_on_both_renderers(
                 matrix: Mat4::IDENTITY,
                 shader: None,
                 attributes: Vec::new(),
+                soft: 0.0,
             });
             let cpu = render(&scene, 240, 180, 4)?;
             let gpu = renderer.encode_and_submit(&scene, 240, 180)?.read(&device, &queue)?;
@@ -2007,6 +2021,7 @@ fn sprites_match_cpu_and_are_deterministic_across_modes() -> Result<()> {
             texture: None,
             matrix: Mat4::IDENTITY,
             axis_lock_y: false,
+            soft: 0.0,
         },
         Object::Sprite {
             position: Vec3::new(0.35, 0.0, -1.2),
@@ -2020,6 +2035,7 @@ fn sprites_match_cpu_and_are_deterministic_across_modes() -> Result<()> {
             texture: Some(tex.clone()),
             matrix: Mat4::IDENTITY,
             axis_lock_y: false,
+            soft: 0.0,
         },
         Object::Sprite {
             position: Vec3::new(-1.0, -0.4, 0.5),
@@ -2033,6 +2049,7 @@ fn sprites_match_cpu_and_are_deterministic_across_modes() -> Result<()> {
             texture: Some(tex),
             matrix: Mat4::from_rotation_y(0.25),
             axis_lock_y: false,
+            soft: 0.0,
         },
         Object::Sprite {
             position: Vec3::new(0.0, -0.5, 1.2),
@@ -2046,6 +2063,7 @@ fn sprites_match_cpu_and_are_deterministic_across_modes() -> Result<()> {
             texture: None,
             matrix: Mat4::IDENTITY,
             axis_lock_y: false,
+            soft: 0.0,
         },
         Object::Sprite {
             position: Vec3::new(1.1, 0.5, -0.8),
@@ -2059,6 +2077,7 @@ fn sprites_match_cpu_and_are_deterministic_across_modes() -> Result<()> {
             texture: None,
             matrix: Mat4::IDENTITY,
             axis_lock_y: false,
+            soft: 0.0,
         },
     ];
 
@@ -2093,6 +2112,7 @@ fn sprites_match_cpu_and_are_deterministic_across_modes() -> Result<()> {
         texture: None,
         matrix: Mat4::IDENTITY,
         axis_lock_y: false,
+        soft: 0.0,
     }];
     let err = render_gpu(&device, &queue, &bad, 32, 32).expect_err("GPU rejects invalid sprite");
     assert!(err.message().contains("Sprite3D"), "GPU error names Sprite3D: {}", err.message());

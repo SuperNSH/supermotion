@@ -145,6 +145,7 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
                 texture,
                 matrix,
                 shader,
+                tails,
                 ..
             } => {
                 if let Some(shader) = shader {
@@ -155,6 +156,7 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
                     &camera,
                     layout_height,
                     positions,
+                    tails,
                     colors,
                     sizes,
                     *size,
@@ -162,7 +164,7 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
                     matrix,
                     |triangle, _| corners.extend(triangle),
                 );
-                out.objects.extend(flat_mesh(corners, surface(&points_material(*color, *blending, texture))?));
+                out.objects.extend(flat_mesh(corners, surface(&points_material(*color, *blending, texture, 0.0))?));
             }
             Object::Sprite {
                 position,
@@ -176,6 +178,7 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
                 texture,
                 matrix,
                 axis_lock_y,
+                ..
             } => {
                 let mut corners = Vec::new();
                 sprite_quad(
@@ -190,7 +193,7 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
                     matrix,
                     |triangle, _| corners.extend(triangle),
                 );
-                let material = sprite_material(*color, *blending, *depth_test, texture);
+                let material = sprite_material(*color, *blending, *depth_test, texture, 0.0);
                 out.objects.extend(flat_mesh(corners, surface(&material)?));
             }
             Object::Reflector { width, depth, matrix, reflectivity, .. } => {

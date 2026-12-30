@@ -241,10 +241,15 @@ pub fn curl2d(x: f64, y: f64, z: f64, seed: &Seed) -> [f64; 2] {
     ]
 }
 
+pub(crate) fn curl_seeds(seed: &Seed) -> [u32; 3] {
+    [seed_of(seed), hash_text(&format!("{seed}:1")), hash_text(&format!("{seed}:2"))]
+}
+
 pub fn curl3d(x: f64, y: f64, z: f64, seed: &Seed) -> [f64; 3] {
-    let a = seed_of(seed);
-    let b = hash_text(&format!("{seed}:1"));
-    let c = hash_text(&format!("{seed}:2"));
+    seeded_curl3d(x, y, z, curl_seeds(seed))
+}
+
+pub(crate) fn seeded_curl3d(x: f64, y: f64, z: f64, [a, b, c]: [u32; 3]) -> [f64; 3] {
     let h = CURL_STEP;
     let dx = |s| (noise3d(x + h, y, z, s) - noise3d(x - h, y, z, s)) / (2.0 * h);
     let dy = |s| (noise3d(x, y + h, z, s) - noise3d(x, y - h, z, s)) / (2.0 * h);

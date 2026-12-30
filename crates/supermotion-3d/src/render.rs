@@ -12,7 +12,8 @@ use crate::lens::Bent;
 use crate::parallel;
 use crate::path::{self, Lens, Tracer};
 use crate::raster::{
-    self, Drawing, FocusLens, Overlay, Pass, ReflectorTarget, Screen, TILE, Tile, TileSamples, View, WVertex,
+    self, DepthRange, Drawing, FocusLens, Overlay, Pass, ReflectorTarget, Screen, TILE, Tile, TileSamples, View,
+    WVertex,
 };
 use crate::rays::Beam;
 use crate::refraction::{Mip, Refraction};
@@ -374,6 +375,7 @@ fn render_radiance(
                 reflectors: &[],
                 contacts: &[],
                 focus: None,
+                soft_range: None,
             };
             let painted = paint(&reflect_drawing, (width, height), threads, None, false, false);
             let reflect_look = Look {
@@ -418,6 +420,7 @@ fn render_radiance(
     }
     let view = View { view_projection, eye: camera.position, size: (width, height), mirrored: false };
     let screen = Screen::project(&world, &materials, view, threads, |_| true);
+    let range = DepthRange { near: camera.near, far: camera.far, ortho: camera.ortho_height.is_some() };
     let mut drawing = Drawing {
         screen: &screen,
         pass: Pass::All,
@@ -432,11 +435,11 @@ fn render_radiance(
         reflectors: &reflectors,
         contacts: &contacts,
         focus: None,
+        soft_range: materials.iter().any(|material| material.soft() > 0.0).then_some(range),
     };
     let volumes = volume::prepare(scene, aspect)?;
     let capture_depth = active_ssao.is_some() || active_ssr.is_some() || active_dof.is_some() || !volumes.1.is_empty();
-    let ortho = camera.ortho_height.is_some();
-    let lens = active_dof.map(|dof| FocusLens { dof, near: camera.near, far: camera.far, ortho });
+    let lens = active_dof.map(|dof| FocusLens { dof, range });
     let layered = lens.filter(|_| screen.is_layered());
     let painted = if screen.is_refractive() {
         drawing.pass = Pass::Opaque;
@@ -701,9 +704,12 @@ fn ingest(
             matrix,
             shader,
             attributes,
+            tails,
+            soft,
         } => {
             check_points(
                 positions,
+                tails,
                 colors,
                 sizes,
                 *size,
@@ -712,6 +718,7 @@ fn ingest(
                 matrix,
                 shader.as_deref(),
                 attributes,
+                *soft,
             )?;
             if let Some(shader) = shader {
                 return Err(shader.cpu_error());
@@ -720,11 +727,12 @@ fn ingest(
                 return Ok(());
             }
             let material_index = materials.len() as u32;
-            materials.push(points_material(*color, *blending, texture));
+            materials.push(points_material(*color, *blending, texture, *soft));
             point_quads(
                 camera,
                 layout_height,
                 positions,
+                tails,
                 colors,
                 sizes,
                 *size,
@@ -747,10 +755,11 @@ fn ingest(
             axis_lock_y,
             texture,
             matrix,
+            soft,
         } => {
-            check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix)?;
+            check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix, *soft)?;
             let material_index = materials.len() as u32;
-            materials.push(sprite_material(*color, *blending, *depth_test, texture));
+            materials.push(sprite_material(*color, *blending, *depth_test, texture, *soft));
             sprite_quad(
                 camera,
                 layout_height,
@@ -771,8 +780,8 @@ fn ingest(
     Ok(())
 }
 
-pub(crate) fn points_material(color: Vec4, blending: Blending, texture: &Option<Arc<Texture>>) -> Material {
-    Material {
+pub(crate) fn points_material(color: Vec4, blending: Blending, texture: &Option<Arc<Texture>>, soft: f32) -> Material {
+    let mut material = Material {
         color,
         roughness: 1.0,
         double_sided: true,
@@ -782,13 +791,16 @@ pub(crate) fn points_material(color: Vec4, blending: Blending, texture: &Option<
         texture: texture.clone(),
         point_disc: texture.is_none(),
         ..Material::default()
-    }
+    };
+    material.set_soft(soft);
+    material
 }
 
 pub(crate) fn point_quads(
     camera: &Camera,
     layout_height: f32,
     positions: &[Vec3],
+    tails: &[Vec3],
     colors: &[Vec4],
     sizes: &[f32],
     size: f32,
@@ -800,6 +812,7 @@ pub(crate) fn point_quads(
         camera,
         layout_height,
         positions,
+        tails,
         colors,
         sizes,
         size,
@@ -813,6 +826,7 @@ pub(crate) fn point_quads_indexed(
     camera: &Camera,
     layout_height: f32,
     positions: &[Vec3],
+    tails: &[Vec3],
     colors: &[Vec4],
     sizes: &[f32],
     size: f32,
@@ -841,11 +855,17 @@ pub(crate) fn point_quads_indexed(
             }
             point_size * cam_depth * half_tan / layout_height
         };
-        let rx = right * half;
-        let uy = up * half;
+        let trail = tails.get(index).map_or(Vec3::ZERO, |&tail| world_center - matrix.transform_point3(tail));
+        let trail = trail - forward * trail.dot(forward);
+        let (rx, uy, middle) = match trail.try_normalize() {
+            Some(along) => {
+                (along * (half + trail.length() * 0.5), forward.cross(along) * -half, world_center - trail * 0.5)
+            }
+            None => (right * half, up * half, world_center),
+        };
         let vertex_color = colors.get(index).copied().unwrap_or(Vec4::ONE);
         let make = |offset: Vec3, uv: Vec2| WVertex {
-            world: world_center + offset,
+            world: middle + offset,
             normal,
             uv,
             uv1: Vec2::ZERO,
@@ -866,8 +886,9 @@ pub(crate) fn sprite_material(
     blending: Blending,
     depth_test: bool,
     texture: &Option<Arc<Texture>>,
+    soft: f32,
 ) -> Material {
-    Material {
+    let mut material = Material {
         color,
         roughness: 1.0,
         double_sided: true,
@@ -877,7 +898,9 @@ pub(crate) fn sprite_material(
         texture: texture.clone(),
         depth_test,
         ..Material::default()
-    }
+    };
+    material.set_soft(soft);
+    material
 }
 
 pub(crate) fn sprite_quad(

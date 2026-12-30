@@ -120,7 +120,7 @@ const SHADOWS_OFFSET: usize = FRAME_HEAD_BYTES;
 const SHADOW_LAYER_FRAME_BYTES: usize = 96;
 const LIGHTS_OFFSET: usize = SHADOWS_OFFSET + SHADOW_LAYER_FRAME_BYTES * MAX_LAYERS;
 const FRAME_TAIL_OFFSET: usize = LIGHTS_OFFSET + LIGHT_BYTES * MAX_LIGHTS;
-const FRAME_TAIL_BYTES: usize = 64 + 16 + 16 + 32;
+const FRAME_TAIL_BYTES: usize = 64 + 16 + 16 + 32 + 16;
 const FRAME_BYTES: usize = FRAME_TAIL_OFFSET + FRAME_TAIL_BYTES;
 const RADIANCE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const GLOW: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -263,6 +263,7 @@ pub struct GpuRenderer {
     post_layout: wgpu::BindGroupLayout,
     transmission_layout: wgpu::BindGroupLayout,
     refraction_layout: wgpu::PipelineLayout,
+    soft_layouts: [(wgpu::BindGroupLayout, wgpu::PipelineLayout); 2],
     mip_layout: wgpu::BindGroupLayout,
     mip_pipeline: OnceLock<wgpu::RenderPipeline>,
     backdrop_pipeline: wgpu::RenderPipeline,
@@ -397,6 +398,13 @@ impl PipelineKind {
         self.is_transparent() && !non_layer
     }
 
+    fn takes_soft(self) -> bool {
+        matches!(
+            self,
+            Self::Transparent | Self::Additive | Self::AdditiveInstanced | Self::Multiply | Self::MultiplyInstanced
+        )
+    }
+
     fn sort_key(self) -> u8 {
         self as u8
     }
@@ -412,6 +420,13 @@ struct PipelineKey {
     polygon_offset: Option<(i32, i32)>,
     stencil: Option<StencilState>,
     depth_format: wgpu::TextureFormat,
+    soft: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SoftDepth {
+    Attached,
+    Copied,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -554,6 +569,7 @@ struct Targets {
     multisampled: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
     sampled_depth: wgpu::TextureView,
+    copied_depth: Option<wgpu::TextureView>,
 }
 
 #[derive(Clone)]
@@ -564,6 +580,7 @@ struct TargetEntry {
     depth_transient: Option<wgpu::TextureView>,
     depth_retained: Option<wgpu::TextureView>,
     depth_stencil: Option<(wgpu::TextureView, wgpu::TextureView)>,
+    depth_copy: Option<wgpu::TextureView>,
     sampled_with_stencil: bool,
 }
 
@@ -750,6 +767,7 @@ struct PreparedFrame {
     volumes: Vec<[u8; volume::VOLUME_BYTES]>,
     bloom: Option<PreparedBloom>,
     refraction_levels: Option<u32>,
+    soft: Option<SoftDepth>,
     reflectors: Vec<PreparedReflector>,
     contacts: Vec<PreparedContact>,
     tone_bytes: [u8; TONE_BYTES],
@@ -1183,6 +1201,22 @@ impl GpuRenderer {
         let scene_layout = layout(&[&frame_layout, &draw_layout]);
         let custom_pipeline_layout = layout(&[&frame_layout, &draw_layout, &shader_params_layout]);
         let refraction_layout = layout(&[&frame_layout, &draw_layout, &transmission_layout]);
+        let soft_layouts = [(3, false), (2, true)].map(|(binding, multisampled)| {
+            let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("supermotion-3d soft depth"),
+                entries: &[entry(
+                    binding,
+                    fragment,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled,
+                    },
+                )],
+            });
+            let pipeline = layout(&[&frame_layout, &draw_layout, &group]);
+            (group, pipeline)
+        });
         let shadow_layout = layout(&[&shadow_frame_layout, &draw_layout]);
         let custom_shadow_layout = layout(&[&shadow_frame_layout, &draw_layout, &shader_params_layout]);
         let tone_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1510,6 +1544,7 @@ impl GpuRenderer {
             post_layout,
             transmission_layout,
             refraction_layout,
+            soft_layouts,
             mip_layout,
             mip_pipeline: OnceLock::new(),
             backdrop_pipeline,
@@ -3076,6 +3111,7 @@ impl GpuRenderer {
                     Object::Line { .. } | Object::LineSegments { .. } => {}
                     Object::Points {
                         positions,
+                        tails,
                         colors,
                         sizes,
                         size,
@@ -3084,10 +3120,12 @@ impl GpuRenderer {
                         matrix,
                         shader,
                         attributes,
+                        soft,
                         ..
                     } => {
                         check_points(
                             positions,
+                            tails,
                             colors,
                             sizes,
                             *size,
@@ -3096,10 +3134,11 @@ impl GpuRenderer {
                             matrix,
                             shader.as_deref(),
                             attributes,
+                            *soft,
                         )?;
                     }
-                    Object::Sprite { position, size, center, rotation, color, texture, matrix, .. } => {
-                        check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix)?;
+                    Object::Sprite { position, size, center, rotation, color, texture, matrix, soft, .. } => {
+                        check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix, *soft)?;
                     }
                     Object::Reflector { .. } | Object::ContactShadows { .. } | Object::Volume(_) => {}
                 }
@@ -3345,6 +3384,7 @@ impl GpuRenderer {
                     Object::Line { .. } | Object::LineSegments { .. } => {}
                     Object::Points {
                         positions,
+                        tails,
                         colors,
                         sizes,
                         size,
@@ -3353,10 +3393,12 @@ impl GpuRenderer {
                         matrix,
                         shader,
                         attributes,
+                        soft,
                         ..
                     } => {
                         check_points(
                             positions,
+                            tails,
                             colors,
                             sizes,
                             *size,
@@ -3365,10 +3407,11 @@ impl GpuRenderer {
                             matrix,
                             shader.as_deref(),
                             attributes,
+                            *soft,
                         )?;
                     }
-                    Object::Sprite { position, size, center, rotation, color, texture, matrix, .. } => {
-                        check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix)?;
+                    Object::Sprite { position, size, center, rotation, color, texture, matrix, soft, .. } => {
+                        check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix, *soft)?;
                     }
                     Object::Reflector { .. } | Object::ContactShadows { .. } | Object::Volume(_) => {}
                 }
@@ -3408,6 +3451,7 @@ impl GpuRenderer {
                 }
                 Object::Points {
                     positions,
+                    tails,
                     colors,
                     sizes,
                     size,
@@ -3418,11 +3462,12 @@ impl GpuRenderer {
                     matrix,
                     shader,
                     attributes,
+                    soft,
                 } => {
                     if positions.is_empty() {
                         continue;
                     }
-                    let mut material = points_material(*color, *blending, texture);
+                    let mut material = points_material(*color, *blending, texture, *soft);
                     if let Some(s) = shader {
                         let mut ps = (**s).clone();
                         let names: Vec<String> = attributes.iter().map(|(n, _)| n.clone()).collect();
@@ -3436,6 +3481,7 @@ impl GpuRenderer {
                         &camera,
                         layout_height,
                         positions,
+                        tails,
                         colors,
                         sizes,
                         *size,
@@ -3466,8 +3512,9 @@ impl GpuRenderer {
                     texture,
                     matrix,
                     axis_lock_y,
+                    soft,
                 } => {
-                    let material = sprite_material(*color, *blending, *depth_test, texture);
+                    let material = sprite_material(*color, *blending, *depth_test, texture, *soft);
                     let index = world.material(&material, Mat4::IDENTITY);
                     sprite_quad(
                         &camera,
@@ -3684,6 +3731,7 @@ impl GpuRenderer {
             polygon_offset: None,
             stencil: None,
             depth_format,
+            soft: false,
         };
         if !reflector_quads.is_empty() {
             let (forward, right, up) = camera_basis(&scene.camera);
@@ -3763,6 +3811,7 @@ impl GpuRenderer {
             polygon_offset: None,
             stencil: None,
             depth_format,
+            soft: false,
         };
         if !contacts.is_empty() {
             let mut cache = self.cache_write();
@@ -3805,15 +3854,26 @@ impl GpuRenderer {
             .iter()
             .any(|draw| draw.pipeline == PipelineKind::Refractive)
             .then(|| Refraction::mip_count((width, height)));
-        let refracts = refraction_levels.is_some();
+        let writes_depth = |draw: &PreparedDraw| {
+            draw.custom.map_or(draw.pipeline_key.depth_write, |(index, _)| custom_shaders[index].0.depth_write)
+        };
+        let soft = draws.iter().any(|draw| draw.pipeline_key.soft).then(|| {
+            // why: WebGPU samples a bound depth attachment only when the pass leaves its depth and stencil read-only.
+            if has_stencil || draws.iter().any(|draw| draw.pipeline.is_transparent() && writes_depth(draw)) {
+                SoftDepth::Copied
+            } else {
+                SoftDepth::Attached
+            }
+        });
+        let split = refraction_levels.is_some() || soft.is_some();
         let mut focus_pipelines: FxHashMap<PipelineKey, wgpu::RenderPipeline> = FxHashMap::default();
         let mut custom_focus_pipelines: Vec<Option<wgpu::RenderPipeline>> = vec![None; custom_pipelines.len()];
         let active_dof = scene.dof.filter(Dof::is_active);
         let layered = active_dof.is_some() && draws.iter().any(|draw| draw.pipeline.is_layer());
         if layered {
             let mut need_write = false;
-            let need_draw = |draw: &PreparedDraw| !refracts || draw.pipeline.is_transparent();
-            let extra_keys: &[PipelineKey] = if refracts {
+            let need_draw = |draw: &PreparedDraw| !split || draw.pipeline.is_transparent();
+            let extra_keys: &[PipelineKey] = if split {
                 &[]
             } else {
                 match (!reflectors.is_empty(), !contacts.is_empty()) {
@@ -3931,6 +3991,7 @@ impl GpuRenderer {
             volumes,
             bloom,
             refraction_levels,
+            soft,
             reflectors,
             contacts,
             tone_bytes,
@@ -4351,10 +4412,17 @@ impl GpuRenderer {
         let dof_active = prepared.dof.is_some();
         let ssr_active = prepared.ssr_bytes.is_some();
         let refracts = prepared.refraction_levels.is_some();
+        let split = refracts || prepared.soft.is_some();
         let depth_read = dof_active || prepared.ssao_bytes.is_some() || ssr_active || !prepared.volumes.is_empty();
         let target_key = (width * factor, height * factor, samples);
-        let Targets { radiance: radiance_view, multisampled, depth, sampled_depth } =
-            lane.targets(&self.device, target_key, refracts, depth_read, prepared.has_stencil);
+        let Targets { radiance: radiance_view, multisampled, depth, sampled_depth, copied_depth } = lane.targets(
+            &self.device,
+            target_key,
+            split,
+            depth_read,
+            prepared.has_stencil,
+            prepared.soft == Some(SoftDepth::Copied),
+        );
         let mut reflect_groups: Vec<wgpu::BindGroup> = Vec::with_capacity(prepared.reflectors.len());
         for (index, reflector) in prepared.reflectors.iter().enumerate() {
             while lane.reflect_slots.len() <= index {
@@ -4643,10 +4711,10 @@ impl GpuRenderer {
                 ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store },
             }
         }
-        let scene_mrt = !refracts && layers.is_some();
+        let scene_mrt = !split && layers.is_some();
         {
             let (view, resolve_target, store) = match &multisampled {
-                Some(view) if refracts => (view, Some(&radiance_view), wgpu::StoreOp::Store),
+                Some(view) if split => (view, refracts.then_some(&radiance_view), wgpu::StoreOp::Store),
                 Some(view) => (view, Some(&radiance_view), wgpu::StoreOp::Discard),
                 None => (&radiance_view, None, wgpu::StoreOp::Store),
             };
@@ -4662,7 +4730,7 @@ impl GpuRenderer {
                 if scene_mrt { mrt.as_ref().map_or(&single, |pair| pair.as_slice()) } else { &single };
             let stencil_ops = prepared.has_stencil.then_some(wgpu::Operations {
                 load: wgpu::LoadOp::Clear(0),
-                store: if refracts { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                store: if split { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
             });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("supermotion-3d scene"),
@@ -4671,7 +4739,7 @@ impl GpuRenderer {
                     view: &depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: if refracts || depth_read { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                        store: if split || depth_read { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
                     }),
                     stencil_ops,
                 }),
@@ -4724,7 +4792,7 @@ impl GpuRenderer {
                             );
                         }
                     }
-                    if transparent && refracts {
+                    if transparent && split {
                         break;
                     }
                     let mut active: Option<PipelineKey> = None;
@@ -4785,7 +4853,7 @@ impl GpuRenderer {
                 }
             }
         }
-        if let Some(levels) = prepared.refraction_levels {
+        let transmission = prepared.refraction_levels.map(|levels| {
             let transmission = lane.transmission(self, (width, height), levels);
             {
                 let group = lane.tone_group(self, target_key, None, false, 0, &radiance_view, &self.no_glow.clone());
@@ -4805,6 +4873,25 @@ impl GpuRenderer {
                 pass.set_bind_group(0, group, &[]);
                 pass.draw(0..3, 0..1);
             }
+            transmission
+        });
+        let soft_group = prepared.soft.map(|_| {
+            if let Some(copy) = &copied_depth {
+                encoder.copy_texture_to_texture(
+                    depth.texture().as_image_copy(),
+                    copy.texture().as_image_copy(),
+                    depth.texture().size(),
+                );
+            }
+            let (layout, binding) = (&self.soft_layouts[usize::from(samples > 1)].0, if samples > 1 { 2 } else { 3 });
+            let view = copied_depth.as_ref().unwrap_or(&sampled_depth);
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("supermotion-3d soft depth"),
+                layout,
+                entries: &[wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) }],
+            })
+        });
+        if split {
             let (view, resolve_target, store) = match &multisampled {
                 Some(view) => (view, Some(&radiance_view), wgpu::StoreOp::Discard),
                 None => (&radiance_view, None, wgpu::StoreOp::Store),
@@ -4823,15 +4910,16 @@ impl GpuRenderer {
             let stencil_ops = prepared
                 .has_stencil
                 .then_some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard });
+            let depth_ops = (prepared.soft != Some(SoftDepth::Attached)).then_some(wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: if depth_read { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+            });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("supermotion-3d transmission"),
+                label: Some("supermotion-3d see-through"),
                 color_attachments,
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: if depth_read { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
-                    }),
+                    depth_ops,
                     stencil_ops,
                 }),
                 timestamp_writes: None,
@@ -4882,8 +4970,15 @@ impl GpuRenderer {
                         pass.set_stencil_reference(sref);
                         active_stencil_ref = Some(sref);
                     }
-                    if draw.pipeline == PipelineKind::Refractive {
-                        pass.set_bind_group(2, &transmission.group, &[]);
+                    let behind = if draw.pipeline == PipelineKind::Refractive {
+                        transmission.as_ref().map(|transmission| &transmission.group)
+                    } else if draw.pipeline_key.soft {
+                        soft_group.as_ref()
+                    } else {
+                        None
+                    };
+                    if let Some(group) = behind {
+                        pass.set_bind_group(2, group, &[]);
                     }
                     let bind_group = group.as_ref().unwrap_or(default_group);
                     record(
@@ -5375,6 +5470,14 @@ impl GpuRenderer {
         } else {
             fs_entry
         };
+        let soft = key.soft && !reflected;
+        let fs_entry = match (soft, mrt && kind.is_layer(), samples > 1) {
+            (false, ..) => fs_entry,
+            (true, false, false) => "fs_soft",
+            (true, false, true) => "fs_soft_ms",
+            (true, true, false) => "fs_soft_focus",
+            (true, true, true) => "fs_soft_focus_ms",
+        };
         let allow_unclipped = samples == 1 || (self.is_vulkan && !kind.is_transparent());
         // why: Metal diverges along MSAA quad diagonals between fragment shaders with and without discard.
         let fs_entry = if !clipped && !reflected && allow_unclipped { unclipped_fs_entry(fs_entry) } else { fs_entry };
@@ -5397,6 +5500,8 @@ impl GpuRenderer {
             layout: Some(
                 if matches!(kind, PipelineKind::Refractive | PipelineKind::Reflector | PipelineKind::Contact) {
                     &self.refraction_layout
+                } else if soft {
+                    &self.soft_layouts[usize::from(samples > 1)].1
                 } else {
                     &self.scene_layout
                 },
@@ -7009,9 +7114,10 @@ impl Lane {
         &mut self,
         device: &wgpu::Device,
         key: (u32, u32, u32),
-        refracts: bool,
+        split: bool,
         depth_read: bool,
         has_stencil: bool,
+        copies_depth: bool,
     ) -> Targets {
         let (width, height, samples) = key;
         if !self.targets.contains_key(&key) {
@@ -7048,6 +7154,7 @@ impl Lane {
                     depth_transient: None,
                     depth_retained: None,
                     depth_stencil: None,
+                    depth_copy: None,
                     sampled_with_stencil: false,
                 },
             );
@@ -7068,7 +7175,7 @@ impl Lane {
                 .create_view(&Default::default())
         };
         let multisampled = (samples > 1).then(|| {
-            if refracts {
+            if split {
                 entry
                     .multisampled_retained
                     .get_or_insert_with(|| color_ms(wgpu::TextureUsages::RENDER_ATTACHMENT))
@@ -7104,7 +7211,7 @@ impl Lane {
                 })
                 .clone()
         } else {
-            let depth = if refracts || depth_read {
+            let depth = if split || depth_read {
                 entry.depth_retained.get_or_insert_with(|| {
                     depth_target(device, "supermotion-3d depth", width, height, samples, true, false, DEPTH)
                 })
@@ -7115,7 +7222,32 @@ impl Lane {
             };
             (depth.clone(), depth.clone())
         };
-        Targets { radiance: entry.radiance.clone(), multisampled, depth, sampled_depth }
+        let copied_depth = copies_depth.then(|| {
+            let format = depth.texture().format();
+            let held = entry.depth_copy.take().filter(|copy| copy.texture().format() == format);
+            let view = held.unwrap_or_else(|| {
+                device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("supermotion-3d opaque depth"),
+                        size: extent(width, height),
+                        mip_level_count: 1,
+                        sample_count: samples,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        // why: WebGPU rejects a multisampled texture that cannot be a render attachment.
+                        usage: wgpu::TextureUsages::COPY_DST
+                            | wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        view_formats: &[],
+                    })
+                    .create_view(&wgpu::TextureViewDescriptor {
+                        aspect: wgpu::TextureAspect::DepthOnly,
+                        ..Default::default()
+                    })
+            });
+            entry.depth_copy.insert(view).clone()
+        });
+        Targets { radiance: entry.radiance.clone(), multisampled, depth, sampled_depth, copied_depth }
     }
 
     fn staging_belt(&mut self, device: &wgpu::Device, direct_mappable_ring: bool) -> &mut wgpu::util::StagingBelt {
@@ -8732,7 +8864,7 @@ fn depth_target(
     let usage = if transient {
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
     } else if sampled {
-        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC
     } else {
         wgpu::TextureUsages::RENDER_ATTACHMENT
     };
@@ -8886,6 +9018,7 @@ fn draw_pipeline_key(
         polygon_offset: material_polygon_offset(material),
         stencil: material.stencil(),
         depth_format,
+        soft: material.soft() > 0.0 && kind.takes_soft(),
     }
 }
 
@@ -9314,6 +9447,7 @@ fn pipeline_kind(
             && !matches!(material.alpha_mode, AlphaMode::Mask { .. })
             && material.shadow_catcher.is_none()
             && material.alpha_mode != AlphaMode::Opaque
+            && material.soft() <= 0.0
         {
             return if material.double_sided { PipelineKind::TransparentDouble } else { PipelineKind::TransparentBack };
         }
@@ -9461,6 +9595,7 @@ fn same_material(a: &Material, b: &Material) -> bool {
         && a.render_order() == b.render_order()
         && a.dithering() == b.dithering()
         && a.light_map_intensity().to_bits() == b.light_map_intensity().to_bits()
+        && a.soft().to_bits() == b.soft().to_bits()
         && a.transmission.to_bits() == b.transmission.to_bits()
         && a.ior.to_bits() == b.ior.to_bits()
         && a.thickness.to_bits() == b.thickness.to_bits()
@@ -10041,7 +10176,7 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         | flip_y_flag(material.roughness_map.as_ref(), 3)
         | flip_y_flag(material.ao_map.as_ref(), 4);
     draw.u32s(&[extra_count, u32::from(material.dithering()), flip_y_flags, 0]);
-    draw.f32s(&[material.light_map_intensity(), 0.0, 0.0, 0.0]);
+    draw.f32s(&[material.light_map_intensity(), material.soft(), 0.0, 0.0]);
     let mask = material.light_mask();
     draw.u32s(&[mask as u32, (mask >> 32) as u32, (mask >> 64) as u32, (mask >> 96) as u32]);
 }
@@ -10229,6 +10364,8 @@ fn frame_uniform_with(
     };
     tail.vec4(sun_dir);
     tail.vec4(sun_disc);
+    let camera = &scene.camera;
+    tail.f32s(&[camera.near, camera.far, f32::from(u8::from(camera.ortho_height.is_some())), 0.0]);
     let write_len = FRAME_BYTES;
     Ok((out, write_len))
 }
@@ -11258,10 +11395,11 @@ fn build_path_scene(
                 axis_lock_y,
                 texture,
                 matrix,
+                soft,
             } => {
-                check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix)?;
+                check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix, *soft)?;
                 let material_index = materials.len() as u32;
-                materials.push(sprite_material(*color, *blending, *depth_test, texture));
+                materials.push(sprite_material(*color, *blending, *depth_test, texture, *soft));
                 sprite_quad(
                     &camera,
                     layout_height,
@@ -12597,6 +12735,7 @@ mod tests {
         scene.light_probe_sh = None;
         scene.objects.push(Object::Points {
             positions: vec![Vec3::ZERO],
+            tails: Vec::new(),
             colors: Vec::new(),
             sizes: Vec::new(),
             size: 1.0,
@@ -12607,6 +12746,7 @@ mod tests {
             matrix: Mat4::IDENTITY,
             shader: None,
             attributes: Vec::new(),
+            soft: 0.0,
         });
         assert_eq!(super::explain_scene_gpu_path(&scene, settings), Some(super::PathFallbackReason::UnsupportedObject));
         let mut material = Material::default();

@@ -52,6 +52,7 @@ const SETTING_TYPES: &[(&str, &str)] = &[
     ("GridHelper3D", "GridHelper3DProps"),
     ("AxesHelper3D", "AxesHelper3DProps"),
     ("Points3D", "Points3DProps"),
+    ("Emitter3D", "Emitter3DProps"),
     ("Sprite3D", "Sprite3DProps"),
     ("LensFlare3D", "LensFlare3DProps"),
     ("Reflector3D", "Reflector3DProps"),

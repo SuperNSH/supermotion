@@ -810,6 +810,7 @@ fn shade_point(input: PointInput) -> vec4f {
     let mut scene = base_scene();
     scene.objects.push(Object::Points {
         positions: vec![Vec3::new(-0.8, 0.0, 0.0), Vec3::new(0.8, 0.0, 0.0)],
+        tails: Vec::new(),
         colors: Vec::new(),
         sizes: Vec::new(),
         size: 0.9,
@@ -820,6 +821,7 @@ fn shade_point(input: PointInput) -> vec4f {
         matrix: Mat4::IDENTITY,
         shader: Some(Box::new(shader)),
         attributes: vec![("heat".to_owned(), vec![1.0, 0.0])],
+        soft: 0.0,
     });
     let cpu_err = render(&scene, 64, 64, 1).expect_err("points shader requires GPU");
     assert!(cpu_err.message().contains("GPU"), "unexpected CPU error: {}", cpu_err.message());

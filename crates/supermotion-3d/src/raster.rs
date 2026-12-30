@@ -403,16 +403,32 @@ pub(crate) struct TileSamples {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct FocusLens {
-    pub(crate) dof: Dof,
+pub(crate) struct DepthRange {
     pub(crate) near: f32,
     pub(crate) far: f32,
     pub(crate) ortho: bool,
 }
 
+impl DepthRange {
+    fn distance(&self, depth: f32) -> f32 {
+        linearize_depth(depth, self.near, self.far, self.ortho)
+    }
+
+    fn soft_fade(&self, behind: f32, depth: f32, soft: f32) -> f32 {
+        let t = ((self.distance(behind) - self.distance(depth)) / soft).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FocusLens {
+    pub(crate) dof: Dof,
+    pub(crate) range: DepthRange,
+}
+
 impl FocusLens {
     pub(crate) fn distance(&self, depth: f32) -> f32 {
-        linearize_depth(depth, self.near, self.far, self.ortho)
+        self.range.distance(depth)
     }
 
     pub(crate) fn blur(&self, distance: f32, most: f32) -> f32 {
@@ -440,6 +456,7 @@ pub(crate) struct Drawing<'a> {
     pub reflectors: &'a [ReflectorTarget],
     pub contacts: &'a [ContactMap],
     pub focus: Option<FocusLens>,
+    pub soft_range: Option<DepthRange>,
 }
 
 fn stencil_passes(func: StencilFunc, ref_value: u8, mask: u8, buf: u8) -> bool {
@@ -507,6 +524,7 @@ pub(crate) fn draw_tile(
     let lane_y = Vec4::new(0.5, 0.5, 1.5, 1.5);
     let mut occlusion = Occlusion::new(stride, samples, resume.is_some());
     let mut stencil_buf: Option<Vec<u8>> = None;
+    let mut opaque_depth: Option<Vec<f32>> = None;
     let depth = &mut depth[..count];
     for &(_, _, batch, index) in list {
         let screen = drawing.screen;
@@ -525,6 +543,11 @@ pub(crate) fn draw_tile(
         let additive = material.blending == Blending::Additive;
         let multiply = material.blending == Blending::Multiply;
         let lens = drawing.focus.filter(|_| tri.is_transparent() && !additive && !multiply && writes_color);
+        let soft = material.soft();
+        let soft_range = drawing.soft_range.filter(|_| soft > 0.0 && material.depth_test);
+        if drawing.soft_range.is_some() && opaque_depth.is_none() && writes_depth && tri.is_transparent() {
+            opaque_depth = Some(depth.to_vec());
+        }
         let mut vertices = None;
         let [p0, p1, p2] = tri.pixels;
         let edges = tri.edges();
@@ -616,8 +639,6 @@ pub(crate) fn draw_tile(
                 let Some(shaded) = shade_pixel(drawing, tri, vertices, part, material, weights, (px, py)) else {
                     continue;
                 };
-                let Shaded { color: [red, green, blue, alpha], cover } = shaded;
-                let behind = 1.0 - alpha;
                 for lane in 0..4 {
                     if covered & (1 << lane) == 0 {
                         continue;
@@ -629,6 +650,14 @@ pub(crate) fn draw_tile(
                         buf[slot] = apply_stencil_op(st.pass_op, st.ref_value as u8, buf[slot], st.write_mask as u8);
                     }
                     if writes_color {
+                        let Shaded { color: [red, green, blue, alpha], cover } = match soft_range {
+                            None => shaded,
+                            Some(range) => {
+                                let behind = opaque_depth.as_deref().unwrap_or(depth)[slot];
+                                shaded.faded(range.soft_fade(behind, z[lane], soft))
+                            }
+                        };
+                        let behind = 1.0 - alpha;
                         let below = color[slot];
                         color[slot] = if additive {
                             [red + below[0], green + below[1], blue + below[2], alpha + below[3] * behind]
@@ -653,6 +682,9 @@ pub(crate) fn draw_tile(
                     }
                     if writes_depth {
                         depth[slot] = z[lane];
+                        if let Some(opaque) = opaque_depth.as_mut().filter(|_| !tri.is_transparent()) {
+                            opaque[slot] = z[lane];
+                        }
                         written += 1;
                     }
                 }
@@ -706,9 +738,16 @@ impl Occlusion {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Shaded {
     color: [f32; 4],
     cover: f32,
+}
+
+impl Shaded {
+    fn faded(self, fade: f32) -> Self {
+        Self { color: self.color.map(|channel| channel * fade), cover: self.cover * fade }
+    }
 }
 
 impl From<[f32; 4]> for Shaded {
