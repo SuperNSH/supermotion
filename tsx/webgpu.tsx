@@ -2,9 +2,9 @@ import { cleanup, host, type JSX, nativeComponent, pixelRatio, signal, split, un
 import { GPUAdapter } from "../nsh-webgpu/tsx/api/GPUAdapter";
 import { GPUDevice } from "../nsh-webgpu/tsx/api/GPUDevice";
 import { type GPUTexture, wrapTexture } from "../nsh-webgpu/tsx/api/GPUTexture";
-import { call, WgpuCanvasContext, WgpuOffscreenCanvas } from "../nsh-webgpu/tsx/internal/native";
+import { call, WgpuCanvasContext, WgpuDevice, WgpuOffscreenCanvas } from "../nsh-webgpu/tsx/internal/native";
 import { handleOf, INTERNAL } from "../nsh-webgpu/tsx/internal/object";
-import type { CanvasRef, NativeCanvas, RNCanvasContext } from "../nsh-webgpu/tsx/types";
+import type { CanvasRef, CanvasStats, NativeCanvas, RNCanvasContext } from "../nsh-webgpu/tsx/types";
 
 import { isAudioPass } from "./host";
 
@@ -29,6 +29,12 @@ GPUAdapter.prototype.requestDevice = async function (this: GPUAdapter, descripto
 
 Object.defineProperty(navigator.gpu, "getPreferredCanvasFormat", {
   value: (): GPUTextureFormat => "rgba8unorm",
+  configurable: true,
+});
+
+// why: nsh-webgpu 0.6.1's WgpuDevice.watch stays pending while the device lives, blocking nsh-engine idle.
+Object.defineProperty(WgpuDevice, "watch", {
+  value: (): Promise<void> => Promise.resolve(),
   configurable: true,
 });
 
@@ -151,6 +157,7 @@ export function Canvas(props: CanvasProps): JSX.Element {
 
   const canvasRef: CanvasRef = {
     getContextId: () => contextId,
+    getStats: (): CanvasStats => call(() => WgpuCanvasContext.getCanvasStats(contextId)) as CanvasStats,
     getNativeSurface: (): NativeCanvas => {
       const { width, height } = pixels();
       return {

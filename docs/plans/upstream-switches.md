@@ -66,12 +66,25 @@ Switch checklist once `nsh-core` compares `typeset_width` when invalidating cach
    `crates/supermotion/src/driver.rs`.
 3. Run `cargo test -p supermotion --test text_start_frame` (every case must pass without re-typesetting workarounds).
 
-## `nsh-webgpu` (`=0.4.0` on crates.io)
+## `nsh-webgpu` (`=0.6.1` on crates.io, `WgpuDevice.watch`)
 
-Verified complete for the current `0.11.0` / `wgpu 30` stack: `Cargo.toml` pins `nsh-webgpu = { version = "=0.4.0",
-default-features = false }` from crates.io (depending on `nsh-core ^0.11.0` and `wgpu ^30`), and `cargo tree -i
-nsh-core` resolves a single `nsh-core v0.11.0` across the workspace. Any future bump to `wgpu 31+` remains gated on a
-matching `nsh-webgpu` release.
+`Cargo.toml` pins `nsh-webgpu = { version = "=0.6.1", default-features = false }` from crates.io (depending on
+`nsh-core ^0.12.0` and `wgpu ^30`), so `cargo tree -i nsh-core` resolves a single `nsh-core v0.12.0` across the
+workspace. Any future bump to `wgpu 31+` remains gated on a matching `nsh-webgpu` release.
+
+In `nsh-webgpu 0.6.1`, `WgpuDevice.watch` returns a Promise that stays pending for the lifetime of the device, which
+blocks `nsh-engine` from going idle during headless renders.
+
+Today `tsx/webgpu.tsx` carries a 4-line stub that overrides `WgpuDevice.watch` with `() => Promise.resolve()` so
+headless frames settle without hanging.
+
+Switch checklist once `nsh-webgpu = "=0.6.2"` is published on crates.io:
+
+1. Bump `nsh-webgpu` in `[workspace.dependencies]` (`Cargo.toml`) from `=0.6.1` to `=0.6.2` and confirm
+   `cargo tree -i nsh-core` still resolves a single `nsh-core v0.12.0`.
+2. Remove the `Object.defineProperty(WgpuDevice, "watch", ...)` stub in `tsx/webgpu.tsx`.
+3. Run `just check`, `just test`, and `cargo test -p supermotion --test gpu_renderer webgpu` to verify headless WebGPU
+   renders settle and match across CPU and GPU.
 
 ## `wgpu` (`EXPERIMENTAL_RAY_QUERY` and hardware ray tracing)
 

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- Updated NSH crates to `0.12.0`, `nsh-webgpu` to `0.6.1`, and `quickjs-jit` to `0.15.5`.
+- `nsh-scene`: handle `GradientSize::Radii` in radial gradients, scaling absolute lengths by the device pixel ratio.
+- `supermotion`: `physics()` with `release: { hit }` now re-solves the physics step when a hit frees held bodies, so a striker carries through touching held pieces (such as `fracture()` pieces) while stopping at pieces too heavy to gain `minStrength`; physics bake version bumped to 3; **bakes with `release: { hit }` change**.
+- `supermotion-3d`: `cover_group` now triangulates caps from the contour's own vertices (`i_triangle`) instead of horizontal bands, closing cut letters and extruded shapes and preventing slits under `deform`; **pixels change** slightly for extruded text and shapes.
+- `supermotion`: conditional children inside `<Group3D>` and `<Mesh src>` now update across frames (covered by NSH `0.12.0`'s reactive provider children).
+- `supermotion-3d`: the CPU rasterizer and shadow pass clip shared triangle edges symmetrically across planes, eliminating single-pixel background holes in floors running under the camera; **pixels change** on the CPU.
+- `supermotion`: `tsx/webgpu.tsx` stubs `WgpuDevice.watch` on `nsh-webgpu 0.6.1` so `nsh-engine` goes idle during headless renders (switchable back once `nsh-webgpu 0.6.2` publishes to crates.io; tracked in `docs/plans/upstream-switches.md`).
+
 ## [0.2.2] - 2026-12-30
 
 - `supermotion`: `instances` on a `<Mesh src>` takes a list of objects, so each copy has its own place, clips, `variant`, `reach`, `lookAt`, `materialOverrides` and `objectId`. Copies in the same pose are posed once and drawn together; `poseStep` sets how close their clip times must be.

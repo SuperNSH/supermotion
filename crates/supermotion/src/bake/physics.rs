@@ -45,7 +45,7 @@ use soft::Soft;
 use space::Space;
 use vehicle::Vehicle;
 
-pub(super) const KIND: Kind = Kind { name: "physics", version: 2, inputs: models::inputs, run };
+pub(super) const KIND: Kind = Kind { name: "physics", version: 3, inputs: models::inputs, run };
 
 const MAX_BODIES: usize = 10_000;
 const SCENE_FIELDS: [&str; 17] = [

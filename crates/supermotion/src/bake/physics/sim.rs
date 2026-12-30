@@ -1,21 +1,27 @@
-use std::sync::mpsc;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::mpsc,
+};
 
 use rapier3d::{
     control::DynamicRayCastVehicleController,
     dynamics::{
-        ImpulseJointHandle, LockedAxes, MassProperties, MultibodyJointHandle, RigidBodyBuilder, RigidBodyHandle,
-        RigidBodyType, SoftBody, SoftBodyHandle, SoftBodyTearEvent,
+        ImpulseJointHandle, ImpulseJointSet, IslandManager, LockedAxes, MassProperties, MultibodyJointHandle,
+        MultibodyJointSet, RigidBodyBuilder, RigidBodyHandle, RigidBodySet, RigidBodyType, SoftBody, SoftBodyHandle,
+        SoftBodySet, SoftBodyTearEvent,
     },
-    geometry::{ColliderBuilder, SharedShape},
+    geometry::{Aabb, ColliderBuilder, ColliderHandle, ColliderSet, DefaultBroadPhase, NarrowPhase, SharedShape},
     math::{Pose, Rotation, Vector},
-    pipeline::{ChannelEventCollector, PhysicsWorld},
+    parry::bounding_volume::BoundingVolume,
+    pipeline::{ChannelEventCollector, PhysicsPipeline, PhysicsWorld},
 };
 
 use super::{
     Body, Group, Job, Scene,
     arm::{self, ArmScratch, Goal, Reach},
-    events::{Blow, Contacts},
-    joints, refused, release,
+    events::{Blow, Contacts, Mark, contacts},
+    joints, refused,
+    release::{self, Hit},
     rig::{Cast, Clock},
     soft::Kind,
     stand_in,
@@ -24,6 +30,65 @@ use super::{
     wind::{Air, WindScratch},
 };
 use crate::Error;
+
+// why: rapier reports contacts up to 2 cm early, so the near box needs margin beyond step travel.
+const NEAR_METRES: f32 = 0.05;
+
+struct Freed<'a> {
+    body: usize,
+    by: usize,
+    root: &'a str,
+    strength: f32,
+    least: f32,
+    struck: bool,
+}
+
+struct Saved {
+    islands: IslandManager,
+    broad_phase: DefaultBroadPhase,
+    narrow_phase: NarrowPhase,
+    bodies: RigidBodySet,
+    colliders: ColliderSet,
+    impulse_joints: ImpulseJointSet,
+    multibody_joints: MultibodyJointSet,
+    soft_bodies: SoftBodySet,
+}
+
+impl Saved {
+    fn of(world: &PhysicsWorld) -> Self {
+        Self {
+            islands: world.islands.clone(),
+            broad_phase: world.broad_phase.clone(),
+            narrow_phase: world.narrow_phase.clone(),
+            bodies: world.bodies.clone(),
+            colliders: world.colliders.clone(),
+            impulse_joints: world.impulse_joints.clone(),
+            multibody_joints: world.multibody_joints.clone(),
+            soft_bodies: world.soft_bodies.clone(),
+        }
+    }
+
+    fn restore(&self, world: &mut PhysicsWorld) {
+        world.islands.clone_from(&self.islands);
+        world.broad_phase.clone_from(&self.broad_phase);
+        world.narrow_phase.clone_from(&self.narrow_phase);
+        world.bodies.clone_from(&self.bodies);
+        world.colliders.clone_from(&self.colliders);
+        world.impulse_joints.clone_from(&self.impulse_joints);
+        world.multibody_joints.clone_from(&self.multibody_joints);
+        world.soft_bodies.clone_from(&self.soft_bodies);
+        // why: the pipeline remembers which joints it picked for a world that is gone.
+        world.physics_pipeline = PhysicsPipeline::new();
+    }
+}
+
+fn held_mass(world: &PhysicsWorld, handle: RigidBodyHandle) -> f32 {
+    stand_in::whole_mass(&world.bodies[handle])
+}
+
+fn harder(strength: f32, by: usize, old: &Freed) -> bool {
+    strength.total_cmp(&old.strength).then_with(|| old.by.cmp(&by)).is_gt()
+}
 
 pub(super) struct Sim<'a> {
     scene: &'a Scene,
@@ -34,6 +99,7 @@ pub(super) struct Sim<'a> {
     waiting: Vec<(u64, usize)>,
     held: Vec<(u64, usize)>,
     holding: Vec<bool>,
+    freed_by: Vec<Option<&'a str>>,
     fixed: Vec<bool>,
     bursts: Vec<(u64, usize)>,
     shoved: Vec<RigidBodyHandle>,
@@ -123,6 +189,7 @@ impl<'a> Sim<'a> {
             reaches: Vec::new(),
             arm_scratch: ArmScratch::default(),
             holding: bodies.iter().map(|(group, _, body)| group.holds(body)).collect(),
+            freed_by: vec![None; bodies.len()],
             fixed: bodies.iter().map(|(group, ..)| group.kind == RigidBodyType::Fixed).collect(),
             bursts,
             shoved: Vec::new(),
@@ -235,60 +302,236 @@ impl<'a> Sim<'a> {
     fn release_due(&mut self) {
         let mut freed = false;
         while let Some((_, index)) = self.held.pop_if(|(due, _)| *due <= self.step) {
-            freed |= self.free(index, None, 0.0);
+            freed |= self.free(index, 0.0);
         }
         if freed {
-            self.free_unsupported(0.0);
+            self.free_unsupported(0.0, &[]);
         }
     }
 
-    fn free(&mut self, index: usize, blow: Option<&Blow>, delay: f64) -> bool {
+    fn loosen(&mut self, index: usize) -> Option<RigidBodyHandle> {
+        let handle = self.handles[index]?;
+        let body = self.bodies[index].2;
+        let freed = &mut self.world.bodies[handle];
+        freed.set_body_type(RigidBodyType::Dynamic, true);
+        freed.set_linvel(body.velocity, true);
+        freed.set_angvel(body.spin, true);
+        self.holding[index] = false;
+        Some(handle)
+    }
+
+    fn free(&mut self, index: usize, delay: f64) -> bool {
         if !std::mem::replace(&mut self.holding[index], false) {
             return false;
         }
-        if let Some(handle) = self.handles[index] {
-            let body = self.bodies[index].2;
-            let freed = &mut self.world.bodies[handle];
-            freed.set_body_type(RigidBodyType::Dynamic, true);
-            freed.set_linvel(body.velocity, true);
-            freed.set_angvel(body.spin, true);
-            self.contacts.release(self.step, delay, index, blow, freed.position().translation);
+        if let Some(handle) = self.loosen(index) {
+            let position = self.world.bodies[handle].position().translation;
+            self.contacts.release(self.step, delay, index, None, position);
         }
         true
     }
 
-    fn free_unsupported(&mut self, delay: f64) {
+    fn free_unsupported(&mut self, delay: f64, freed: &[Freed<'a>]) {
         if !self.scene.groups.iter().any(|group| group.supports) {
             return;
         }
         let standing = release::standing(&self.scene.links, &self.fixed, &self.holding);
-        for (index, stands) in standing.into_iter().enumerate() {
-            if !stands && self.bodies[index].0.supports {
-                self.free(index, None, delay);
+        let mut falling = Vec::new();
+        for (index, &stands) in standing.iter().enumerate() {
+            if !stands && self.bodies[index].0.supports && self.free(index, delay) {
+                falling.push(index);
             }
+        }
+        if falling.is_empty() || freed.is_empty() {
+            return;
+        }
+        let first = freed[0].root;
+        if freed.iter().all(|one| one.root == first) {
+            for index in falling {
+                self.freed_by[index] = Some(first);
+            }
+            return;
+        }
+        let roots = self.propagate_roots(freed, &standing, &falling);
+        for index in falling {
+            self.freed_by[index] = roots[index];
         }
     }
 
-    fn release_hit(&mut self) {
-        let mut blows: Vec<Blow> = self.contacts.blows(self.step).collect();
-        blows.retain(|blow| {
-            let rule = self.bodies[blow.struck].0.hit.as_ref().filter(|_| self.holding[blow.struck]);
-            rule.is_some_and(|hit| blow.strength >= hit.min_strength && self.bodies[blow.by].0.name == hit.by)
-        });
-        if blows.is_empty() {
+    fn propagate_roots(&self, freed: &[Freed<'a>], standing: &[bool], falling: &[usize]) -> Vec<Option<&'a str>> {
+        let mut is_falling = vec![false; self.bodies.len()];
+        for &index in falling {
+            is_falling[index] = true;
+        }
+        let mut roots: Vec<Option<&'a str>> = vec![None; self.bodies.len()];
+        let mut queue = VecDeque::with_capacity(freed.len() + falling.len());
+        for one in freed {
+            if roots[one.body].is_none() {
+                roots[one.body] = Some(one.root);
+                queue.push_back(one.body);
+            }
+        }
+        while let Some(index) = queue.pop_front() {
+            let root = roots[index];
+            for &other in &self.scene.links[index] {
+                if !standing[other] && (self.holding[other] || is_falling[other]) && roots[other].is_none() {
+                    roots[other] = root;
+                    queue.push_back(other);
+                }
+            }
+        }
+        roots
+    }
+
+    fn solve(&mut self) {
+        let saved = self.strike_is_near().then(|| (Saved::of(&self.world), self.contacts.mark()));
+        self.solve_once();
+        let Some((saved, mark)) = saved else { return };
+        let mut freed: Vec<Freed<'a>> = Vec::new();
+        loop {
+            let found = self.found(&freed);
+            if found.is_empty() {
+                break;
+            }
+            freed.extend(found);
+            self.solve_again(&saved, &mark, &freed);
+        }
+        loop {
+            let count = freed.len();
+            let mut weak = Vec::new();
+            freed.retain(|one| {
+                let stays = one.struck || self.gain(one.body) >= one.least;
+                if !stays {
+                    weak.push(one.body);
+                }
+                stays
+            });
+            if freed.len() == count {
+                break;
+            }
+            for body in weak {
+                self.holding[body] = true;
+            }
+            self.solve_again(&saved, &mark, &freed);
+        }
+        if freed.is_empty() {
             return;
         }
-        blows.sort_by_key(|blow| (blow.struck, blow.by));
+        freed.sort_by_key(|one| one.body);
         let delay = f64::from(self.world.integration_parameters.dt);
-        for blow in &blows {
-            self.free(blow.struck, Some(blow), delay);
-            let (Some(struck), Some(by)) = (self.handles[blow.struck], self.handles[blow.by]) else { continue };
-            let mass = stand_in::whole_mass(&self.world.bodies[struck]);
-            let given = blow.push.clamp_length_max(mass * blow.strength);
-            self.world.bodies[struck].apply_impulse(given, true);
-            self.world.bodies[by].apply_impulse(blow.push - given, true);
+        for one in &freed {
+            let strength = if one.struck { one.strength } else { self.gain(one.body) };
+            self.freed_by[one.body] = Some(one.root);
+            let position =
+                self.handles[one.body].map_or(Vector::ZERO, |handle| self.world.bodies[handle].position().translation);
+            self.contacts.release(self.step, delay, one.body, Some((one.by, strength)), position);
         }
-        self.free_unsupported(delay);
+        self.free_unsupported(delay, &freed);
+    }
+
+    fn solve_once(&mut self) {
+        self.world.step_with_events(self.cast.hooks(), &self.events);
+        self.contacts.after_step(&self.world, self.step);
+    }
+
+    fn solve_again(&mut self, saved: &Saved, mark: &Mark, freed: &[Freed]) {
+        saved.restore(&mut self.world);
+        self.contacts.rewind(mark);
+        while self.torn.try_recv().is_ok() {}
+        for one in freed {
+            self.loosen(one.body);
+        }
+        self.solve_once();
+    }
+
+    fn waits_for(&self, body: usize) -> Option<&'a Hit> {
+        let group: &'a Group = self.bodies[body].0;
+        group.hit.as_ref().filter(|_| self.holding[body])
+    }
+
+    fn carries(&self, by: usize, root: &str, freed: &[Freed]) -> bool {
+        self.bodies[by].0.name == root
+            || self.freed_by[by] == Some(root)
+            || freed.iter().any(|one| one.body == by && one.root == root)
+    }
+
+    fn gain(&self, body: usize) -> f32 {
+        let fall = self.world.gravity * self.world.integration_parameters.dt;
+        let start = self.bodies[body].2.velocity + fall;
+        self.handles[body].map_or(0.0, |handle| (self.world.bodies[handle].linvel() - start).length())
+    }
+
+    fn found(&self, freed: &[Freed<'a>]) -> Vec<Freed<'a>> {
+        let mut found: BTreeMap<usize, Freed<'a>> = BTreeMap::new();
+        for Blow { struck, by, strength } in self.contacts.blows(self.step) {
+            let Some(hit) = self.waits_for(struck) else { continue };
+            if strength >= hit.min_strength
+                && self.bodies[by].0.name == hit.by
+                && found.get(&struck).is_none_or(|old| harder(strength, by, old))
+            {
+                found.insert(
+                    struck,
+                    Freed { body: struck, by, root: &hit.by, strength, least: hit.min_strength, struck: true },
+                );
+            }
+        }
+        for (one, two, push) in contacts(&self.world) {
+            for (body, by) in [(one, two), (two, one)] {
+                let Some(hit) = self.waits_for(body) else { continue };
+                let Some(handle) = self.handles[body] else { continue };
+                if !self.carries(by, &hit.by, freed) {
+                    continue;
+                }
+                let strength = push / held_mass(&self.world, handle);
+                if strength >= hit.min_strength
+                    && found.get(&body).is_none_or(|old| !old.struck && harder(strength, by, old))
+                {
+                    found.insert(
+                        body,
+                        Freed { body, by, root: &hit.by, strength, least: hit.min_strength, struck: false },
+                    );
+                }
+            }
+        }
+        found.into_values().collect()
+    }
+
+    fn strike_is_near(&self) -> bool {
+        let dt = self.world.integration_parameters.dt;
+        let next = self.frame_of(self.step + 1);
+        let boxes = |index: usize, margin: f32| {
+            let body = &self.world.bodies[self.handles[index]?];
+            let around = |handle: &ColliderHandle| self.world.colliders[*handle].compute_aabb();
+            body.colliders().iter().map(around).reduce(|all, one| all.merged(&one)).map(|all| all.loosened(margin))
+        };
+        let waiting: Vec<(&Hit, Aabb)> =
+            (0..self.bodies.len()).filter_map(|body| Some((self.waits_for(body)?, boxes(body, 0.0)?))).collect();
+        !waiting.is_empty()
+            && (0..self.bodies.len()).any(|by| {
+                let Some(body) = self.handles[by].map(|handle| &self.world.bodies[handle]) else { return false };
+                let travel = if body.is_dynamic() {
+                    if body.is_sleeping() {
+                        return false;
+                    }
+                    dt * body.linvel().length()
+                } else if body.is_kinematic() {
+                    let step = self.bodies[by]
+                        .0
+                        .path
+                        .as_ref()
+                        .map_or(0.0, |path| (path.at(next).0.translation - body.position().translation).length());
+                    step.max(dt * body.linvel().length())
+                } else {
+                    return false;
+                };
+                let mut reach = None;
+                waiting.iter().any(|(hit, held)| {
+                    self.carries(by, &hit.by, &[])
+                        && reach
+                            .get_or_insert_with(|| boxes(by, NEAR_METRES + 2.0 * travel))
+                            .is_some_and(|reach| reach.intersects(held))
+                })
+            })
     }
 
     fn burst(&mut self) {
@@ -339,15 +582,13 @@ impl<'a> Sim<'a> {
         self.burst();
         self.aim();
         self.contacts.before_step(&self.world);
-        self.world.step_with_events(self.cast.hooks(), &self.events);
+        self.solve();
         for handle in self.shoved.drain(..) {
             self.world.bodies[handle].reset_forces(false);
         }
         if !self.scene.water.is_empty() {
             self.water.advance(&mut self.world, self.step + 1)?;
         }
-        self.contacts.after_step(&self.world, self.step);
-        self.release_hit();
         self.cast.after_step(&mut self.world, &self.handles, self.step)?;
         self.record_tears();
         self.step += 1;

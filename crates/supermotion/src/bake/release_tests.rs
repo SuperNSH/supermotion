@@ -141,6 +141,113 @@ fn a_touch_below_the_least_strength_frees_nothing() {
     assert_eq!(bake.events().len(), 1);
 }
 
+fn row(hold: &Value, last_density: f64) -> Value {
+    let mut bodies = json!({ "ball": { "shape": "sphere", "radius": 1, "density": 14, "ccd": true,
+                                       "positions": [0, 0, 10], "velocity": [0, 0, -30] } });
+    for item in 0..4 {
+        let mut board = json!({ "shape": "box", "size": [3, 3, 0.4], "positions": [0, 0, -0.4 * f64::from(item)],
+                                "density": if item == 3 { last_density } else { 0.4 } });
+        board.as_object_mut().expect("a body").extend(hold.as_object().expect("fields").clone());
+        bodies[format!("board{item}")] = board;
+    }
+    json!({ "gravity": [0, 0, 0], "bodies": bodies })
+}
+
+#[test]
+fn a_striker_goes_through_held_bodies_that_touch_as_through_loose_ones() {
+    let held = physics(row(&json!({ "release": { "hit": "ball" } }), 0.4), 60);
+    let loose = physics(row(&json!({}), 0.4), 60);
+    close(position(&held, "ball", 0, 59)[2], position(&loose, "ball", 0, 59)[2], 0.2);
+    let freed: Vec<_> = releases(&held).into_iter().map(|(_, name, by, _)| (name, by.expect("a striker"))).collect();
+    let pair = |name: &str, by: &str| (format!("{name}[0]"), format!("{by}[0]"));
+    assert_eq!(
+        freed,
+        [pair("board0", "ball"), pair("board1", "board0"), pair("board2", "board1"), pair("board3", "board2")]
+    );
+    assert_eq!(position(&held, "board3", 0, 8), position(&held, "board3", 0, 0));
+}
+
+#[test]
+fn a_body_too_heavy_for_the_blow_stays_held_and_stops_what_strikes_it() {
+    let bake = physics(row(&json!({ "release": { "hit": "ball" } }), 4000.0), 60);
+    assert_eq!(position(&bake, "board3", 0, 59), position(&bake, "board3", 0, 0));
+    assert!(position(&bake, "ball", 0, 59)[2] > 0.0);
+    assert!(releases(&bake).iter().all(|(_, name, ..)| name != "board3[0]"));
+}
+
+#[test]
+fn a_body_that_lost_its_support_from_a_hit_can_free_what_it_lands_on() {
+    let bake = physics(
+        json!({ "bodies": {
+            "base": { "shape": "box", "size": [1, 1, 1], "positions": [0, 0.5, 0], "type": "fixed" },
+            "ball": { "shape": "sphere", "radius": 0.3, "density": 14, "ccd": true,
+                      "positions": [-2.5, 1.7, 0], "velocity": [20, 0, 0] },
+            "lower": { "shape": "box", "size": [1, 1.2, 1], "density": 0.4, "positions": [0, 1.6, 0],
+                       "neighbors": ["base"], "supports": true, "release": { "hit": "ball" } },
+            "upper": { "shape": "box", "size": [1, 1, 1], "density": 10, "positions": [0, 5.5, 6],
+                       "neighbors": ["lower"], "supports": true, "release": { "hit": "ball" } },
+            "target": { "shape": "box", "size": [1, 1, 1], "density": 0.4, "positions": [0, 1.5, 6],
+                        "release": { "hit": "ball" } },
+        }}),
+        60,
+    );
+    let freed: Vec<_> = releases(&bake).into_iter().map(|(_, name, by, _)| (name, by)).collect();
+    assert_eq!(
+        freed,
+        [
+            ("lower[0]".to_owned(), Some("ball[0]".to_owned())),
+            ("upper[0]".to_owned(), None),
+            ("target[0]".to_owned(), Some("upper[0]".to_owned())),
+        ]
+    );
+    assert!(position(&bake, "target", 0, 59)[1] < 0.0);
+}
+
+#[test]
+fn unsupported_pieces_inherit_the_root_of_their_own_broken_support() {
+    let bake = physics(
+        json!({ "bodies": {
+            "base": { "shape": "box", "size": [10, 1, 1], "positions": [0, 0.5, 0], "type": "fixed" },
+            "ball_a": { "shape": "sphere", "radius": 0.3, "density": 14, "ccd": true,
+                        "positions": [-6.5, 1.7, 0], "velocity": [20, 0, 0] },
+            "ball_b": { "shape": "sphere", "radius": 0.3, "density": 14, "ccd": true,
+                        "positions": [6.5, 1.7, 0], "velocity": [-20, 0, 0] },
+            "lower_a": { "shape": "box", "size": [1, 1.2, 1], "density": 0.4, "positions": [-4, 1.6, 0],
+                         "neighbors": ["base"], "supports": true, "release": { "hit": "ball_a" } },
+            "upper_a": { "shape": "box", "size": [1, 1, 1], "density": 10, "positions": [-4, 5.5, 6],
+                         "neighbors": ["lower_a"], "supports": true, "release": { "hit": "ball_a" } },
+            "lower_b": { "shape": "box", "size": [1, 1.2, 1], "density": 0.4, "positions": [4, 1.6, 0],
+                         "neighbors": ["base"], "supports": true, "release": { "hit": "ball_b" } },
+            "upper_b": { "shape": "box", "size": [1, 1, 1], "density": 10, "positions": [4, 5.5, 6],
+                         "neighbors": ["lower_b"], "supports": true, "release": { "hit": "ball_b" } },
+            "target_b": { "shape": "box", "size": [1, 1, 1], "density": 0.4, "positions": [4, 1.5, 6],
+                          "release": { "hit": "ball_b" } },
+        }}),
+        60,
+    );
+    assert!(
+        releases(&bake).iter().any(|(_, name, by, _)| name == "target_b[0]" && by.as_deref() == Some("upper_b[0]"))
+    );
+    assert!(position(&bake, "target_b", 0, 59)[1] < 0.0);
+}
+
+#[test]
+fn the_harder_striker_in_a_group_is_recorded_when_two_hit_together() {
+    let bake = physics(
+        json!({ "gravity": [0, 0, 0], "bodies": {
+            "pane": { "shape": "box", "size": [0.4, 6, 2], "positions": [0, 0, 0],
+                      "release": { "hit": "balls", "minStrength": 2 } },
+            "balls": { "shape": "sphere", "radius": 0.2, "density": 50,
+                       "positions": [[-0.401, -1.5, 0], [-0.401, 1.5, 0]],
+                       "velocity": [[4, 0, 0], [12, 0, 0]] },
+        }}),
+        10,
+    );
+    let [(_, freed, by, strength)] = releases(&bake).try_into().expect("one release");
+    assert_eq!((freed.as_str(), by.as_deref()), ("pane[0]", Some("balls[1]")));
+    close(strength, 12.0, 0.2);
+}
+
 #[test]
 fn a_body_that_lost_its_support_falls_and_the_one_below_stays() {
     let held = |y: f64, below: &str, release: Value| {

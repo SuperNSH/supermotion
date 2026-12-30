@@ -394,11 +394,13 @@ For a flat card, draw one copy of the card per piece with `clipPath: piece.clipP
 
 ## Release on a hit
 
-`release: { hit: "ball", minStrength: 3 }` (a `PhysicsRelease`) holds a body until one of the group `ball` strikes it at 3 m/s or more; `minStrength` is 2 by default. `hit` names another group of dynamic bodies. The body moves on the frame after the touch. It takes the speed of the blow at most, and a heavy striker keeps the rest and goes on through.
+`release: { hit: "ball", minStrength: 3 }` (a `PhysicsRelease`) holds a body until one of the group `ball` strikes it at 3 m/s or more; `minStrength` is 2 by default. `hit` names another group of dynamic bodies. The body moves on the frame after the touch, and a heavy striker keeps the rest of its speed and goes on through.
+
+Touching held bodies waiting for the same group cascade-release in the same step when pushed by the striker or by anything that group freed (including pieces freed through lost support), provided the push leaves the released piece at least `minStrength` m/s faster than it began (not counting gravity). A push too weak to reach `minStrength` leaves the piece held and stops what pushed it.
 
 With `supports: true`, every release is followed by a check: a held body that no chain of held `neighbors` ties to a `fixed` body is let go too, so a roof comes down when its walls are gone.
 
-Each body with a `release` that is let go gives a `release` event: `a` is the body, `b` the striker (null for a frame or a lost support), `strength` the closing speed (0 without a striker), and `position` the body's origin. `events` settings do not apply to it.
+Each body with a `release` that is let go gives a `release` event: `a` is the body, `b` the striker or the piece that pushed it (null for a frame or a lost support), `strength` the closing speed on a direct strike or the speed gained in m/s when pushed (0 without a striker), and `position` the body's origin. `events` settings do not apply to it.
 
 ## Bursts
 

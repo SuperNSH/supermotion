@@ -16,13 +16,13 @@ homepage = "https://supermotion.fyi"
 # why: vendored until rust-skia#1405 and #1406 are released; see docs/plans/upstream-switches.md.
 skia-safe = { package = "nsh-skia-safe", version = "=0.158.2", features = ["textlayout", "svg", "webp"] }
 # why: exact, so a newer NSH does not change the build; nsh-webgpu's requirement must accept this version (docs/plans/upstream-switches.md).
-nsh-base = { version = "=0.11.0" }
-nsh-bundler = { version = "=0.11.0" }
-nsh-core = { version = "=0.11.0", features = ["svg"] }
-nsh-engine = { version = "=0.11.0" }
-nsh-gpu = { version = "=0.11.0" }
-nsh-js = { version = "=0.11.0" }
-nsh-webgpu = { version = "=0.4.0", default-features = false }
+nsh-base = { version = "=0.12.0" }
+nsh-bundler = { version = "=0.12.0" }
+nsh-core = { version = "=0.12.0", features = ["svg"] }
+nsh-engine = { version = "=0.12.0" }
+nsh-gpu = { version = "=0.12.0" }
+nsh-js = { version = "=0.12.0" }
+nsh-webgpu = { version = "=0.6.1", default-features = false }
 # why: oxc must be the version nsh-bundler uses, so one parser is linked and both read the same syntax.
 oxc = { version = "=0.153.0", default-features = false, features = ["ast_visit"] }
 base64 = "0.23"
@@ -30,7 +30,7 @@ blake3 = { version = "1", features = ["rayon", "mmap"] }
 imara-diff = "0.2"
 hyphenation = { version = "=0.8.4", features = ["embed_en-us"] }
 flate2 = { version = "1", features = ["zlib-rs"] }
-rquickjs = { package = "quickjs-jit", version = "=0.15.3", default-features = false, features = ["std", "disable-assertions"] }
+rquickjs = { package = "quickjs-jit", version = "=0.15.5", default-features = false, features = ["std", "disable-assertions"] }
 ctrlc = { version = "3", features = ["termination"] }
 log = { version = "0.4", features = ["release_max_level_info"] }
 libc = "0.2"

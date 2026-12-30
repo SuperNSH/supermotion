@@ -1360,3 +1360,92 @@ fn a_subdivided_box_is_rounded_the_same_on_any_worker_count() {
     assert!(draw(3, 4, None) == smooth, "the worker count changes the pixels");
     assert!(draw(3, 1, Some((2, 3))) == smooth[2..], "a later start changes the pixels");
 }
+
+#[test]
+fn conditional_children_inside_group3d_appear_when_condition_turns_on() {
+    const HALF: usize = 80;
+    let stage = Stage::new();
+    let draw = |workers: usize| {
+        stage
+            .render("group.tsx", "group-on", |job| {
+                job.every = 10;
+                job.concurrency = Some(workers);
+            })
+            .expect("renders")
+    };
+    let frames = draw(1);
+    assert_eq!(frames.len(), 2);
+    assert_eq!(red_pixels(&frames[0], 0, HALF), 0, "frame 0: bare side has no box");
+    assert_eq!(red_pixels(&frames[0], HALF, HALF), 0, "frame 0: Group3D side has no box");
+    assert!(red_pixels(&frames[1], 0, HALF) > 100, "frame 10: bare side shows the red box");
+    assert!(red_pixels(&frames[1], HALF, HALF) > 100, "frame 10: Group3D side shows the red box");
+    assert!(draw(4) == frames, "the worker count changes the pixels");
+}
+
+#[test]
+fn conditional_children_inside_group3d_unmount_when_condition_turns_off() {
+    const HALF: usize = 80;
+    let stage = Stage::new();
+    let draw = |workers: usize| {
+        stage
+            .render("group.tsx", "group-off", |job| {
+                job.every = 10;
+                job.concurrency = Some(workers);
+            })
+            .expect("renders")
+    };
+    let frames = draw(1);
+    assert_eq!(frames.len(), 2);
+    assert!(red_pixels(&frames[0], 0, HALF) > 100, "frame 0: bare side shows the red box");
+    assert!(red_pixels(&frames[0], HALF, HALF) > 100, "frame 0: Group3D side shows the red box");
+    assert_eq!(red_pixels(&frames[1], 0, HALF), 0, "frame 10: bare side unmounted the box");
+    assert_eq!(red_pixels(&frames[1], HALF, HALF), 0, "frame 10: Group3D side unmounted the box");
+    assert!(draw(4) == frames, "the worker count changes the pixels");
+}
+
+#[test]
+fn conditional_children_inside_mesh_src_update_across_frames() {
+    const HALF: usize = 80;
+    let stage = Stage::new();
+    std::fs::write(stage.entry("arm.gltf"), arm_model().to_string()).expect("writes the model");
+    let draw = |workers: usize| {
+        stage
+            .render("group.tsx", "model-condition", |job| {
+                job.every = 10;
+                job.concurrency = Some(workers);
+            })
+            .expect("renders")
+    };
+    let frames = draw(1);
+    assert_eq!(frames.len(), 2);
+    assert_eq!(red_pixels(&frames[0], 0, HALF), 0, "frame 0: turning-on child is not mounted yet");
+    assert!(red_pixels(&frames[0], HALF, HALF) > 100, "frame 0: turning-off child is visible");
+    assert!(red_pixels(&frames[1], 0, HALF) > 100, "frame 10: turning-on child appeared");
+    assert_eq!(red_pixels(&frames[1], HALF, HALF), 0, "frame 10: turning-off child unmounted");
+    assert!(draw(4) == frames, "the worker count changes the pixels");
+}
+
+#[test]
+fn conditional_children_inside_nested_group3d_and_mixed_siblings_update_across_frames() {
+    const QUARTER: usize = 40;
+    let stage = Stage::new();
+    let draw = |workers: usize| {
+        stage
+            .render("group.tsx", "nested-mixed", |job| {
+                job.every = 10;
+                job.concurrency = Some(workers);
+            })
+            .expect("renders")
+    };
+    let frames = draw(1);
+    assert_eq!(frames.len(), 2);
+    assert!(red_pixels(&frames[0], 0, QUARTER) > 100, "frame 0: static sibling is visible");
+    assert_eq!(red_pixels(&frames[0], QUARTER, QUARTER), 0, "frame 0: conditional mixed sibling is absent");
+    assert_eq!(red_pixels(&frames[0], QUARTER * 2, QUARTER), 0, "frame 0: nested Group3D conditional child is absent");
+    assert!(red_pixels(&frames[0], QUARTER * 3, QUARTER) > 100, "frame 0: nested Group3D thunk child is visible");
+    assert!(red_pixels(&frames[1], 0, QUARTER) > 100, "frame 10: static sibling stays mounted");
+    assert!(red_pixels(&frames[1], QUARTER, QUARTER) > 100, "frame 10: conditional mixed sibling appeared");
+    assert!(red_pixels(&frames[1], QUARTER * 2, QUARTER) > 100, "frame 10: nested Group3D conditional child appeared");
+    assert_eq!(red_pixels(&frames[1], QUARTER * 3, QUARTER), 0, "frame 10: nested Group3D thunk child unmounted");
+    assert!(draw(4) == frames, "the worker count changes the pixels");
+}
