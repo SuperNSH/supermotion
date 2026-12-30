@@ -1,16 +1,104 @@
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use rustc_hash::FxHashMap;
 
 use skia_safe::Image;
 
-use crate::canvas::SvgImage;
+use crate::canvas::{SvgContent, SvgImage};
 
 const DEFAULT_BYTE_LIMIT: usize = 512 << 20;
+const GLOBAL_BYTE_LIMIT: usize = 1024 << 20;
 const MASK_SHARE: usize = 4;
+const MAX_SVG_ENTRIES: usize = 256;
+const SVG_BASE_BYTES: usize = 4096;
+const SKIA_DOM_MULTIPLIER: usize = 8;
+const MAX_SVG_RASTER_ESTIMATE: u64 = 64 << 20;
+
+static GLOBAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_STORES: OnceLock<Mutex<Vec<Weak<Mutex<Store>>>>> = OnceLock::new();
+
+fn global_stores() -> &'static Mutex<Vec<Weak<Mutex<Store>>>> {
+    GLOBAL_STORES.get_or_init(Mutex::default)
+}
+
+fn register_store(store: &Arc<Mutex<Store>>) {
+    let mut list = global_stores().lock().unwrap_or_else(PoisonError::into_inner);
+    if list.len() >= 32 {
+        list.retain(|weak| weak.strong_count() > 0);
+    }
+    list.push(Arc::downgrade(store));
+}
+
+fn trim_global_stores(limit: usize) {
+    let over = GLOBAL_BYTES.load(Ordering::Relaxed).saturating_sub(limit);
+    if over == 0 {
+        return;
+    }
+    let live: Vec<Arc<Mutex<Store>>> = {
+        let mut list = global_stores().lock().unwrap_or_else(PoisonError::into_inner);
+        let mut live = Vec::with_capacity(list.len());
+        list.retain(|weak| match weak.upgrade() {
+            Some(store) => {
+                live.push(store);
+                true
+            }
+            None => false,
+        });
+        live
+    };
+    trim_stores_by(&live, over);
+}
+
+fn trim_stores_by(stores: &[Arc<Mutex<Store>>], mut to_free: usize) {
+    while to_free > 0 {
+        let mut freed_any = false;
+        for store in stores {
+            if to_free == 0 {
+                return;
+            }
+            let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+            let freed = guard.masks.evict().or_else(|| guard.images.evict());
+            if let Some(bytes) = freed {
+                to_free = to_free.saturating_sub(bytes);
+                freed_any = true;
+            }
+        }
+        if !freed_any {
+            break;
+        }
+    }
+}
+
+fn svg_bytes(svg: &SvgImage) -> usize {
+    let parsed = match &svg.content {
+        SvgContent::Drawing(drawing) => drawing
+            .ops
+            .len()
+            .saturating_mul(std::mem::size_of::<nsh_core::canvas::CanvasOp>())
+            .saturating_add(drawing.nodes.len().saturating_mul(std::mem::size_of::<nsh_core::canvas::CanvasNode>()))
+            .saturating_add(drawing.slots.len().saturating_mul(std::mem::size_of::<nsh_core::animation::NodeId>()))
+            .saturating_add(
+                drawing
+                    .view_paints
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(u32, nsh_core::canvas::ViewPaint)>()),
+            ),
+        SvgContent::SkiaDom(bytes) => bytes.len().saturating_mul(SKIA_DOM_MULTIPLIER),
+    };
+    let raster_estimate = if svg.width.is_finite() && svg.height.is_finite() && svg.width > 0.0 && svg.height > 0.0 {
+        let pixels = (svg.width as u64).saturating_mul(svg.height as u64);
+        (pixels.saturating_mul(4).min(MAX_SVG_RASTER_ESTIMATE) / 4) as usize
+    } else {
+        0
+    };
+    svg.encoded.saturating_add(parsed).saturating_add(raster_estimate).saturating_add(SVG_BASE_BYTES)
+}
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub(crate) enum Key {
@@ -28,8 +116,12 @@ impl Asset {
     fn bytes(&self) -> usize {
         match self {
             Asset::Raster(image) => image.width().max(0) as usize * image.height().max(0) as usize * 4,
-            Asset::Svg(svg) => svg.encoded,
+            Asset::Svg(svg) => svg_bytes(svg),
         }
+    }
+
+    fn is_svg(&self) -> bool {
+        matches!(self, Asset::Svg(_))
     }
 }
 
@@ -55,11 +147,13 @@ const INLINE_SVG: &str = "inline SVG";
 impl ImageStore {
     pub fn new(byte_limit: usize) -> Self {
         let store = Store {
-            images: Lru::new(byte_limit),
-            masks: Lru::new(byte_limit / MASK_SHARE),
+            images: Lru::new(byte_limit, MAX_SVG_ENTRIES),
+            masks: Lru::new(byte_limit / MASK_SHARE, MAX_SVG_ENTRIES),
             pending: FxHashMap::default(),
         };
-        Self { inner: Arc::new(Mutex::new(store)), still_svgs: Arc::default() }
+        let inner = Arc::new(Mutex::new(store));
+        register_store(&inner);
+        Self { inner, still_svgs: Arc::default() }
     }
 
     pub fn note_still_svg(&self, source: &str, part: &str) {
@@ -102,8 +196,10 @@ impl ImageStore {
         drop(slot);
         let mut store = self.lock();
         store.pending.remove(&key);
-        if let Ok(asset) = &made {
-            store.lru(&key).insert(key, asset.clone());
+        let inserted = if let Ok(asset) = &made { store.lru(&key).insert(key, asset.clone()) } else { false };
+        drop(store);
+        if inserted && GLOBAL_BYTES.load(Ordering::Relaxed) > GLOBAL_BYTE_LIMIT {
+            trim_global_stores(GLOBAL_BYTE_LIMIT);
         }
         made
     }
@@ -141,7 +237,9 @@ impl Store {
 
 struct Lru {
     limit: usize,
+    max_svgs: usize,
     bytes: usize,
+    svg_count: usize,
     entries: FxHashMap<Key, usize>,
     slots: Vec<Slot>,
     free: Vec<usize>,
@@ -154,16 +252,27 @@ struct Slot {
     key: Key,
     asset: Option<Asset>,
     bytes: usize,
+    is_svg: bool,
     visited: bool,
     newer: Option<usize>,
     older: Option<usize>,
 }
 
+impl Drop for Lru {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            GLOBAL_BYTES.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
 impl Lru {
-    fn new(limit: usize) -> Self {
+    fn new(limit: usize, max_svgs: usize) -> Self {
         Self {
             limit,
+            max_svgs,
             bytes: 0,
+            svg_count: 0,
             entries: FxHashMap::default(),
             slots: Vec::new(),
             free: Vec::new(),
@@ -179,14 +288,17 @@ impl Lru {
         slot.asset.clone()
     }
 
-    fn insert(&mut self, key: Key, asset: Asset) {
+    fn insert(&mut self, key: Key, asset: Asset) -> bool {
         let bytes = asset.bytes();
+        let is_svg = asset.is_svg();
         if bytes > self.limit || self.entries.contains_key(&key) {
-            return;
+            return false;
         }
-        while self.bytes + bytes > self.limit && self.evict() {}
+        while (self.bytes + bytes > self.limit || (is_svg && self.svg_count >= self.max_svgs))
+            && self.evict().is_some()
+        {}
         let slot =
-            Slot { key: key.clone(), asset: Some(asset), bytes, visited: false, newer: None, older: self.newest };
+            Slot { key: key.clone(), asset: Some(asset), bytes, is_svg, visited: false, newer: None, older: self.newest };
         let index = match self.free.pop() {
             Some(index) => {
                 self.slots[index] = slot;
@@ -203,21 +315,21 @@ impl Lru {
         }
         self.newest = Some(index);
         self.bytes += bytes;
+        if is_svg {
+            self.svg_count += 1;
+        }
+        GLOBAL_BYTES.fetch_add(bytes, Ordering::Relaxed);
         self.entries.insert(key, index);
+        true
     }
 
-    fn evict(&mut self) -> bool {
-        let Some(mut hand) = self.hand.or(self.oldest) else {
-            return false;
-        };
+    fn evict(&mut self) -> Option<usize> {
+        let mut hand = self.hand.or(self.oldest)?;
         while self.slots[hand].visited {
             self.slots[hand].visited = false;
-            hand = match self.slots[hand].newer.or(self.oldest) {
-                Some(next) => next,
-                None => return false,
-            };
+            hand = self.slots[hand].newer.or(self.oldest)?;
         }
-        let Slot { newer, older, bytes, .. } = self.slots[hand];
+        let Slot { newer, older, bytes, is_svg, .. } = self.slots[hand];
         match newer {
             Some(newer) => self.slots[newer].older = older,
             None => self.newest = older,
@@ -228,11 +340,15 @@ impl Lru {
         }
         self.hand = newer;
         self.bytes -= bytes;
+        if is_svg {
+            self.svg_count -= 1;
+        }
+        GLOBAL_BYTES.fetch_sub(bytes, Ordering::Relaxed);
         let removed = &mut self.slots[hand];
         removed.asset = None;
         self.entries.remove(&removed.key);
         self.free.push(hand);
-        true
+        Some(bytes)
     }
 }
 
@@ -370,5 +486,29 @@ mod tests {
         let failed = store.get_or_make(key("bad"), || Err("bad bytes".to_string()));
         assert_eq!(failed.err().as_deref(), Some("bad bytes"));
         assert!(made_by(&store, key("bad"), 4));
+    }
+
+    #[test]
+    fn svg_memory_accounting_counts_dom_and_raster_overhead() {
+        let skia_svg = super::SvgImage {
+            content: super::SvgContent::SkiaDom(Arc::from(&b"<svg width='100' height='100'/>"[..])),
+            width: 100.0,
+            height: 100.0,
+            encoded: 32,
+            animated: false,
+        };
+        assert!(super::svg_bytes(&skia_svg) > skia_svg.encoded + 10_000);
+    }
+
+    #[test]
+    fn global_trim_evicts_across_stores_to_honor_shared_budget() {
+        let a = ImageStore::new(1 << 20);
+        let b = ImageStore::new(1 << 20);
+        made_by(&a, key("a1"), 64);
+        made_by(&b, key("b1"), 64);
+        let one = 64 * 64 * 4;
+        assert_eq!(a.lock().images.bytes + b.lock().images.bytes, 2 * one);
+        super::trim_stores_by(&[a.inner.clone(), b.inner.clone()], one);
+        assert_eq!(a.lock().images.bytes + b.lock().images.bytes, one);
     }
 }

@@ -1,6 +1,7 @@
 use std::{
     io::{BufRead, Write},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use nsh_media::{DecoderKill, SubtitleTrack};
@@ -9,24 +10,26 @@ use nsh_scene::display::{DisplayItem, DisplayList, LayerBlend, LayerFilter, Pain
 use serde_json::{Map, Value, json};
 
 use crate::{
-    Cancel, Crop, Error, Extensions, ImageFormat, RenderJob, StillJob, audio_qa,
-    bundle::{CompileOptions, compile_with},
+    Cancel, Crop, DriverOptions, Error, Extensions, ImageFormat, RenderJob, audio_qa,
+    bundle::{Bundle, CompileOptions, app_root, compile_with},
     catalogue,
     cli::{
-        add_json, add_list_json, check_json, check_options, default_codec, still_format, studio_document, timeline_json,
+        add_json, add_list_json, check_json, check_options, default_codec, still_format, studio_document,
+        studio_document_with_meta, timeline_json, unique_in_order,
     },
     compositions_with, doctor,
     find::{self, Finder},
-    registry, remote, render,
-    render::{StepSetup, Stepper},
-    render_still, report,
+    registry, remote,
+    render::{self, StepSetup, Stepper, StillSession, StillSessionConfig, StillTarget},
+    report,
     review::{
         self, DiffJob, Edges, Every, Sampling, Source as ReviewSource, StripJob, StripOptions, Xf, element_boxes,
         is_png, split_text, text_color, text_font_size,
     },
+    segment_cache::Stamp,
     show, skill,
     studio_edits::{self, ChosenDocument, Stage, StageSetup, props_over_studio, studio_tracks},
-    timespec::{self, Loader, TimeList, TimePoint, TimeRange, Timeline},
+    timespec::{self, Loader, Offset, TimeList, TimePoint, TimeRange, Timeline},
 };
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -38,19 +41,87 @@ const STILL_QUALITY: u8 = 90;
 const MAX_INSPECT_NODES: usize = 5000;
 const HEX_BYTES: usize = 32;
 
+#[derive(Default)]
+struct McpState {
+    still_cache: Option<CachedStillSession>,
+}
+
+#[derive(Clone, PartialEq)]
+struct StillBaseKey {
+    entry: PathBuf,
+    composition: Option<String>,
+    props: Option<Value>,
+    studio_path: Option<PathBuf>,
+}
+
+struct CachedStillSession {
+    base: StillBaseKey,
+    scale_bits: u32,
+    watched: Vec<(PathBuf, Option<Stamp>)>,
+    session: StillSession,
+}
+
+impl CachedStillSession {
+    fn is_fresh(&self) -> bool {
+        if self.session.is_broken() {
+            return false;
+        }
+        for (path, stamp) in &self.watched {
+            if Stamp::of(path) != *stamp {
+                return false;
+            }
+        }
+        for (path, stamp) in self.session.asset_reads() {
+            if Stamp::of(&path) != stamp {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn collect_watched_files(
+    entry: &Path,
+    bundle: &Bundle,
+    studio_path: Option<&Path>,
+) -> Vec<(PathBuf, Option<Stamp>)> {
+    let mut paths = Vec::new();
+    paths.push(entry.to_path_buf());
+    paths.push(bundle.entry().to_path_buf());
+    for file in &bundle.user_files {
+        paths.push(file.clone());
+    }
+    if let Ok(root) = app_root(bundle.entry()) {
+        paths.push(root.join("nsh.json"));
+    }
+    if let Some(studio) = studio_path {
+        paths.push(studio.to_path_buf());
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+        .into_iter()
+        .map(|path| {
+            let stamp = Stamp::of(&path);
+            (path, stamp)
+        })
+        .collect()
+}
+
 pub(crate) fn serve(
     input: impl BufRead,
     mut output: impl Write,
     cwd: &Path,
     extensions: &Extensions,
 ) -> Result<(), Error> {
+    let mut state = McpState::default();
     for line in input.split(b'\n') {
         let line = line.map_err(|error| Error::io("reading an MCP request", error))?;
         if line.trim_ascii().is_empty() {
             continue;
         }
         let response = match serde_json::from_slice::<Value>(&line) {
-            Ok(request) => handle(&request, cwd, extensions),
+            Ok(request) => handle_with(&request, cwd, extensions, &mut state),
             Err(error) => Some(failure(Value::Null, PARSE_ERROR, format!("the request is not JSON: {error}"))),
         };
         if let Some(response) = response {
@@ -62,7 +133,13 @@ pub(crate) fn serve(
     Ok(())
 }
 
+#[cfg(test)]
 fn handle(request: &Value, cwd: &Path, extensions: &Extensions) -> Option<Value> {
+    let mut state = McpState::default();
+    handle_with(request, cwd, extensions, &mut state)
+}
+
+fn handle_with(request: &Value, cwd: &Path, extensions: &Extensions, state: &mut McpState) -> Option<Value> {
     if !request.is_object() {
         return Some(failure(Value::Null, INVALID_REQUEST, "the request is not a JSON object".to_owned()));
     }
@@ -75,7 +152,7 @@ fn handle(request: &Value, cwd: &Path, extensions: &Extensions) -> Option<Value>
         "initialize" => Ok(initialize()),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools() })),
-        "tools/call" => call(&params, cwd, extensions),
+        "tools/call" => call(&params, cwd, extensions, state),
         other => Err((METHOD_NOT_FOUND, format!("no method named {other}"))),
     };
     Some(match result {
@@ -392,7 +469,7 @@ fn tools() -> Value {
     ])
 }
 
-fn call(params: &Value, cwd: &Path, extensions: &Extensions) -> Result<Value, (i64, String)> {
+fn call(params: &Value, cwd: &Path, extensions: &Extensions, state: &mut McpState) -> Result<Value, (i64, String)> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -404,7 +481,7 @@ fn call(params: &Value, cwd: &Path, extensions: &Extensions) -> Result<Value, (i
     check_arguments(name, &arguments).map_err(|message| (INVALID_PARAMS, message))?;
     let outcome = match name {
         "compositions" => compositions_tool(&arguments, cwd, extensions),
-        "still" => still_tool(&arguments, cwd, extensions),
+        "still" => still_tool(&arguments, cwd, extensions, state),
         "render" => render_tool(&arguments, cwd, extensions),
         "strip" => strip_tool(&arguments, cwd, extensions),
         "check" => check_tool(&arguments, cwd, extensions),
@@ -514,44 +591,215 @@ fn compositions_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> 
     Ok(report::compositions(&entry, &list).to_string())
 }
 
-fn still_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<String, String> {
+fn plain_frame_list(list: &TimeList) -> Option<Vec<u32>> {
+    list.0
+        .iter()
+        .map(|point| match point {
+            TimePoint::At(Offset::Frame(frame)) => Some(*frame),
+            _ => None,
+        })
+        .collect()
+}
+
+fn still_tool(
+    arguments: &Value,
+    cwd: &Path,
+    extensions: &Extensions,
+    state: &mut McpState,
+) -> Result<String, String> {
     let entry = confined(cwd, required_text(arguments, "entry")?, true)?;
     let output = confined(cwd, required_text(arguments, "output")?, false)?;
-    let source = review_source(arguments, cwd, &entry, extensions, 1.0)?;
+    let studio_path = optional_text(arguments, "studio")?.map(|raw| confined(cwd, raw, true)).transpose()?;
+    let composition = optional_text(arguments, "composition")?.map(str::to_owned);
+    let props = props_argument(arguments)?;
+    let requested_scale = optional_scale(arguments)?;
+    let scale_given = arguments.get("scale").is_some_and(|value| !value.is_null());
     let list: TimeList = optional_spec(arguments, "frame")?.unwrap_or_else(|| "0".to_owned()).parse()?;
     let ids = optional_bool(arguments, "ids")?.unwrap_or(false);
     let format = still_format(&output, STILL_QUALITY).map_err(|error| error.to_string())?;
     if ids && format != ImageFormat::Png {
         return Err(format!("`ids` draws on a .png still; got {}", output.display()));
     }
-    let frames = crate::cli::still_frames(&list, &source, None).map_err(|error| error.to_string())?;
-    let mut scale = optional_scale(arguments)?;
-    let mut crop = None;
     let view = optional_text(arguments, "crop")?.map(parse_crop_text).transpose()?;
-    if let Some(area) = view {
-        let meta = Loader::open(&source, source.fps).map_err(|error| error.to_string())?.loaded().meta;
-        if arguments.get("scale").is_none_or(Value::is_null) {
-            scale = crate::cli::zoom_for(area.width, meta.width, meta.height);
-        }
-        crop = Some(crate::cli::zoom_crop(area, scale));
+    let base = StillBaseKey {
+        entry: entry.clone(),
+        composition: composition.clone(),
+        props: props.clone(),
+        studio_path: studio_path.clone(),
+    };
+    if state.still_cache.as_ref().is_some_and(|cached| !cached.is_fresh()) {
+        state.still_cache = None;
     }
+    let plain = plain_frame_list(&list);
+    let same_base = state.still_cache.as_ref().is_some_and(|cached| cached.base == base);
+    let (frames, scale, crop) = if same_base {
+        let (bundle, meta) = {
+            let cached = state.still_cache.as_ref().expect("same_base");
+            (Arc::clone(cached.session.bundle()), cached.session.meta().clone())
+        };
+        let frames = match plain {
+            Some(frames) => unique_in_order(frames),
+            None if !list.uses_scenes() => unique_in_order(
+                list.resolve(&Timeline::new(meta.fps, meta.duration_in_frames, &[]))
+                    .map_err(|error| error.to_string())?,
+            ),
+            None => {
+                let studio =
+                    studio_document_with_meta(studio_path.as_deref(), &meta).map_err(|error| error.to_string())?;
+                let mut source = ReviewSource::new(&entry).with_bundle(Arc::clone(&bundle));
+                source.composition = composition.clone();
+                source.props = props.clone();
+                source.studio = studio;
+                source.extensions = extensions.clone();
+                unique_in_order(timespec::resolve_list(&source, None, &list).map_err(|error| error.to_string())?)
+            }
+        };
+        let mut scale = requested_scale;
+        let mut crop = None;
+        if let Some(area) = view {
+            if !scale_given {
+                scale = crate::cli::zoom_for(area.width, meta.width, meta.height);
+            }
+            crop = Some(crate::cli::zoom_crop(area, scale));
+        }
+        if state.still_cache.as_ref().is_none_or(|cached| cached.scale_bits != scale.to_bits()) {
+            let studio = studio_document_with_meta(studio_path.as_deref(), &meta).map_err(|error| error.to_string())?;
+            let watched = collect_watched_files(&entry, &bundle, studio_path.as_deref());
+            let session = StillSession::open(StillSessionConfig {
+                entry: entry.clone(),
+                bundle: Some(bundle),
+                composition,
+                scale,
+                fps: None,
+                props,
+                motion_blur: None,
+                system_fonts: false,
+                cancel: Cancel::new(),
+                delay_timeout: DriverOptions::default().delay_timeout,
+                extensions: extensions.clone(),
+                renderer: crate::Renderer::Auto,
+                allow_software_gpu: false,
+                studio,
+                initial_frame: frames.iter().min().copied(),
+                crop,
+            })
+            .map_err(|error| error.to_string())?;
+            state.still_cache = Some(CachedStillSession { base, scale_bits: scale.to_bits(), watched, session });
+        }
+        (frames, scale, crop)
+    } else {
+        let bundle = Arc::new(
+            compile_with(
+                &entry,
+                &CompileOptions { extensions: extensions.clone(), studio: true, ..CompileOptions::default() },
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        let studio = match studio_path.as_deref() {
+            Some(path) => {
+                let metas = render::compositions_from_bundle(&bundle).map_err(|error| error.to_string())?;
+                let meta = render::find_composition_meta(&metas, &entry, composition.as_deref())
+                    .map_err(|error| error.to_string())?;
+                studio_document_with_meta(Some(path), meta).map_err(|error| error.to_string())?
+            }
+            None => None,
+        };
+        let (frames, scale, crop) = match (plain, view) {
+            (Some(frames), None) => (unique_in_order(frames), requested_scale, None),
+            (plain, view) => {
+                let mut source = ReviewSource::new(&entry).with_bundle(Arc::clone(&bundle));
+                source.composition = composition.clone();
+                source.props = props.clone();
+                source.studio = studio.clone();
+                source.extensions = extensions.clone();
+                let mut loader = Loader::open_with_bundle(&source, &bundle).map_err(|error| error.to_string())?;
+                let frames = match plain {
+                    Some(frames) => unique_in_order(frames),
+                    None => unique_in_order(
+                        loader.resolve(|timeline| list.resolve(timeline)).map_err(|error| error.to_string())?,
+                    ),
+                };
+                let mut scale = requested_scale;
+                let mut crop = None;
+                if let Some(area) = view {
+                    let meta = loader.loaded().meta;
+                    if !scale_given {
+                        scale = crate::cli::zoom_for(area.width, meta.width, meta.height);
+                    }
+                    crop = Some(crate::cli::zoom_crop(area, scale));
+                }
+                (frames, scale, crop)
+            }
+        };
+        let watched = collect_watched_files(&entry, &bundle, studio_path.as_deref());
+        let session = StillSession::open(StillSessionConfig {
+            entry: entry.clone(),
+            bundle: Some(bundle),
+            composition,
+            scale,
+            fps: None,
+            props,
+            motion_blur: None,
+            system_fonts: false,
+            cancel: Cancel::new(),
+            delay_timeout: DriverOptions::default().delay_timeout,
+            extensions: extensions.clone(),
+            renderer: crate::Renderer::Auto,
+            allow_software_gpu: false,
+            studio,
+            initial_frame: frames.iter().min().copied(),
+            crop,
+        })
+        .map_err(|error| error.to_string())?;
+        state.still_cache = Some(CachedStillSession { base, scale_bits: scale.to_bits(), watched, session });
+        (frames, scale, crop)
+    };
+
     create_parent(&output)?;
-    let mut results = Vec::new();
-    for &frame in &frames {
-        let path = if frames.len() > 1 { crate::cli::numbered(&output, frame) } else { output.clone() };
-        let mut job = StillJob::new(&entry, &path);
-        job.extensions = extensions.clone();
-        job.frame = frame;
-        job.composition = source.composition.clone();
-        job.scale = scale;
-        job.props = source.props.clone();
-        job.studio = source.studio.clone();
-        job.format = format;
-        job.crop = crop;
-        let summary = render_still(&job).map_err(|error| error.to_string())?;
-        let mut line = report::still(&summary);
+    let targets: Vec<StillTarget> = frames
+        .iter()
+        .map(|&frame| StillTarget {
+            frame,
+            output: if frames.len() > 1 { crate::cli::numbered(&output, frame) } else { output.clone() },
+            format,
+            crop,
+            scope: None,
+            capture_list: ids,
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..targets.len()).collect();
+    order.sort_by_key(|&index| (targets[index].frame, index));
+    let mut captures: Vec<Option<render::StillCapture>> = (0..targets.len()).map(|_| None).collect();
+    for index in order {
+        let result = {
+            let cached = state.still_cache.as_mut().expect("cached still session");
+            let result = cached.session.render_frame(&targets[index]);
+            (result, cached.session.is_broken())
+        };
+        match result {
+            (Ok(capture), _) => captures[index] = Some(capture),
+            (Err(error), broken) => {
+                if broken {
+                    state.still_cache = None;
+                }
+                return Err(error.to_string());
+            }
+        }
+    }
+    let mut results = Vec::with_capacity(captures.len());
+    for capture in captures.into_iter().map(|slot| slot.expect("rendered target")) {
+        let mut line = report::still(&capture.summary);
         if ids {
-            let found = review::overlay_ids(&source, frame, &path, view, scale).map_err(|error| error.to_string())?;
+            let list = capture.list.as_ref().expect("display list captured for ids");
+            let found = review::overlay_ids_with_list(
+                capture.meta_width,
+                capture.meta_height,
+                list,
+                &capture.summary.path,
+                view,
+                scale,
+            )
+            .map_err(|error| error.to_string())?;
             line["ids"] = Value::Array(
                 found
                     .iter()
@@ -638,7 +886,7 @@ fn render_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result
     }
     job.subtitles = subtitles_argument(arguments, cwd)?;
     create_parent(&output)?;
-    let summary = render(&job, |_| {}).map_err(|error| error.to_string())?;
+    let summary = render::render(&job, |_| {}).map_err(|error| error.to_string())?;
     Ok(report::render(&summary).to_string())
 }
 
@@ -855,20 +1103,28 @@ pub(crate) fn inspect_composition(source: &ReviewSource, frame: &TimePoint, elem
     if !(scale.is_finite() && scale > 0.0) {
         return Err(Error::invalid(format!("scale must be a positive number, got {scale}")));
     }
+    let bundle = match &source.bundle {
+        Some(bundle) if bundle.studio => Arc::clone(bundle),
+        _ => Arc::new(compile_with(
+            &source.entry,
+            &CompileOptions {
+                extensions: source.extensions.clone(),
+                studio: true,
+                fps: source.fps,
+                ..CompileOptions::default()
+            },
+        )?),
+    };
     let frame = match frame {
-        TimePoint::Scene(..) => Loader::open(source, source.fps)?.resolve(|timeline| frame.resolve(timeline))?,
+        TimePoint::At(Offset::Frame(frame)) => *frame,
+        TimePoint::Scene(..) => {
+            Loader::open_with_bundle(source, &bundle)?.resolve(|timeline| frame.resolve(timeline))?
+        }
         _ => {
-            let meta = Loader::open(source, source.fps)?.loaded().meta;
+            let meta = Loader::open_with_bundle(source, &bundle)?.loaded().meta;
             frame.resolve(&Timeline::new(meta.fps, meta.duration_in_frames, &[]))?
         }
     };
-    let options = CompileOptions {
-        extensions: source.extensions.clone(),
-        studio: true,
-        fps: source.fps,
-        ..CompileOptions::default()
-    };
-    let bundle = compile_with(&source.entry, &options)?;
     let props = props_over_studio(source.studio.as_ref(), source.props.clone());
     let decoders = DecoderKill::default();
     let mut stepper = Stepper::start(
@@ -2057,5 +2313,54 @@ mount(() => <Composition id="main" width={{320}} height={{180}} fps={{30}} durat
             json!([{ "index": 1, "name": "Intro", "start": 0, "end": 5, "startSeconds": 0.0, "endSeconds": 0.2, "depth": 1 }])
         );
         assert_eq!(report["audio"], json!([]));
+    }
+
+    #[test]
+    fn still_tool_reuses_session_and_invalidates_on_source_change() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().canonicalize().expect("canonical");
+        let entry = write_moving_scene(&root, "20");
+        let extensions = Extensions::default();
+        let mut state = McpState::default();
+
+        let call_still = |state: &mut McpState, args: Value| -> Value {
+            let req = request("tools/call", json!({ "name": "still", "arguments": args }));
+            let resp = handle_with(&req, &root, &extensions, state).expect("reply");
+            assert_eq!(resp["result"]["isError"], false, "{resp}");
+            let text = resp["result"]["content"][0]["text"].as_str().expect("text");
+            serde_json::from_str(text).expect("json")
+        };
+
+        let first = call_still(&mut state, json!({ "entry": "video.tsx", "output": "f0.png", "frame": 0 }));
+        assert_eq!(first["frame"], 0);
+        let first_bundle = Arc::clone(state.still_cache.as_ref().expect("cached").session.bundle());
+
+        let second = call_still(&mut state, json!({ "entry": "video.tsx", "output": "f3.png", "frame": 3 }));
+        assert_eq!(second["frame"], 3);
+        let second_bundle = Arc::clone(state.still_cache.as_ref().expect("cached").session.bundle());
+        assert!(Arc::ptr_eq(&first_bundle, &second_bundle), "consecutive still calls reuse the cached session");
+
+        let ref_path = root.join("ref3.png");
+        let mut ref_job = crate::StillJob::new(&entry, &ref_path);
+        ref_job.frame = 3;
+        crate::render_still(&ref_job).expect("render_still");
+        assert_eq!(
+            std::fs::read(root.join("f3.png")).expect("f3"),
+            std::fs::read(&ref_path).expect("ref3"),
+            "cached MCP still matches fresh render_still byte-for-byte"
+        );
+
+        let before = std::fs::read(root.join("f3.png")).expect("before");
+        let updated = std::fs::read_to_string(&entry).expect("source").replace("#101820", "#b91c1c");
+        std::fs::write(&entry, updated).expect("update source");
+        let third = call_still(&mut state, json!({ "entry": "video.tsx", "output": "f3-updated.png", "frame": 3 }));
+        assert_eq!(third["frame"], 3);
+        let third_bundle = Arc::clone(state.still_cache.as_ref().expect("cached").session.bundle());
+        assert!(!Arc::ptr_eq(&second_bundle, &third_bundle), "source edit invalidates cached session");
+        assert_ne!(
+            std::fs::read(root.join("f3-updated.png")).expect("after"),
+            before,
+            "updated source renders new pixels"
+        );
     }
 }

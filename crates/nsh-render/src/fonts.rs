@@ -59,7 +59,7 @@ pub fn bundled_font_files() -> impl Iterator<Item = (&'static str, &'static [u8]
 #[derive(Clone)]
 pub(crate) struct RegisteredFont {
     pub(crate) family: Arc<str>,
-    pub(crate) data: Data,
+    hash: [u8; 32],
     pub(crate) typeface: Typeface,
     drawable: bool,
     has_colour: bool,
@@ -92,11 +92,12 @@ impl FontRegistry {
     }
 
     pub fn register(&self, data: &[u8]) -> Result<(), String> {
-        if self.lock().iter().any(|font| &*font.data == data) {
+        let hash: [u8; 32] = blake3::hash(data).into();
+        if self.lock().iter().any(|font| font.hash == hash) {
             return Ok(());
         }
         let shared = Data::new_copy(data);
-        let Some(typeface) = FontMgr::new().new_from_data(shared.clone(), None) else {
+        let Some(typeface) = FontMgr::new().new_from_data(shared, None) else {
             return Err("not a TrueType or OpenType font".to_owned());
         };
         let family = nsh_core::font_family(data)?;
@@ -108,7 +109,10 @@ impl FontRegistry {
             );
         }
         let mut fonts = self.lock();
-        fonts.push(RegisteredFont { family: family.into(), data: shared, typeface, drawable, has_colour });
+        if fonts.iter().any(|font| font.hash == hash) {
+            return Ok(());
+        }
+        fonts.push(RegisteredFont { family: family.into(), hash, typeface, drawable, has_colour });
         self.version.store(fonts.len() as u32, Ordering::Release);
         Ok(())
     }
@@ -121,21 +125,27 @@ impl FontRegistry {
             .map(|font| (font.family.clone(), font.typeface.clone()))
             .collect();
         let bundled = bundled_faces();
-        let mut prov = svg_provider_for(&registered, &bundled);
+        let mut prov = svg_provider_for(&registered, bundled);
         if self.system_fonts
             && let Ok(text) = std::str::from_utf8(svg_bytes)
         {
-            let installed = FontMgr::new();
-            for family in svg_font_families(text) {
-                if registered.iter().any(|(name, _)| name.eq_ignore_ascii_case(&family))
-                    || bundled.iter().any(|(name, _)| name.eq_ignore_ascii_case(&family))
-                {
-                    continue;
-                }
-                let mut set = installed.match_family(&family);
-                for index in 0..set.count() {
-                    if let Some(face) = set.new_typeface(index) {
-                        prov.register_typeface(face, Some(family.as_str()));
+            let families = svg_font_families(text);
+            let missing: Vec<&str> = families
+                .iter()
+                .map(String::as_str)
+                .filter(|family| {
+                    !registered.iter().any(|(name, _)| name.eq_ignore_ascii_case(family))
+                        && !bundled.iter().any(|(name, _)| name.eq_ignore_ascii_case(family))
+                })
+                .collect();
+            if !missing.is_empty() {
+                let installed = FontMgr::new();
+                for family in missing {
+                    let mut set = installed.match_family(family);
+                    for index in 0..set.count() {
+                        if let Some(face) = set.new_typeface(index) {
+                            prov.register_typeface(face, Some(family));
+                        }
                     }
                 }
             }
@@ -186,12 +196,17 @@ const OUTLINE_FAMILY: &str = "outlined";
 impl FontRegistry {
     pub(crate) fn face_for(&self, version: u32, family: &str, style: FontStyle, character: char) -> Option<Typeface> {
         let (weight, slant) = (*style.weight() as f32, style.slant());
-        let registered = self.range(0, version as usize).into_iter().map(|font| (font.family, font.typeface));
-        let faces: Vec<(Arc<str>, Typeface)> = registered.chain(bundled_faces()).collect();
+        let registered = self.range(0, version as usize);
+        let bundled = bundled_faces();
         let draws = |face: &Typeface| face.unichar_to_glyph(character as Unichar) != 0;
         let named = |family: &str| -> Vec<Typeface> {
-            let own = faces.iter().filter(|(name, _)| name.eq_ignore_ascii_case(family));
-            own.map(|(_, face)| face.clone()).collect()
+            registered
+                .iter()
+                .map(|font| (&font.family, &font.typeface))
+                .chain(bundled.iter().map(|(name, face)| (name, face)))
+                .filter(|(name, _)| name.eq_ignore_ascii_case(family))
+                .map(|(_, face)| face.clone())
+                .collect()
         };
         let own = named(family);
         let installed = self.system_fonts.then(FontMgr::new);
@@ -206,7 +221,14 @@ impl FontRegistry {
         drawn(own)
             .or_else(|| system.filter(draws))
             .or_else(|| drawn(named(DEFAULT_FONT_FAMILY)))
-            .or_else(|| faces.iter().map(|(_, face)| face).find(|face| draws(face)).cloned())
+            .or_else(|| {
+                registered
+                    .iter()
+                    .map(|font| &font.typeface)
+                    .chain(bundled.iter().map(|(_, face)| face))
+                    .find(|face| draws(face))
+                    .cloned()
+            })
             .or_else(|| installed?.match_family_style_character(family, style, &[], character as Unichar))
     }
 
@@ -266,8 +288,8 @@ impl FontRegistry {
             .map(|font| font.typeface.clone())
             .collect();
         if !faces.is_empty() {
-            let bundled = bundled_faces().into_iter().filter(|(name, _)| name.eq_ignore_ascii_case(family));
-            faces.extend(bundled.map(|(_, face)| face));
+            let bundled = bundled_faces().iter().filter(|(name, _)| name.eq_ignore_ascii_case(family));
+            faces.extend(bundled.map(|(_, face)| face.clone()));
             return closest_face(faces, f32::from(weight), Slant::Upright)
                 .ok_or_else(|| format!("{family} has no usable face"));
         }
@@ -368,12 +390,27 @@ fn flatten(path: &Path, scale: f32, contours: &mut Vec<Vec<[f32; 2]>>) {
                 last = place(points[1], scale);
                 current.push(last);
             }
-            PathVerb::Quad | PathVerb::Conic => {
+            PathVerb::Quad => {
                 let (control, end) = (place(points[1], scale), place(points[2], scale));
                 for step in 1..=CURVE_STEPS {
                     let t = step as f32 / CURVE_STEPS as f32;
                     let u = 1.0 - t;
                     current.push(blend(&[(u * u, last), (2.0 * u * t, control), (t * t, end)]));
+                }
+                last = end;
+            }
+            PathVerb::Conic => {
+                let (control, end) = (place(points[1], scale), place(points[2], scale));
+                let weight = record.conic_weight();
+                for step in 1..=CURVE_STEPS {
+                    let t = step as f32 / CURVE_STEPS as f32;
+                    let u = 1.0 - t;
+                    let w0 = u * u;
+                    let w1 = 2.0 * weight * u * t;
+                    let w2 = t * t;
+                    let denom = w0 + w1 + w2;
+                    let inv = if denom > 0.0 { 1.0 / denom } else { 1.0 };
+                    current.push(blend(&[(w0 * inv, last), (w1 * inv, control), (w2 * inv, end)]));
                 }
                 last = end;
             }
@@ -428,14 +465,14 @@ enum Entry {
 }
 
 pub(crate) struct FontSet {
-    collection: FontCollection,
+    collection: OnceCell<FontCollection>,
     version: u32,
     registered: Vec<Arc<str>>,
     faces: Vec<(Arc<str>, Typeface)>,
-    bundled: Vec<(Arc<str>, Typeface)>,
+    bundled: &'static [(Arc<str>, Typeface)],
     weight_axis: Vec<(Arc<str>, Weight)>,
     colour: Vec<Arc<str>>,
-    installed: Option<FontMgr>,
+    system: bool,
     inter: Arc<str>,
     mono: Arc<str>,
     serif: Arc<str>,
@@ -449,21 +486,15 @@ pub(crate) struct FontSet {
 
 impl FontSet {
     pub(crate) fn new(system: bool) -> Self {
-        Self::with_installed(system.then(FontMgr::new))
-    }
-
-    fn with_installed(installed: Option<FontMgr>) -> Self {
-        let bundled = bundled_faces();
-        let collection = collection(&provider(&[], &bundled), installed.as_ref());
         Self {
-            collection,
+            collection: OnceCell::new(),
             version: 0,
             registered: Vec::new(),
             faces: Vec::new(),
-            bundled,
+            bundled: bundled_faces(),
             weight_axis: Vec::new(),
             colour: Vec::new(),
-            installed,
+            system,
             inter: Arc::from(DEFAULT_FONT_FAMILY),
             mono: Arc::from(MONOSPACE_FONT_FAMILY),
             serif: Arc::from(SERIF_FONT_FAMILY),
@@ -476,25 +507,35 @@ impl FontSet {
     }
 
     pub(crate) fn collection(&self) -> &FontCollection {
-        &self.collection
+        self.collection.get_or_init(|| {
+            let installed = self.system.then(|| self.system_fallback.get_or_init(FontMgr::new));
+            collection(&provider(&self.faces, self.bundled), installed)
+        })
     }
 
     pub(crate) fn svg_font_mgr_for(&self, svg_bytes: &[u8]) -> FontMgr {
-        let Some(installed) = &self.installed else {
+        if !self.system {
             return self.svg_mgr.get_or_init(|| FontMgr::from(self.svg_provider())).clone();
-        };
+        }
         let mut prov = self.svg_provider();
         if let Ok(text) = std::str::from_utf8(svg_bytes) {
-            for family in svg_font_families(text) {
-                if self.faces.iter().any(|(name, _)| name.eq_ignore_ascii_case(&family))
-                    || self.bundled.iter().any(|(name, _)| name.eq_ignore_ascii_case(&family))
-                {
-                    continue;
-                }
-                let mut set = installed.match_family(&family);
-                for index in 0..set.count() {
-                    if let Some(face) = set.new_typeface(index) {
-                        prov.register_typeface(face, Some(family.as_str()));
+            let families = svg_font_families(text);
+            let missing: Vec<&str> = families
+                .iter()
+                .map(String::as_str)
+                .filter(|family| {
+                    !self.faces.iter().any(|(name, _)| name.eq_ignore_ascii_case(family))
+                        && !self.bundled.iter().any(|(name, _)| name.eq_ignore_ascii_case(family))
+                })
+                .collect();
+            if !missing.is_empty() {
+                let installed = self.system_fallback.get_or_init(FontMgr::new);
+                for family in missing {
+                    let mut set = installed.match_family(family);
+                    for index in 0..set.count() {
+                        if let Some(face) = set.new_typeface(index) {
+                            prov.register_typeface(face, Some(family));
+                        }
                     }
                 }
             }
@@ -507,18 +548,18 @@ impl FontSet {
     }
 
     fn svg_provider(&self) -> TypefaceFontProvider {
-        svg_provider_for(&self.faces, &self.bundled)
+        svg_provider_for(&self.faces, self.bundled)
     }
 
     pub(crate) fn fallback_collection(&self) -> &FontCollection {
         self.fallback.get_or_init(|| {
             let system = self.system_fallback.get_or_init(FontMgr::new);
-            collection(&provider(&self.faces, &self.bundled), Some(system))
+            collection(&provider(&self.faces, self.bundled), Some(system))
         })
     }
 
     pub(crate) fn uncovered_char(&self, text: &str) -> Option<char> {
-        if self.installed.is_some() || text.is_ascii() {
+        if self.system || text.is_ascii() {
             return None;
         }
         text.chars().find(|&c| !is_ignorable(c) && !self.covers(c))
@@ -534,7 +575,7 @@ impl FontSet {
         if let Some(covers) = cached {
             return covers;
         }
-        let covers = self.faces.iter().chain(&self.bundled).any(|(_, face)| face.unichar_to_glyph(c as Unichar) != 0);
+        let covers = self.faces.iter().chain(self.bundled).any(|(_, face)| face.unichar_to_glyph(c as Unichar) != 0);
         self.covered.borrow_mut().insert(c, covers);
         covers
     }
@@ -544,7 +585,7 @@ impl FontSet {
             return false;
         }
         if version < self.version {
-            *self = Self::with_installed(self.installed.clone());
+            *self = Self::new(self.system);
         }
         for font in registry.range(self.version as usize, version as usize).into_iter().filter(|font| font.drawable) {
             let typeface = font.typeface;
@@ -565,10 +606,10 @@ impl FontSet {
         }
         self.version = version;
         self.resolved.get_mut().clear();
+        self.collection.take();
         self.fallback.take();
         self.svg_mgr.take();
         self.covered.get_mut().clear();
-        self.collection = collection(&provider(&self.faces, &self.bundled), self.installed.as_ref());
         true
     }
 
@@ -642,7 +683,10 @@ impl FontSet {
         if name.eq_ignore_ascii_case(MONOSPACE_FONT_FAMILY) {
             return Some(self.mono.clone());
         }
-        let face = self.installed.as_ref()?.match_family_style(name, FontStyle::normal())?;
+        if !self.system {
+            return None;
+        }
+        let face = self.system_fallback.get_or_init(FontMgr::new).match_family_style(name, FontStyle::normal())?;
         let family = face.family_name();
         // why: Skia's system manager answers an unknown name with a substitute family.
         if family.eq_ignore_ascii_case(name) { Some(Arc::from(family)) } else { None }
@@ -734,27 +778,25 @@ fn push_unique(families: &mut Vec<Arc<str>>, family: &Arc<str>) {
     }
 }
 
-fn bundled_faces() -> Vec<(Arc<str>, Typeface)> {
+fn bundled_faces() -> &'static [(Arc<str>, Typeface)] {
     static FACES: std::sync::OnceLock<Vec<(Arc<str>, Typeface)>> = std::sync::OnceLock::new();
-    FACES
-        .get_or_init(|| {
-            let manager = FontMgr::new();
-            BUNDLED
-                .into_iter()
-                .map(|(family, bytes)| {
-                    let face = manager.new_from_bytes(bytes, None).expect("bundled face is a valid font");
-                    (Arc::from(family), face)
-                })
-                .collect()
-        })
-        .clone()
+    FACES.get_or_init(|| {
+        let manager = FontMgr::new();
+        BUNDLED
+            .into_iter()
+            .map(|(family, bytes)| {
+                let face = manager.new_from_bytes(bytes, None).expect("bundled face is a valid font");
+                (Arc::from(family), face)
+            })
+            .collect()
+    })
 }
 
 fn bundled_upright_face(family: &str, weight: u16) -> Option<Typeface> {
     let mut upright: Vec<(i32, Typeface)> = bundled_faces()
-        .into_iter()
+        .iter()
         .filter(|(name, face)| name.eq_ignore_ascii_case(family) && face.font_style().slant() == Slant::Upright)
-        .map(|(_, face)| (*face.font_style().weight(), face))
+        .map(|(_, face)| (*face.font_style().weight(), face.clone()))
         .collect();
     upright.sort_by_key(|(face_weight, _)| *face_weight);
     let lightest = upright.first()?.1.clone();
@@ -812,7 +854,7 @@ mod tests {
 
     #[test]
     fn bundled_faces_are_parsed_once_and_shared() {
-        let ids = |faces: Vec<(Arc<str>, Typeface)>| faces.iter().map(|(_, face)| face.unique_id()).collect::<Vec<_>>();
+        let ids = |faces: &[(Arc<str>, Typeface)]| faces.iter().map(|(_, face)| face.unique_id()).collect::<Vec<_>>();
         assert_eq!(ids(bundled_faces()), ids(bundled_faces()));
     }
 
@@ -854,10 +896,35 @@ mod tests {
         set.sync(&registry, 0);
         assert!(set.faces.is_empty());
         assert!(set.registered.is_empty());
-        assert!(set.installed.is_some());
+        assert!(set.system);
         set.sync(&registry, 1);
         assert_eq!(set.faces.len(), 1);
-        assert!(set.installed.is_some());
+        assert!(set.system);
+    }
+
+    #[test]
+    fn font_set_defers_system_font_manager_until_lookup() {
+        let set = FontSet::new(true);
+        assert!(set.system_fallback.get().is_none());
+        assert!(set.collection.get().is_none());
+        assert_eq!(&*set.resolved(Some("Inter")).families[0], DEFAULT_FONT_FAMILY);
+        assert!(set.system_fallback.get().is_none());
+        let _ = set.collection();
+        assert!(set.system_fallback.get().is_some());
+    }
+
+    #[test]
+    fn flatten_evaluates_conic_curves_with_their_weight() {
+        let mut builder = skia_safe::PathBuilder::new();
+        builder.move_to((1.0, 0.0));
+        builder.conic_to((1.0, 1.0), (0.0, 1.0), std::f32::consts::FRAC_1_SQRT_2);
+        let path = builder.detach();
+        let mut contours = Vec::new();
+        flatten(&path, 1.0, &mut contours);
+        assert_eq!(contours.len(), 1);
+        let mid = contours[0][CURVE_STEPS as usize / 2];
+        let radius_sq = mid[0] * mid[0] + mid[1] * mid[1];
+        assert!((radius_sq - 1.0).abs() < 1e-4, "midpoint {mid:?} should lie on unit circle, r^2={radius_sq}");
     }
 
     #[test]

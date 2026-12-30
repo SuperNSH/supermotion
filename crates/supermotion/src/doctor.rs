@@ -1,12 +1,15 @@
 use std::{
     collections::BTreeSet,
     path::PathBuf,
+    pin::pin,
     process::{Command, Stdio},
-    thread,
+    sync::Arc,
+    task::{Context, Poll, Wake, Waker},
+    thread::{self, Thread},
 };
 
 use nsh_media::{ffmpeg_binary, ffprobe_binary};
-use nsh_render::{GpuAdapterInfo, SharedGpuContext};
+use nsh_render::{GpuAdapterInfo, NO_ADAPTER};
 
 use crate::{prep, voice};
 
@@ -52,8 +55,37 @@ impl Check {
 }
 
 pub(crate) fn run() -> Vec<Check> {
-    let ffmpeg = version_line(&ffmpeg_binary());
-    let ffprobe = version_line(&ffprobe_binary());
+    nsh_render::prepare_vulkan_icd();
+    let (ffmpeg, ffprobe, encoders_listing, filters_listing, gpu, speech, transcribe) = thread::scope(|scope| {
+        let ffmpeg = scope.spawn(|| version_line(&ffmpeg_binary()));
+        let ffprobe = scope.spawn(|| version_line(&ffprobe_binary()));
+        let encoders = scope.spawn(probe_encoders_listing);
+        let filters = scope.spawn(probe_filters_listing);
+        let gpu = scope.spawn(gpu_check);
+        let voice_tools = scope.spawn(|| (speech_check(), transcribe_check()));
+        let ffmpeg = ffmpeg.join().unwrap_or(None);
+        let ffprobe = ffprobe.join().unwrap_or(None);
+        let encoders = encoders.join().unwrap_or_default();
+        let filters = filters.join().unwrap_or_default();
+        let gpu = gpu.join().unwrap_or_else(|_| Check::new("gpu", Status::Warn, "GPU probe panicked"));
+        let (speech, transcribe) = voice_tools.join().unwrap_or_else(|_| {
+            (
+                Check::new("speech", Status::Warn, "speech probe panicked"),
+                Check::new("transcribe", Status::Warn, "transcribe probe panicked"),
+            )
+        });
+        (ffmpeg, ffprobe, encoders, filters, gpu, speech, transcribe)
+    });
+    let encoders = if ffmpeg.is_some() {
+        encoders_summary(&encoders_listing)
+    } else {
+        Check::new("encoders", WITHOUT_FFMPEG, "ffmpeg is needed to list its encoders")
+    };
+    let filters = if ffmpeg.is_some() {
+        filters_summary(&filters_listing)
+    } else {
+        Check::new("prep filters", WITHOUT_FFMPEG, "ffmpeg is needed by prep")
+    };
     vec![
         ffmpeg_check(ffmpeg.as_deref()),
         match &ffprobe {
@@ -64,14 +96,14 @@ pub(crate) fn run() -> Vec<Check> {
                 format!("{} did not run: install ffprobe or set FFPROBE", ffprobe_binary()),
             ),
         },
-        encoders_check(ffmpeg.is_some()),
-        filters_check(ffmpeg.is_some()),
+        encoders,
+        filters,
         native_check(),
         fonts_check(),
-        gpu_check(),
+        gpu,
         painters_check(),
-        speech_check(),
-        transcribe_check(),
+        speech,
+        transcribe,
     ]
 }
 
@@ -113,18 +145,14 @@ fn parse_ffmpeg_version(line: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-fn encoders_check(ffmpeg_runs: bool) -> Check {
-    if !ffmpeg_runs {
-        return Check::new("encoders", WITHOUT_FFMPEG, "ffmpeg is needed to list its encoders");
-    }
-    let listing = Command::new(ffmpeg_binary())
+fn probe_encoders_listing() -> String {
+    Command::new(ffmpeg_binary())
         .args(["-hide_banner", "-encoders"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-        .unwrap_or_default();
-    encoders_summary(&listing)
+        .unwrap_or_default()
 }
 
 fn encoders_summary(listing: &str) -> Check {
@@ -151,18 +179,18 @@ fn encoders_summary(listing: &str) -> Check {
     }
 }
 
-fn filters_check(ffmpeg_runs: bool) -> Check {
-    if !ffmpeg_runs {
-        return Check::new("prep filters", WITHOUT_FFMPEG, "ffmpeg is needed by prep");
-    }
-    let listing = Command::new(ffmpeg_binary())
+fn probe_filters_listing() -> String {
+    Command::new(ffmpeg_binary())
         .args(["-hide_banner", "-filters"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-        .unwrap_or_default();
-    let available = prep::filter_names(&listing);
+        .unwrap_or_default()
+}
+
+fn filters_summary(listing: &str) -> Check {
+    let available = prep::filter_names(listing);
     let missing: Vec<&str> = prep::FILTERS.into_iter().filter(|name| !available.contains(name)).collect();
     if missing.is_empty() {
         Check::new("prep filters", Status::Ok, prep::FILTERS.join(", "))
@@ -232,8 +260,81 @@ fn font_directories() -> Vec<PathBuf> {
     dirs
 }
 
+struct ThreadWaker(Thread);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(value) => return value,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
+fn gpu_backend_order() -> Vec<wgpu::Backends> {
+    if cfg!(target_os = "linux") {
+        vec![wgpu::Backends::VULKAN, wgpu::Backends::GL, wgpu::Backends::PRIMARY]
+    } else if cfg!(windows) {
+        vec![wgpu::Backends::VULKAN, wgpu::Backends::DX12, wgpu::Backends::PRIMARY | wgpu::Backends::GL]
+    } else if cfg!(target_os = "macos") {
+        vec![wgpu::Backends::METAL, wgpu::Backends::PRIMARY | wgpu::Backends::GL]
+    } else {
+        vec![wgpu::Backends::PRIMARY | wgpu::Backends::GL]
+    }
+}
+
+fn adapter_rank(device_type: wgpu::DeviceType) -> u8 {
+    match device_type {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::VirtualGpu => 2,
+        wgpu::DeviceType::Other => 3,
+        wgpu::DeviceType::Cpu => 4,
+    }
+}
+
+fn probe_gpu_adapter() -> Result<GpuAdapterInfo, String> {
+    nsh_render::prepare_vulkan_icd();
+    let order = gpu_backend_order();
+    let mut last = NO_ADAPTER.to_owned();
+    for (index, &backends) in order.iter().enumerate() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            flags: wgpu::InstanceFlags::DISCARD_HAL_LABELS.with_env(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapters = block_on(instance.enumerate_adapters(backends));
+        let infos: Vec<wgpu::AdapterInfo> = adapters.iter().map(wgpu::Adapter::get_info).collect();
+        let allow_cpu = index + 1 == order.len();
+        if let Some(best) = infos
+            .iter()
+            .filter(|info| allow_cpu || info.device_type != wgpu::DeviceType::Cpu)
+            .min_by_key(|info| adapter_rank(info.device_type))
+        {
+            return Ok(GpuAdapterInfo::from_wgpu(best));
+        }
+        if adapters.is_empty() && last == NO_ADAPTER {
+            last = format!("{NO_ADAPTER} (no adapter on {backends:?})");
+        }
+    }
+    Err(last)
+}
+
 fn gpu_check() -> Check {
-    gpu_check_from(SharedGpuContext::get().map(SharedGpuContext::adapter_info))
+    gpu_check_from(probe_gpu_adapter())
 }
 
 fn gpu_check_from(result: Result<GpuAdapterInfo, String>) -> Check {

@@ -21,7 +21,7 @@ use nsh_engine::{EngineConfig, EngineControl, EnvironmentPins, HostChannel, Loca
 use nsh_media::{
     Compress, Duck, Effects, EqBand, EqKind, LoopCurve, MAX_PLAYBACK_RATE, MIN_PLAYBACK_RATE, Reverb, USER_LOG_TARGET,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 
 use crate::{
@@ -315,7 +315,7 @@ impl MountSink for Sink {
 
     fn request_frame(&self) {
         self.frame_requests.fetch_add(1, Ordering::Relaxed);
-        self.frame_wanted.store(true, Ordering::Relaxed);
+        self.frame_wanted.store(true, Ordering::Release);
     }
 
     fn report_error(&self, message: &str) {
@@ -372,6 +372,7 @@ pub struct Driver<M: TextEngine + 'static> {
     due_known: bool,
     animator: Animator,
     pending: Vec<MountBatch>,
+    scratch_batches: Vec<MountBatch>,
     options: DriverOptions,
     ready_hook: Option<Box<dyn Fn() -> bool + Send + 'static>>,
     given_props: BTreeSet<String>,
@@ -384,6 +385,7 @@ pub struct Driver<M: TextEngine + 'static> {
     steps: u32,
     typeset_layouts: u64,
     live_texts: FxHashSet<NodeId>,
+    border_widths: FxHashMap<NodeId, Edges<Points>>,
     has_dynamic_layout: bool,
     text_touched: bool,
     capturing_step: bool,
@@ -395,23 +397,72 @@ pub struct Driver<M: TextEngine + 'static> {
     timeline_fast_path_steps: u64,
     #[cfg(test)]
     work_counts_calls: u64,
+    work_counts_slot: Arc<Mutex<Option<nsh_core::WorkCounts>>>,
     settling: Arc<SettleState>,
 }
 
-#[derive(Default)]
 struct SettleState {
+    base: Instant,
     idle: AtomicBool,
     answered: AtomicBool,
     advanced: AtomicBool,
-    due: Mutex<Option<Instant>>,
+    due_present: AtomicBool,
+    due_negative: AtomicBool,
+    due_nanos: AtomicU64,
+}
+
+impl Default for SettleState {
+    fn default() -> Self {
+        Self::new(Instant::now())
+    }
 }
 
 impl SettleState {
+    fn new(base: Instant) -> Self {
+        Self {
+            base,
+            idle: AtomicBool::new(false),
+            answered: AtomicBool::new(false),
+            advanced: AtomicBool::new(false),
+            due_present: AtomicBool::new(false),
+            due_negative: AtomicBool::new(false),
+            due_nanos: AtomicU64::new(0),
+        }
+    }
+
     fn reset(&self) {
-        self.idle.store(false, Ordering::SeqCst);
-        self.answered.store(false, Ordering::SeqCst);
-        self.advanced.store(false, Ordering::SeqCst);
-        *lock(&self.due) = None;
+        self.idle.store(false, Ordering::Release);
+        self.answered.store(false, Ordering::Release);
+        self.advanced.store(false, Ordering::Release);
+        self.due_present.store(false, Ordering::Release);
+    }
+
+    fn store_due(&self, next: Option<Instant>) {
+        let Some(at) = next else {
+            self.due_present.store(false, Ordering::Release);
+            return;
+        };
+        let (negative, delta) = if at >= self.base {
+            (false, at.duration_since(self.base))
+        } else {
+            (true, self.base.duration_since(at))
+        };
+        let nanos = u64::try_from(delta.as_nanos()).unwrap_or(u64::MAX);
+        self.due_negative.store(negative, Ordering::Relaxed);
+        self.due_nanos.store(nanos, Ordering::Relaxed);
+        self.due_present.store(true, Ordering::Release);
+    }
+
+    fn load_due(&self) -> Option<Instant> {
+        if !self.due_present.load(Ordering::Acquire) {
+            return None;
+        }
+        let nanos = Duration::from_nanos(self.due_nanos.load(Ordering::Relaxed));
+        if self.due_negative.load(Ordering::Relaxed) {
+            self.base.checked_sub(nanos)
+        } else {
+            self.base.checked_add(nanos)
+        }
     }
 }
 
@@ -606,6 +657,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             due_known: false,
             animator: Animator::default(),
             pending: Vec::new(),
+            scratch_batches: Vec::new(),
             options,
             ready_hook: None,
             given_props: BTreeSet::new(),
@@ -618,6 +670,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             steps: 0,
             typeset_layouts: 0,
             live_texts: FxHashSet::default(),
+            border_widths: FxHashMap::default(),
             has_dynamic_layout,
             text_touched: false,
             capturing_step: false,
@@ -629,7 +682,8 @@ impl<M: TextEngine + 'static> Driver<M> {
             timeline_fast_path_steps: 0,
             #[cfg(test)]
             work_counts_calls: 0,
-            settling: Arc::default(),
+            work_counts_slot: Arc::new(Mutex::new(None)),
+            settling: Arc::new(SettleState::new(epoch)),
         };
         driver.settle()?;
         if driver.drain()? {
@@ -932,6 +986,18 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     pub fn step_at(&mut self, frame: u32, offset: f64) -> Result<FrameOutput, Error> {
+        let mut batches = Vec::new();
+        let time = self.step_at_into(frame, offset, &mut batches)?;
+        Ok(FrameOutput { frame, time, batches })
+    }
+
+    pub(crate) fn step_at_into(
+        &mut self,
+        frame: u32,
+        offset: f64,
+        out: &mut Vec<MountBatch>,
+    ) -> Result<f64, Error> {
+        out.clear();
         if self.selected.is_none() {
             self.select(None)?;
         }
@@ -947,9 +1013,9 @@ impl<M: TextEngine + 'static> Driver<M> {
                 "sub-frame {offset} of frame {frame} must follow the frame's own step, in increasing offset"
             )));
         }
-        let meta = self.selected.as_ref().expect("selected").clone();
         let position = f64::from(frame) + offset;
-        let time = position / meta.fps;
+        let fps = self.selected.as_ref().expect("selected").fps;
+        let time = position / fps;
         if !self.kit.is_audio_pass()
             && self.pending.is_empty()
             && self.live_texts.is_empty()
@@ -958,7 +1024,8 @@ impl<M: TextEngine + 'static> Driver<M> {
             && !self.animated_inline_svg.load(Ordering::Acquire)
             && self.ready_hook.is_none()
             && self.next_due.is_none()
-            && let Some(batches) = self.timeline_state.synthesize_if_verified(position, &meta)
+            && let Some(meta) = self.selected.as_ref()
+            && self.timeline_state.synthesize_into_if_verified(position, meta, out)
         {
             self.frame_now = position;
             self.sub_offset = offset;
@@ -967,7 +1034,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             }
             self.steps += 1;
             self.timeline_fast_path_steps += 1;
-            return Ok(FrameOutput { frame, time, batches });
+            return Ok(time);
         }
         self.frame_now = position;
         if position > 0.0 {
@@ -980,24 +1047,33 @@ impl<M: TextEngine + 'static> Driver<M> {
         let event = if offset == 0.0 { json!(frame) } else { json!(position) };
         self.host.send(FRAME_EVENT, event).map_err(Error::engine)?;
         self.due_known = false;
-        self.control.frame();
-        self.sink.frame_wanted.store(false, Ordering::Relaxed);
-        self.settle_ready()?;
+        let had_frame_request = self.sink.frame_wanted.swap(false, Ordering::AcqRel);
+        if had_frame_request {
+            self.control.frame();
+        }
+        let frame_sent = self.settle_ready()?;
+        if !had_frame_request && !frame_sent && self.sink.frame_wanted.swap(false, Ordering::AcqRel) {
+            self.due_known = false;
+            self.control.frame();
+            let _ = self.settle_ready()?;
+        }
         self.tick(time)?;
         self.typeset_afresh()?;
         self.capturing_step = false;
         if observe_timeline {
             let updates = std::mem::take(&mut self.step_style_updates);
             let non_style = self.step_items_non_style;
-            self.timeline_state.record_probe(position, &meta, non_style, updates);
+            if let Some(meta) = self.selected.as_ref() {
+                self.timeline_state.record_probe(position, meta, non_style, updates);
+            }
         }
-        let batches = std::mem::take(&mut self.pending);
+        std::mem::swap(&mut self.pending, out);
         self.sub_offset = offset;
         if offset == 0.0 {
             self.next_frame = frame + 1;
         }
         self.steps += 1;
-        Ok(FrameOutput { frame, time, batches })
+        Ok(time)
     }
 
     pub(crate) fn step_audio_frame(&mut self, frame: u32, advance_clock: bool) -> Result<(), Error> {
@@ -1054,7 +1130,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
         self.due_known = false;
         self.control.animations_finished(finished);
-        self.settle_ready()
+        self.settle_ready().map(|_| ())
     }
 
     pub fn report_scroll(&mut self, id: u32, offset: Point<Points>, applied: u32) {
@@ -1111,11 +1187,13 @@ impl<M: TextEngine + 'static> Driver<M> {
         {
             self.work_counts_calls += 1;
         }
-        let counts = Arc::new(Mutex::new(None));
-        let answer = Arc::clone(&counts);
+        *lock(&self.work_counts_slot) = None;
+        let answer = Arc::clone(&self.work_counts_slot);
         self.control.work_counts(move |work| *lock(&answer) = Some(work));
         self.engine.pump();
-        lock(&counts).take().ok_or_else(|| Error::engine("the engine stopped before it could count its work"))
+        lock(&self.work_counts_slot)
+            .take()
+            .ok_or_else(|| Error::engine("the engine stopped before it could count its work"))
     }
 
     #[cfg(test)]
@@ -1142,9 +1220,9 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.due_known = false;
         self.settling.reset();
         let state = Arc::clone(&self.settling);
-        self.control.advance_clock(by, move || state.advanced.store(true, Ordering::SeqCst));
+        self.control.advance_clock(by, move || state.advanced.store(true, Ordering::Release));
         self.engine.pump();
-        if !self.settling.advanced.load(Ordering::SeqCst) {
+        if !self.settling.advanced.load(Ordering::Acquire) {
             return Err(Error::engine("the engine stopped before it could move the clock"));
         }
         Ok(())
@@ -1160,18 +1238,18 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.due_known = false;
             let state = Arc::clone(&self.settling);
             self.control.flush_until_due(move |is_idle, next, _reading| {
-                state.answered.store(true, Ordering::SeqCst);
-                *lock(&state.due) = next;
-                state.idle.store(is_idle, Ordering::SeqCst);
+                state.store_due(next);
+                state.idle.store(is_idle, Ordering::Release);
+                state.answered.store(true, Ordering::Release);
             });
             // why: nsh-engine's pump returns the next deadline only on the system clock; a manual clock's comes from flush_until_due.
             self.engine.pump();
-            if !self.settling.answered.load(Ordering::SeqCst) {
+            if !self.settling.answered.load(Ordering::Acquire) {
                 return Err(Error::engine("the engine stopped before it could flush"));
             }
-            if self.settling.idle.load(Ordering::SeqCst) {
+            if self.settling.idle.load(Ordering::Acquire) {
                 self.report_errors()?;
-                let due = *lock(&self.settling.due);
+                let due = self.settling.load_due();
                 self.next_due = due;
                 self.due_known = true;
                 return Ok(due);
@@ -1183,8 +1261,9 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
     }
 
-    fn settle_ready(&mut self) -> Result<(), Error> {
+    fn settle_ready(&mut self) -> Result<bool, Error> {
         let started = Instant::now();
+        let mut frame_sent = false;
         loop {
             self.check_cancel()?;
             let due = self.settle()?;
@@ -1194,16 +1273,17 @@ impl<M: TextEngine + 'static> Driver<M> {
             let busy = self.has_delays.load(Ordering::Acquire);
             let hook_ready = self.ready_hook.as_ref().is_none_or(|hook| hook());
             if !busy && hook_ready {
-                return Ok(());
+                return Ok(frame_sent);
             }
             let elapsed = started.elapsed();
             if elapsed >= self.options.delay_timeout {
                 let labels = self.pending_delays();
                 return Err(Error::DelayRenderTimeout { labels, waited: elapsed });
             }
-            if busy && self.sink.frame_wanted.swap(false, Ordering::Relaxed) {
+            if busy && self.sink.frame_wanted.swap(false, Ordering::AcqRel) {
                 self.due_known = false;
                 self.control.frame();
+                frame_sent = true;
                 continue;
             }
             if busy {
@@ -1236,8 +1316,12 @@ impl<M: TextEngine + 'static> Driver<M> {
     fn drain(&mut self) -> Result<bool, Error> {
         let mut canvas_renders = Vec::new();
         if self.sink.has_batches.swap(false, Ordering::AcqRel) {
-            let mut batches = std::mem::take(&mut *lock(&self.sink.batches));
-            for batch in &batches {
+            self.scratch_batches.clear();
+            {
+                let mut sink_batches = lock(&self.sink.batches);
+                std::mem::swap(&mut *sink_batches, &mut self.scratch_batches);
+            }
+            for batch in &self.scratch_batches {
                 for item in &batch.items {
                     if self.options.track_animations {
                         self.animator.apply(item);
@@ -1252,6 +1336,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                             }
                         }
                         MountItem::Delete { id } => {
+                            self.border_widths.remove(id);
                             if self.live_texts.remove(id) || !self.live_texts.is_empty() {
                                 self.text_touched = true;
                             }
@@ -1268,7 +1353,12 @@ impl<M: TextEngine + 'static> Driver<M> {
                             }
                         }
                         MountItem::ViewStyle { id, style } => {
-                            if self.live_texts.contains(id) {
+                            let borders_changed = if style.borders.widths == Edges::default() {
+                                self.border_widths.remove(id).is_some()
+                            } else {
+                                self.border_widths.insert(*id, style.borders.widths) != Some(style.borders.widths)
+                            };
+                            if borders_changed && !self.live_texts.is_empty() {
                                 self.text_touched = true;
                             }
                             if !self.capturing_step && self.timeline_state.is_observing() {
@@ -1303,7 +1393,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                     }
                 }
             }
-            self.pending.append(&mut batches);
+            self.pending.append(&mut self.scratch_batches);
         }
         let replied = !canvas_renders.is_empty();
         for (id, drawing, width, height, scale, format) in canvas_renders {
@@ -2429,32 +2519,35 @@ pub(crate) mod timeline {
     }
 
     pub(crate) fn bundle_has_dynamic_layout(bundle: &Bundle) -> bool {
-        let regions = crate::render::user_code_regions(bundle);
-        if regions.is_empty() {
+        *bundle.analysis.has_dynamic_layout.get_or_init(|| compute_bundle_has_dynamic_layout(bundle))
+    }
+
+    fn compute_bundle_has_dynamic_layout(bundle: &Bundle) -> bool {
+        let code = bundle.code();
+        let ranges = bundle.user_region_ranges();
+        if ranges.is_empty() {
             return true;
         }
-        let mut imports = BundleImports::from_code(bundle.code());
+        let mut imports = BundleImports::from_code(code);
         let mut local_decls = FxHashSet::default();
-        for region in &regions {
-            let allocator = oxc::allocator::Allocator::default();
+        let allocator = oxc::allocator::Allocator::default();
+        let mut programs = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let region = &code[range.clone()];
             let parsed = oxc::parser::Parser::new(&allocator, region, oxc::span::SourceType::mjs()).parse();
             if !parsed.diagnostics.is_empty() {
                 return true;
             }
             imports.record_program(&parsed.program);
             collect_top_level_decls(&parsed.program, &mut local_decls);
+            programs.push(parsed.program);
         }
-        for region in &regions {
-            let allocator = oxc::allocator::Allocator::default();
-            let parsed = oxc::parser::Parser::new(&allocator, region, oxc::span::SourceType::mjs()).parse();
-            if !parsed.diagnostics.is_empty() {
-                return true;
-            }
-            if is_nsh_bootstrap_region(&parsed.program, &imports) {
+        for program in &programs {
+            if is_nsh_bootstrap_region(program, &imports) {
                 continue;
             }
             let mut scan = DynamicLayoutScan { imports: &imports, scopes: vec![local_decls.clone()], dynamic: false };
-            oxc::ast_visit::Visit::visit_program(&mut scan, &parsed.program);
+            oxc::ast_visit::Visit::visit_program(&mut scan, program);
             if scan.dynamic {
                 return true;
             }
@@ -2628,44 +2721,74 @@ pub(crate) mod timeline {
     }
 
     pub fn eval_interpolate(input: f64, spec: &InterpolateSpec) -> f64 {
-        let segments = spec.input_range.len() - 1;
-        let first = spec.input_range[0];
-        let last = spec.input_range[segments];
+        eval_interpolate_indexed(
+            input,
+            &spec.input_range,
+            spec.easing.as_deref(),
+            spec.extrapolate_left,
+            spec.extrapolate_right,
+            spec.posterize,
+            |i| spec.output_range[i],
+        )
+    }
+
+    fn eval_interpolate_indexed(
+        input: f64,
+        input_range: &[f64],
+        easing: Option<&[Option<EasingCurve>]>,
+        extrapolate_left: Extrapolate,
+        extrapolate_right: Extrapolate,
+        posterize: Option<u32>,
+        value_at: impl Fn(usize) -> f64,
+    ) -> f64 {
+        let segments = input_range.len() - 1;
+        let first = input_range[0];
+        let last = input_range[segments];
         let mut at = input;
         if at < first {
-            match spec.extrapolate_left {
+            match extrapolate_left {
                 Extrapolate::Identity => return at,
-                Extrapolate::Clamp => return spec.output_range[0],
+                Extrapolate::Clamp => return value_at(0),
                 Extrapolate::Wrap => at = wrapped(at, first, last),
-                Extrapolate::Extend => return eval_segment(at, spec, 0),
+                Extrapolate::Extend => return eval_segment_indexed(at, input_range, easing, posterize, 0, &value_at),
             }
         }
         if at > last {
-            match spec.extrapolate_right {
+            match extrapolate_right {
                 Extrapolate::Identity => return at,
-                Extrapolate::Clamp => return spec.output_range[segments],
+                Extrapolate::Clamp => return value_at(segments),
                 Extrapolate::Wrap => at = wrapped(at, first, last),
-                Extrapolate::Extend => return eval_segment(at, spec, segments - 1),
+                Extrapolate::Extend => {
+                    return eval_segment_indexed(at, input_range, easing, posterize, segments - 1, &value_at);
+                }
             }
         }
         let mut i = 0;
-        while i < segments - 1 && at >= spec.input_range[i + 1] {
+        while i < segments - 1 && at >= input_range[i + 1] {
             i += 1;
         }
-        eval_segment(at, spec, i)
+        eval_segment_indexed(at, input_range, easing, posterize, i, &value_at)
     }
 
-    fn eval_segment(input: f64, spec: &InterpolateSpec, i: usize) -> f64 {
-        let a = spec.input_range[i];
-        let b = spec.input_range[i + 1];
+    fn eval_segment_indexed(
+        input: f64,
+        input_range: &[f64],
+        easing: Option<&[Option<EasingCurve>]>,
+        posterize: Option<u32>,
+        i: usize,
+        value_at: &impl Fn(usize) -> f64,
+    ) -> f64 {
+        let a = input_range[i];
+        let b = input_range[i + 1];
         let progress = (input - a) / (b - a);
-        let ease = spec.easing.as_ref().and_then(|list| list.get(i).copied().flatten());
+        let ease = easing.and_then(|list| list.get(i).copied().flatten());
         let eased = ease.map_or(progress, |c| c.eval(progress));
-        let held = match spec.posterize {
+        let held = match posterize {
             Some(steps) => ((eased * f64::from(steps) + 1e-9).floor()) / f64::from(steps),
             None => eased,
         };
-        spec.output_range[i] + (spec.output_range[i + 1] - spec.output_range[i]) * held
+        let v0 = value_at(i);
+        v0 + (value_at(i + 1) - v0) * held
     }
 
     #[derive(Debug, Clone, PartialEq)]
@@ -2954,55 +3077,84 @@ pub(crate) mod timeline {
         Color::rgba(r, g, b, a)
     }
 
+    fn filled_stop(stops: &[[f64; 4]], idx: usize) -> [f64; 4] {
+        let c = stops[idx];
+        if c[3] > 0.0 {
+            return c;
+        }
+        for dist in 1..stops.len() {
+            if let Some(prev) = idx.checked_sub(dist).and_then(|j| stops.get(j))
+                && prev[3] > 0.0
+            {
+                return [prev[0], prev[1], prev[2], 0.0];
+            }
+            if let Some(next) = stops.get(idx + dist)
+                && next[3] > 0.0
+            {
+                return [next[0], next[1], next[2], 0.0];
+            }
+        }
+        c
+    }
+
     pub fn eval_color_spec(input: f64, spec: &ColorSpec) -> Color {
-        let alphas: Vec<f64> = spec.rgba_stops.iter().map(|c| c[3]).collect();
-        let all_opaque = alphas.iter().all(|a| (*a - 1.0).abs() == 0.0);
-        let alpha_spec = |output_range: Vec<f64>| InterpolateSpec {
-            input_range: spec.input_range.clone(),
-            output_range,
-            easing: spec.easing.clone(),
-            extrapolate_left: spec.extrapolate_left,
-            extrapolate_right: spec.extrapolate_right,
-            posterize: spec.posterize,
+        let stops = &spec.rgba_stops;
+        let easing = spec.easing.as_deref();
+        let all_opaque = stops.iter().all(|c| (c[3] - 1.0).abs() == 0.0);
+        let alpha = if all_opaque {
+            1.0
+        } else {
+            eval_interpolate_indexed(
+                input,
+                &spec.input_range,
+                easing,
+                spec.extrapolate_left,
+                spec.extrapolate_right,
+                spec.posterize,
+                |i| stops[i][3],
+            )
+            .clamp(0.0, 1.0)
         };
-        let alpha = if all_opaque { 1.0 } else { eval_interpolate(input, &alpha_spec(alphas)).clamp(0.0, 1.0) };
         if spec.space == ColorSpace::Rgb {
             if alpha == 0.0 {
                 return Color::TRANSPARENT;
             }
-            let rs: Vec<f64> = spec.rgba_stops.iter().map(|c| c[0] * c[3]).collect();
-            let gs: Vec<f64> = spec.rgba_stops.iter().map(|c| c[1] * c[3]).collect();
-            let bs: Vec<f64> = spec.rgba_stops.iter().map(|c| c[2] * c[3]).collect();
-            let r = (eval_interpolate(input, &alpha_spec(rs)) / alpha).clamp(0.0, 255.0).round() as u8;
-            let g = (eval_interpolate(input, &alpha_spec(gs)) / alpha).clamp(0.0, 255.0).round() as u8;
-            let b = (eval_interpolate(input, &alpha_spec(bs)) / alpha).clamp(0.0, 255.0).round() as u8;
+            let r = (eval_interpolate_indexed(
+                input,
+                &spec.input_range,
+                easing,
+                spec.extrapolate_left,
+                spec.extrapolate_right,
+                spec.posterize,
+                |i| stops[i][0] * stops[i][3],
+            ) / alpha)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            let g = (eval_interpolate_indexed(
+                input,
+                &spec.input_range,
+                easing,
+                spec.extrapolate_left,
+                spec.extrapolate_right,
+                spec.posterize,
+                |i| stops[i][1] * stops[i][3],
+            ) / alpha)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            let b = (eval_interpolate_indexed(
+                input,
+                &spec.input_range,
+                easing,
+                spec.extrapolate_left,
+                spec.extrapolate_right,
+                spec.posterize,
+                |i| stops[i][2] * stops[i][3],
+            ) / alpha)
+                .clamp(0.0, 255.0)
+                .round() as u8;
             return color_from_rgb_alpha(r, g, b, alpha);
         }
 
-        let filled: Vec<[f64; 4]> = spec
-            .rgba_stops
-            .iter()
-            .enumerate()
-            .map(|(idx, c)| {
-                if c[3] > 0.0 {
-                    return *c;
-                }
-                for dist in 1..spec.rgba_stops.len() {
-                    if let Some(prev) = idx.checked_sub(dist).and_then(|j| spec.rgba_stops.get(j))
-                        && prev[3] > 0.0
-                    {
-                        return [prev[0], prev[1], prev[2], 0.0];
-                    }
-                    if let Some(next) = spec.rgba_stops.get(idx + dist)
-                        && next[3] > 0.0
-                    {
-                        return [next[0], next[1], next[2], 0.0];
-                    }
-                }
-                *c
-            })
-            .collect();
-        let points: Vec<[f64; 3]> = filled.iter().map(|c| to_space(*c, spec.space)).collect();
         let range_len = spec.input_range.len();
         let first = spec.input_range[0];
         let last = spec.input_range[range_len - 1];
@@ -3029,7 +3181,7 @@ pub(crate) mod timeline {
             let a = spec.input_range[seg];
             let b = spec.input_range[seg + 1];
             let mut p = (at - a) / (b - a);
-            if let Some(ease) = spec.easing.as_ref().and_then(|list| list.get(seg).copied().flatten()) {
+            if let Some(ease) = easing.and_then(|list| list.get(seg).copied().flatten()) {
                 p = ease.eval(p);
             }
             if let Some(steps) = spec.posterize {
@@ -3037,8 +3189,8 @@ pub(crate) mod timeline {
             }
             p
         };
-        let from = points[seg];
-        let to = points[seg + 1];
+        let from = to_space(filled_stop(stops, seg), spec.space);
+        let to = to_space(filled_stop(stops, seg + 1), spec.space);
         let (v0, v1, v2) = match spec.space {
             ColorSpace::Oklab => (
                 from[0] + (to[0] - from[0]) * progress,
@@ -4481,6 +4633,10 @@ pub(crate) mod timeline {
 
     impl TimelinePlan {
         pub fn compile_from_bundle(bundle: &Bundle) -> Option<Self> {
+            bundle.analysis.timeline_plan.get_or_init(|| Self::compute_from_bundle(bundle)).clone()
+        }
+
+        fn compute_from_bundle(bundle: &Bundle) -> Option<Self> {
             if !crate::render::bundle_can_parallel_step(bundle) {
                 return None;
             }
@@ -4488,33 +4644,31 @@ pub(crate) mod timeline {
             if code.contains(crate::video::CARRIER) {
                 return None;
             }
-            let regions = crate::render::user_code_regions(bundle);
-            if regions.is_empty() {
+            let ranges = bundle.user_region_ranges();
+            if ranges.is_empty() {
                 return None;
             }
             let mut imports = BundleImports::from_code(code);
             let mut local_decls = FxHashSet::default();
-            for region in &regions {
-                let allocator = oxc::allocator::Allocator::default();
+            let allocator = oxc::allocator::Allocator::default();
+            let mut programs = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                let region = &code[range.clone()];
                 let parsed = oxc::parser::Parser::new(&allocator, region, oxc::span::SourceType::mjs()).parse();
                 if !parsed.diagnostics.is_empty() {
                     return None;
                 }
                 imports.record_program(&parsed.program);
                 collect_top_level_decls(&parsed.program, &mut local_decls);
+                programs.push(parsed.program);
             }
             let mut candidates = Vec::new();
-            for region in &regions {
-                let allocator = oxc::allocator::Allocator::default();
-                let parsed = oxc::parser::Parser::new(&allocator, region, oxc::span::SourceType::mjs()).parse();
-                if !parsed.diagnostics.is_empty() {
-                    return None;
-                }
-                if is_nsh_bootstrap_region(&parsed.program, &imports) {
+            for program in &programs {
+                if is_nsh_bootstrap_region(program, &imports) {
                     continue;
                 }
                 let mut ext = Extractor::new(&imports, &local_decls);
-                oxc::ast_visit::Visit::visit_program(&mut ext, &parsed.program);
+                oxc::ast_visit::Visit::visit_program(&mut ext, program);
                 if ext.unhandled_dynamic {
                     return None;
                 }
@@ -4530,9 +4684,9 @@ pub(crate) mod timeline {
     }
 
     impl BoundTimeline {
-        pub fn batches(&self, position: f64, meta: &CompositionMeta) -> Vec<MountBatch> {
+        pub fn push_batches(&self, position: f64, meta: &CompositionMeta, out: &mut Vec<MountBatch>) {
             if self.tracks.is_empty() {
-                return Vec::new();
+                return;
             }
             let items = self
                 .tracks
@@ -4542,7 +4696,7 @@ pub(crate) mod timeline {
                     style: entry.track.apply_to(&entry.baseline, position, meta),
                 })
                 .collect();
-            vec![MountBatch { items }]
+            out.push(MountBatch { items });
         }
     }
 
@@ -4608,11 +4762,17 @@ pub(crate) mod timeline {
             }
         }
 
-        pub(crate) fn synthesize_if_verified(&self, position: f64, meta: &CompositionMeta) -> Option<Vec<MountBatch>> {
+        pub(crate) fn synthesize_into_if_verified(
+            &self,
+            position: f64,
+            meta: &CompositionMeta,
+            out: &mut Vec<MountBatch>,
+        ) -> bool {
             let Self::Verified(bound) = self else {
-                return None;
+                return false;
             };
-            Some(bound.batches(position, meta))
+            bound.push_batches(position, meta, out);
+            true
         }
     }
 
@@ -4709,14 +4869,14 @@ mod tests {
     #[test]
     fn a_reset_settle_state_forgets_the_last_flush_answer() {
         let state = super::SettleState::default();
-        state.idle.store(true, Ordering::SeqCst);
-        state.answered.store(true, Ordering::SeqCst);
-        state.advanced.store(true, Ordering::SeqCst);
-        *super::lock(&state.due) = Some(Instant::now());
+        state.idle.store(true, Ordering::Release);
+        state.answered.store(true, Ordering::Release);
+        state.advanced.store(true, Ordering::Release);
+        state.store_due(Some(Instant::now()));
         state.reset();
-        assert!(!state.idle.load(Ordering::SeqCst) && !state.answered.load(Ordering::SeqCst));
-        assert!(!state.advanced.load(Ordering::SeqCst));
-        assert!(super::lock(&state.due).is_none());
+        assert!(!state.idle.load(Ordering::Acquire) && !state.answered.load(Ordering::Acquire));
+        assert!(!state.advanced.load(Ordering::Acquire));
+        assert!(state.load_due().is_none());
     }
 
     #[test]

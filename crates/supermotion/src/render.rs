@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_core::{Points, Size};
+use nsh_core::{MountBatch, Points, Size};
 use nsh_media::{
     AudioInput, Backend, BufferPool, Codec, Container, DecoderKill, Encoder, EncoderCancel, EncoderConfig, Fps, Frame,
     FrameLayout, FrameSender, FrameSize, Hardware, ImageSequence, Loudness, OrderedWriter, PixelFormat, Preset,
@@ -27,7 +27,7 @@ use nsh_render::{
     blend::{accumulate, resolve},
 };
 use nsh_scene::{DisplayItem, DisplayList, Scene};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 
 use crate::{
@@ -39,7 +39,7 @@ use crate::{
     kit::{KitAnswers, SharedFonts},
     review::BakeReport,
     scope::Scope,
-    segment_cache::SegmentStore,
+    segment_cache::{SegmentStore, Stamp},
     studio_edits::{self, ChosenDocument, EditDocument, Stage, StageSetup, props_over_studio, studio_sounds},
     video::VideoFrames,
 };
@@ -545,6 +545,14 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
     render_inner(job, None, None, progress)
 }
 
+pub(crate) fn render_with_bundle(
+    job: &RenderJob,
+    bundle: Arc<Bundle>,
+    progress: impl FnMut(Progress) + Send + 'static,
+) -> Result<RenderSummary, Error> {
+    render_inner(job, Some(bundle), None, progress)
+}
+
 pub(crate) fn render_with_setup(
     job: &RenderJob,
     bundle: Arc<Bundle>,
@@ -665,10 +673,26 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
 }
 
 pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 'static) -> Result<FramesSummary, Error> {
+    render_frames_inner(job, None, progress)
+}
+
+pub(crate) fn render_frames_with_bundle(
+    job: &FramesJob,
+    bundle: Arc<Bundle>,
+    progress: impl FnMut(Progress) + Send + 'static,
+) -> Result<FramesSummary, Error> {
+    render_frames_inner(job, Some(bundle), progress)
+}
+
+fn render_frames_inner(
+    job: &FramesJob,
+    bundle: Option<Arc<Bundle>>,
+    progress: impl FnMut(Progress) + Send + 'static,
+) -> Result<FramesSummary, Error> {
     let started = Instant::now();
     let config = RunConfig {
         entry: job.entry.clone(),
-        bundle: None,
+        bundle,
         shared_setup: None,
         composition: job.composition.clone(),
         scale: job.scale,
@@ -698,14 +722,411 @@ pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 's
     Ok(FramesSummary { frames: outcome.frames, dir: job.output.clone(), elapsed: started.elapsed() })
 }
 
+pub(crate) struct StillSessionConfig {
+    pub(crate) entry: PathBuf,
+    pub(crate) bundle: Option<Arc<Bundle>>,
+    pub(crate) composition: Option<String>,
+    pub(crate) scale: f32,
+    pub(crate) fps: Option<f64>,
+    pub(crate) props: Option<Value>,
+    pub(crate) motion_blur: Option<MotionBlur>,
+    pub(crate) system_fonts: bool,
+    pub(crate) cancel: Cancel,
+    pub(crate) delay_timeout: Duration,
+    pub(crate) extensions: Extensions,
+    pub(crate) renderer: Renderer,
+    pub(crate) allow_software_gpu: bool,
+    pub(crate) studio: Option<(String, EditDocument)>,
+    pub(crate) initial_frame: Option<u32>,
+    pub(crate) crop: Option<Crop>,
+}
+
+pub(crate) struct StillTarget {
+    pub(crate) frame: u32,
+    pub(crate) output: PathBuf,
+    pub(crate) format: ImageFormat,
+    pub(crate) crop: Option<Crop>,
+    pub(crate) scope: Option<Scope>,
+    pub(crate) capture_list: bool,
+}
+
+pub(crate) struct StillCapture {
+    pub(crate) summary: StillSummary,
+    pub(crate) list: Option<DisplayList>,
+    pub(crate) meta_width: u32,
+    pub(crate) meta_height: u32,
+}
+
+struct CachedStillFrame {
+    frame: u32,
+    crop: Option<Crop>,
+    image: Frame,
+    list: DisplayList,
+}
+
+pub(crate) struct StillSession {
+    bundle: Arc<Bundle>,
+    composition: Option<String>,
+    scale: f32,
+    props: Option<Value>,
+    motion_blur: Option<MotionBlur>,
+    system_fonts: bool,
+    cancel: Cancel,
+    delay_timeout: Duration,
+    strict_gpu: bool,
+    gpu_active_for_bake: bool,
+    can_direct_seek: bool,
+    can_parallel_step: bool,
+    answers: KitAnswers,
+    kit_reads: Reads,
+    painter_reads: Reads,
+    watched_assets: Vec<(PathBuf, Option<Stamp>)>,
+    shared_bakes: crate::driver::SharedBakes,
+    shared_fonts: Arc<FontRegistry>,
+    gpu: Arc<nsh_render::Gpu>,
+    images: ImageStore,
+    decoders: DecoderKill,
+    stepper: Stepper,
+    studio: Option<Stage>,
+    painter: FramePainter,
+    meta: CompositionMeta,
+    size: FrameSize,
+    next_frame: u32,
+    last_frame: Option<CachedStillFrame>,
+    broken: bool,
+}
+
+impl StillSession {
+    pub(crate) fn open(config: StillSessionConfig) -> Result<Self, Error> {
+        let props = props_over_studio(config.studio.as_ref(), config.props);
+        if config.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if !config.scale.is_finite() || config.scale <= 0.0 {
+            return Err(Error::invalid(format!("scale must be positive, got {}", config.scale)));
+        }
+        if let Some(blur) = config.motion_blur {
+            MotionBlur::new(blur.samples, blur.shutter_angle)?;
+        }
+        let allow_software_gpu = config.allow_software_gpu || env_truthy("SUPERMOTION_ALLOW_SOFTWARE_GPU");
+        let strict_gpu = config.renderer == Renderer::Gpu || env_truthy("SUPERMOTION_STRICT_GPU");
+        if config.renderer == Renderer::Gpu {
+            let info = gpu_ready_checked(allow_software_gpu)?;
+            if let Some(warning) = cpu_gpu_adapter_warning(&info) {
+                log::warn!(target: USER_LOG_TARGET, "{warning}");
+            }
+            if let Ok(shared) = nsh_render::SharedGpuContext::get() {
+                shared.reset_peak_vram_bytes();
+            }
+        }
+        let bundle = match config.bundle {
+            Some(bundle) => bundle,
+            None => Arc::new(compile_with(
+                &config.entry,
+                &CompileOptions {
+                    extensions: config.extensions,
+                    fps: config.fps,
+                    studio: true,
+                    ..CompileOptions::default()
+                },
+            )?),
+        };
+        let can_direct_seek = bundle.studio && bundle_can_direct_seek(&bundle);
+        let can_parallel_step = bundle.studio && bundle_can_parallel_step(&bundle);
+        let answers = KitAnswers::default();
+        let kit_reads = answers.reads();
+        let shared_bakes: crate::driver::SharedBakes = Arc::new(Mutex::new(None));
+        let shared_fonts = Arc::new(FontRegistry::new(config.system_fonts));
+        let gpu = nsh_render::Gpu::lazy();
+        let gpu_active_for_bake = gpu_active_for_bake(config.renderer, allow_software_gpu, || {
+            gpu.available().then(|| nsh_render::SharedGpuContext::get().ok().map(|s| s.adapter_info())).flatten()
+        });
+        let images = ImageStore::default();
+        let decoders = DecoderKill::default();
+        let cancel = config.cancel.clone();
+        let initial_span = config.initial_frame.map(|frame| FrameRange { start: frame, end: frame }.into());
+        let mut stepper = Stepper::start_with_runtime(
+            &bundle,
+            StepSetup {
+                scale: config.scale,
+                props: props.as_ref(),
+                composition: config.composition.as_deref(),
+                motion_blur: config.motion_blur,
+                system_fonts: config.system_fonts,
+                decoders: decoders.clone(),
+                gpu: Some(gpu.clone()),
+                gpu_views: true,
+                warnings: true,
+                delay_timeout: config.delay_timeout,
+                images: images.clone(),
+            },
+            StepRuntime {
+                answers: answers.clone(),
+                shared_fonts: Some(shared_fonts.clone()),
+                audio_pass: false,
+                frames: initial_span,
+                gpu_active: gpu_active_for_bake,
+                shared_bakes: Some(shared_bakes.clone()),
+            },
+            move || cancel.is_cancelled(),
+        )?;
+        stepper.crop = config.crop;
+        stepper.set_strict_gpu(strict_gpu);
+        let assets = stepper.assets();
+        let painter_reads = assets.reads();
+        let meta = stepper.meta().clone();
+        let fonts = stepper.fonts();
+        let width = ((meta.width as f32) * config.scale).round().max(1.0) as u32;
+        let height = ((meta.height as f32) * config.scale).round().max(1.0) as u32;
+        let size = FrameSize::new(width, height);
+        let studio = Stage::open(
+            config.studio.as_ref(),
+            StageSetup {
+                entry: &config.entry,
+                meta: &meta,
+                scale: config.scale,
+                fonts: fonts.clone(),
+                assets: &assets,
+                decoders: decoders.clone(),
+            },
+        )?;
+        let painter = FramePainter::new(&assets, fonts, gpu.clone(), images.clone(), config.renderer)
+            .with_allow_software_gpu(allow_software_gpu);
+        let next_frame = stepper.start_frame();
+        Ok(Self {
+            bundle,
+            composition: config.composition,
+            scale: config.scale,
+            props,
+            motion_blur: config.motion_blur,
+            system_fonts: config.system_fonts,
+            cancel: config.cancel,
+            delay_timeout: config.delay_timeout,
+            strict_gpu,
+            gpu_active_for_bake,
+            can_direct_seek,
+            can_parallel_step,
+            answers,
+            kit_reads,
+            painter_reads,
+            watched_assets: Vec::new(),
+            shared_bakes,
+            shared_fonts,
+            gpu,
+            images,
+            decoders,
+            stepper,
+            studio,
+            painter,
+            meta,
+            size,
+            next_frame,
+            last_frame: None,
+            broken: false,
+        })
+    }
+
+    pub(crate) fn meta(&self) -> &CompositionMeta {
+        &self.meta
+    }
+
+    pub(crate) fn bundle(&self) -> &Arc<Bundle> {
+        &self.bundle
+    }
+
+    pub(crate) fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    pub(crate) fn asset_reads(&self) -> Vec<(PathBuf, Option<Stamp>)> {
+        let mut seen = FxHashSet::default();
+        let mut out = Vec::new();
+        let mut push = |(path, stamp): (PathBuf, Option<Stamp>)| {
+            if seen.insert(path.clone()) {
+                out.push((path, stamp));
+            }
+        };
+        for entry in self.stepper.assets().reads().list() {
+            push(entry);
+        }
+        for entry in self.painter_reads.list() {
+            push(entry);
+        }
+        for entry in self.kit_reads.list() {
+            push(entry);
+        }
+        for entry in &self.watched_assets {
+            push(entry.clone());
+        }
+        out
+    }
+
+    pub(crate) fn render_frame(&mut self, target: &StillTarget) -> Result<StillCapture, Error> {
+        let started = Instant::now();
+        if self.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        check_format(target.format)?;
+        resolve_range(Some(FrameRange { start: target.frame, end: target.frame }.into()), &self.meta)?;
+        if let Some(crop) = target.crop {
+            check_crop(crop, self.size)?;
+        }
+        let (width, height) = target.scope.map_or((self.size.width, self.size.height), Scope::size);
+        if let Some(cached) = &self.last_frame
+            && cached.frame == target.frame
+            && cached.crop == target.crop
+        {
+            write_still_frame(&target.output, &cached.image, target.format, target.crop, target.scope)?;
+            return Ok(StillCapture {
+                summary: StillSummary {
+                    frame: target.frame,
+                    path: target.output.clone(),
+                    width,
+                    height,
+                    elapsed: started.elapsed(),
+                },
+                list: target.capture_list.then(|| cached.list.clone()),
+                meta_width: self.meta.width,
+                meta_height: self.meta.height,
+            });
+        }
+        let (image, list) = match self.step_and_paint(target.frame, target.crop) {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.broken = true;
+                return Err(error);
+            }
+        };
+        let returned_list = target.capture_list.then(|| list.clone());
+        self.last_frame = Some(CachedStillFrame { frame: target.frame, crop: target.crop, image, list });
+        let frame_ref = &self.last_frame.as_ref().expect("cached still frame").image;
+        write_still_frame(&target.output, frame_ref, target.format, target.crop, target.scope)?;
+        Ok(StillCapture {
+            summary: StillSummary {
+                frame: target.frame,
+                path: target.output.clone(),
+                width,
+                height,
+                elapsed: started.elapsed(),
+            },
+            list: returned_list,
+            meta_width: self.meta.width,
+            meta_height: self.meta.height,
+        })
+    }
+
+    fn step_and_paint(&mut self, frame: u32, crop: Option<Crop>) -> Result<(Frame, DisplayList), Error> {
+        if frame < self.next_frame {
+            self.rewind(frame)?;
+        }
+        if frame > self.next_frame {
+            if self.next_frame == 0 && self.can_direct_seek {
+                self.stepper.seek_for_parallel(0, frame)?;
+                self.next_frame = frame;
+            } else if self.next_frame > 0 && self.can_parallel_step {
+                self.stepper.seek_for_parallel(self.next_frame - 1, frame)?;
+                self.next_frame = frame;
+            } else {
+                for skipped in self.next_frame..frame {
+                    self.stepper.step(skipped, false)?;
+                    self.next_frame = skipped + 1;
+                }
+            }
+        }
+        self.stepper.crop = crop;
+        let Some(mut stepped) = self.stepper.step(frame, true)? else {
+            return Err(Error::engine(format!("frame {frame} was stepped without a display list")));
+        };
+        self.next_frame = frame + 1;
+        if let Some(studio) = &mut self.studio {
+            let overlay = studio.frame(frame)?;
+            if !overlay.is_empty() {
+                for (list, _) in stepped.parts.iter_mut() {
+                    *list = studio_edits::composite(list, &overlay);
+                }
+                stepped.key = parts_key(stepped.parts.iter().map(|(list, _)| list.hash()), stepped.total);
+            }
+        }
+        let list = stepped
+            .parts
+            .first()
+            .map(|(list, _)| list.clone())
+            .ok_or_else(|| Error::engine(format!("frame {frame} has no display list")))?;
+        let image = self.painter.paint(&stepped)?;
+        Ok((image, list))
+    }
+
+    fn rewind(&mut self, frame: u32) -> Result<(), Error> {
+        self.watched_assets.extend(self.stepper.assets().reads().list());
+        let cancel = self.cancel.clone();
+        let mut stepper = Stepper::start_with_runtime(
+            &self.bundle,
+            StepSetup {
+                scale: self.scale,
+                props: self.props.as_ref(),
+                composition: self.composition.as_deref(),
+                motion_blur: self.motion_blur,
+                system_fonts: self.system_fonts,
+                decoders: self.decoders.clone(),
+                gpu: Some(self.gpu.clone()),
+                gpu_views: true,
+                warnings: true,
+                delay_timeout: self.delay_timeout,
+                images: self.images.clone(),
+            },
+            StepRuntime {
+                answers: self.answers.clone(),
+                shared_fonts: Some(self.shared_fonts.clone()),
+                audio_pass: false,
+                frames: Some(FrameRange { start: frame, end: frame }.into()),
+                gpu_active: self.gpu_active_for_bake,
+                shared_bakes: Some(self.shared_bakes.clone()),
+            },
+            move || cancel.is_cancelled(),
+        )?;
+        stepper.set_strict_gpu(self.strict_gpu);
+        self.next_frame = stepper.start_frame();
+        self.stepper = stepper;
+        self.last_frame = None;
+        Ok(())
+    }
+}
+
+pub(crate) fn render_stills(
+    mut config: StillSessionConfig,
+    targets: &[StillTarget],
+) -> Result<Vec<StillCapture>, Error> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    for target in targets {
+        check_format(target.format)?;
+    }
+    let mut order: Vec<usize> = (0..targets.len()).collect();
+    order.sort_by_key(|&index| (targets[index].frame, index));
+    let first = &targets[order[0]];
+    config.initial_frame = Some(first.frame);
+    config.crop = first.crop;
+    let mut session = StillSession::open(config)?;
+    let mut slots: Vec<Option<StillCapture>> = (0..targets.len()).map(|_| None).collect();
+    for index in order {
+        slots[index] = Some(session.render_frame(&targets[index])?);
+    }
+    Ok(slots.into_iter().map(|slot| slot.expect("rendered target")).collect())
+}
+
 pub fn compositions(entry: &Path) -> Result<Vec<CompositionMeta>, Error> {
     compositions_with(entry, &Extensions::default())
 }
 
 pub fn compositions_with(entry: &Path, extensions: &Extensions) -> Result<Vec<CompositionMeta>, Error> {
     let bundle = compile_with(entry, &CompileOptions { extensions: extensions.clone(), ..CompileOptions::default() })?;
+    compositions_from_bundle(&bundle)
+}
+
+pub(crate) fn compositions_from_bundle(bundle: &Bundle) -> Result<Vec<CompositionMeta>, Error> {
     let viewport = Size::new(Points(1920.0), Points(1080.0));
-    let mut driver = Driver::start(&bundle, viewport, 1.0, nsh_core::ApproxTextEngine)?;
+    let mut driver = Driver::start(bundle, viewport, 1.0, nsh_core::ApproxTextEngine)?;
     driver.resolve_compositions(None)?;
     Ok(driver.compositions())
 }
@@ -1077,25 +1498,7 @@ impl Sink {
                 Ok(())
             }
             Self::Still { path, format, crop, scope } => {
-                let frame = match crop {
-                    Some(crop) => nsh_media::crop(&frame, crop.x, crop.y, crop.width, crop.height)?,
-                    None => frame,
-                };
-                let frame = match scope {
-                    Some(scope) => scope.draw(&flatten_over_black(&frame)?)?,
-                    None => frame,
-                };
-                match format {
-                    ImageFormat::Png => nsh_media::write_png(path, &frame)?,
-                    ImageFormat::Jpeg { quality } => {
-                        write_jpeg(path, &flatten_over_black(&frame)?, *quality)?;
-                    }
-                    ImageFormat::WebP { quality } => {
-                        let bytes = encode_webp(&frame, *quality)?;
-                        std::fs::write(path, bytes)
-                            .map_err(|error| Error::io(format!("writing {}", path.display()), error))?;
-                    }
-                }
+                write_still_frame(path, &frame, *format, *crop, *scope)?;
                 let _ = events.send(Event::Wrote { duplicate: false });
                 Ok(())
             }
@@ -1110,6 +1513,42 @@ impl Sink {
             .send(FrameJob { index, kind: FrameKind::Duplicate, _in_flight: in_flight })
             .map_err(|_| Error::Media(nsh_media::MediaError::writer(PUMP_STOPPED)))
     }
+}
+
+fn write_still_frame(
+    path: &Path,
+    frame: &Frame,
+    format: ImageFormat,
+    crop: Option<Crop>,
+    scope: Option<Scope>,
+) -> Result<(), Error> {
+    let cropped;
+    let frame = match crop {
+        Some(crop) => {
+            cropped = nsh_media::crop(frame, crop.x, crop.y, crop.width, crop.height)?;
+            &cropped
+        }
+        None => frame,
+    };
+    let scoped;
+    let frame = match scope {
+        Some(scope) => {
+            scoped = scope.draw(&flatten_over_black(frame)?)?;
+            &scoped
+        }
+        None => frame,
+    };
+    match format {
+        ImageFormat::Png => nsh_media::write_png(path, frame)?,
+        ImageFormat::Jpeg { quality } => {
+            write_jpeg(path, &flatten_over_black(frame)?, quality)?;
+        }
+        ImageFormat::WebP { quality } => {
+            let bytes = encode_webp(frame, quality)?;
+            std::fs::write(path, bytes).map_err(|error| Error::io(format!("writing {}", path.display()), error))?;
+        }
+    }
+    Ok(())
 }
 
 fn check_subtitles(job: &RenderJob) -> Result<(), Error> {
@@ -3851,6 +4290,7 @@ pub(crate) struct Stepper {
     anchored: bool,
     crop: Option<Crop>,
     strict_gpu: bool,
+    step_batches: Vec<MountBatch>,
 }
 
 #[derive(Default)]
@@ -3945,6 +4385,7 @@ impl Stepper {
             anchored: false,
             crop: None,
             strict_gpu: false,
+            step_batches: Vec::new(),
         };
         if start_frame > 0 {
             stepper.anchor_at_zero()?;
@@ -4076,21 +4517,21 @@ impl Stepper {
         let times = if held { self.samples } else { 1 };
         for index in 0..steps {
             let offset = self.offsets[index];
-            let output = self.driver.step_at(frame, offset)?;
-            for batch in &output.batches {
+            let time = self.driver.step_at_into(frame, offset, &mut self.step_batches)?;
+            for batch in &self.step_batches {
                 self.scene.apply(batch);
             }
-            let finished = self.scene.tick(output.time);
+            let finished = self.scene.tick(time);
             self.driver.report_finished(finished)?;
-            report_scrolls(&mut self.driver, &mut self.scene, output.time)?;
+            report_scrolls(&mut self.driver, &mut self.scene, time)?;
             report_shaders(&mut self.driver, &mut self.scene, self.gpu.as_deref(), &mut self.gpu_checked)?;
             if let Some(views) = self.gpu_views.as_mut() {
-                views.step(&self.driver, &mut self.scene, output.time)?;
+                views.step(&self.driver, &mut self.scene, time)?;
             }
             if !paint {
                 continue;
             }
-            match self.resolved_list(output.time) {
+            match self.resolved_list(time) {
                 Ok(list) => {
                     let hash = list.hash();
                     subframes.push(list, hash, times);
@@ -4216,12 +4657,16 @@ impl Stepper {
 pub(crate) struct FramePainter {
     painters: LanePainters,
     renderer: Renderer,
+    allow_software_gpu: bool,
+    warned_auto_gpu: AtomicBool,
     assets: AssetResolver,
     fonts: Arc<FontRegistry>,
     gpu: Arc<nsh_render::Gpu>,
     images: ImageStore,
+    shared_caches: Arc<dyn std::any::Any + Send + Sync>,
     blur: BlurBuffers,
     output: FrameOutput,
+    scratch: Vec<u8>,
 }
 
 impl FramePainter {
@@ -4235,24 +4680,46 @@ impl FramePainter {
         Self {
             painters: LanePainters::default(),
             renderer,
+            allow_software_gpu: env_truthy("SUPERMOTION_ALLOW_SOFTWARE_GPU"),
+            warned_auto_gpu: AtomicBool::new(false),
             assets: assets.clone(),
             fonts,
             gpu,
             images,
+            shared_caches: Painter::new_shared_caches(),
             blur: BlurBuffers::default(),
             output: FrameOutput::rgba(),
+            scratch: Vec::new(),
         }
     }
 
+    pub(crate) fn with_allow_software_gpu(mut self, allow: bool) -> Self {
+        self.allow_software_gpu = allow || env_truthy("SUPERMOTION_ALLOW_SOFTWARE_GPU");
+        self
+    }
+
     pub(crate) fn paint(&mut self, stepped: &Stepped) -> Result<Frame, Error> {
-        let on_gpu = should_use_gpu(self.renderer, &stepped.parts, stepped.total)?;
-        let painter = self.painters.get(on_gpu, &self.assets, &self.fonts, &self.gpu, &self.images, None)?;
+        let on_gpu = should_use_gpu_with(
+            self.renderer,
+            self.allow_software_gpu,
+            &stepped.parts,
+            stepped.total,
+            &self.warned_auto_gpu,
+        )?;
+        let painter = self.painters.get(
+            on_gpu,
+            &self.assets,
+            &self.fonts,
+            &self.gpu,
+            &self.images,
+            Some(&self.shared_caches),
+        )?;
         match stepped.parts.as_slice() {
             [(list, _)] => paint_list(
                 painter,
                 list,
                 &self.output,
-                &mut Vec::new(),
+                &mut self.scratch,
                 #[cfg(target_os = "linux")]
                 None,
             ),
@@ -4941,21 +5408,7 @@ fn bundle_may_emit_audio(bundle: &Bundle) -> bool {
 
 fn any_user_line(bundle: &Bundle, mut check: impl FnMut(&str) -> bool) -> bool {
     let code = bundle.code();
-    let mut in_internal = code.contains("//#region ");
-    for line in code.lines() {
-        if let Some(region) = line.strip_prefix("//#region ") {
-            in_internal = crate::bundle::is_internal_module_path(region.trim());
-            continue;
-        }
-        if line == "//#endregion" {
-            in_internal = false;
-            continue;
-        }
-        if !in_internal && check(line) {
-            return true;
-        }
-    }
-    false
+    bundle.user_region_ranges().iter().any(|range| code[range.clone()].lines().any(&mut check))
 }
 
 fn bundle_imports_nsh_list(bundle: &Bundle) -> bool {
@@ -4967,271 +5420,177 @@ fn bundle_imports_nsh_list(bundle: &Bundle) -> bool {
     })
 }
 
-struct LayoutAudioScan {
-    needs_layout: bool,
-}
-
-impl<'a> oxc::ast_visit::Visit<'a> for LayoutAudioScan {
-    fn visit_identifier_reference(&mut self, it: &oxc::ast::ast::IdentifierReference<'a>) {
-        let name = it.name.as_str();
-        if name == "onLayout" || name == "requestAnimationFrame" || name.starts_with("scrollTo") {
-            self.needs_layout = true;
-        }
-    }
-
-    fn visit_identifier_name(&mut self, it: &oxc::ast::ast::IdentifierName<'a>) {
-        let name = it.name.as_str();
-        if name == "onLayout" || name == "requestAnimationFrame" || name.starts_with("scrollTo") {
-            self.needs_layout = true;
-        }
-    }
-
-    fn visit_property_key(&mut self, it: &oxc::ast::ast::PropertyKey<'a>) {
-        if let oxc::ast::ast::PropertyKey::StringLiteral(lit) = it {
-            let value = lit.value.as_str();
-            if value == "onLayout" || value.starts_with("scrollTo") {
-                self.needs_layout = true;
-            }
-        }
-        oxc::ast_visit::walk::walk_property_key(self, it);
-    }
-
-    fn visit_computed_member_expression(&mut self, it: &oxc::ast::ast::ComputedMemberExpression<'a>) {
-        if let oxc::ast::ast::Expression::StringLiteral(lit) = &it.expression {
-            let value = lit.value.as_str();
-            if value == "onLayout" || value.starts_with("scrollTo") {
-                self.needs_layout = true;
-            }
-        }
-        oxc::ast_visit::walk::walk_computed_member_expression(self, it);
-    }
-
-    fn visit_call_expression(&mut self, it: &oxc::ast::ast::CallExpression<'a>) {
-        for arg in &it.arguments {
-            if let oxc::ast::ast::Argument::StringLiteral(lit) = arg {
-                let value = lit.value.as_str();
-                if value == "onLayout" || value == "scroll" || value.starts_with("scrollTo") {
-                    self.needs_layout = true;
-                }
-            }
-        }
-        oxc::ast_visit::walk::walk_call_expression(self, it);
-    }
-}
-
-fn user_region_needs_layout_for_audio(source: &str) -> bool {
-    let allocator = oxc::allocator::Allocator::default();
-    let parsed = oxc::parser::Parser::new(&allocator, source, oxc::span::SourceType::mjs()).parse();
-    if !parsed.diagnostics.is_empty() {
-        return true;
-    }
-    let mut scan = LayoutAudioScan { needs_layout: false };
-    oxc::ast_visit::Visit::visit_program(&mut scan, &parsed.program);
-    scan.needs_layout
-}
-
-fn bundle_needs_layout_for_audio(bundle: &Bundle) -> bool {
-    bundle_imports_nsh_list(bundle)
-        || user_code_regions(bundle).into_iter().any(|region| user_region_needs_layout_for_audio(&region))
-}
-
-fn next_overlapping_sequence_start(tracks: &[crate::driver::TrackMeta], after: u32, target: u32) -> Option<u32> {
-    tracks
-        .iter()
-        .filter(|track| track.kind == "sequence")
-        .filter_map(|track| {
-            let from = track.from.ceil();
-            let end = track.end.unwrap_or(f64::INFINITY);
-            if !from.is_finite() || from < 0.0 || from >= f64::from(target) || f64::from(target) >= end {
-                return None;
-            }
-            let frame = from as u32;
-            (frame > after && frame < target).then_some(frame)
-        })
-        .min()
-}
-
-fn bundle_can_direct_seek(bundle: &Bundle) -> bool {
-    if bundle.extensions.ui_sets().len() > 2
-        || bundle.code().contains("gpuView")
-        || bundle.code().contains("font-register")
-        || bundle.code().contains("transitionSeries")
-        || bundle_imports_nsh_list(bundle)
+fn base_ident(name: &str) -> &str {
+    if let Some((head, tail)) = name.rsplit_once('$')
+        && !head.is_empty()
+        && !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_digit())
     {
-        return false;
+        head
+    } else {
+        name
     }
-    !any_user_line(bundle, |line| {
-        line.contains("scrollTo")
-            || line.contains("onScroll")
-            || line.contains("\"scroll\"")
-            || line.contains("'scroll'")
-            || line.contains("setTimeout")
-            || line.contains("setInterval")
-            || line.contains("requestAnimationFrame")
-            || line.contains("registerFont")
-            || line.contains("Date.now")
-            || line.contains("new Date")
-            || line.contains("performance.now")
-            || line.contains("queueMicrotask")
-            || line.contains("Promise")
-            || line.contains("async ")
-            || line.contains("async(")
-            || line.contains("delayRender")
-            || line.contains("kitCall")
-            || line.contains("useKit")
-            || line.contains("effect(")
-            || line.contains("onCleanup(")
-            || line.contains("cleanup(")
-            || line.contains("createAnimatedValue")
-            || line.contains("onFinish")
-            || line.contains("onFirstFrame")
-            || line.contains("onReady")
-            || line.contains("shadertransition")
-            || line.contains("screentransition")
-            || line.contains("ShaderTransition")
-            || line.contains("ScreenTransition")
-            || line.contains("transition:")
-            || line.contains("layoutTransition")
-            || line.contains("LayoutAnimation")
-            || line.contains("Math.random")
-            || line.contains("nsh.time")
-            || line.contains("premountFor")
-            || line.contains("postmountFor")
-            || line.contains("_$cond(")
-    })
 }
 
-const MULTI_DRIVER_MAX: usize = 4;
-const MULTI_DRIVER_HIGH_CORE_MAX: usize = 8;
-const MULTI_DRIVER_MIN_STEPS: u32 = 48;
-
-fn parallel_driver_count(
-    bundle: &Bundle,
-    total_frames: u32,
-    samples: u32,
-    cores: usize,
-    _has_studio: bool,
-    _has_bakes: bool,
-) -> usize {
-    if (!bundle.studio && bundle.code().contains("registerSequence")) || !bundle_can_parallel_step(bundle) {
-        return 1;
-    }
-    if bundle.code().contains(crate::video::CARRIER) {
-        return 1;
-    }
-    let total_steps = total_frames.saturating_mul(samples);
-    if total_steps < MULTI_DRIVER_MIN_STEPS {
-        return 1;
-    }
-    let max_drivers = (cores / 4).clamp(MULTI_DRIVER_MAX, MULTI_DRIVER_HIGH_CORE_MAX);
-    ((total_steps / 24) as usize).min((cores / 2).max(1)).min((total_frames / 2).max(1) as usize).clamp(1, max_drivers)
-}
-
-pub(crate) fn bundle_can_parallel_step(bundle: &Bundle) -> bool {
-    if !bundle_can_direct_seek(bundle) {
-        return false;
-    }
-    let code = bundle.code();
-    if crate::webgpu_views::uses_webgpu(code)
-        || code.contains("gpuView")
-        || code.contains("GpuView")
-        || code.contains("function Loop(")
-        || code.contains("function SeamlessLoop(")
-        || code.contains("function Freeze(")
-    {
-        return false;
-    }
-    if any_user_line(bundle, |line| {
-        line.contains("premountFor")
-            || line.contains("postmountFor")
-            || line.contains("playbackRate")
-            || line.contains("onLayout")
-    }) {
-        return false;
-    }
-    user_code_regions(bundle).into_iter().all(|region| user_region_is_pure(&region))
-}
-
-pub(crate) fn user_code_regions(bundle: &Bundle) -> Vec<String> {
-    let code = bundle.code();
-    let mut regions = Vec::new();
-    let mut current = String::new();
-    let mut in_internal = code.contains("//#region ");
-    for line in code.lines() {
-        if let Some(region) = line.strip_prefix("//#region ") {
-            if !in_internal && !current.trim().is_empty() {
-                regions.push(std::mem::take(&mut current));
-            }
-            in_internal = crate::bundle::is_internal_module_path(region.trim());
-            continue;
-        }
-        if line == "//#endregion" {
-            if !in_internal && !current.trim().is_empty() {
-                regions.push(std::mem::take(&mut current));
-            }
-            in_internal = false;
-            continue;
-        }
-        if !in_internal {
-            current.push_str(line);
-            current.push('\n');
-        }
-    }
-    if !in_internal && !current.trim().is_empty() {
-        regions.push(current);
-    }
-    regions
-}
-
-fn is_forbidden_parallel_ident(name: &str) -> bool {
+fn is_forbidden_direct_seek_ident(name: &str) -> bool {
     matches!(
         name,
-        "Loop"
-            | "SeamlessLoop"
-            | "Freeze"
-            | "premountFor"
-            | "postmountFor"
-            | "playbackRate"
-            | "onLayout"
-            | "signal"
-            | "createSignal"
-            | "effect"
-            | "onCleanup"
-            | "cleanup"
-            | "setTimeout"
+        "setTimeout"
             | "setInterval"
             | "requestAnimationFrame"
             | "registerFont"
             | "queueMicrotask"
+            | "Promise"
+            | "delayRender"
+            | "kitCall"
+            | "useKit"
+            | "effect"
+            | "onCleanup"
+            | "cleanup"
+            | "createAnimatedValue"
+            | "Scroll"
+            | "ShaderTransition"
+            | "ScreenTransition"
+            | "LayoutAnimation"
+            | "transitionSeries"
+            | "_$cond"
+    )
+}
+
+fn is_forbidden_parallel_only_ident(name: &str) -> bool {
+    matches!(name, "Loop" | "SeamlessLoop" | "Freeze" | "signal" | "createSignal")
+}
+
+fn is_forbidden_direct_seek_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "onScroll"
+            | "onFinish"
+            | "onFirstFrame"
+            | "onReady"
+            | "transition"
+            | "layoutTransition"
+            | "premountFor"
+            | "postmountFor"
+    )
+}
+
+fn is_forbidden_parallel_only_prop(name: &str) -> bool {
+    matches!(name, "onLayout" | "playbackRate")
+}
+
+fn is_forbidden_direct_seek_member(name: &str) -> bool {
+    matches!(
+        name,
+        "setTimeout"
+            | "setInterval"
+            | "requestAnimationFrame"
+            | "queueMicrotask"
+            | "registerFont"
             | "delayRender"
             | "kitCall"
             | "useKit"
             | "createAnimatedValue"
+            | "ShaderTransition"
+            | "ScreenTransition"
+            | "LayoutAnimation"
+            | "transitionSeries"
     )
 }
 
-fn user_region_is_pure(source: &str) -> bool {
-    let allocator = oxc::allocator::Allocator::default();
-    let parsed = oxc::parser::Parser::new(&allocator, source, oxc::span::SourceType::mjs()).parse();
-    if !parsed.diagnostics.is_empty() {
-        return false;
-    }
-    let mut scan = PurityScan { fn_depth: 0, scopes: vec![Vec::new()], forbidden: false };
-    oxc::ast_visit::Visit::visit_program(&mut scan, &parsed.program);
-    !scan.forbidden
+#[derive(Default)]
+struct AnalysisImports {
+    rt_helpers: FxHashMap<String, String>,
+    forbidden_direct: FxHashSet<String>,
+    forbidden_parallel: FxHashSet<String>,
 }
 
-struct PurityScan {
+impl AnalysisImports {
+    fn from_bundle_code(code: &str) -> Self {
+        let mut out = Self::default();
+        for line in code.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//#region ") {
+                break;
+            }
+            let Some(rest) = trimmed.strip_prefix("import ") else {
+                continue;
+            };
+            let Some((clause, from_part)) = rest.split_once(" from ") else {
+                continue;
+            };
+            let source = from_part.trim().trim_end_matches(';').trim().trim_matches(|c| c == '"' || c == '\'');
+            if !matches!(source, "nsh:rt" | "nsh" | "supermotion") {
+                continue;
+            }
+            let Some(inner) = clause.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+                continue;
+            };
+            for spec in inner.split(',') {
+                let spec = spec.trim();
+                if spec.is_empty() {
+                    continue;
+                }
+                let (imported, local) = match spec.split_once(" as ") {
+                    Some((imp, loc)) => (imp.trim(), loc.trim()),
+                    None => (spec, spec),
+                };
+                out.record_import(source, imported, local);
+            }
+        }
+        out
+    }
+
+    fn record_import(&mut self, source: &str, imported: &str, local: &str) {
+        if source == "nsh:rt" {
+            self.rt_helpers.insert(local.to_owned(), imported.to_owned());
+            if imported == "cond" {
+                self.forbidden_direct.insert(local.to_owned());
+            }
+            return;
+        }
+        if is_forbidden_direct_seek_ident(imported) {
+            self.forbidden_direct.insert(local.to_owned());
+        }
+        if is_forbidden_parallel_only_ident(imported) {
+            self.forbidden_parallel.insert(local.to_owned());
+        }
+    }
+
+    fn rt_helper(&self, name: &str) -> Option<&str> {
+        if let Some(helper) = self.rt_helpers.get(name) {
+            return Some(helper.as_str());
+        }
+        match base_ident(name) {
+            "_$element" | "element" => Some("element"),
+            "_$template" | "template" => Some("template"),
+            "_$prop" | "prop" => Some("prop"),
+            "_$bindProp" | "bindProp" => Some("bindProp"),
+            "_$cond" => Some("cond"),
+            _ => None,
+        }
+    }
+}
+
+struct RegionAnalysisScan<'b> {
+    imports: &'b mut AnalysisImports,
     fn_depth: usize,
     scopes: Vec<Vec<(String, usize)>>,
-    forbidden: bool,
+    in_template_call: usize,
+    needs_layout: bool,
+    direct_seek_ok: bool,
+    parallel_pure_ok: bool,
 }
 
-impl PurityScan {
+impl RegionAnalysisScan<'_> {
     fn declare(&mut self, name: &str) {
         if let Some(scope) = self.scopes.last_mut() {
             scope.push((name.to_owned(), self.fn_depth));
         }
+    }
+
+    fn is_shadowed(&self, name: &str) -> bool {
+        self.scopes.iter().rev().any(|scope| scope.iter().any(|(declared, _)| declared == name))
     }
 
     fn declare_params(&mut self, params: &oxc::ast::ast::FormalParameters<'_>) {
@@ -5247,17 +5606,54 @@ impl PurityScan {
         }
     }
 
+    fn hoist_functions(&mut self, stmts: &[oxc::ast::ast::Statement<'_>]) {
+        for stmt in stmts {
+            if let oxc::ast::ast::Statement::FunctionDeclaration(func) = stmt
+                && let Some(id) = &func.id
+            {
+                self.declare(id.name.as_str());
+            }
+        }
+    }
+
     fn check_mutation(&mut self, root: &str) {
         for scope in self.scopes.iter().rev() {
             if let Some(&(_, depth)) = scope.iter().rev().find(|(name, _)| name == root) {
                 if depth < self.fn_depth {
-                    self.forbidden = true;
+                    self.parallel_pure_ok = false;
                 }
                 return;
             }
         }
         if self.fn_depth > 0 {
-            self.forbidden = true;
+            self.parallel_pure_ok = false;
+        }
+    }
+
+    fn check_prop_name(&mut self, name: &str) {
+        if name == "onLayout" {
+            self.needs_layout = true;
+            self.parallel_pure_ok = false;
+        } else if name.starts_with("scrollTo") {
+            self.needs_layout = true;
+            self.direct_seek_ok = false;
+            self.parallel_pure_ok = false;
+        } else if is_forbidden_direct_seek_prop(name) {
+            self.direct_seek_ok = false;
+            self.parallel_pure_ok = false;
+        } else if is_forbidden_parallel_only_prop(name) {
+            self.parallel_pure_ok = false;
+        }
+    }
+
+    fn check_host_tag(&mut self, tag: &str) {
+        if tag == "scroll" {
+            self.needs_layout = true;
+            self.direct_seek_ok = false;
+            self.parallel_pure_ok = false;
+        } else if matches!(tag, "shadertransition" | "screentransition") {
+            self.direct_seek_ok = false;
+            self.parallel_pure_ok = false;
         }
     }
 }
@@ -5296,20 +5692,197 @@ fn simple_target_root<'a>(target: &'a oxc::ast::ast::SimpleAssignmentTarget<'a>)
     }
 }
 
-impl<'a> oxc::ast_visit::Visit<'a> for PurityScan {
-    fn visit_identifier_reference(&mut self, it: &oxc::ast::ast::IdentifierReference<'a>) {
-        if is_forbidden_parallel_ident(it.name.as_str()) {
-            self.forbidden = true;
+fn for_left_root<'a>(left: &'a oxc::ast::ast::ForStatementLeft<'a>) -> Option<&'a str> {
+    use oxc::ast::ast::ForStatementLeft;
+    match left {
+        ForStatementLeft::AssignmentTargetIdentifier(id) => Some(id.name.as_str()),
+        ForStatementLeft::StaticMemberExpression(member) => expression_root(&member.object),
+        ForStatementLeft::ComputedMemberExpression(member) => expression_root(&member.object),
+        ForStatementLeft::PrivateFieldExpression(member) => expression_root(&member.object),
+        _ => None,
+    }
+}
+
+impl<'a> oxc::ast_visit::Visit<'a> for RegionAnalysisScan<'_> {
+    fn visit_program(&mut self, it: &oxc::ast::ast::Program<'a>) {
+        self.hoist_functions(&it.body);
+        oxc::ast_visit::walk::walk_program(self, it);
+    }
+
+    fn visit_import_declaration(&mut self, it: &oxc::ast::ast::ImportDeclaration<'a>) {
+        let source = it.source.value.as_str();
+        if let Some(specifiers) = &it.specifiers {
+            for spec in specifiers {
+                if let oxc::ast::ast::ImportDeclarationSpecifier::ImportSpecifier(named) = spec {
+                    self.imports.record_import(source, named.imported.name().as_str(), named.local.name.as_str());
+                }
+            }
         }
     }
 
-    fn visit_property_key(&mut self, it: &oxc::ast::ast::PropertyKey<'a>) {
-        if let oxc::ast::ast::PropertyKey::StaticIdentifier(id) = it
-            && is_forbidden_parallel_ident(id.name.as_str())
+    fn visit_identifier_reference(&mut self, it: &oxc::ast::ast::IdentifierReference<'a>) {
+        let raw = it.name.as_str();
+        if self.is_shadowed(raw) {
+            return;
+        }
+        let base = base_ident(raw);
+        if raw == "requestAnimationFrame" || base == "requestAnimationFrame" {
+            self.needs_layout = true;
+            self.direct_seek_ok = false;
+            self.parallel_pure_ok = false;
+            return;
+        }
+        if raw == "onLayout" || raw.starts_with("scrollTo") {
+            self.needs_layout = true;
+            if raw.starts_with("scrollTo") {
+                self.direct_seek_ok = false;
+            }
+            self.parallel_pure_ok = false;
+            return;
+        }
+        if self.imports.forbidden_direct.contains(raw) || is_forbidden_direct_seek_ident(base) {
+            self.direct_seek_ok = false;
+            self.parallel_pure_ok = false;
+            if base == "Scroll" {
+                self.needs_layout = true;
+            }
+            return;
+        }
+        if self.imports.forbidden_parallel.contains(raw) || is_forbidden_parallel_only_ident(base) {
+            self.parallel_pure_ok = false;
+        }
+    }
+
+    fn visit_new_expression(&mut self, it: &oxc::ast::ast::NewExpression<'a>) {
+        if let oxc::ast::ast::Expression::Identifier(id) = &it.callee
+            && id.name.as_str() == "Date"
+            && !self.is_shadowed("Date")
         {
-            self.forbidden = true;
+            self.direct_seek_ok = false;
+            self.parallel_pure_ok = false;
+        }
+        oxc::ast_visit::walk::walk_new_expression(self, it);
+    }
+
+    fn visit_await_expression(&mut self, it: &oxc::ast::ast::AwaitExpression<'a>) {
+        self.direct_seek_ok = false;
+        self.parallel_pure_ok = false;
+        oxc::ast_visit::walk::walk_await_expression(self, it);
+    }
+
+    fn visit_static_member_expression(&mut self, it: &oxc::ast::ast::StaticMemberExpression<'a>) {
+        let prop = it.property.name.as_str();
+        if let oxc::ast::ast::Expression::Identifier(obj) = &it.object {
+            let obj_name = obj.name.as_str();
+            if !self.is_shadowed(obj_name)
+                && matches!(
+                    (obj_name, prop),
+                    ("Date", "now") | ("performance", "now") | ("Math", "random") | ("nsh", "time")
+                )
+            {
+                self.direct_seek_ok = false;
+                self.parallel_pure_ok = false;
+            }
+        }
+        if prop == "onLayout" {
+            self.needs_layout = true;
+            self.parallel_pure_ok = false;
+        } else if prop == "requestAnimationFrame" || prop.starts_with("scrollTo") {
+            self.needs_layout = true;
+            self.direct_seek_ok = false;
+            self.parallel_pure_ok = false;
+        } else if is_forbidden_direct_seek_member(prop) {
+            self.direct_seek_ok = false;
+            self.parallel_pure_ok = false;
+        } else if matches!(prop, "Loop" | "SeamlessLoop" | "Freeze") {
+            self.parallel_pure_ok = false;
+        }
+        oxc::ast_visit::walk::walk_static_member_expression(self, it);
+    }
+
+    fn visit_computed_member_expression(&mut self, it: &oxc::ast::ast::ComputedMemberExpression<'a>) {
+        if let oxc::ast::ast::Expression::StringLiteral(lit) = &it.expression {
+            let value = lit.value.as_str();
+            if value == "onLayout" {
+                self.needs_layout = true;
+                self.parallel_pure_ok = false;
+            } else if value.starts_with("scrollTo") {
+                self.needs_layout = true;
+                self.direct_seek_ok = false;
+                self.parallel_pure_ok = false;
+            }
+        }
+        oxc::ast_visit::walk::walk_computed_member_expression(self, it);
+    }
+
+    fn visit_property_key(&mut self, it: &oxc::ast::ast::PropertyKey<'a>) {
+        match it {
+            oxc::ast::ast::PropertyKey::StaticIdentifier(id) => self.check_prop_name(id.name.as_str()),
+            oxc::ast::ast::PropertyKey::StringLiteral(lit) => self.check_prop_name(lit.value.as_str()),
+            _ => {}
         }
         oxc::ast_visit::walk::walk_property_key(self, it);
+    }
+
+    fn visit_array_expression(&mut self, it: &oxc::ast::ast::ArrayExpression<'a>) {
+        if self.in_template_call > 0
+            && let Some(oxc::ast::ast::ArrayExpressionElement::StringLiteral(lit)) = it.elements.first()
+        {
+            self.check_host_tag(lit.value.as_str());
+        }
+        oxc::ast_visit::walk::walk_array_expression(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &oxc::ast::ast::CallExpression<'a>) {
+        let mut entered_template = false;
+        if let oxc::ast::ast::Expression::Identifier(callee) = &it.callee {
+            let callee_name = callee.name.as_str();
+            if !self.is_shadowed(callee_name) {
+                match self.imports.rt_helper(callee_name) {
+                    Some("element") => {
+                        if let Some(oxc::ast::ast::Argument::StringLiteral(lit)) = it.arguments.first() {
+                            self.check_host_tag(lit.value.as_str());
+                        }
+                    }
+                    Some("template") => {
+                        self.in_template_call += 1;
+                        entered_template = true;
+                    }
+                    Some("prop" | "bindProp") => {
+                        if let Some(oxc::ast::ast::Argument::StringLiteral(lit)) = it.arguments.get(1) {
+                            self.check_prop_name(lit.value.as_str());
+                        }
+                    }
+                    Some("cond") => {
+                        self.direct_seek_ok = false;
+                        self.parallel_pure_ok = false;
+                    }
+                    _ if base_ident(callee_name) == "hostComponent" => {
+                        if let Some(oxc::ast::ast::Argument::StringLiteral(lit)) = it.arguments.get(1) {
+                            self.check_host_tag(lit.value.as_str());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for arg in &it.arguments {
+            if let oxc::ast::ast::Argument::StringLiteral(lit) = arg {
+                let value = lit.value.as_str();
+                if value == "onLayout" {
+                    self.needs_layout = true;
+                    self.parallel_pure_ok = false;
+                } else if value.starts_with("scrollTo") {
+                    self.needs_layout = true;
+                    self.direct_seek_ok = false;
+                    self.parallel_pure_ok = false;
+                }
+            }
+        }
+        oxc::ast_visit::walk::walk_call_expression(self, it);
+        if entered_template {
+            self.in_template_call -= 1;
+        }
     }
 
     fn visit_variable_declaration(&mut self, it: &oxc::ast::ast::VariableDeclaration<'a>) {
@@ -5321,22 +5894,43 @@ impl<'a> oxc::ast_visit::Visit<'a> for PurityScan {
         oxc::ast_visit::walk::walk_variable_declaration(self, it);
     }
 
+    fn visit_class(&mut self, it: &oxc::ast::ast::Class<'a>) {
+        if let Some(id) = &it.id {
+            self.declare(id.name.as_str());
+        }
+        oxc::ast_visit::walk::walk_class(self, it);
+    }
+
     fn visit_function(&mut self, it: &oxc::ast::ast::Function<'a>, flags: oxc::syntax::scope::ScopeFlags) {
+        if it.r#async {
+            self.direct_seek_ok = false;
+            self.parallel_pure_ok = false;
+        }
         if let Some(id) = &it.id {
             self.declare(id.name.as_str());
         }
         self.fn_depth += 1;
         self.scopes.push(Vec::new());
         self.declare_params(&it.params);
+        if let Some(body) = &it.body {
+            self.hoist_functions(&body.statements);
+        }
         oxc::ast_visit::walk::walk_function(self, it, flags);
         self.scopes.pop();
         self.fn_depth -= 1;
     }
 
     fn visit_arrow_function_expression(&mut self, it: &oxc::ast::ast::ArrowFunctionExpression<'a>) {
+        if it.r#async {
+            self.direct_seek_ok = false;
+            self.parallel_pure_ok = false;
+        }
         self.fn_depth += 1;
         self.scopes.push(Vec::new());
         self.declare_params(&it.params);
+        if let oxc::ast::ast::ArrowFunctionBody::FunctionBody(body) = &it.body {
+            self.hoist_functions(&body.statements);
+        }
         oxc::ast_visit::walk::walk_arrow_function_expression(self, it);
         self.scopes.pop();
         self.fn_depth -= 1;
@@ -5344,7 +5938,47 @@ impl<'a> oxc::ast_visit::Visit<'a> for PurityScan {
 
     fn visit_block_statement(&mut self, it: &oxc::ast::ast::BlockStatement<'a>) {
         self.scopes.push(Vec::new());
+        self.hoist_functions(&it.body);
         oxc::ast_visit::walk::walk_block_statement(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_for_statement(&mut self, it: &oxc::ast::ast::ForStatement<'a>) {
+        self.scopes.push(Vec::new());
+        oxc::ast_visit::walk::walk_for_statement(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_for_in_statement(&mut self, it: &oxc::ast::ast::ForInStatement<'a>) {
+        self.scopes.push(Vec::new());
+        if let Some(root) = for_left_root(&it.left) {
+            self.check_mutation(root);
+        }
+        oxc::ast_visit::walk::walk_for_in_statement(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_for_of_statement(&mut self, it: &oxc::ast::ast::ForOfStatement<'a>) {
+        if it.r#await {
+            self.direct_seek_ok = false;
+            self.parallel_pure_ok = false;
+        }
+        self.scopes.push(Vec::new());
+        if let Some(root) = for_left_root(&it.left) {
+            self.check_mutation(root);
+        }
+        oxc::ast_visit::walk::walk_for_of_statement(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_catch_clause(&mut self, it: &oxc::ast::ast::CatchClause<'a>) {
+        self.scopes.push(Vec::new());
+        if let Some(param) = &it.param {
+            for ident in param.pattern.get_binding_identifiers() {
+                self.declare(ident.name.as_str());
+            }
+        }
+        oxc::ast_visit::walk::walk_catch_clause(self, it);
         self.scopes.pop();
     }
 
@@ -5361,6 +5995,116 @@ impl<'a> oxc::ast_visit::Visit<'a> for PurityScan {
         }
         oxc::ast_visit::walk::walk_update_expression(self, it);
     }
+}
+
+fn ensure_bundle_region_analysis(bundle: &Bundle) {
+    if bundle.analysis.can_direct_seek.get().is_some()
+        && bundle.analysis.can_parallel_step.get().is_some()
+        && bundle.analysis.needs_layout_for_audio.get().is_some()
+    {
+        return;
+    }
+    let code = bundle.code();
+    let imports_list = bundle_imports_nsh_list(bundle);
+    let mut needs_layout = imports_list;
+    let mut direct_seek_ok = bundle.extensions.ui_sets().len() <= 2
+        && !code.contains("gpuView")
+        && !code.contains("font-register")
+        && !code.contains("transitionSeries")
+        && !imports_list;
+    let mut parallel_pure_ok = direct_seek_ok
+        && !crate::webgpu_views::uses_webgpu(code)
+        && !code.contains("GpuView")
+        && !code.contains("function Loop(")
+        && !code.contains("function SeamlessLoop(")
+        && !code.contains("function Freeze(");
+
+    let mut imports = AnalysisImports::from_bundle_code(code);
+    for range in bundle.user_region_ranges() {
+        let region = &code[range.clone()];
+        let allocator = oxc::allocator::Allocator::default();
+        let parsed = oxc::parser::Parser::new(&allocator, region, oxc::span::SourceType::mjs()).parse();
+        if !parsed.diagnostics.is_empty() {
+            needs_layout = true;
+            direct_seek_ok = false;
+            parallel_pure_ok = false;
+            break;
+        }
+        let mut scan = RegionAnalysisScan {
+            imports: &mut imports,
+            fn_depth: 0,
+            scopes: vec![Vec::new()],
+            in_template_call: 0,
+            needs_layout,
+            direct_seek_ok,
+            parallel_pure_ok,
+        };
+        oxc::ast_visit::Visit::visit_program(&mut scan, &parsed.program);
+        needs_layout = scan.needs_layout;
+        direct_seek_ok = scan.direct_seek_ok;
+        parallel_pure_ok = scan.parallel_pure_ok;
+    }
+    let _ = bundle.analysis.needs_layout_for_audio.set(needs_layout);
+    let _ = bundle.analysis.can_direct_seek.set(direct_seek_ok);
+    let _ = bundle.analysis.can_parallel_step.set(direct_seek_ok && parallel_pure_ok);
+}
+
+fn bundle_needs_layout_for_audio(bundle: &Bundle) -> bool {
+    ensure_bundle_region_analysis(bundle);
+    *bundle.analysis.needs_layout_for_audio.get().expect("bundle analysis initialized")
+}
+
+fn next_overlapping_sequence_start(tracks: &[crate::driver::TrackMeta], after: u32, target: u32) -> Option<u32> {
+    tracks
+        .iter()
+        .filter(|track| track.kind == "sequence")
+        .filter_map(|track| {
+            let from = track.from.ceil();
+            let end = track.end.unwrap_or(f64::INFINITY);
+            if !from.is_finite() || from < 0.0 || from >= f64::from(target) || f64::from(target) >= end {
+                return None;
+            }
+            let frame = from as u32;
+            (frame > after && frame < target).then_some(frame)
+        })
+        .min()
+}
+
+fn bundle_can_direct_seek(bundle: &Bundle) -> bool {
+    ensure_bundle_region_analysis(bundle);
+    *bundle.analysis.can_direct_seek.get().expect("bundle analysis initialized")
+}
+
+const MULTI_DRIVER_CAP: usize = 8;
+const MULTI_DRIVER_MIN_STEPS: u32 = 48;
+
+fn parallel_driver_count(
+    bundle: &Bundle,
+    total_frames: u32,
+    samples: u32,
+    cores: usize,
+    _has_studio: bool,
+    _has_bakes: bool,
+) -> usize {
+    if (!bundle.studio && bundle.code().contains("registerSequence")) || !bundle_can_parallel_step(bundle) {
+        return 1;
+    }
+    if bundle.code().contains(crate::video::CARRIER) {
+        return 1;
+    }
+    let total_steps = total_frames.saturating_mul(samples);
+    if total_steps < MULTI_DRIVER_MIN_STEPS {
+        return 1;
+    }
+    ((total_steps / 24) as usize)
+        .min((cores / 2).max(1))
+        .min((total_frames / 2).max(1) as usize)
+        .clamp(1, MULTI_DRIVER_CAP)
+}
+
+pub(crate) fn bundle_can_parallel_step(bundle: &Bundle) -> bool {
+    ensure_bundle_region_analysis(bundle);
+    *bundle.analysis.can_parallel_step.get().expect("bundle analysis initialized")
 }
 
 #[derive(Clone)]
@@ -5395,6 +6139,7 @@ struct StepWindowState {
 struct StepWindow {
     state: Mutex<StepWindowState>,
     cv: Condvar,
+    aborted: AtomicBool,
 }
 
 impl StepWindow {
@@ -5408,6 +6153,7 @@ impl StepWindow {
                 abort: false,
             }),
             cv: Condvar::new(),
+            aborted: AtomicBool::new(false),
         }
     }
 
@@ -5418,9 +6164,13 @@ impl StepWindow {
         max_step_ahead: u32,
         aborted: &dyn Fn() -> bool,
     ) -> Option<(u32, u32)> {
+        if self.aborted.load(Ordering::Acquire) {
+            return None;
+        }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.abort || aborted() {
             state.abort = true;
+            self.aborted.store(true, Ordering::Release);
             self.cv.notify_all();
             return None;
         }
@@ -5449,6 +6199,7 @@ impl StepWindow {
         loop {
             if state.abort || aborted() {
                 state.abort = true;
+                self.aborted.store(true, Ordering::Release);
                 self.cv.notify_all();
                 return None;
             }
@@ -5474,8 +6225,24 @@ impl StepWindow {
         self.cv.notify_all();
     }
 
+    #[cfg(test)]
     fn try_take(&self, frame: u32) -> Option<Option<Stepped>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).ready.remove(&frame)
+    }
+
+    fn take_ready_batch(&self, start: u32, end: u32, out: &mut Vec<(u32, Option<Stepped>)>) {
+        out.clear();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut frame = start;
+        while frame <= end {
+            let Some(stepped) = state.ready.remove(&frame) else { break };
+            out.push((frame, stepped));
+            frame = frame.saturating_add(1);
+        }
+        if !out.is_empty() {
+            state.oldest_unemitted = frame;
+            self.cv.notify_all();
+        }
     }
 
     fn set_oldest(&self, frame: u32) {
@@ -5490,11 +6257,12 @@ impl StepWindow {
             state.error = Some(error);
         }
         state.abort = true;
+        self.aborted.store(true, Ordering::Release);
         self.cv.notify_all();
     }
 
     fn is_aborted(&self) -> bool {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).abort
+        self.aborted.load(Ordering::Acquire)
     }
 
     fn take_error(&self) -> Option<Error> {
@@ -5505,10 +6273,13 @@ impl StepWindow {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(stepped) = state.ready.remove(&frame) {
+                state.oldest_unemitted = frame.saturating_add(1);
+                self.cv.notify_all();
                 return Some(stepped);
             }
             if state.abort || aborted() {
                 state.abort = true;
+                self.aborted.store(true, Ordering::Release);
                 self.cv.notify_all();
                 return None;
             }
@@ -5568,17 +6339,24 @@ fn run_parallel_stepping(
     let mut primary_cursor = primary.start_frame();
     let mut next_emit = start;
 
-    let drain_ready = |next_emit: &mut u32, emit: &mut dyn FnMut(u32, Option<Stepped>) -> Result<(), Error>| {
-        while *next_emit <= end {
-            let Some(stepped) = window.try_take(*next_emit) else { break };
-            if let Err(error) = emit(*next_emit, stepped) {
-                window.fail(error);
-                return false;
+    let mut ready_batch: Vec<(u32, Option<Stepped>)> = Vec::new();
+    let mut drain_ready = |next_emit: &mut u32, emit: &mut dyn FnMut(u32, Option<Stepped>) -> Result<(), Error>| {
+        loop {
+            if *next_emit > end {
+                return true;
             }
-            *next_emit = next_emit.saturating_add(1);
-            window.set_oldest(*next_emit);
+            window.take_ready_batch(*next_emit, end, &mut ready_batch);
+            if ready_batch.is_empty() {
+                return true;
+            }
+            for (frame, stepped) in ready_batch.drain(..) {
+                if let Err(error) = emit(frame, stepped) {
+                    window.fail(error);
+                    return false;
+                }
+                *next_emit = frame.saturating_add(1);
+            }
         }
-        true
     };
 
     thread::scope(|scope| {
@@ -5762,7 +6540,6 @@ fn run_parallel_stepping(
                 break;
             }
             next_emit = next_emit.saturating_add(1);
-            window.set_oldest(next_emit);
         }
     });
 
@@ -6333,6 +7110,14 @@ fn write_audio(
 }
 
 pub fn render_audio(job: &RenderJob) -> Result<AudioSummary, Error> {
+    render_audio_inner(job, None)
+}
+
+pub(crate) fn render_audio_with_bundle(job: &RenderJob, bundle: Arc<Bundle>) -> Result<AudioSummary, Error> {
+    render_audio_inner(job, Some(bundle))
+}
+
+fn render_audio_inner(job: &RenderJob, bundle: Option<Arc<Bundle>>) -> Result<AudioSummary, Error> {
     let started = Instant::now();
     let container = Container::from_path(&job.output).map_err(Error::Media)?;
     if !container.is_audio_only() {
@@ -6347,10 +7132,13 @@ pub fn render_audio(job: &RenderJob) -> Result<AudioSummary, Error> {
         Error::io(format!("reserving a partial audio file next to {}", job.output.display()), error)
     })?;
     let mut partial = PartialVideo { path: temp.clone(), cancel: job.cancel.clone(), keep: false };
-    let bundle = compile_with(
-        &job.entry,
-        &CompileOptions { extensions: job.extensions.clone(), fps: job.fps, ..CompileOptions::default() },
-    )?;
+    let bundle = match bundle {
+        Some(bundle) => bundle,
+        None => Arc::new(compile_with(
+            &job.entry,
+            &CompileOptions { extensions: job.extensions.clone(), fps: job.fps, ..CompileOptions::default() },
+        )?),
+    };
     let props = props_over_studio(job.studio.as_ref(), job.props.clone());
     let pass = AudioPass {
         answers: KitAnswers::default(),
@@ -6382,7 +7170,11 @@ pub fn scale_to(
     height: u32,
 ) -> Result<f32, Error> {
     let metas = compositions_with(entry, extensions)?;
-    let meta = find_composition(&metas, entry, composition)?;
+    let meta = find_composition_meta(&metas, entry, composition)?;
+    scale_to_meta(meta, width, height)
+}
+
+pub(crate) fn scale_to_meta(meta: &CompositionMeta, width: u32, height: u32) -> Result<f32, Error> {
     size_scale(width, height, meta).ok_or_else(|| {
         Error::invalid(format!(
             "--size {width}x{height} has different proportions from the composition's {}x{}; give a size with the same proportions, or use --scale",
@@ -6396,18 +7188,11 @@ pub(crate) fn size_scale(width: u32, height: u32, meta: &CompositionMeta) -> Opt
         .then_some(width as f32 / meta.width as f32)
 }
 
-pub(crate) fn draft_scale(
-    entry: &Path,
-    composition: Option<&str>,
-    extensions: &Extensions,
-    scale: f32,
-) -> Result<f32, Error> {
-    let metas = compositions_with(entry, extensions)?;
-    let meta = find_composition(&metas, entry, composition)?;
-    Ok(even_scale(meta.width, meta.height, scale))
+pub(crate) fn draft_scale_meta(meta: &CompositionMeta, scale: f32) -> f32 {
+    even_scale(meta.width, meta.height, scale)
 }
 
-fn find_composition<'a>(
+pub(crate) fn find_composition_meta<'a>(
     metas: &'a [CompositionMeta],
     entry: &Path,
     composition: Option<&str>,
@@ -10037,5 +10822,158 @@ mount(() => <Composition id="det" width={128} height={64} fps={30} durationInFra
         });
         drop((first, guard_first, second, guard_second));
         assert_eq!(Arc::strong_count(&token), 1);
+    }
+
+    #[test]
+    fn bundle_analysis_ignores_comments_text_and_shadowed_locals() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("shadowed.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount, Text, View } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "supermotion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  const effect = "glow";
+  const cleanup = 2;
+  const cfg = { effect, cleanup, label: "Promise setTimeout onScroll async ()" };
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#111827" }}>
+      <View style={{ width: 20 + frame() + cfg.cleanup, height: 20, backgroundColor: "#38bdf8" }} />
+      <Text style={{ fontSize: 12, color: "#ffffff" }}>{cfg.label}</Text>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="shadowed" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle =
+            crate::bundle::compile_with(&entry, &CompileOptions { studio: true, ..CompileOptions::default() }).unwrap();
+        assert!(bundle_can_direct_seek(&bundle), "shadowed locals and text strings must allow direct seek");
+        assert!(bundle_can_parallel_step(&bundle), "shadowed locals and text strings must allow parallel step");
+        assert!(!bundle_needs_layout_for_audio(&bundle), "plain text does not need layout for audio");
+    }
+
+    #[test]
+    fn still_session_matches_render_still_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("session.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount, View } from "nsh";
+import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "supermotion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#0f172a" }}>
+      <View style={{ position: "absolute", left: frame() * 2, top: 8, width: 16, height: 16, backgroundColor: "#38bdf8" }} />
+      <Sequence from={10} durationInFrames={20}>
+        <View style={{ position: "absolute", left: 4, top: 32, width: 20 + frame(), height: 12, backgroundColor: "#f59e0b" }} />
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="session" width={96} height={64} fps={30} durationInFrames={30} component={Scene} />);
+"##,
+        )
+        .unwrap();
+
+        let frames = [20u32, 0, 12, 20];
+        let mut targets = Vec::new();
+        for (index, &frame) in frames.iter().enumerate() {
+            targets.push(StillTarget {
+                frame,
+                output: dir.path().join(format!("batch-{index}.png")),
+                format: ImageFormat::Png,
+                crop: None,
+                scope: None,
+                capture_list: true,
+            });
+        }
+        let captures = render_stills(
+            StillSessionConfig {
+                entry: entry.clone(),
+                bundle: None,
+                composition: None,
+                scale: 1.0,
+                fps: None,
+                props: None,
+                motion_blur: None,
+                system_fonts: false,
+                cancel: Cancel::new(),
+                delay_timeout: DriverOptions::default().delay_timeout,
+                extensions: Extensions::default(),
+                renderer: Renderer::Cpu,
+                allow_software_gpu: false,
+                studio: None,
+                initial_frame: None,
+                crop: None,
+            },
+            &targets,
+        )
+        .expect("render_stills");
+        assert_eq!(captures.len(), frames.len());
+
+        let mut session = StillSession::open(StillSessionConfig {
+            entry: entry.clone(),
+            bundle: None,
+            composition: None,
+            scale: 1.0,
+            fps: None,
+            props: None,
+            motion_blur: None,
+            system_fonts: false,
+            cancel: Cancel::new(),
+            delay_timeout: DriverOptions::default().delay_timeout,
+            extensions: Extensions::default(),
+            renderer: Renderer::Cpu,
+            allow_software_gpu: false,
+            studio: None,
+            initial_frame: Some(20),
+            crop: None,
+        })
+        .expect("open session");
+
+        for (index, &frame) in frames.iter().enumerate() {
+            let ref_path = dir.path().join(format!("ref-{index}.png"));
+            let mut job = StillJob::new(&entry, &ref_path);
+            job.frame = frame;
+            job.renderer = Renderer::Cpu;
+            render_still(&job).expect("render_still");
+            let expected = std::fs::read(&ref_path).unwrap();
+
+            assert_eq!(captures[index].summary.frame, frame);
+            assert!(captures[index].list.is_some());
+            assert_eq!(
+                std::fs::read(&targets[index].output).unwrap(),
+                expected,
+                "render_stills frame {frame} matches render_still byte-for-byte"
+            );
+
+            let reused_path = dir.path().join(format!("reused-{index}.png"));
+            let reused = session
+                .render_frame(&StillTarget {
+                    frame,
+                    output: reused_path.clone(),
+                    format: ImageFormat::Png,
+                    crop: None,
+                    scope: None,
+                    capture_list: false,
+                })
+                .expect("reused render_frame");
+            assert_eq!(reused.summary.frame, frame);
+            assert_eq!(
+                std::fs::read(&reused_path).unwrap(),
+                expected,
+                "StillSession out-of-order/repeat frame {frame} matches render_still byte-for-byte"
+            );
+        }
     }
 }
