@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-30
+
 - `supermotion`: `instances` on a `<Mesh src>` takes a list of objects, so each copy has its own place, clips, `variant`, `reach`, `lookAt`, `materialOverrides` and `objectId`. Copies in the same pose are posed once and drawn together; `poseStep` sets how close their clip times must be.
 - `supermotion`: `crowd()` bakes up to 1000 people who walk around each other, avoid circles and moving paths, and react to events in a wave. `Crowd3D` draws them with a cast of glTF models and moves the walk clip by the distance walked.
 - `supermotion`: `useModelInfo` clips have `stride`, the meters one loop of a walk covers, measured from the foot nodes.
