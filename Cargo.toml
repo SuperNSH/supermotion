@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["spikes", "examples"]
+exclude = ["spikes", "examples", "vendor/salva3d"]
 
 [workspace.package]
 version = "0.2.1"
@@ -119,6 +119,12 @@ opt-level = 2
 
 # why: the solver runs thousands of steps per bake, which takes minutes unoptimized.
 [profile.dev.package.rapier3d]
+opt-level = 2
+
+[profile.dev.package.salva3d]
+opt-level = 2
+
+[profile.dev.package.splashsurf_lib]
 opt-level = 2
 
 [profile.dev.package.parry3d]

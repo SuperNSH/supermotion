@@ -12,7 +12,7 @@ use rapier3d::{
 };
 
 use super::{
-    Body, Group, Scene,
+    Body, Group, Job, Scene,
     arm::{self, ArmScratch, Goal, Reach},
     events::{Blow, Contacts},
     joints, refused, release,
@@ -20,6 +20,7 @@ use super::{
     soft::Kind,
     stand_in,
     tear::Pieces,
+    water::Water,
     wind::{Air, WindScratch},
 };
 use crate::Error;
@@ -41,6 +42,7 @@ pub(super) struct Sim<'a> {
     lines: Vec<ImpulseJointHandle>,
     stand_ins: Vec<Option<RigidBodyHandle>>,
     soft: Vec<Pieces>,
+    pub(super) water: Water<'a>,
     attachments: Vec<(usize, u32, usize)>,
     hanging: Vec<Option<MultibodyJointHandle>>,
     car: Option<DynamicRayCastVehicleController>,
@@ -132,6 +134,7 @@ impl<'a> Sim<'a> {
             chained,
             lines: Vec::new(),
             soft,
+            water: Water::default(),
             attachments,
             contacts: Contacts::default(),
             step: 0,
@@ -311,6 +314,15 @@ impl<'a> Sim<'a> {
         }
     }
 
+    pub(super) fn prepare_water(&mut self, job: &Job, bytes: u64) -> Result<(), Error> {
+        if !self.scene.water.is_empty() {
+            self.water = Water::new(self.scene, job, bytes)?;
+            self.insert_due()?;
+            self.water.settle(&self.world, job)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn advance(&mut self) -> Result<(), Error> {
         self.insert_due()?;
         self.release_due();
@@ -330,6 +342,9 @@ impl<'a> Sim<'a> {
         self.world.step_with_events(self.cast.hooks(), &self.events);
         for handle in self.shoved.drain(..) {
             self.world.bodies[handle].reset_forces(false);
+        }
+        if !self.scene.water.is_empty() {
+            self.water.advance(&mut self.world, self.step + 1)?;
         }
         self.contacts.after_step(&self.world, self.step);
         self.release_hit();

@@ -5,6 +5,7 @@
 - `supermotion`: `instances` on a `<Mesh src>` takes a list of objects, so each copy has its own place, clips, `variant`, `reach`, `lookAt`, `materialOverrides` and `objectId`. Copies in the same pose are posed once and drawn together; `poseStep` sets how close their clip times must be.
 - `supermotion`: `crowd()` bakes up to 1000 people who walk around each other, avoid circles and moving paths, and react to events in a wave. `Crowd3D` draws them with a cast of glTF models and moves the walk clip by the distance walked.
 - `supermotion`: `useModelInfo` clips have `stride`, the meters one loop of a walk covers, measured from the foot nodes.
+- `supermotion` and `supermotion-3d` add `physics({ water })` and `Fluid3D`. Fill a tank or pour from a spout, then draw the splashes and the bodies they move. Bakes store full-precision particle positions and reconstruct the surface on demand.
 - `supermotion`: `lightGroup` on `Group3D` and the 3D meshes, with `only` or `except` on `Light`, says which objects a light reaches. A skipped object still casts the light's shadow. In path mode these scenes are traced on the CPU, and `caustics` with them fails the render.
 - `supermotion-3d`: a scene takes 128 lights besides ambient ones, up from 32.
 - `supermotion-3d`: material `clipPlanes` cut the shadow as `clipPlane` does, and a material with `clipPlane` and four `clipPlanes` no longer loses one on the GPU. **Pixels change** for shadows of materials with `clipPlanes`.

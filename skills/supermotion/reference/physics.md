@@ -1,8 +1,55 @@
 # Physics: Falling, Colliding and Jointed Bodies
 
-`physics()` simulates rigid bodies (objects that move and collide but do not bend) and soft ones (cloth, ropes, jellies, balloons) once, as a bake, and every frame reads the saved result. Declaring it on the composition and reading it with `useBake` are described under "Bakes" in [api.md](api.md). A bake is as long as the composition unless `physics({ frames: 240, ... })` says otherwise, and holds its last state after that. Cloth can tear, a car can drive, `shatter` cuts a card into pieces that fall, and `fracture` does the same to a model.
+`physics()` simulates rigid bodies (objects that move and collide but do not bend), liquids and soft bodies (cloth, ropes, jellies, balloons) once, as a bake, and every frame reads the saved result. Declaring it on the composition and reading it with `useBake` are described under "Bakes" in [api.md](api.md). A bake is as long as the composition unless `physics({ frames: 240, ... })` says otherwise, and holds its last state after that. Cloth can tear, a car can drive, `shatter` cuts a card into pieces that fall, and `fracture` does the same to a model.
 
 For a rope or cable that only has to hang and sway, use `catenary` ([three.md](three.md)), which needs no simulation.
+
+## Water
+
+Give a 3D physics bake one or more named fills. The floor, walls and rigid bodies contain or displace the water. The water pushes dynamic bodies back. Its density is 1,000 kg/m³. Try a sphere of density 650 to float or 1,500 to sink.
+
+```tsx
+bakes={() => ({
+  tank: physics({
+    ground: true,
+    walls: { x: [-1.8, 1.8], z: [-1.2, 1.2] },
+    bodies: {
+      ball: { shape: "sphere", radius: 0.42, density: 650, positions: [-0.4, 3, 0.1], velocity: [0.8, -5, 0] },
+    },
+    water: {
+      pool: { fill: { box: [3.6, 1, 2.4], position: [0, 0.5, 0] }, drop: 0.06, settle: 75 },
+    },
+  }),
+})}
+```
+
+Inside `Scene3D`, draw the liquid and the sphere from the same bake.
+
+```tsx
+<Fluid3D baked="tank" of="pool" material={{ color: "#54bbd6", transmission: 0.85, ior: 1.33, thickness: 0.4 }} />
+<Mesh geometry="sphere" instances={() => tank.instances("ball", frame())} material={{ color: "#ef4444" }} />
+```
+
+Read `const tank = useBake("tank")` in the component for the sphere. `Fluid3D` reads the composition frame by default. Pass `at={() => frame()}` to use a sequence's local time.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `fill` | required | A centred `{ box: [width, height, depth], position }`, `{ ball: radius, position }` or upright `{ cylinder: [radius, height], position }`. A spout is shown below. |
+| `drop` | 0.1 | Particle radius in metres. Halving it costs roughly eight times as many particles. Fills with equal radii interact. Different radii use separate solvers and share the rigid bodies. |
+| `thickness` | 0.5 | Viscosity. Use 0 for thin water, 10 for honey or 100 for slime. Material `thickness` controls how light travels through the surface. |
+| `start` | 0 | First frame of the fill or stream. |
+| `settle` | 60 | Pre-roll frames for a volume present at frame zero. Colliders stay still. Spouts and later fills start fresh. |
+| `smooth` | 1 | Multiplier for the surface reconstruction radius. Increase it to blend nearby drops. |
+
+A spout emits a disc of drops every particle diameter of travel from `start` up to but excluding `until`. Speed is in metres per second. The direction is normalized.
+
+```tsx
+water: {
+  jet: { fill: { spout: { at: [0, 2, 0], direction: [1, -1, 0], radius: 0.24, speed: 3, until: 45 } } },
+}
+```
+
+The bake can hold 60,000 water particles across all fills, including emitted drops. Each particle takes 12 bytes per frame for three lossless 32-bit coordinates. At that limit, 150 frames take 108 MB before headers and other tracks. The whole bake must fit in 512 MiB. The default 240 physics steps per second can subdivide further for fast flow.
 
 ## Bodies
 
@@ -16,7 +63,11 @@ bakes={() => ({
     },
   }),
 })}
-// in the component
+```
+
+Inside the component
+
+```tsx
 <Mesh geometry="box" instances={pile.instances("blocks", frame())} />
 <Mesh geometry="sphere" instances={pile.instances("ball", frame())} />
 ```
@@ -78,7 +129,11 @@ joints: [
   { type: "ball", a: "base", b: "upper", anchorB: [-0.6, 0, 0], multibody: true },
   { type: "ball", a: "upper", b: "fore", anchorA: [0.6, 0, 0], anchorB: [-0.6, 0, 0], multibody: true },
 ],
-// in bodies
+```
+
+In `bodies`
+
+```tsx
 fore: {
   shape: "box", size: [1.1, 0.16, 0.16], positions: [-1.2, 1.6, 0],
   goal: { anchor: [0.55, 0, 0], path: [{ frame: 0, position: [-0.65, 1.6, 0] }, { frame: 45, position: [-2.4, 3, 0] }] },
@@ -205,7 +260,11 @@ bakes={() => ({
     jelly: { cube: { size: [0.9, 0.9, 0.9], position: [1, 2, 0.6] } },
   }),
 })}
-// in the component
+```
+
+Inside the component
+
+```tsx
 <CustomMesh3D positions={() => room.points("curtain", frame())} indices={room.indices("curtain.faces")} material={{ color: "#f87171", doubleSided: true }} />
 ```
 
@@ -256,7 +315,11 @@ With `tearStrain` a cloth splits where it is pulled too far, for instance by a `
 ```tsx
 cloth: { banner: { size: [1.6, 2], position: [0, 1.5, 0], segments: [16, 20], tearStrain: 0.35, pins: ["top"],
   attach: [{ point: "bottom", to: "puller" }] } }
-// in the component
+```
+
+Inside the component
+
+```tsx
 {room.events({ kind: "tear" }).map((tear) => (
   <Sequence from={tear.frame}><Audio src="rip.wav" /></Sequence>
 ))}
@@ -280,7 +343,11 @@ vehicle: {
   wheels: [-0.75, 0.75].flatMap((x) => [-0.65, 0.65].map((z) => ({ position: [x, -0.1, z], radius: 0.3 }))),
   throttle: [{ frame: 0, value: 0 }, { frame: 30, value: 2.5 }],
 },
-// in the component
+```
+
+Inside the component
+
+```tsx
 <Mesh geometry="cylinder" args={[0.3, 0.2]} instances={drive.instances("car.wheels", frame())} />
 ```
 
@@ -315,7 +382,11 @@ const shards = Object.fromEntries(
     release: 13,
   }]),
 );
-// declare bakes={{ world: physics({ ground: true, bodies: shards }) }}, then draw each piece
+```
+
+Declare `bakes={{ world: physics({ ground: true, bodies: shards }) }}`, then draw each piece.
+
+```tsx
 <Extrude3D contours={[piece.outline]} depth={0.06} instances={world.instances(`shard${item}`, frame())} />
 ```
 

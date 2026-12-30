@@ -46,6 +46,7 @@ pub struct TrackData {
 pub enum Values {
     Pose(Vec<f32>),
     Points(Vec<f32>),
+    Fluid { drop: f32, smooth: f32, values: Vec<f32> },
     Scalar { channels: u32, values: Vec<f32> },
     Indices(Vec<u32>),
     Grid { width: u32, height: u32, channels: u32, values: Vec<u8> },
@@ -71,6 +72,7 @@ pub struct Track {
     pub names: Vec<String>,
     pub scale: Option<Vec<[f32; 3]>>,
     pub start: Option<Vec<u32>>,
+    pub(crate) fluid: Option<FluidSurface>,
     frames: u32,
     offset: usize,
 }
@@ -169,6 +171,12 @@ impl TrackKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FluidSurface {
+    pub drop: f32,
+    pub smooth: f32,
+}
+
 impl Track {
     fn item_len(&self) -> usize {
         match self.kind {
@@ -188,6 +196,12 @@ impl Track {
 
     fn check(&self, frames: u32) -> Result<()> {
         let name = &self.name;
+        if let Some(fluid) = self.fluid {
+            let radius = fluid.drop * 4.0 * fluid.smooth;
+            if self.kind != TrackKind::Points || !radius.is_normal() || fluid.drop <= 0.0 || fluid.smooth <= 0.0 {
+                return Err(Error::new(format!("invalid fluid parameters on track \"{name}\"")));
+            }
+        }
         if self.items > MAX_ITEMS {
             return Err(Error::new(format!("track \"{name}\" has {} items; the limit is {MAX_ITEMS}", self.items)));
         }
@@ -261,7 +275,7 @@ impl TrackData {
     fn layout(&self, frames: u32) -> Track {
         let (kind, channels, width, height, held) = match &self.values {
             Values::Pose(_) => (TrackKind::Pose, 7, 0, 0, frames),
-            Values::Points(_) => (TrackKind::Points, 3, 0, 0, frames),
+            Values::Points(_) | Values::Fluid { .. } => (TrackKind::Points, 3, 0, 0, frames),
             Values::Scalar { channels, .. } => (TrackKind::Scalar, *channels, 0, 0, frames),
             Values::Indices(values) => {
                 let fixed = values.len() as u64 == u64::from(self.items) * 3;
@@ -279,6 +293,10 @@ impl TrackData {
             names: self.names.clone(),
             scale: self.scale.clone(),
             start: self.start.clone(),
+            fluid: match &self.values {
+                Values::Fluid { drop, smooth, .. } => Some(FluidSurface { drop: *drop, smooth: *smooth }),
+                _ => None,
+            },
             frames: held,
             offset: 0,
         }
@@ -286,7 +304,10 @@ impl TrackData {
 
     fn check_values(&self, track: &Track) -> Result<()> {
         let held = match &self.values {
-            Values::Pose(values) | Values::Points(values) | Values::Scalar { values, .. } => values.len(),
+            Values::Pose(values)
+            | Values::Points(values)
+            | Values::Fluid { values, .. }
+            | Values::Scalar { values, .. } => values.len(),
             Values::Indices(values) => values.len(),
             Values::Grid { values, .. } => values.len(),
         };
@@ -295,9 +316,10 @@ impl TrackData {
             return Err(Error::new(format!("track \"{}\" holds {held} numbers, not {expected}", self.name)));
         }
         let finite = match &self.values {
-            Values::Pose(values) | Values::Points(values) | Values::Scalar { values, .. } => {
-                values.iter().all(|value| value.is_finite())
-            }
+            Values::Pose(values)
+            | Values::Points(values)
+            | Values::Fluid { values, .. }
+            | Values::Scalar { values, .. } => values.iter().all(|value| value.is_finite()),
             Values::Indices(_) | Values::Grid { .. } => true,
         };
         if !finite || !self.scale.iter().flatten().flatten().all(|value| value.is_finite()) {
@@ -326,9 +348,10 @@ pub fn encode(data: &BakeData) -> Result<Vec<u8>> {
     for (source, track) in data.tracks.iter().zip(&tracks) {
         source.check_values(track)?;
         let offset = match &source.values {
-            Values::Pose(values) | Values::Points(values) | Values::Scalar { values, .. } => {
-                put_block(&mut blocks, values.iter().map(|value| value.to_le_bytes()))
-            }
+            Values::Pose(values)
+            | Values::Points(values)
+            | Values::Fluid { values, .. }
+            | Values::Scalar { values, .. } => put_block(&mut blocks, values.iter().map(|value| value.to_le_bytes())),
             Values::Indices(values) => put_block(&mut blocks, values.iter().map(|value| value.to_le_bytes())),
             Values::Grid { values, .. } => {
                 align(&mut blocks);
@@ -344,6 +367,9 @@ pub fn encode(data: &BakeData) -> Result<Vec<u8>> {
             "channels": track.channels,
             "offset": offset,
         });
+        if let Some(fluid) = track.fluid {
+            entry["fluid"] = json!({ "version": 1, "drop": fluid.drop.to_bits(), "smooth": fluid.smooth.to_bits() });
+        }
         if !track.names.is_empty() {
             entry["names"] = json!(track.names);
         }
@@ -468,6 +494,14 @@ fn read_track(entry: &Value, frames: u32, data: &[u8]) -> Result<Track> {
         names: entry.get("names").map(texts).transpose()?.unwrap_or_default(),
         scale: None,
         start: None,
+        fluid: match entry.get("fluid") {
+            None => None,
+            Some(meta) if meta["version"] == 1 => Some(FluidSurface {
+                drop: f32::from_bits(number(&meta["drop"])?),
+                smooth: f32::from_bits(number(&meta["smooth"])?),
+            }),
+            _ => return Err(bad_header()),
+        },
         frames: if entry["fixed"] == true { 1 } else { frames },
         offset: number(&entry["offset"])? as usize,
     };
@@ -658,6 +692,9 @@ impl Bake {
             return false;
         }
         let (frame, next, t) = self.span(at);
+        if track.fluid.is_some() && track.start.as_ref().is_some_and(|start| start[item as usize] > frame) {
+            return false;
+        }
         out.iter_mut().zip(self.floats(track, item, frame)).for_each(|(out, value)| *out = value);
         if t > 0.0 {
             out.iter_mut().zip(self.floats(track, item, next)).for_each(|(out, value)| *out += (value - *out) * t);
@@ -776,6 +813,36 @@ mod tests {
         assert_eq!(bake.event_kinds(), ["hit"]);
         assert_eq!(bake.event_names(), data.event_names);
         assert!(bake.track("nothing").is_none());
+    }
+
+    #[test]
+    fn fluid_points_and_ordinary_points_round_trip_together() {
+        let mut data = sample();
+        let drop = 0.060000002;
+        let values = vec![0.0, 0.0, 0.0, -0.0, f32::from_bits(1), 12.345678];
+        let mut water = track("pool", 1, Values::Fluid { drop, smooth: 1.0, values: values.clone() });
+        water.start = Some(vec![1]);
+        data.tracks.push(water);
+        let bytes = encode(&data).unwrap();
+        let bake = Bake::decode(bytes.clone()).unwrap();
+        let pool = bake.track("pool").unwrap();
+        let cloth = bake.track("cloth").unwrap();
+        assert_eq!(pool.fluid.unwrap().drop, drop);
+        assert_eq!(cloth.fluid, None);
+        assert_eq!(pool.data_bytes(), cloth.data_bytes());
+        let mut point = [0.0; 3];
+        assert!(!bake.values(pool, 0, 0.5, &mut point));
+        assert!(bake.values(pool, 0, 1.0, &mut point));
+        assert_eq!(point.map(f32::to_bits), [values[3].to_bits(), 1, values[5].to_bits()]);
+        assert!(bake.values(cloth, 0, 0.5, &mut point));
+        assert_eq!(point, [2.0, 4.0, 1.0]);
+        let mut future = bytes;
+        let version = br#""version":1"#;
+        let at = future.windows(version.len()).position(|word| word == version).unwrap();
+        future[at + version.len() - 1] = b'2';
+        let hash = digest(&future[HEADER_AT..]);
+        future[16..HEADER_AT].copy_from_slice(&hash);
+        assert!(Bake::decode(future).is_err());
     }
 
     #[test]

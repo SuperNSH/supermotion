@@ -4115,10 +4115,10 @@
   {
     "name": "physics",
     "kind": "function",
-    "one_line": "Things that fall, collide, hang, tear and drive, worked out once and replayed: rigid bodies, cloth, ropes, jellies, balloons, wind and vehicles.",
+    "one_line": "Things that fall, collide, hang, tear and drive, worked out once and replayed: rigid bodies, water, cloth, ropes, jellies, balloons, wind and vehicles.",
     "plain": ["things fall and pile up", "make objects drop and bounce", "dominoes falling over", "boxes collide and tumble", "real looking gravity", "sound when things hit", "clack on every bounce", "play sound on impact", "time effects to collisions", "swinging pendulum", "door that swings open", "chain or rope tie", "spinning wheel with motor", "push things with a paddle", "object that moves on rails", "sweep the pile away", "animated object hits others", "sounds for flat collisions", "clicks timed to flat impacts", "collision times in screen pixels", "two dimensional hit timing", "bounce off each other", "cloth that drapes", "hanging curtain or tablecloth", "wobbly jelly button", "rope with a weight", "squishy cube that bounces", "ripping cloth", "banner tears apart", "fabric rips in two", "bouncy beach ball", "inflated balloon that squashes", "flag flapping in the wind", "a flag that waves", "blow things around", "gusty breeze on cloth", "leaves carried by the wind", "ragdoll", "floppy body falls down stairs", "robot arm", "limbs that stay attached", "body tumbling", "arm reaches for a point", "robot arm moves to target", "hand follows a path", "make the arm point there", "reaching robot", "car driving over bumps", "drive a car", "truck on a road", "car that bounces on springs", "wheels that turn", "hold still then fall", "drop it later", "stay until it is hit", "fall apart on cue", "make my model fall", "drop a 3d model", "models bump into each other", "use a model's shape"],
     "technical": ["rigid body", "collision", "gravity", "restitution", "friction", "continuous collision detection", "rapier", "contact event", "collision event", "closing speed", "joint", "hinge", "constraint", "motor", "kinematic body", "keyframed collider", "2d rigid body", "planar constraint", "soft body", "cloth simulation", "mass spring system", "pinned particles", "cloth tearing", "tear strain", "volume preservation", "pressure soft body", "wind field", "aerodynamic drag", "articulated joint", "multibody", "ragdoll", "inverse kinematics", "end effector", "ik", "ray cast vehicle", "suspension", "vehicle controller", "delayed activation", "fixed to dynamic", "convex hull collider", "mesh collider"],
-    "related": ["useBake", "Mesh.baked", "Audio"],
+    "related": ["useBake", "Mesh.baked", "Fluid3D", "Audio"],
     "example": "bakes={() => ({ pile: physics({ ground: true, bodies: { ball: { shape: \"sphere\", radius: 0.5, positions: [0, 3, 0] } } }) })}"
   },
   {
@@ -4264,6 +4264,123 @@
     "technical": ["bokeh sample count"],
     "related": ["Scene3D.dof", "dof.maxBlur"],
     "example": "dof={{ focusDistance: 5, samples: 96 }}"
+  },
+  {
+    "name": "Fluid3D",
+    "kind": "component",
+    "one_line": "Draws the surface of a physics water track as it splashes around bodies.",
+    "plain": ["simulate flowing water", "simulate pouring liquid", "ball splashes into a tank", "float a boat", "fill a glass", "liquid splashing around"],
+    "technical": ["fluid simulation", "fluid dynamics", "liquid simulation", "buoyancy", "smoothed particle hydrodynamics", "splashsurf", "salva3d"],
+    "related": ["physics", "useBake", "Water3D", "material.transmission"],
+    "example": "<Fluid3D baked=\"tank\" of=\"pool\" material={{ transmission: 0.9, ior: 1.33, thickness: 0.4 }} />"
+  },
+  {
+    "name": "Fluid3D.baked",
+    "kind": "setting",
+    "one_line": "Names the physics bake containing the liquid.",
+    "plain": ["which physics bake holds liquid", "choose a tank simulation", "use saved liquid motion", "draw my baked splash"],
+    "technical": ["fluid bake key"],
+    "related": ["Fluid3D", "physics"],
+    "example": "<Fluid3D baked=\"tank\" of=\"pool\" />"
+  },
+  {
+    "name": "Fluid3D.of",
+    "kind": "setting",
+    "one_line": "Chooses a named water fill in the bake.",
+    "plain": ["choose which pool to draw", "name of the liquid", "select the stream", "show the second spout"],
+    "technical": ["fluid point track"],
+    "related": ["Fluid3D", "physics"],
+    "example": "<Fluid3D baked=\"tank\" of=\"pool\" />"
+  },
+  {
+    "name": "Fluid3D.at",
+    "kind": "setting",
+    "one_line": "Reads the liquid at this frame, including fractions. Defaults to the composition frame.",
+    "plain": ["pause a splash", "scrub through a pour", "reverse the liquid", "slow down flowing water"],
+    "technical": ["fluid sample frame"],
+    "related": ["Fluid3D", "physics"],
+    "example": "<Fluid3D baked=\"tank\" of=\"pool\" at={() => frame() / 2} />"
+  },
+  {
+    "name": "Fluid3D.material",
+    "kind": "setting",
+    "one_line": "Sets the colour and optical properties of the liquid surface.",
+    "plain": ["make the liquid clear", "tint the pool", "glass of blue liquid", "change how liquid bends light"],
+    "technical": ["fluid transmission", "liquid refraction"],
+    "related": ["Fluid3D", "physics"],
+    "example": "<Fluid3D baked=\"tank\" of=\"pool\" material={{ color: \"#70dbed\", transmission: 0.8, ior: 1.33 }} />"
+  },
+  {
+    "name": "Fluid3D.position",
+    "kind": "setting",
+    "one_line": "Moves the drawn liquid without moving its colliders.",
+    "plain": ["move the drawn pool", "shift a stream sideways", "place the splash higher", "offset a liquid surface"],
+    "technical": ["fluid mesh translation"],
+    "related": ["Fluid3D", "physics"],
+    "example": "<Fluid3D baked=\"tank\" of=\"pool\" position={[0, 1, 0]} />"
+  },
+  {
+    "name": "Fluid3D.rotation",
+    "kind": "setting",
+    "one_line": "Turns the liquid mesh in degrees.",
+    "plain": ["tilt a frozen splash", "turn the liquid surface", "rotate my pool", "tip the drawn stream"],
+    "technical": ["fluid mesh rotation"],
+    "related": ["Fluid3D", "physics"],
+    "example": "<Fluid3D baked=\"tank\" of=\"pool\" rotation={[0, 45, 0]} />"
+  },
+  {
+    "name": "Fluid3D.scale",
+    "kind": "setting",
+    "one_line": "Resizes the liquid mesh along one or all axes.",
+    "plain": ["shrink a splash", "stretch the drawn liquid", "enlarge the stream", "resize my pool"],
+    "technical": ["fluid mesh scale"],
+    "related": ["Fluid3D", "physics"],
+    "example": "<Fluid3D baked=\"tank\" of=\"pool\" scale={0.5} />"
+  },
+  {
+    "name": "Fluid3D.castShadow",
+    "kind": "setting",
+    "one_line": "Controls whether the liquid casts a shadow.",
+    "plain": ["stop liquid casting shadows", "shadow from a stream", "splash casts a shadow", "pool darkens the floor"],
+    "technical": ["fluid shadow caster"],
+    "related": ["Fluid3D", "physics"],
+    "example": "<Fluid3D baked=\"tank\" of=\"pool\" castShadow={false} />"
+  },
+  {
+    "name": "Fluid3D.receiveShadow",
+    "kind": "setting",
+    "one_line": "Controls whether shadows fall on the liquid.",
+    "plain": ["shadow across the pool", "shade the stream", "ball shadow on liquid", "remove shadows on a splash"],
+    "technical": ["fluid shadow receiver"],
+    "related": ["Fluid3D", "physics"],
+    "example": "<Fluid3D baked=\"tank\" of=\"pool\" receiveShadow={false} />"
+  },
+  {
+    "name": "Fluid3D.lightGroup",
+    "kind": "setting",
+    "one_line": "Names the light groups that include the liquid.",
+    "plain": ["light the splash separately", "illuminate only the pool", "skip lighting the stream", "spotlight the liquid alone"],
+    "technical": ["fluid light linking"],
+    "related": ["Fluid3D", "physics"],
+    "example": "<Fluid3D baked=\"tank\" of=\"pool\" lightGroup=\"tank\" />"
+  },
+  {
+    "name": "Fluid3D.objectId",
+    "kind": "setting",
+    "one_line": "Labels the liquid in an object ID pass.",
+    "plain": ["mask just the liquid", "select the splash in post", "isolate a stream", "label pool pixels"],
+    "technical": ["fluid object id"],
+    "related": ["Fluid3D", "physics"],
+    "example": "<Fluid3D baked=\"tank\" of=\"pool\" objectId={7} />"
+  },
+  {
+    "name": "Fluid3D.instances",
+    "kind": "setting",
+    "one_line": "Draws several copies of the same reconstructed surface.",
+    "plain": ["repeat a splash", "many identical streams", "copy the liquid surface", "duplicate a fountain jet"],
+    "technical": ["instanced fluid mesh"],
+    "related": ["Fluid3D", "physics"],
+    "example": "<Fluid3D baked=\"tank\" of=\"pool\" instances={gridInstances(2, 2, 4)} />"
   },
   {
     "name": "Water3D",
