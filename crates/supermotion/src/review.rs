@@ -28,9 +28,11 @@ use crate::{
         Stepper, left_out, render as render_video, resolve_media,
     },
     studio_edits::{self, EditDocument, Stage, StageSetup, props_over_studio},
+    three::{SeenScene, ThreeScenes},
     timespec::{Loader, TimeList, TimeRange, Timeline},
     tsx_scan::{self, SourceFile},
     unknown_props,
+    watch3d::SceneWatch,
 };
 
 pub const DEFAULT_SCALE: f32 = 0.25;
@@ -443,6 +445,7 @@ pub struct CheckOptions {
 }
 
 pub use crate::bake::BakeReport;
+pub use crate::watch3d::{WatchedFrame, WatchedThing};
 
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -457,6 +460,7 @@ pub struct CheckReport {
     pub findings: Vec<Finding>,
     pub notes: Vec<String>,
     pub bakes: Vec<BakeReport>,
+    pub watched: Vec<WatchedThing>,
 }
 
 impl CheckReport {
@@ -528,6 +532,7 @@ fn check_frames(
     let mut ledger = Ledger::new(step, checked.end);
     let mut text = TextChecker::new(session.fonts.clone());
     let mut reading = Reading::default();
+    let mut watch = SceneWatch::new(checked.start, checked.end);
     let mut flashes = (step == 1).then(FlashScreen::default);
     let mut blank = Vec::with_capacity(sampled.len());
     let mut hashes = Vec::with_capacity(sampled.len());
@@ -567,6 +572,7 @@ fn check_frames(
             check_text(captured.places, captured.list.size(), &image, &mut text, &mut ledger, index, zones, unit);
         overlap_findings(&visible, &mut ledger, index);
         reading.see(index, &visible);
+        watch.see(index, &captured.list, (&image, previous.as_ref()), meta_width, session.stepper.three())?;
         previous = Some(image);
     }
     let mut findings = ledger.findings;
@@ -596,6 +602,8 @@ fn check_frames(
         ));
     }
     findings.extend(reading.findings(step, fps, checked, total));
+    let watched = watch.finish();
+    findings.extend(watched.findings);
     frame_spans(&blank, &hashes, &sampled, step, fps, &mut findings);
     let meta = session.meta.clone();
     let geometry = Geometry { width: meta.width, height: meta.height, columns: grid.0, rows: grid.1 };
@@ -607,7 +615,7 @@ fn check_frames(
     findings.extend(session.stepper.still_svgs().into_iter().map(still_svg_finding));
     findings
         .extend(reading_speed::findings(&session.stepper.caption_pages(), options.max_cps.unwrap_or(DEFAULT_MAX_CPS)));
-    let mut notes = Vec::new();
+    let mut notes: Vec<String> = watched.notes.into_iter().collect();
     match &flashes {
         Some(screen) => findings.extend(screen.findings(fps, meta.width, meta.height)),
         None => notes.push("the flash screen (MOTION_W018) needs every frame, so --every skipped it".to_owned()),
@@ -634,6 +642,7 @@ fn check_frames(
         findings,
         notes,
         bakes,
+        watched: watched.things,
     })
 }
 
@@ -2427,6 +2436,32 @@ impl Session {
     }
 }
 
+pub(crate) struct SceneMoment {
+    pub(crate) frame: u32,
+    pub(crate) list: DisplayList,
+    pub(crate) scenes: Vec<SeenScene>,
+}
+
+pub(crate) fn scene_moments(source: &Source, frames: &[u32]) -> Result<(Arc<ThreeScenes>, Vec<SceneMoment>), Error> {
+    let mut session = Session::open(source)?;
+    let total = session.total();
+    if let Some(frame) = frames.iter().find(|frame| **frame >= total) {
+        return Err(Error::invalid(format!("frame {frame} is outside the {total} frames of {}", session.meta.id)));
+    }
+    let three = session.stepper.three().clone();
+    let mut moments = Vec::with_capacity(frames.len());
+    for frame in 0..=frames.iter().copied().max().unwrap_or(0) {
+        if !frames.contains(&frame) {
+            session.skip(frame)?;
+            continue;
+        }
+        let list = session.capture(frame)?.list;
+        let scenes = three.seen(&list);
+        moments.push(SceneMoment { frame, list, scenes });
+    }
+    Ok((three, moments))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct DiffJob {
@@ -2775,7 +2810,7 @@ fn blend_over_straight(dst: &mut [u8], src: &[u8], weight: u8) {
     }
 }
 
-fn write_output(path: &Path, frame: &Frame) -> Result<(), Error> {
+pub(crate) fn write_output(path: &Path, frame: &Frame) -> Result<(), Error> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -2786,6 +2821,11 @@ fn write_output(path: &Path, frame: &Frame) -> Result<(), Error> {
 }
 
 fn contact_sheet(thumbnails: &[(u32, Frame)], columns: u32, fps: f64) -> Result<Frame, Error> {
+    let labelled: Vec<(String, &Frame)> = thumbnails.iter().map(|(index, image)| (label(*index, fps), image)).collect();
+    labelled_sheet(&labelled, columns)
+}
+
+pub(crate) fn labelled_sheet(thumbnails: &[(String, &Frame)], columns: u32) -> Result<Frame, Error> {
     let Some((_, first)) = thumbnails.first() else {
         return Err(Error::engine("a contact sheet has no frames"));
     };
@@ -2794,16 +2834,15 @@ fn contact_sheet(thumbnails: &[(u32, Frame)], columns: u32, fps: f64) -> Result<
     let (sheet_width, sheet_height) = sheet_dimensions(thumbnails.len() as u32, columns, width, height);
     let cell_height = height + LABEL_HEIGHT;
     let mut canvas = Canvas::new(sheet_width, sheet_height, SHEET_BACKGROUND);
-    for (slot, (index, image)) in thumbnails.iter().enumerate() {
+    for (slot, (text, image)) in thumbnails.iter().enumerate() {
         let slot = slot as u32;
         let x = SHEET_MARGIN + (slot % columns) * (width + SHEET_GAP);
         let y = SHEET_MARGIN + (slot / columns) * (cell_height + SHEET_GAP);
         let size = image.size();
         canvas.blit(x, y, size.width, size.height, image.data());
         canvas.fill(x, y + height, width, LABEL_HEIGHT, LABEL_BACKGROUND);
-        let text = label(*index, fps);
-        let scale = if label_width(&text, LABEL_SCALE) + 2 * LABEL_PAD <= width { LABEL_SCALE } else { 1 };
-        canvas.text(x + LABEL_PAD, y + height + LABEL_PAD, &text, scale, x + width, LABEL_COLOR);
+        let scale = if label_width(text, LABEL_SCALE) + 2 * LABEL_PAD <= width { LABEL_SCALE } else { 1 };
+        canvas.text(x + LABEL_PAD, y + height + LABEL_PAD, text, scale, x + width, LABEL_COLOR);
     }
     canvas.into_frame()
 }

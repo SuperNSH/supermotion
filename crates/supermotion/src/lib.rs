@@ -17,6 +17,7 @@ pub mod exact;
 #[doc(hidden)]
 pub mod find;
 mod flash;
+mod frame_cam;
 mod gpu_views;
 mod ignored;
 pub mod init;
@@ -60,6 +61,8 @@ mod unknown_props;
 mod video;
 mod voice;
 pub mod watch;
+mod watch3d;
+mod watch_scene;
 mod waveform;
 mod webgpu_views;
 

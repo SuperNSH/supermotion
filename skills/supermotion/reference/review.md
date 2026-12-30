@@ -6,7 +6,8 @@ Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`,
 
 | Command | Output / Purpose | Exit |
 |---|---|---|
-| `supermotion check ENTRY [--json] [--scale 0.25] [--frames RANGE] [--every DUR\|N] [--fail-on error\|warning] [--safe-area] [--caption-zone [PCT]] [--snapshots DIR]` | Layout, contrast, pop/glitch, clipping, font, and audio audit. `--snapshots DIR` writes full-res `finding-NN-CODE.png` crops. `--json` lists `bakes: [{name, kind, frames, tracks, events, cached, ms}]`, with `tracks` and `events` as counts. | 1 on error (or any warning with `--fail-on warning`) |
+| `supermotion check ENTRY [--json] [--scale 0.25] [--frames RANGE] [--every DUR\|N] [--fail-on error\|warning] [--safe-area] [--caption-zone [PCT]] [--snapshots DIR]` | Layout, contrast, pop/glitch, clipping, font, and audio audit. `--snapshots DIR` writes full-res `finding-NN-CODE.png` crops. `--json` lists `bakes: [{name, kind, frames, tracks, events, cached, ms}]`, with `tracks` and `events` as counts, and `watched: [{name, node, frames: [{frame, center, box, visible, inside, size, light}]}]` for 3D objects with a `watch` name. | 1 on error (or any warning with `--fail-on warning`) |
+| `supermotion frame ENTRY --at TIME --subjects hero:1,mayor:0.8 [--until TIME] [--try 200] [--top 6] [-o cameras.png] [--json]` | Searches for cameras that show the named 3D subjects and prints the best as `camera={{ ... }}` props (see `reference/three.md`, "Watch a subject"). | 0 / 1 |
 | `supermotion still ENTRY -o out.png --frame TIMES [--crop x,y,w,h] [--ids] [--renderer gpu]` | Single PNG/JPEG/WebP still(s). `--ids` overlays numbered bounding boxes on every visible text/image and prints the list. `--scope waveform\|parade\|vectorscope\|histogram` writes a graph of the frame's brightness or colour instead (not with `--ids`); faint lines mark levels 64, 128, 192 or the vectorscope centre. | 0 / 1 |
 | `supermotion strip ENTRY -o sheet.png [--every 1s \| --count 12 \| --at TIMES] [--frames RANGE] [--crop x,y,w,h] [--cols 4] [--scale 0.25] [--onion]` | Contact sheet (`<= 50 MP`). `--onion` composites up to 3 prior sampled frames at decaying alpha to reveal motion paths. | 0 / 1 |
 | `supermotion handout ENTRY --at TIMES -o deck.pdf [--quality 90] [--scale F]` | PDF handout: one page per time, each the still at that time as JPEG. Same input, same bytes. | 0 / 1 |
@@ -52,6 +53,12 @@ Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`,
 | `MOTION_W017` | warn | Part of an SVG's animation is drawn still, such as an animation that begins on a click, or an animated SVG given to `<Svg draw>`, a `<Canvas>`, a 3D texture or a `<RuntimeShader>`. The message names the part. |
 | `MOTION_W018` | warn | More than 3 flashes in any second (brightness, or saturated red) over more than a quarter of a window one third of the frame wide and high, after WCAG 2.3.1. A red too dim to show ((R-G-B)x320 of 20 or less in linear light) is not counted. A screening aid, not a certification. Skipped, with a note, under `--every` above 1. `--renderer cpu` is the reference. |
 | `MOTION_W019` | warn | A `<Captions>` page needs more than 20 characters a second (`--max-cps N` changes it). |
+| `MOTION_W020` | warn | Less of a `watch` subject shows than its `visible` (`0.5`). Names what hides it. |
+| `MOTION_W021` | warn | Less of a `watch` subject is inside the picture than its `inside` (`0.9`). Names the edge. |
+| `MOTION_W022` | warn | A `watch` subject fills less of the picture than its `size`. |
+| `MOTION_W023` | warn | A `watch` subject is darker than its `light`; the message gives its surroundings too. |
+| `MOTION_W024` | warn | Nothing in a scene with a `watch` subject is brighter than 12% for 30 frames or more. |
+| `MOTION_W025` | warn | Across a camera cut the largest `watch` subject moves more than half the picture's width. |
 
 ## 2. Seven-Question Director Audit
 

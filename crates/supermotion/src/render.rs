@@ -4008,6 +4008,10 @@ impl Stepper {
         &self.meta
     }
 
+    pub(crate) fn three(&self) -> &Arc<crate::three::ThreeScenes> {
+        &self.three
+    }
+
     pub(crate) fn audio_clips(&self) -> Vec<crate::AudioClip> {
         self.driver.audio_clips()
     }

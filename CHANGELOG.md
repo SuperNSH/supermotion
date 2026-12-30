@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- `supermotion`: `watch` on `Mesh` and `Group3D` names a subject. `check` warns when it is hidden (`MOTION_W020`), cut by the edge (`MOTION_W021`), too small (`MOTION_W022`) or too dark (`MOTION_W023`), when its scene stays dark (`MOTION_W024`) and when it jumps across a cut (`MOTION_W025`); `check --json` lists the measurements under `watched`.
+- `supermotion`: `supermotion frame` searches for cameras that show the named 3D subjects of a frame, and prints the best as props to paste, with a contact sheet.
+
 ## [0.2.1] - 2026-12-30
 
 - `supermotion`, `supermotion-3d`, `nsh-render`, `nsh-media`: Fix `clippy -D warnings` on Linux/Windows (`smoke.rs`, `gltf_model.rs`, `lottie/paint.rs`, `windows.rs`), TypeScript checks (`tsx/artistic.tsx`, `tsx/pixels.ts`, `tsx/stack.tsx`), and the `track_3d_lottie_physics` adjustment-layer fixture (`adjustmentLayer: 1`).

@@ -930,7 +930,7 @@ impl ModelAsset {
         select("variant", variant, self.variants.iter().map(|name| Some(name.as_str())))
     }
 
-    fn named_nodes(&self, what: &str, key: &str) -> Result<Vec<usize>> {
+    pub(crate) fn named_nodes(&self, what: &str, key: &str) -> Result<Vec<usize>> {
         let names: [fn(&AssetNode) -> Option<&str>; 2] = [|node| node.name.as_deref(), |node| node.mesh.as_deref()];
         for name in names {
             let found: Vec<usize> =

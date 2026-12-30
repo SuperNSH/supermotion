@@ -38,3 +38,4 @@ mod timing;
 mod transitions;
 mod video_clips;
 mod voice;
+mod watch;

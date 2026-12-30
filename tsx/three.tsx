@@ -647,8 +647,20 @@ export type Decal3D = { map: TextureSource3D; position?: Vec3; rotation?: Vec3; 
 
 export type Fur3D = { length: number; density?: number; shells?: number; seed?: number };
 
+export type Watch3D = {
+  name: string;
+  node?: string;
+  visible?: number;
+  inside?: number;
+  size?: number;
+  light?: number;
+  frames?: [number, number] | [number, number][];
+};
+
+type Watched3D = { watch?: string | Watch3D };
+
 export type MeshProps = Reactive3D<
-  Solid3D & ModelPose3D & {
+  Solid3D & ModelPose3D & Watched3D & {
     decals?: Decal3D[];
     fur?: Fur3D;
     geometry?: Geometry;
@@ -711,7 +723,7 @@ export type CustomMesh3DProps = Reactive3D<
   }
 >;
 
-export type GroupProps = Reactive3D<Transform3D> & { children?: JSX.Element };
+export type GroupProps = Reactive3D<Transform3D & Watched3D> & { children?: JSX.Element };
 
 export type LightProps = Reactive3D<{
   type: "directional" | "point" | "spot" | "ambient" | "hemisphere" | "rectArea";
@@ -916,7 +928,7 @@ export type Text3DProps = Reactive3D<TextValues> & { letter?: (letter: Letter3D)
 export type ScreenPoint = { x: number; y: number; depth: number };
 
 type Matrix = number[];
-type Emit = (parent: Matrix, lights: string[], objects: string[], objectId: number) => void;
+type Emit = (parent: Matrix, lights: string[], objects: string[], objectId: number, watching?: string) => void;
 type Collector = { add: (emit: Emit) => () => void; bump: () => void };
 type TextOutline = { outline: string; count: number };
 type TextGlyphs = { glyphs: { index: number; x: number; y: number; outline: string }[] };
@@ -3337,9 +3349,37 @@ function objectIdOf(component: string, value: number | undefined): number {
   return value;
 }
 
+function watchJson(component: string, watch: string | Watch3D | undefined): string {
+  if (watch === undefined) return "";
+  const given: Watch3D = typeof watch === "string" ? { name: watch } : watch;
+  if (typeof given.name !== "string" || given.name === "") {
+    throw new Error(`${component}: watch needs a name, got ${JSON.stringify(watch)}`);
+  }
+  const { name, node, frames } = given;
+  const limits: Record<string, number> = {};
+  for (const key of ["visible", "inside", "size", "light"] as const) {
+    const value = given[key];
+    if (value !== undefined) limits[key] = unit(component, `watch ${key}`, value);
+  }
+  const ranges = frames === undefined ? undefined : ((Array.isArray(frames[0]) ? frames : [frames]) as number[][]);
+  for (const range of ranges ?? []) {
+    const whole = range.length === 2 && range.every((frame) => Number.isInteger(frame) && frame >= 0);
+    if (!whole || range[0] > range[1]) {
+      throw new Error(`${component}: watch frames must be [first, last] or a list of them, got ${JSON.stringify(frames)}`);
+    }
+  }
+  return JSON.stringify({ name, node, ...limits, frames: ranges }).slice(0, -1);
+}
+
+function watchTag(watch: string, inherited: string, world: Matrix): string {
+  if (watch === "") return inherited;
+  const own = `${watch},"front":${formatVec3([world[8], world[9], world[10]])}}`;
+  return inherited === "" ? own : `${inherited},${own}`;
+}
+
 function addObject(
   component: string,
-  values: { objectId?: number },
+  values: { objectId?: number } & Watched3D,
   local: () => Matrix,
   parts: Part[],
   pieces?: () => Piece[] | null | undefined,
@@ -3348,6 +3388,7 @@ function addObject(
   if (isAudioPass()) return null;
   const readLocal = reactive(local);
   const readId = reactive(() => objectIdOf(component, values.objectId));
+  const readWatch = reactive(() => watchJson(component, values.watch));
   const readParts = parts.map(reactive);
   const readBody = reactive(() => {
     const fields: string[] = [];
@@ -3363,23 +3404,37 @@ function addObject(
   let cachedLocal: Matrix | null = null;
   let cachedBody = "";
   let cachedId = 0;
+  let cachedWatch = "";
+  let cachedWatching = "";
   let cachedPieces: Piece[] | undefined;
   let cachedJson = "";
-  const remove = parent.add((world, _lights, objects, inherited) => {
+  const remove = parent.add((world, _lights, objects, inherited, watching = "") => {
     const body = readBody();
     if (body === null) return;
     const matrix = readLocal();
     const id = readId() || inherited;
+    const watch = readWatch();
     const list = readPieces?.();
     if (list === null) return;
-    if (world !== cachedWorld || matrix !== cachedLocal || body !== cachedBody || id !== cachedId || list !== cachedPieces) {
+    const watchChanged = watch !== cachedWatch || watching !== cachedWatching;
+    if (
+      world !== cachedWorld ||
+      matrix !== cachedLocal ||
+      body !== cachedBody ||
+      id !== cachedId ||
+      watchChanged ||
+      list !== cachedPieces
+    ) {
       cachedWorld = world;
       cachedLocal = matrix;
       cachedBody = body;
       cachedId = id;
+      cachedWatch = watch;
+      cachedWatching = watching;
       cachedPieces = list;
-      const tag = id === 0 ? "" : `,"objectId":${id}`;
       const placed = multiply(world, matrix);
+      const watched = watchTag(watch, watching, placed);
+      const tag = `${id === 0 ? "" : `,"objectId":${id}`}${watched === "" ? "" : `,"watch":[${watched}]`}`;
       cachedJson =
         list === undefined
           ? `{${body},"matrix":${formatMatrix(placed)}${tag}}`
@@ -3907,7 +3962,7 @@ export function CustomMesh3D(props: CustomMesh3DProps): null {
 export function Group3D(props: GroupProps): JSX.Element {
   const component = "Group3D";
   const parent = requireParent(component, Scene3DContext());
-  const values = current<Transform3D>(props);
+  const values = current<Transform3D & Watched3D>(props);
   const { collector: inner, emitters } = collector(parent.bump);
   if (!isAudioPass()) {
     const readLocal = reactive(() => localMatrix(component, values));
@@ -3915,14 +3970,18 @@ export function Group3D(props: GroupProps): JSX.Element {
     let cachedLocal: Matrix | null = null;
     let cachedMatrix: Matrix = IDENTITY;
     const readId = reactive(() => objectIdOf(component, values.objectId));
-    const remove = parent.add((world, lights, objects, inherited) => {
+    const readWatch = reactive(() => watchJson(component, values.watch));
+    const remove = parent.add((world, lights, objects, inherited, watching = "") => {
       const local = readLocal();
       if (world !== cachedWorld || local !== cachedLocal) {
         cachedWorld = world;
         cachedLocal = local;
         cachedMatrix = multiply(world, local);
       }
-      for (let i = 0; i < emitters.length; i++) emitters[i](cachedMatrix, lights, objects, readId() || inherited);
+      const watched = watchTag(readWatch(), watching, cachedMatrix);
+      for (let i = 0; i < emitters.length; i++) {
+        emitters[i](cachedMatrix, lights, objects, readId() || inherited, watched);
+      }
     });
     cleanup(remove);
   }

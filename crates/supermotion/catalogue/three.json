@@ -3717,6 +3717,15 @@
     "example": "<Group3D objectId={1}><Mesh geometry=\"box\" /></Group3D>"
   },
   {
+    "name": "Group3D.watch",
+    "kind": "setting",
+    "one_line": "Names a group so check reports when it is hidden, cut off, too small or too dark; the picture does not change.",
+    "plain": ["warn when the group is hidden", "is the character cut off", "keep the whole group in view", "tell me if something blocks it"],
+    "technical": ["group visibility check", "occlusion check"],
+    "related": ["Mesh.watch", "cli:check", "cli:frame"],
+    "example": "<Group3D watch=\"hero\"><Mesh geometry=\"box\" /></Group3D>"
+  },
+  {
     "name": "Lathe3D.objectId",
     "kind": "setting",
     "one_line": "Numbers the lathe shape from 1 to 255 so Scene3D.output can pick it out.",
@@ -3751,6 +3760,15 @@
     "technical": ["model object id"],
     "related": ["Scene3D.output", "Mesh"],
     "example": "<Mesh geometry=\"box\" objectId={1} />"
+  },
+  {
+    "name": "Mesh.watch",
+    "kind": "setting",
+    "one_line": "Names a model, or one node of it, so check reports when it is hidden, cut off, too small or too dark; the picture does not change.",
+    "plain": ["is the face too dark", "warn when the model is hidden", "is my model too small", "is the head out of frame", "what is blocking my model"],
+    "technical": ["model visibility check", "motion_w020", "subject brightness"],
+    "related": ["Group3D.watch", "cli:check", "cli:frame"],
+    "example": "<Mesh geometry=\"box\" watch={{ name: \"hero\", visible: 0.8, light: 0.12 }} />"
   },
   {
     "name": "Points3D.objectId",
