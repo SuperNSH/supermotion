@@ -511,6 +511,52 @@ fn the_shot_helpers_draw_the_same_at_any_worker_count_and_a_door_onto_itself_sho
 }
 
 #[test]
+fn a_named_output_is_the_picture_of_its_own_scene_at_any_worker_count_and_start_frame() {
+    let stage = Stage::new();
+    let draw = |id: &str, props: serde_json::Value, renderer, workers, range: Option<(u32, u32)>| {
+        let frames = stage.render("outputs.tsx", id, |job| {
+            job.renderer = renderer;
+            job.concurrency = Some(workers);
+            job.props = Some(props);
+            job.frames = range.map(|(start, end)| FrameRange::new(start, end).expect("a range").into());
+        });
+        frames.expect("renders")
+    };
+    let renderers = if have_gpu() { vec![Renderer::Cpu, Renderer::Gpu] } else { vec![Renderer::Cpu] };
+    for renderer in renderers {
+        for show in ["ink", "ids", "hero"] {
+            let props = serde_json::json!({ "show": show });
+            let named = draw("named", props.clone(), renderer, 1, None);
+            assert!(named[0] != named[2] || show == "ids", "{renderer:?} {show}: the box turns");
+            assert!(named == draw("named", props.clone(), renderer, 4, None), "{renderer:?} {show}: worker count");
+            assert!(draw("named", props.clone(), renderer, 1, Some((2, 2))) == named[2..], "{renderer:?} {show}");
+            if renderer == Renderer::Cpu || show == "ids" {
+                assert!(named == draw("alone", props, renderer, 1, None), "{renderer:?} {show}: drawn alone");
+            }
+        }
+        let plain = draw("picture", serde_json::json!({}), renderer, 1, None);
+        assert!(plain == draw("picture", serde_json::json!({ "outputs": true }), renderer, 1, None), "{renderer:?}");
+        let layered = &draw("layered", serde_json::json!({}), renderer, 1, None)[0];
+        assert_eq!(pixel(layered, 32, 32), [255, 0, 0], "{renderer:?}: the box covers the bar");
+        assert_eq!(pixel(layered, 4, 32), [0, 255, 0], "{renderer:?}: the bar shows beside it");
+    }
+}
+
+#[test]
+fn a_scene_output_without_its_picture_is_refused() {
+    let stage = Stage::new();
+    for (id, wanted) in [
+        ("unknown", "SceneOutput: the Scene3D has no output \"pencil\", only ink, ids, hero"),
+        ("unnamed", "SceneOutput: the Scene3D has no output \"ink\", it names none in outputs"),
+        ("outside", "SceneOutput must be placed inside a Scene3D"),
+        ("taken", "Scene3D: outputs name \"color\" must start with a letter"),
+    ] {
+        let error = stage.render("outputs.tsx", id, |_| {}).expect_err(id);
+        assert!(error.contains(wanted), "{id}: {error}");
+    }
+}
+
+#[test]
 fn a_surface_material_animates_the_same_at_any_worker_count_and_start_frame_and_needs_the_gpu() {
     let stage = Stage::new();
     let error = stage.render("materials3d.tsx", "dissolve", |_| {}).expect_err("the CPU cannot run WGSL");

@@ -183,6 +183,7 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
         post: post(root.get("post"), assets).map_err(scene_error)?,
         motion_blur: motion_blur(root.get("motionBlur")).map_err(scene_error)?,
         output: output(root.get("output")).map_err(scene_error)?,
+        outputs: outputs(root.get("outputs")).map_err(scene_error)?,
         path: quality(root.get("quality")).map_err(scene_error)?,
         ..Scene::default()
     };
@@ -3647,6 +3648,17 @@ fn output(value: Option<&Value>) -> Result<Output> {
     Ok(output)
 }
 
+fn outputs(value: Option<&Value>) -> Result<Vec<(String, Output)>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let read = |(name, kind): (&String, &Value)| {
+        let output = output(Some(kind)).map_err(|error| Error::new(format!("outputs {name}: {}", error.message())))?;
+        Ok((name.clone(), output))
+    };
+    object(value, "outputs")?.iter().map(read).collect()
+}
+
 fn quality(value: Option<&Value>) -> Result<Option<PathTrace>> {
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return Ok(None);
@@ -5168,6 +5180,16 @@ mod tests {
             let message = parse(output, &objects).err().map(|error| error.message().to_owned()).unwrap_or_default();
             assert!(message.contains(wanted), "{message}");
         }
+        assert!(parse("", "")?.outputs.is_empty());
+        let named = parse(r#","outputs":{"ink":"normal","hero":{"kind":"matte","ids":[7]},"same":"color"}"#, "")?;
+        assert_eq!(named.output, Output::Color);
+        for (name, output) in
+            [("ink", Output::Normal), ("hero", Output::Matte { ids: vec![7] }), ("same", Output::Color)]
+        {
+            assert!(named.outputs.contains(&(name.to_owned(), output)), "{name}: {:?}", named.outputs);
+        }
+        let error = parse(r#","outputs":{"ink":"normals"}"#, "").expect_err("no such output");
+        assert!(error.message().contains("outputs ink: output must be color"), "{}", error.message());
         Ok(())
     }
 

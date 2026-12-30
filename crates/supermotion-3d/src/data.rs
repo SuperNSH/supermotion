@@ -3,12 +3,12 @@ use std::sync::Arc;
 use glam::{Mat4, Vec3, Vec4};
 
 use crate::error::{Error, Result};
-use crate::raster::WVertex;
+use crate::raster::{SideSample, WVertex};
 use crate::render::{
     Image, camera_basis, check_material, line_material, line_quads, point_quads, points_material, reflector_plane,
     reflector_quad, sprite_material, sprite_quad,
 };
-use crate::scene::{AlphaMode, Material, Mesh, Object, Output, Scene};
+use crate::scene::{AlphaMode, Camera, Material, Mesh, Object, Output, Scene};
 
 const IGNORED_BELOW: f32 = 0.5;
 
@@ -25,14 +25,14 @@ impl DataShade {
             .clamp(Vec3::ZERO, Vec3::ONE)
     }
 
-    fn new(scene: &Scene, id: u8) -> Self {
-        let (forward, right, up) = camera_basis(&scene.camera);
+    fn new(camera: &Camera, output: &Output, id: u8) -> Self {
+        let (forward, right, up) = camera_basis(camera);
         let flat = |value: f32| Self { rows: [Vec4::new(0.0, 0.0, 0.0, value); 3], from_normal: false };
-        match &scene.output {
+        match output {
             Output::Color => flat(0.0),
             Output::Depth { near, far } => {
                 let scale = 1.0 / (far - near);
-                let row = (forward * scale).extend(-(scene.camera.position.dot(forward) + near) * scale);
+                let row = (forward * scale).extend(-(camera.position.dot(forward) + near) * scale);
                 Self { rows: [row; 3], from_normal: false }
             }
             Output::Normal => {
@@ -56,6 +56,50 @@ impl DataShade {
 }
 
 #[cfg(feature = "gpu")]
+pub(crate) const MAX_SIDE_TARGETS: usize = (crate::scene::MAX_SHADER_UNIFORMS - 1) / 3;
+
+#[cfg(feature = "gpu")]
+fn joined_shader(shades: &[DataShade], disc: bool, cutoff: f32) -> crate::scene::ShaderMaterial {
+    static SOURCE: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+    let source = SOURCE.get_or_init(|| Arc::from(JOINED_WGSL)).clone();
+    let mut shader = crate::scene::ShaderMaterial::new(source);
+    let mut from_normal = 0u8;
+    for (index, shade) in shades.iter().enumerate() {
+        shader.uniforms[index * 3..index * 3 + 3].copy_from_slice(&shade.rows);
+        from_normal |= u8::from(shade.from_normal) << index;
+    }
+    let count = shades.len() as u8;
+    shader.uniforms[MAX_SIDE_TARGETS * 3] =
+        Vec4::new(f32::from(from_normal), f32::from(u8::from(disc)), cutoff, f32::from(count));
+    shader.side_targets = count;
+    shader
+}
+
+#[cfg(feature = "gpu")]
+const JOINED_WGSL: &str = "var<private> sides: array<vec4f, 5>;
+
+fn shade_custom(input: CustomInput) -> vec4f {
+    let flags = params.u[15];
+    var alpha = input.color.w * sample_map(input.uv).w;
+    if flags.y != 0.0 {
+        let edge = clamp((0.5 - length(input.uv - vec2f(0.5))) / (0.5 - 0.32), 0.0, 1.0);
+        alpha *= edge * edge * (3.0 - 2.0 * edge);
+    }
+    if alpha < flags.z {
+        discard;
+    }
+    for (var i = 0u; i < u32(flags.w); i = i + 1u) {
+        let from_normal = ((u32(flags.x) >> i) & 1u) != 0u;
+        let point = vec4f(select(input.world, input.normal, from_normal), 1.0);
+        let row = 3u * i;
+        let value = vec3f(dot(params.u[row], point), dot(params.u[row + 1u], point), dot(params.u[row + 2u], point));
+        sides[i] = vec4f(clamp(value, vec3f(0.0), vec3f(1.0)), 1.0);
+    }
+    return sides[0];
+}
+";
+
+#[cfg(feature = "gpu")]
 const WGSL: &str = "fn shade_custom(input: CustomInput) -> vec4f {
     let flags = params.u[3];
     var alpha = input.color.w * sample_map(input.uv).w;
@@ -77,6 +121,15 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
         return Ok(None);
     }
     scene.output.check()?;
+    flat_scene(scene, std::slice::from_ref(&scene.output), height, gpu).map(Some)
+}
+
+#[cfg(feature = "gpu")]
+pub(crate) fn joined_scene(scene: &Scene, outputs: &[Output], height: u32) -> Result<Scene> {
+    flat_scene(scene, outputs, height, true)
+}
+
+fn flat_scene(scene: &Scene, outputs: &[Output], height: u32, gpu: bool) -> Result<Scene> {
     let mut out = Scene {
         camera: scene.camera,
         layout_height: scene.layout_height,
@@ -91,7 +144,7 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
         lights: Vec::new(),
         gobos: scene.gobos.clone(),
         shadows: false,
-        antialias: if scene.output == Output::ObjectId { 1 } else { scene.antialias },
+        antialias: samples(&outputs[0], scene.antialias),
         objects: Vec::with_capacity(scene.objects.len()),
         tone_mapping: scene.tone_mapping,
         exposure: 1.0,
@@ -103,7 +156,8 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
         lens: scene.lens,
         post: None,
         motion_blur: None,
-        output: scene.output.clone(),
+        output: outputs[0].clone(),
+        outputs: Vec::new(),
         object_ids: Vec::new(),
         path: scene.path,
         output_color_space: scene.output_color_space,
@@ -116,8 +170,9 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
     let layout_height = scene.layout_height.unwrap_or(height as f32);
     for (index, object) in scene.objects.iter().enumerate() {
         check_material(object)?;
-        let data = DataShade::new(scene, scene.object_ids.get(index).copied().unwrap_or(0));
-        let surface = |material: &Material| surface(material, data, gpu);
+        let id = object_id(scene, index);
+        let shades: Vec<DataShade> = outputs.iter().map(|output| DataShade::new(&scene.camera, output, id)).collect();
+        let surface = |material: &Material| surface(material, &shades, gpu);
         match object {
             Object::Mesh { mesh, matrix, material } => {
                 let material = surface(material)?;
@@ -206,17 +261,60 @@ pub(crate) fn data_scene(scene: &Scene, height: u32, gpu: bool) -> Result<Option
             Object::ContactShadows { .. } | Object::Volume(_) => {}
         }
     }
-    Ok(Some(out))
+    Ok(out)
 }
 
-fn surface(material: &Material, data: DataShade, gpu: bool) -> Result<Material> {
+pub(crate) fn samples(output: &Output, antialias: u32) -> u32 {
+    if *output == Output::ObjectId { 1 } else { antialias }
+}
+
+pub(crate) fn object_id(scene: &Scene, index: usize) -> u8 {
+    scene.object_ids.get(index).copied().unwrap_or(0)
+}
+
+pub(crate) struct SideSurface {
+    pub(crate) material: Material,
+    pub(crate) id: u8,
+    pub(crate) order: u32,
+    pub(crate) loose_normals: bool,
+}
+
+impl SideSurface {
+    pub(crate) fn new(material: &Material, id: u8, order: usize, loose_normals: bool) -> Self {
+        Self { material: silhouette(material), id, order: order as u32, loose_normals }
+    }
+}
+
+pub(crate) struct SideOutput {
+    pub(crate) samples: u32,
+    shades: Vec<DataShade>,
+}
+
+impl SideOutput {
+    pub(crate) fn new(camera: &Camera, antialias: u32, output: &Output) -> Self {
+        Self {
+            samples: samples(output, antialias),
+            shades: (0..=u8::MAX).map(|id| DataShade::new(camera, output, id)).collect(),
+        }
+    }
+
+    pub(crate) fn color(&self, sample: &SideSample) -> [f32; 4] {
+        if !sample.covered {
+            return [0.0; 4];
+        }
+        self.shades[usize::from(sample.id)].color(sample.world, sample.normal).extend(1.0).to_array()
+    }
+}
+
+fn silhouette(material: &Material) -> Material {
+    let clear = material.shadow_catcher.is_some();
     let cutoff = match material.alpha_mode {
+        _ if clear => IGNORED_BELOW,
         AlphaMode::Opaque => 0.0,
         AlphaMode::Mask { cutoff } => cutoff,
         AlphaMode::Auto | AlphaMode::Blend => IGNORED_BELOW,
     };
-    let clear = material.shadow_catcher.is_some();
-    let mut flat = Material {
+    Material {
         color: if clear { Vec4::ZERO } else { material.color },
         texture: material.texture.clone(),
         triplanar: material.triplanar,
@@ -225,11 +323,15 @@ fn surface(material: &Material, data: DataShade, gpu: bool) -> Result<Material> 
         wireframe: material.wireframe,
         clip_plane: material.clip_plane,
         point_disc: material.point_disc,
-        alpha_mode: AlphaMode::Mask { cutoff: if clear { IGNORED_BELOW } else { cutoff } },
+        alpha_mode: AlphaMode::Mask { cutoff },
         unlit: true,
         ..Material::default()
-    };
-    flat.set_data(Some(Box::new(data)));
+    }
+}
+
+fn surface(material: &Material, shades: &[DataShade], gpu: bool) -> Result<Material> {
+    let mut flat = silhouette(material);
+    flat.set_data(Some(Box::new(shades[0])));
     if let Some(shader) = &material.shader {
         if !gpu {
             return Err(shader.cpu_error());
@@ -239,10 +341,13 @@ fn surface(material: &Material, data: DataShade, gpu: bool) -> Result<Material> 
         }
     }
     #[cfg(feature = "gpu")]
-    let flat = Material {
-        shader: gpu.then(|| Box::new(data.shader(flat.point_disc, if clear { IGNORED_BELOW } else { cutoff }))),
-        ..flat
-    };
+    if gpu && let AlphaMode::Mask { cutoff } = flat.alpha_mode {
+        let shader = match shades {
+            [shade] => shade.shader(flat.point_disc, cutoff),
+            shades => joined_shader(shades, flat.point_disc, cutoff),
+        };
+        flat.shader = Some(Box::new(shader));
+    }
     Ok(flat)
 }
 

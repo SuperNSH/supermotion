@@ -32,6 +32,7 @@ use crate::{
 
 pub(crate) const CARRIER: &str = "asset:/.supermotion-3d/";
 pub(crate) const RESOLVED: &str = "supermotion-3d:";
+const MAIN_OUTPUT: &str = "color";
 
 const MAX_DESCRIPTIONS: usize = 128;
 const MAX_DESCRIPTION_BYTES: usize = 64 << 20;
@@ -307,7 +308,7 @@ struct GpuPicture {
     scene: Arc<LazyScene>,
     width: u32,
     height: u32,
-    window: Option<Window>,
+    shared: Option<(Arc<SharedDraw>, Arc<str>)>,
     texture: OnceLock<Result<wgpu::Texture, String>>,
 }
 
@@ -648,7 +649,8 @@ pub(crate) fn slow_cpu_workload(
 
 impl Drop for GpuPicture {
     fn drop(&mut self) {
-        if let Some(Ok(texture)) = self.texture.take()
+        if self.shared.is_none()
+            && let Some(Ok(texture)) = self.texture.take()
             && let Some(Ok(renderer)) = RENDERER.get()
         {
             renderer.recycle(texture);
@@ -689,6 +691,88 @@ impl HeldScene {
     }
 }
 
+struct SharedDraw {
+    scene: Arc<LazyScene>,
+    width: u32,
+    height: u32,
+    on_cpu: OnceLock<Result<Vec<Vec<u8>>, String>>,
+    on_gpu: OnceLock<Result<Vec<wgpu::Texture>, String>>,
+}
+
+impl SharedDraw {
+    fn new(scene: Arc<LazyScene>, width: u32, height: u32) -> Self {
+        Self { scene, width, height, on_cpu: OnceLock::new(), on_gpu: OnceLock::new() }
+    }
+
+    fn pixels(&self, name: &str, counts: &RenderCounts) -> Result<Vec<u8>, String> {
+        let scenes = self.scene.get_traced()?;
+        let index = output_index(&scenes, name)?;
+        let pictures = self.on_cpu.get_or_init(|| {
+            let images = counts
+                .render(|threads| supermotion_3d::render_outputs(&refs(&scenes), self.width, self.height, threads));
+            images.map(|images| images.into_iter().map(|image| image.rgba).collect())
+        });
+        pictures.as_ref().map(|pictures| pictures[index].clone()).map_err(String::clone)
+    }
+
+    fn texture(&self, name: &str, gpu: &SharedGpuContext) -> Result<wgpu::Texture, String> {
+        let scenes = self.scene.get_prepared_gpu()?;
+        let index = output_index(&scenes, name)?;
+        let textures = self.on_gpu.get_or_init(|| {
+            encode_on_gpu(gpu, |renderer| {
+                let images = renderer.encode_and_submit_outputs(&refs(&scenes), self.width, self.height)?;
+                Ok(images.into_iter().map(|image| image.texture).collect())
+            })
+        });
+        textures.as_ref().map(|textures| textures[index].clone()).map_err(String::clone)
+    }
+}
+
+impl Drop for SharedDraw {
+    fn drop(&mut self) {
+        if let Some(Ok(textures)) = self.on_gpu.take()
+            && let Some(Ok(renderer)) = RENDERER.get()
+        {
+            for (index, texture) in textures.iter().enumerate() {
+                if !textures[..index].contains(texture) {
+                    renderer.recycle(texture.clone());
+                }
+            }
+        }
+    }
+}
+
+fn refs(scenes: &[Arc<Scene>]) -> Vec<&Scene> {
+    scenes.iter().map(Arc::as_ref).collect()
+}
+
+fn output_index(scenes: &[Arc<Scene>], name: &str) -> Result<usize, String> {
+    let outputs = scenes.get(scenes.len() / 2).map_or(&[][..], |scene| scene.outputs.as_slice());
+    if name == MAIN_OUTPUT {
+        return Ok(0);
+    }
+    outputs.iter().position(|(known, _)| known == name).map(|index| index + 1).ok_or_else(|| {
+        let known: Vec<&str> = outputs.iter().map(|(known, _)| known.as_str()).collect();
+        format!("SceneOutput: the Scene3D has no output \"{name}\", only: {}", known.join(", "))
+    })
+}
+
+#[derive(Clone, Default)]
+struct RenderCounts {
+    rendering: Arc<AtomicUsize>,
+    cpu_renders: Arc<AtomicUsize>,
+}
+
+impl RenderCounts {
+    fn render<T>(&self, draw: impl FnOnce(usize) -> supermotion_3d::Result<T>) -> Result<T, String> {
+        self.cpu_renders.fetch_add(1, Ordering::Relaxed);
+        let busy = self.rendering.fetch_add(1, Ordering::Relaxed) + 1;
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let drawn = draw(cpu_render_threads(cores, busy));
+        self.rendering.fetch_sub(1, Ordering::Relaxed);
+        drawn.map_err(|error| error.message().to_owned())
+    }
+}
 pub(crate) fn prepare_list(list: &DisplayList, gpu: Option<&SharedGpuContext>) -> Result<(), Error> {
     let mut failure: Option<Error> = None;
     list.visit(&mut |item| {
@@ -718,6 +802,9 @@ pub(crate) fn prepare_list(list: &DisplayList, gpu: Option<&SharedGpuContext>) -
 
 fn prepare_picture(picture: &GpuPicture, pixels: &Pixels, gpu: Option<&SharedGpuContext>) -> Result<(), String> {
     let scenes = picture.scene.get(gpu)?;
+    if let Some((_, name)) = &picture.shared {
+        output_index(&scenes, name)?;
+    }
     if gpu.is_none() && traced(&scenes) {
         pixels.rgba.load()?;
     }
@@ -738,8 +825,25 @@ impl TextureSource for ThreeTextures {
 }
 
 fn render_on_gpu(picture: &GpuPicture, shared: &SharedGpuContext) -> Result<wgpu::Texture, String> {
+    if let Some((draw, name)) = &picture.shared {
+        return draw.texture(name, shared);
+    }
     // why: TextureSource::texture runs inside Painter's Vulkan queue lock, so parsing must happen earlier in prepare_list.
     let scenes = picture.scene.get_prepared_gpu()?;
+    encode_on_gpu(shared, |renderer| {
+        let image = if scenes.len() == 1 {
+            renderer.encode_and_submit(&scenes[0], picture.width, picture.height)
+        } else {
+            renderer.encode_and_submit_scenes(&refs(&scenes), picture.width, picture.height)
+        };
+        image.map(|image| image.texture)
+    })
+}
+
+fn encode_on_gpu<T>(
+    shared: &SharedGpuContext,
+    encode: impl FnOnce(&GpuRenderer) -> supermotion_3d::Result<T>,
+) -> Result<T, String> {
     let renderer = RENDERER
         .get_or_init(|| {
             GpuRenderer::new(shared.device(), shared.queue()).map(Arc::new).map_err(|error| error.message().to_owned())
@@ -747,27 +851,21 @@ fn render_on_gpu(picture: &GpuPicture, shared: &SharedGpuContext) -> Result<wgpu
         .clone()?;
     // why: the encode lock is taken inside the queue lock, never the other way, so Vulkan workers cannot deadlock.
     let _queue = shared.lock_queue();
-    let image = if scenes.len() == 1 {
-        renderer.encode_and_submit(&scenes[0], picture.width, picture.height)
-    } else {
-        let refs: Vec<&Scene> = scenes.iter().map(Arc::as_ref).collect();
-        renderer.encode_and_submit_scenes(&refs, picture.width, picture.height)
-    }
-    .map_err(|error| error.message().to_owned())?;
+    let drawn = encode(&renderer).map_err(|error| error.message().to_owned())?;
     shared.record_vram_peak(renderer.peak_vram_bytes());
     if let Some(reason) = renderer.take_path_fallback() {
         log::warn!(target: nsh_media::USER_LOG_TARGET, "Scene3D GPU path tracing fallback: {reason}");
     }
-    Ok(image.texture)
+    Ok(drawn)
 }
 
-fn hold_for_gpu(pixels: &Arc<Pixels>, scene: Arc<LazyScene>, window: Option<Window>) {
+fn hold_for_gpu(pixels: &Arc<Pixels>, scene: Arc<LazyScene>, shared: Option<(Arc<SharedDraw>, Arc<str>)>) {
     let mut pictures = GPU_PICTURES.lock().unwrap_or_else(PoisonError::into_inner);
     if pictures.held.len() >= pictures.prune_at {
         pictures.held.retain(|_, (held, _)| held.strong_count() > 0);
         pictures.prune_at = (pictures.held.len() * 2).max(FIRST_PRUNE);
     }
-    let picture = GpuPicture { scene, width: pixels.width, height: pixels.height, window, texture: OnceLock::new() };
+    let picture = GpuPicture { scene, width: pixels.width, height: pixels.height, shared, texture: OnceLock::new() };
     pictures.held.insert(Arc::as_ptr(pixels) as usize, (Arc::downgrade(pixels), Arc::new(picture)));
 }
 
@@ -1150,8 +1248,7 @@ pub(crate) struct ThreeScenes {
     scene_assets: Arc<SceneAssets>,
     lists: Mutex<ListStore>,
     state: Mutex<State>,
-    rendering: Arc<AtomicUsize>,
-    cpu_renders: Arc<AtomicUsize>,
+    counts: RenderCounts,
 }
 
 #[derive(Default)]
@@ -1160,6 +1257,7 @@ struct State {
     description_bytes: usize,
     slots: FxHashMap<String, (String, StoredScene)>,
     rendered: Lru<Arc<Pixels>>,
+    shared_draws: FxHashMap<String, Weak<SharedDraw>>,
     has_animated_svg: bool,
 }
 
@@ -1186,8 +1284,7 @@ impl ThreeScenes {
             scene_assets: Arc::new(SceneAssets::new(assets)),
             lists: Mutex::new(ListStore::new(MAX_LIST_BYTES)),
             state: Mutex::new(State::default()),
-            rendering: Arc::default(),
-            cpu_renders: Arc::default(),
+            counts: RenderCounts::default(),
         }
     }
 
@@ -1389,11 +1486,15 @@ impl ThreeScenes {
         let rest = image.key.strip_prefix(CARRIER).unwrap_or_default().to_owned();
         let (token, size) =
             rest.split_once('/').ok_or_else(|| Error::invalid("a 3D picture has no scene hash and size"))?;
+        let (size, output) = size.split_once('/').map_or((size, None), |(size, name)| (size, Some(name)));
         let (width, height) = parse_size(size)?;
         let (width, height) = (device_pixels(width, pixel_ratio), device_pixels(height, pixel_ratio));
-        let window = view.and_then(|view| window_of(view, image.rect, (width, height)));
-        let (hash, pixels) = self.resolve_picture(token, width, height, window, canvases, canvases_key)?;
-        image.key = Arc::from(format!("{RESOLVED}{}", picture_key(&hash, width, height, window)));
+        let part = match output {
+            Some(name) => Part::Output(name),
+            None => Part::Window(view.and_then(|view| window_of(view, image.rect, (width, height)))),
+        };
+        let (key, pixels) = self.resolve_picture(token, width, height, part, canvases, canvases_key)?;
+        image.key = Arc::from(format!("{RESOLVED}{key}"));
         image.natural_size = Some(Size::new(width as f32, height as f32));
         image.pixels = Some(pixels);
         Ok(())
@@ -1401,7 +1502,7 @@ impl ThreeScenes {
 
     #[cfg(test)]
     fn picture(&self, token: &str, width: u32, height: u32) -> Result<Arc<Pixels>, Error> {
-        self.resolve_picture(token, width, height, None, None, None).map(|(_, pixels)| pixels)
+        self.resolve_picture(token, width, height, Part::Window(None), None, None).map(|(_, pixels)| pixels)
     }
 
     fn resolve_picture(
@@ -1409,7 +1510,7 @@ impl ThreeScenes {
         token: &str,
         width: u32,
         height: u32,
-        window: Option<Window>,
+        part: Part,
         canvases: Option<&Arc<CanvasSnapshot>>,
         canvases_key: Option<&str>,
     ) -> Result<(String, Arc<Pixels>), Error> {
@@ -1425,9 +1526,9 @@ impl ThreeScenes {
             Some(canvases_key) => format!("{hash}+c:{canvases_key}"),
             None => hash.clone(),
         };
-        let key = picture_key(&effective_hash, width, height, window);
+        let key = picture_key(&effective_hash, width, height, part);
         if let Some(pixels) = state.rendered.get(&key) {
-            return Ok((effective_hash, pixels.clone()));
+            return Ok((key, pixels.clone()));
         }
         let stored = match (slot_description, state.descriptions.get(&hash)) {
             (Some(stored), _) => stored,
@@ -1437,31 +1538,52 @@ impl ThreeScenes {
             }
             (None, None) => return Err(Error::invalid("a 3D picture names a scene that was not stored")),
         };
-        let scene = Arc::new(LazyScene::new(stored, self.scene_assets.clone(), canvases.cloned()));
-        let (rendering, cpu_renders) = (self.rendering.clone(), self.cpu_renders.clone());
-        let on_cpu = scene.clone();
-        let rgba = PixelBytes::lazy(move || {
-            let scenes = on_cpu.get_traced()?;
-            cpu_renders.fetch_add(1, Ordering::Relaxed);
-            let busy = rendering.fetch_add(1, Ordering::Relaxed) + 1;
-            let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-            let threads = cpu_render_threads(cores, busy);
-            let refs: Vec<&Scene> = scenes.iter().map(Arc::as_ref).collect();
-            let image = supermotion_3d::render_window(&refs, (width, height), window, threads);
-            rendering.fetch_sub(1, Ordering::Relaxed);
-            image.map(|image| image.rgba).map_err(|error| error.message().to_owned())
-        });
+        let new_scene = || Arc::new(LazyScene::new(stored, self.scene_assets.clone(), canvases.cloned()));
+        let counts = self.counts.clone();
+        let (scene, shared, rgba) = match part {
+            Part::Window(window) => {
+                let scene = new_scene();
+                let on_cpu = scene.clone();
+                let rgba = PixelBytes::lazy(move || {
+                    let scenes = on_cpu.get_traced()?;
+                    counts
+                        .render(|threads| {
+                            supermotion_3d::render_window(&refs(&scenes), (width, height), window, threads)
+                        })
+                        .map(|image| image.rgba)
+                });
+                (scene, None, rgba)
+            }
+            Part::Output(name) => {
+                let draw_key = picture_key(&effective_hash, width, height, Part::Window(None));
+                let draw = state.shared_draw(draw_key, || SharedDraw::new(new_scene(), width, height));
+                let name: Arc<str> = Arc::from(name);
+                let (on_cpu, named) = (draw.clone(), name.clone());
+                let rgba = PixelBytes::lazy(move || on_cpu.pixels(&named, &counts));
+                (draw.scene.clone(), Some((draw, name)), rgba)
+            }
+        };
         let pixels = Arc::new(Pixels { width, height, rgba, premultiplied: false });
-        hold_for_gpu(&pixels, scene, window);
-        state.rendered.insert(key, pixels.clone());
+        hold_for_gpu(&pixels, scene, shared);
+        state.rendered.insert(key.clone(), pixels.clone());
         while state.rendered.len() > MAX_RENDERED {
             state.rendered.pop_oldest();
         }
-        Ok((effective_hash, pixels))
+        Ok((key, pixels))
     }
 }
 
 impl State {
+    fn shared_draw(&mut self, key: String, make: impl FnOnce() -> SharedDraw) -> Arc<SharedDraw> {
+        if let Some(draw) = self.shared_draws.get(&key).and_then(Weak::upgrade) {
+            return draw;
+        }
+        self.shared_draws.retain(|_, draw| draw.strong_count() > 0);
+        let draw = Arc::new(make());
+        self.shared_draws.insert(key, Arc::downgrade(&draw));
+        draw
+    }
+
     fn add_description(&mut self, hash: String, scene: Arc<str>) {
         self.has_animated_svg = self.has_animated_svg || has_animated_texture(&scene);
         self.description_bytes += scene.len();
@@ -1487,8 +1609,18 @@ fn picture_hash(key: &str) -> Option<&str> {
     key.strip_prefix(CARRIER)?.split_once('/').map(|(hash, _)| hash)
 }
 
-fn picture_key(hash: &str, width: u32, height: u32, window: Option<Window>) -> String {
-    let part = window.map_or_else(String::new, |part| format!("+{},{},{},{}", part.x, part.y, part.width, part.height));
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    Window(Option<Window>),
+    Output(&'a str),
+}
+
+fn picture_key(hash: &str, width: u32, height: u32, part: Part) -> String {
+    let part = match part {
+        Part::Window(None) => String::new(),
+        Part::Window(Some(part)) => format!("+{},{},{},{}", part.x, part.y, part.width, part.height),
+        Part::Output(name) => format!("+out:{name}"),
+    };
     format!("{hash}@{width}x{height}{part}")
 }
 
@@ -2046,7 +2178,7 @@ mod tests {
         for (scene, early) in [(traced.as_str(), true), (EMPTY_SCENE, false)] {
             let stored = super::StoredScene::Single(super::SceneText { json: scene.into(), lists: Arc::default() });
             let scene = Arc::new(super::LazyScene::new(stored, assets.clone(), None));
-            let picture = super::GpuPicture { scene, width: 4, height: 4, window: None, texture: Default::default() };
+            let picture = super::GpuPicture { scene, width: 4, height: 4, shared: None, texture: Default::default() };
             let made = Arc::new(AtomicBool::new(false));
             let flag = made.clone();
             let rgba = PixelBytes::lazy(move || {
@@ -2288,6 +2420,34 @@ mount(() => <Composition id="grid" width={64} height={36} fps={10} durationInFra
     }
 
     #[test]
+    fn the_pictures_named_in_outputs_come_from_one_draw() {
+        let (_dir, scenes) = scenes();
+        let hash = stored(&scenes, &PBR_SCENE.replacen('{', r#"{"outputs":{"ink":"normal","ids":"objectId"},"#, 1));
+        let resolve = |hash: &str, output: &str| {
+            let mut item = carrier(hash, 64, 48, true);
+            let DisplayItem::Image(image) = &mut item else { panic!("an image") };
+            image.key = Arc::from(format!("{}{output}", image.key));
+            let mut list = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
+            list.push(item);
+            scenes.resolve(&mut list, None).expect("resolves");
+            let DisplayItem::Image(image) = &list.items()[0] else { panic!("an image") };
+            (image.key.clone(), image.pixels.clone().expect("pixels"))
+        };
+        let bytes = |pixels: &Arc<Pixels>| pixels.rgba.load().expect("draws").to_vec();
+        let shared = ["/color", "/ink", "/ids"].map(|output| resolve(&hash, output));
+        let drawn: Vec<Vec<u8>> = shared.iter().map(|(_, pixels)| bytes(pixels)).collect();
+        assert_eq!(scenes.counts.cpu_renders.load(Ordering::Relaxed), 1, "three pictures, one draw");
+        assert!(shared[0].0 != shared[1].0 && shared[1].0 != shared[2].0, "each picture has its own key");
+        for (drawn, output) in drawn.iter().zip(["", r#""output":"normal","#, r#""output":"objectId","#]) {
+            let alone = stored(&scenes, &PBR_SCENE.replacen('{', &format!("{{{output}"), 1));
+            assert!(*drawn == bytes(&resolve(&alone, "").1), "{output}");
+        }
+        let pixels = resolve(&hash, "/pencil").1;
+        let unknown = pixels.rgba.load().expect_err("no such output");
+        assert!(unknown.contains("no output \"pencil\", only: "), "{unknown}");
+    }
+
+    #[test]
     fn a_crop_traces_only_its_part_and_a_filter_or_blur_takes_the_whole_picture() {
         let (_dir, scenes) = scenes();
         let traced = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"none","quality":{"mode":"path","samples":1,"bounces":1},"objects":[{"kind":"mesh","component":"Mesh","geometry":"plane","args":[30,30],"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"material":{"unlit":true}}]}"#;
@@ -2377,9 +2537,13 @@ mount(() => <Composition id="grid" width={64} height={36} fps={10} durationInFra
         let (mut on_gpu, mut on_cpu) = (vec![0u8; 64 * 48 * 4], vec![0u8; 64 * 48 * 4]);
         super::prepare_list(&list, gpu.gpu_context()).expect("prepares GPU scene");
         gpu.paint(&list, &mut on_gpu).expect("a GPU paint");
-        assert_eq!(scenes.cpu_renders.load(Ordering::Relaxed), 0, "the GPU painter draws the scene's GPU texture");
+        assert_eq!(
+            scenes.counts.cpu_renders.load(Ordering::Relaxed),
+            0,
+            "the GPU painter draws the scene's GPU texture"
+        );
         Painter::new().paint(&list, &mut on_cpu).expect("a CPU paint");
-        assert_eq!(scenes.cpu_renders.load(Ordering::Relaxed), 1, "the CPU painter rasterizes the scene once");
+        assert_eq!(scenes.counts.cpu_renders.load(Ordering::Relaxed), 1, "the CPU painter rasterizes the scene once");
         let squared: f64 =
             on_gpu.iter().zip(&on_cpu).map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2)).sum::<f64>();
         let db = 10.0 * (255.0f64 * 255.0 / (squared / on_gpu.len() as f64).max(1e-12)).log10();
@@ -2414,7 +2578,11 @@ mount(() => <Composition id="grid" width={64} height={36} fps={10} durationInFra
         };
         let whole = paint(None);
         let cut = paint(Some(Crop::new(16, 12, 24, 20)));
-        assert_eq!(scenes.cpu_renders.load(Ordering::Relaxed), 0, "cropped traced GPU paint must not fall back to CPU");
+        assert_eq!(
+            scenes.counts.cpu_renders.load(Ordering::Relaxed),
+            0,
+            "cropped traced GPU paint must not fall back to CPU"
+        );
         assert_eq!(whole, cut, "cropped traced GPU paint matches uncropped GPU paint bit-for-bit");
     }
 
@@ -2787,12 +2955,12 @@ mount(() => <Composition id="grid" width={64} height={36} fps={10} durationInFra
             Err(error) => panic!("a Mac has a Metal device: {error}"),
         };
         gpu.set_texture_source(Arc::new(super::ThreeTextures));
-        let before_cpu = scenes.cpu_renders.load(Ordering::Relaxed);
+        let before_cpu = scenes.counts.cpu_renders.load(Ordering::Relaxed);
         let mut gpu_a = vec![0u8; 96 * 96 * 4];
         super::prepare_list(&list_a, gpu.gpu_context()).expect("prepares nested GPU scene");
         gpu.paint(&list_a, &mut gpu_a).expect("GPU paints nested scene");
         assert_eq!(
-            scenes.cpu_renders.load(Ordering::Relaxed),
+            scenes.counts.cpu_renders.load(Ordering::Relaxed),
             before_cpu,
             "GPU paint runs nested scenes without CPU fallback"
         );

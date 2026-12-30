@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use supermotion_3d::{
-    Assets, Bloom, Dof, Environment, Fog, Image, Light, LightKind, Material, ModelPart, Object, Output, PostFx, Result,
-    Scene, Ssao, Texture, ToneMapping, linear_to_srgb, parse_scene, primitive, render, render_scenes, srgb_color,
-    srgb_to_linear,
+    AlphaMode, Assets, Blending, Bloom, Dof, Environment, Fog, Image, LensBend, Light, LightKind, Material, ModelPart,
+    Object, Output, PathTrace, PostFx, Result, Scene, Ssao, Texture, ToneMapping, linear_to_srgb, parse_scene,
+    primitive, render, render_outputs, render_scenes, srgb_color, srgb_to_linear,
 };
 
 #[path = "support/look_scene.rs"]
@@ -174,6 +174,159 @@ fn a_motion_blurred_data_output_is_the_middle_sub_frame() -> Result<()> {
     early.objects.truncate(1);
     let image = render_scenes(&[&early, &middle, &early], 64, 64, 1)?;
     assert_eq!(image.rgba, render(&middle, 64, 64, 1)?.rgba);
+    Ok(())
+}
+
+fn named_outputs() -> Vec<(String, Output)> {
+    [
+        ("far", Output::Depth { near: 2.0, far: 9.0 }),
+        ("ink", Output::Normal),
+        ("ids", Output::ObjectId),
+        ("hero", Output::Matte { ids: vec![1] }),
+        ("rest", Output::Matte { ids: vec![2, 3, 4] }),
+    ]
+    .map(|(name, output)| (name.to_owned(), output))
+    .into()
+}
+
+fn mixed_scene() -> Result<Scene> {
+    let mut scene = look_scene()?;
+    scene.camera.position = Vec3::new(1.2, 1.4, 4.5);
+    let at = |x: f32, y: f32, z: f32| Mat4::from_translation(Vec3::new(x, y, z)) * Mat4::from_rotation_y(0.5);
+    let see_through = |alpha: f32| {
+        let mut material = Material::default();
+        material.color.w = alpha;
+        material.alpha_mode = AlphaMode::Blend;
+        material
+    };
+    let mut glass = Material::default();
+    glass.transmission = 1.0;
+    let mut cut = Material::default();
+    cut.clip_plane = Some(Vec4::new(1.0, 0.0, 0.0, 0.6));
+    cut.double_sided = true;
+    scene.objects.extend([
+        solid("box", &[1.0, 1.0, 1.0], at(0.0, 0.2, 0.4), Material::default())?,
+        solid("sphere", &[0.7], at(0.6, 0.5, 1.0), see_through(0.7))?,
+        solid("sphere", &[0.6], at(0.3, 0.6, 1.3), see_through(0.8))?,
+        solid("sphere", &[0.7], at(-0.6, 0.4, 1.0), see_through(0.3))?,
+        solid("sphere", &[0.4], at(-1.0, 0.0, 0.8), glass)?,
+        solid("box", &[1.0, 0.8, 1.0], at(-0.9, 0.9, -0.5), cut)?,
+        Object::Line {
+            points: vec![Vec3::new(-2.0, 1.3, 0.0), Vec3::new(2.0, 1.1, 0.5)],
+            width: 0.1,
+            color: Vec4::ONE,
+            matrix: Mat4::IDENTITY,
+            closed: false,
+            dash_size: 0.0,
+            gap_size: 0.0,
+            dash_scale: 1.0,
+            dash_offset: 0.0,
+            colors: Vec::new(),
+        },
+        Object::Points {
+            positions: vec![Vec3::new(0.0, 1.0, 1.4), Vec3::new(1.4, 0.2, 0.0)],
+            tails: Vec::new(),
+            colors: Vec::new(),
+            sizes: Vec::new(),
+            size: 0.4,
+            color: Vec4::ONE,
+            size_attenuation: true,
+            blending: Blending::Normal,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+            shader: None,
+            attributes: Vec::new(),
+            soft: 0.0,
+        },
+        Object::Sprite {
+            position: Vec3::new(1.2, -0.4, 0.5),
+            size: Vec2::splat(0.8),
+            center: Vec2::splat(0.5),
+            rotation: 0.3,
+            color: Vec4::ONE,
+            size_attenuation: true,
+            blending: Blending::Normal,
+            depth_test: true,
+            texture: None,
+            matrix: Mat4::IDENTITY,
+            axis_lock_y: false,
+            soft: 0.0,
+        },
+        Object::Reflector {
+            width: 6.0,
+            depth: 6.0,
+            matrix: Mat4::from_translation(Vec3::new(0.0, -0.6, 0.0)),
+            color: Vec3::ONE,
+            reflectivity: 0.6,
+            fresnel: 0.5,
+            roughness: 0.0,
+        },
+    ]);
+    scene.object_ids = (0..scene.objects.len()).map(|index| (index % 6) as u8).collect();
+    Ok(scene)
+}
+
+fn assert_outputs_are_the_pictures_drawn_alone(label: &str, scenes: &[Scene]) -> Result<()> {
+    let alone = |output: Option<&Output>| -> Result<Vec<u8>> {
+        let mut scenes = scenes.to_vec();
+        for scene in &mut scenes {
+            scene.output = output.unwrap_or(&scene.output).clone();
+        }
+        Ok(render_scenes(&scenes.iter().collect::<Vec<_>>(), 96, 72, 4)?.rgba)
+    };
+    let mut named = scenes.to_vec();
+    named.iter_mut().for_each(|scene| scene.outputs = named_outputs());
+    let named: Vec<&Scene> = named.iter().collect();
+    for threads in [1, 4] {
+        let drawn = render_outputs(&named, 96, 72, threads)?;
+        assert_eq!(drawn.len(), 1 + named_outputs().len(), "{label}");
+        assert!(drawn[0].rgba == alone(None)?, "{label}: the picture itself, {threads} threads");
+        for ((name, output), image) in named_outputs().iter().zip(&drawn[1..]) {
+            assert!(image.rgba == alone(Some(output))?, "{label}: {name}, {threads} threads");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn every_named_output_is_the_picture_drawn_alone_at_any_thread_count() -> Result<()> {
+    for antialias in [1, 2, 4] {
+        let mut scene = mixed_scene()?;
+        scene.antialias = antialias;
+        assert_outputs_are_the_pictures_drawn_alone(&format!("antialias {antialias}"), &[scene])?;
+    }
+    let mut bent = mixed_scene()?;
+    bent.lens = Some(LensBend::Radial { k1: -0.2, k2: 0.0 });
+    assert_outputs_are_the_pictures_drawn_alone("lens", &[bent.clone()])?;
+    let moved = |scene: &Scene| {
+        [-0.1, 0.0, 0.1].map(|shift| {
+            let mut scene = scene.clone();
+            scene.camera.position.x += shift;
+            scene
+        })
+    };
+    assert_outputs_are_the_pictures_drawn_alone("motion blur", &moved(&mixed_scene()?))?;
+    assert_outputs_are_the_pictures_drawn_alone("motion blur and lens", &moved(&bent))?;
+    let mut depth = mixed_scene()?;
+    depth.output = Output::Depth { near: 1.0, far: 5.0 };
+    assert_outputs_are_the_pictures_drawn_alone("a main picture of depth", &[depth])
+}
+
+#[test]
+fn named_outputs_of_a_traced_scene_are_the_pictures_drawn_alone() -> Result<()> {
+    let mut scene = two_boxes(Output::Color)?;
+    let mut settings = PathTrace::default();
+    (settings.samples, settings.bounces) = (1, 1);
+    scene.path = Some(settings);
+    assert_outputs_are_the_pictures_drawn_alone("path", &[scene])
+}
+
+#[test]
+fn a_named_output_with_a_wrong_range_fails_the_draw() -> Result<()> {
+    let mut scene = two_boxes(Output::Color)?;
+    scene.outputs = vec![("far".to_owned(), Output::Depth { near: 3.0, far: 1.0 })];
+    let error = render_outputs(&[&scene], 32, 32, 1).expect_err("near is past far");
+    assert!(error.message().contains("needs 0 <= near < far"), "{}", error.message());
     Ok(())
 }
 

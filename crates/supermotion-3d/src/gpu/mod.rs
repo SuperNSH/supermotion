@@ -17,7 +17,7 @@ use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
 use crate::contact::{self, Contact, local_bounds};
-use crate::data::data_scene;
+use crate::data::{self, MAX_SIDE_TARGETS, data_scene};
 use crate::env_map::EnvMap;
 use crate::equirect;
 use crate::error::{Error, Result};
@@ -28,9 +28,9 @@ use crate::rays::Beam;
 use crate::refraction::{Refraction, attenuation_ratio};
 use crate::render::{
     BloomKernel, Image, MAX_BLOOM_REACH, MAX_SIDE, bloom_level, camera_basis, camera_up, casts_shadow, check_material,
-    coarse_side, custom_dof_taps, dof_use_half, face_normal, halation_steps, halved, line_material, line_quads,
-    point_quads_indexed, points_material, reflection_matrix, reflector_plane, reflector_quad, render_path_with,
-    render_scenes, sprite_material, sprite_quad, ssao_use_half,
+    coarse_side, custom_dof_taps, dof_use_half, face_normal, halation_steps, halved, in_order, line_material,
+    line_quads, no_scenes, point_quads_indexed, points_material, reflection_matrix, reflector_plane, reflector_quad,
+    render_path_with, render_scenes, side_outputs, sprite_material, sprite_quad, ssao_use_half, with_output,
 };
 use crate::scene::{
     AlphaMode, Blending, Dof, Environment, Fog, Instance, LensBend, LightKind, MAX_CLIP_PLANES, MAX_DOF_SAMPLES,
@@ -452,6 +452,7 @@ enum CustomPass {
     Scene,
     Reflection,
     Focus,
+    Sides { count: u8 },
     Shadow { clipped: bool },
 }
 
@@ -542,6 +543,7 @@ struct Lane {
     dof_upsample_single_groups: FxHashMap<DofLayeredGroupKey, wgpu::BindGroup>,
     dof_upsample_layered_groups: FxHashMap<DofLayeredGroupKey, wgpu::BindGroup>,
     focus_layers: Option<((u32, u32, u32), FocusLayers)>,
+    side_layers: Option<((u32, u32, u32), Vec<FocusLayers>)>,
     transmission: Option<TransmissionCache>,
     reflect_slots: Vec<ReflectSlot>,
     contact_slots: Vec<ContactSlot>,
@@ -593,6 +595,29 @@ struct TargetEntry {
 struct FocusLayers {
     resolved: wgpu::TextureView,
     multisampled: Option<wgpu::TextureView>,
+}
+
+impl FocusLayers {
+    fn new(device: &wgpu::Device, (width, height, samples): (u32, u32, u32), label: &str) -> Self {
+        let target = |sample_count: u32, usage: wgpu::TextureUsages| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: extent(width, height),
+                    mip_level_count: 1,
+                    sample_count,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: RADIANCE,
+                    usage: usage | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        Self {
+            resolved: target(1, wgpu::TextureUsages::TEXTURE_BINDING),
+            multisampled: (samples > 1).then(|| target(samples, wgpu::TextureUsages::TRANSIENT_ATTACHMENT)),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2225,9 +2250,136 @@ impl GpuRenderer {
         Ok(image)
     }
 
+    pub fn encode_and_submit_outputs(&self, scenes: &[&Scene], width: u32, height: u32) -> Result<Vec<GpuImage>> {
+        let Some(&center) = scenes.get(scenes.len() / 2) else {
+            return Err(no_scenes());
+        };
+        let wanted = side_outputs(center)?;
+        let image = self.encode_and_submit_scenes(scenes, width, height)?;
+        let sides = self.encode_sides(scenes, &wanted, (width, height))?;
+        Ok(in_order(center, &wanted, image, &sides))
+    }
+
+    fn encode_sides(&self, scenes: &[&Scene], wanted: &[Output], size: (u32, u32)) -> Result<Vec<GpuImage>> {
+        let center = scenes[scenes.len() / 2];
+        if let Some(bend) = center.lens.filter(|_| !wanted.is_empty() && !center.camera.equirect) {
+            let wide_size = self.lens_pass().wide_for(center, bend, size)?;
+            let bent = Bent { wide: wide_size, map: Vec::new() };
+            let wide: Vec<Scene> = scenes.iter().map(|scene| bent.widen(scene, size.1)).collect();
+            let drawn = self.encode_sides(&wide.iter().collect::<Vec<_>>(), wanted, wide_size)?;
+            let bend_one = |(output, image): (&Output, GpuImage)| {
+                let view = Scene { camera: center.camera, output: output.clone(), ..Scene::default() };
+                self.encode_lens(&view, bend, wide_size, size, image)
+            };
+            return Ok(wanted.iter().zip(drawn).map(bend_one).collect());
+        }
+        let joins = |output: &Output| !center.camera.equirect && (scenes.len() == 1 || output.is_middle_frame_only());
+        let mut drawn: Vec<Option<GpuImage>> = wanted.iter().map(|_| None).collect();
+        for samples in [1, 2, 4] {
+            let group: Vec<usize> = (0..wanted.len())
+                .filter(|&index| joins(&wanted[index]) && data::samples(&wanted[index], center.antialias) == samples)
+                .collect();
+            for together in group.chunks(side_targets(&self.device.limits())).filter(|chunk| chunk.len() > 1) {
+                let outputs: Vec<Output> = together.iter().map(|&index| wanted[index].clone()).collect();
+                for (&index, image) in together.iter().zip(self.encode_joined(center, &outputs, size)?) {
+                    drawn[index] = Some(image);
+                }
+            }
+        }
+        let alone = |(output, image): (&Output, Option<GpuImage>)| match image {
+            Some(image) => Ok(image),
+            None => {
+                let scenes: Vec<Scene> = scenes.iter().map(|scene| with_output(scene, output)).collect();
+                self.encode_and_submit_scenes(&scenes.iter().collect::<Vec<_>>(), size.0, size.1)
+            }
+        };
+        wanted.iter().zip(drawn).map(alone).collect()
+    }
+
+    fn encode_joined(&self, scene: &Scene, outputs: &[Output], (width, height): (u32, u32)) -> Result<Vec<GpuImage>> {
+        let mut scene = data::joined_scene(scene, outputs, height)?;
+        let (samples, factor) = self.scene_sample_config(&scene, width, height)?;
+        let prepared = self.prepare(&scene, (width, height), samples, factor)?;
+        let targets: Vec<_> = outputs.iter().map(|_| self.output(width, height)).collect();
+        // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
+        let _encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_back().unwrap_or_default();
+        lane.bypass_staging_belt = self.bypass_staging_belt;
+        lane.staging_chunk_bytes = self.staging_chunk_bytes;
+        let mut encoder =
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("supermotion-3d") });
+        let extra = outputs.len() - 1;
+        let (first, target_key, _) = self.encode_scene_radiance(
+            &mut encoder,
+            &prepared,
+            (width, height),
+            samples,
+            factor,
+            &prepared.tone_bytes,
+            extra,
+            &mut lane,
+        );
+        let layers = lane.side_layers(&self.device, target_key, extra);
+        let radiances = std::iter::once(&first).chain(layers.iter().map(|layer| &layer.resolved));
+        for ((output, radiance), (_, target)) in outputs.iter().zip(radiances).zip(&targets) {
+            scene.output = output.clone();
+            let bytes = tone_uniform(&scene, factor, None, (width, height));
+            self.encode_side_tone(&mut encoder, &bytes, radiance, target);
+        }
+        lane.finish_staging(&encoder);
+        self.queue.submit([encoder.finish()]);
+        let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        if lanes.len() < MAX_LANES {
+            lanes.push_back(lane);
+        }
+        drop(lanes);
+        self.sample_vram_bytes();
+        Ok(targets.into_iter().map(|(texture, _)| GpuImage { texture, width, height }).collect())
+    }
+
+    fn encode_side_tone(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        bytes: &[u8; TONE_BYTES],
+        radiance: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+    ) {
+        let buffer = (!self.supports_immediates(TONE_BYTES)).then(|| {
+            init_buffer(
+                &self.device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("supermotion-3d side tone"),
+                    contents: bytes,
+                    usage: wgpu::BufferUsages::UNIFORM,
+                },
+            )
+        });
+        let mut entries = vec![
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(radiance) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.no_glow) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
+        ];
+        if let Some(buffer) = &buffer {
+            entries.push(wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() });
+        }
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("supermotion-3d side tone"),
+            layout: &self.tone_layout,
+            entries: &entries,
+        });
+        let mut pass = fullscreen_pass(encoder, "supermotion-3d side tone", target);
+        pass.set_pipeline(&self.tone_pipeline);
+        if buffer.is_none() {
+            pass.set_immediates(0, bytes);
+        }
+        pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(1, &self.env_dummy_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
     pub fn encode_and_submit_scenes(&self, scenes: &[&Scene], width: u32, height: u32) -> Result<GpuImage> {
         let Some((&first, rest)) = scenes.split_first() else {
-            return Err(Error::new("Scene3D: motionBlur needs at least 1 scene"));
+            return Err(no_scenes());
         };
         if rest.is_empty() {
             return self.encode_and_submit(first, width, height);
@@ -2322,6 +2474,7 @@ impl GpuRenderer {
                 *samples,
                 *factor,
                 &accum_tone_bytes,
+                0,
                 &mut lane,
             );
             let tone_group =
@@ -2535,6 +2688,17 @@ impl GpuRenderer {
         let wide: Vec<Scene> = scenes.iter().map(|scene| bent.widen(scene, height)).collect();
         let wide: Vec<&Scene> = wide.iter().collect();
         let drawn = self.encode_and_submit_scenes(&wide, bent.wide.0, bent.wide.1)?;
+        Ok(self.encode_lens(center, bend, wide_size, (width, height), drawn))
+    }
+
+    fn encode_lens(
+        &self,
+        center: &Scene,
+        bend: LensBend,
+        wide_size: (u32, u32),
+        (width, height): (u32, u32),
+        drawn: GpuImage,
+    ) -> GpuImage {
         let active_post = center.post.as_ref().filter(|post| post_is_active(post) && center.output == Output::Color);
         let post = active_post.map(|post| (post_uniform(post, (width, height)), self.post_lut(Some(post))));
         let output = self.output(width, height);
@@ -2569,7 +2733,7 @@ impl GpuRenderer {
         drop(lanes);
         drop(encoding);
         self.recycle(drawn.texture);
-        Ok(GpuImage { texture: output.0, width, height })
+        GpuImage { texture: output.0, width, height }
     }
 
     fn try_encode_path_gpu(
@@ -3994,9 +4158,8 @@ impl GpuRenderer {
         let gtao = scene.post.as_ref().is_some_and(|post| post.gtao);
         let active_ssao = scene.ssao.or_else(|| gtao.then(Ssao::default)).filter(|ssao| ssao.intensity > 0.0);
         let ssao_half = active_ssao.is_some_and(|ssao| ssao_use_half(ssao, projection, &camera, full_dims));
-        let ssao_bytes = active_ssao.map(|ssao| {
-            ssao_uniform(ssao, gtao, projection, camera.ortho_height.is_some(), full_dims, ssao_half)
-        });
+        let ssao_bytes = active_ssao
+            .map(|ssao| ssao_uniform(ssao, gtao, projection, camera.ortho_height.is_some(), full_dims, ssao_half));
         let ssr_bytes = scene.post.as_ref().filter(|post| post.ssr_strength > 0.0).map(|post| {
             ssr_uniform(
                 post.ssr_strength,
@@ -4087,6 +4250,7 @@ impl GpuRenderer {
             samples,
             factor,
             &prepared.tone_bytes,
+            0,
             lane,
         );
         let mut tone_radiance = post_radiance.clone();
@@ -4190,6 +4354,7 @@ impl GpuRenderer {
         samples: u32,
         factor: u32,
         tone_bytes: &[u8; TONE_BYTES],
+        sides: usize,
         lane: &mut Lane,
     ) -> (wgpu::TextureView, (u32, u32, u32), u8) {
         let frame_buffer = lane.frame_buffer(&self.device).clone();
@@ -4747,6 +4912,7 @@ impl GpuRenderer {
         }
         let camera_frustum = frustum_planes(prepared.view_projection);
         let layers = prepared.layered.then(|| lane.focus_layers(&self.device, target_key));
+        let side_layers = lane.side_layers(&self.device, target_key, sides);
         fn focus_attachment(layers: &FocusLayers) -> wgpu::RenderPassColorAttachment<'_> {
             let (view, resolve_target, store) = match &layers.multisampled {
                 Some(view) => (view, Some(&layers.resolved), wgpu::StoreOp::Discard),
@@ -4772,17 +4938,16 @@ impl GpuRenderer {
                 resolve_target,
                 ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store },
             };
-            let single = [Some(color_attachment())];
-            let mrt = layers.as_ref().map(|layers| [Some(color_attachment()), Some(focus_attachment(layers))]);
-            let color_attachments: &[Option<wgpu::RenderPassColorAttachment<'_>>] =
-                if scene_mrt { mrt.as_ref().map_or(&single, |pair| pair.as_slice()) } else { &single };
+            let mut color_attachments = vec![Some(color_attachment())];
+            color_attachments.extend(layers.iter().filter(|_| scene_mrt).map(|layers| Some(focus_attachment(layers))));
+            color_attachments.extend(side_layers.iter().map(|layers| Some(focus_attachment(layers))));
             let stencil_ops = prepared.has_stencil.then_some(wgpu::Operations {
                 load: wgpu::LoadOp::Clear(0),
                 store: if split { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
             });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("supermotion-3d scene"),
-                color_attachments,
+                color_attachments: &color_attachments,
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
                     depth_ops: Some(wgpu::Operations {
@@ -5695,7 +5860,8 @@ impl GpuRenderer {
         let is_focus_layer = key.pass == CustomPass::Focus && key.transparent && key.blending == Blending::Normal;
         let write_mask = if key.color_write { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::empty() };
         let color_target = wgpu::ColorTargetState { format: RADIANCE, blend, write_mask };
-        let single_targets = [Some(color_target.clone())];
+        let count = if let CustomPass::Sides { count } = key.pass { usize::from(count) } else { 1 };
+        let own_targets = vec![Some(color_target.clone()); count];
         let focus_target = if is_focus_layer {
             wgpu::ColorTargetState {
                 format: RADIANCE,
@@ -5707,15 +5873,19 @@ impl GpuRenderer {
         };
         let mrt_targets = [Some(color_target), Some(focus_target)];
         let targets: &[Option<wgpu::ColorTargetState>] =
-            if key.pass == CustomPass::Focus { &mrt_targets } else { &single_targets };
+            if key.pass == CustomPass::Focus { &mrt_targets } else { &own_targets };
         let shaded = wgpu::FragmentState {
             module: &module,
-            entry_point: Some(if is_focus_layer { "nsh_fs_focus" } else { "nsh_fs_custom" }),
+            entry_point: Some(match key.pass {
+                CustomPass::Focus if is_focus_layer => "nsh_fs_focus",
+                CustomPass::Sides { .. } => "nsh_fs_sides",
+                _ => "nsh_fs_custom",
+            }),
             compilation_options: Default::default(),
             targets,
         };
         let (layout, vs_entries, fragment, depth_stencil) = match key.pass {
-            CustomPass::Scene | CustomPass::Reflection | CustomPass::Focus => (
+            CustomPass::Scene | CustomPass::Reflection | CustomPass::Focus | CustomPass::Sides { .. } => (
                 &self.custom_pipeline_layout,
                 ["nsh_vs_main", "nsh_vs_instanced"],
                 Some(shaded),
@@ -5865,7 +6035,10 @@ fn custom_pipeline_key(
         polygon_offset: material_polygon_offset(material),
         stencil: material.stencil(),
         depth_format,
-        pass: CustomPass::Scene,
+        pass: match shader.side_targets {
+            0 => CustomPass::Scene,
+            count => CustomPass::Sides { count },
+        },
     }
 }
 
@@ -6757,7 +6930,38 @@ fn nsh_fs_focus(input: nsh_VertexOut, @builtin(front_facing) front_facing: bool)
 }
 "#,
     );
+    push_side_entry(&mut out, shader.side_targets);
     out
+}
+
+fn push_side_entry(out: &mut String, count: u8) {
+    use std::fmt::Write as _;
+    if count == 0 {
+        return;
+    }
+    out.push_str("struct nsh_SidesOut {\n");
+    for index in 0..count {
+        let _ = writeln!(out, "    @location({index}) side_{index}: vec4f,");
+    }
+    out.push_str(
+        r#"}
+
+@fragment
+fn nsh_fs_sides(input: nsh_VertexOut, @builtin(front_facing) front_facing: bool) -> nsh_SidesOut {
+    _ = nsh_shade(input, front_facing);
+    var out: nsh_SidesOut;
+"#,
+    );
+    for index in 0..count {
+        let _ = writeln!(out, "    out.side_{index} = sides[{index}];");
+    }
+    out.push_str("    return out;\n}\n");
+}
+
+fn side_targets(limits: &wgpu::Limits) -> usize {
+    let pixel_bytes = RADIANCE.target_pixel_byte_cost().unwrap_or(8);
+    let room = limits.max_color_attachments.min(limits.max_color_attachment_bytes_per_sample / pixel_bytes);
+    (room as usize).clamp(1, MAX_SIDE_TARGETS)
 }
 
 impl ContactSlot {
@@ -7115,28 +7319,22 @@ impl Lane {
         {
             return layers.clone();
         }
-        let (width, height, samples) = key;
-        let target = |sample_count: u32, usage: wgpu::TextureUsages| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some("supermotion-3d focus"),
-                    size: extent(width, height),
-                    mip_level_count: 1,
-                    sample_count,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: RADIANCE,
-                    usage: usage | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
-        };
-        let layers = FocusLayers {
-            resolved: target(1, wgpu::TextureUsages::TEXTURE_BINDING),
-            multisampled: (samples > 1).then(|| target(samples, wgpu::TextureUsages::TRANSIENT_ATTACHMENT)),
-        };
+        let layers = FocusLayers::new(device, key, "supermotion-3d focus");
         self.dof_groups.retain(|(_, layered, _), _| !layered);
         self.focus_layers = Some((key, layers.clone()));
         layers
+    }
+
+    fn side_layers(&mut self, device: &wgpu::Device, key: (u32, u32, u32), count: usize) -> Vec<FocusLayers> {
+        if count == 0 {
+            return Vec::new();
+        }
+        self.side_layers = self.side_layers.take().filter(|(held, _)| *held == key);
+        let (_, layers) = self.side_layers.get_or_insert_with(|| (key, Vec::new()));
+        while layers.len() < count {
+            layers.push(FocusLayers::new(device, key, "supermotion-3d side output"));
+        }
+        layers[..count].to_vec()
     }
 
     fn dof_group(
@@ -11681,9 +11879,22 @@ mod tests {
 
     use glam::{Mat4, Vec3, Vec4};
 
-    use super::{GpuRenderer, ssao_wgsl};
+    use super::{GpuRenderer, side_targets, ssao_wgsl};
     use crate::graphics_card::{adapter, open_device};
     use crate::{Light, LightKind, Material, Object, Scene, primitive};
+
+    #[test]
+    fn side_outputs_share_a_pass_within_the_limits_of_the_graphics_card() {
+        let limits = |max_color_attachments, max_color_attachment_bytes_per_sample| wgpu::Limits {
+            max_color_attachments,
+            max_color_attachment_bytes_per_sample,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(side_targets(&limits(8, 32)), 4, "the bytes of a sample run out first");
+        assert_eq!(side_targets(&limits(2, 128)), 2);
+        assert_eq!(side_targets(&limits(8, 128)), 5, "the shader has room for five");
+        assert_eq!(side_targets(&limits(4, 4)), 1, "one picture always fits");
+    }
 
     #[test]
     fn a_lost_device_fails_the_frame_instead_of_panicking() {

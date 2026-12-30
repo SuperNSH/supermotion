@@ -92,6 +92,10 @@ impl Bent {
         Ok(Self { wide, map })
     }
 
+    pub(crate) fn nearest(&self) -> Self {
+        Self { wide: self.wide, map: self.map.iter().map(|at| at.map(f32::round)).collect() }
+    }
+
     pub(crate) fn widen(&self, scene: &Scene, height: u32) -> Scene {
         let grown = self.wide.1 as f32 / height as f32;
         let mut wide = scene.clone();

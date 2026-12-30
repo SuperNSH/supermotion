@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 
 use crate::contact::{Contact, ContactMap};
-use crate::data::{self, data_scene};
+use crate::data::{self, SideOutput, SideSurface, data_scene, object_id};
 use crate::env_map::EnvMap;
 use crate::equirect;
 use crate::error::{Error, Result};
@@ -15,8 +15,8 @@ use crate::lens::Bent;
 use crate::parallel;
 use crate::path::{self, Lens, Tracer};
 use crate::raster::{
-    self, DepthRange, Drawing, FocusLens, Overlay, Pass, ReflectorTarget, Screen, TILE, Tile, TileBuffers, TileSamples,
-    View, WVertex,
+    self, DepthRange, Drawing, FocusLens, Overlay, Pass, ReflectorTarget, Screen, SideSample, TILE, Tile, TileBuffers,
+    TileSamples, View, WVertex,
 };
 use crate::rays::Beam;
 use crate::refraction::{Mip, Refraction};
@@ -78,21 +78,85 @@ fn check_image_size(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
-fn render_bent(scenes: &[&Scene], bend: LensBend, (width, height): (u32, u32), threads: usize) -> Result<Image> {
+fn render_bent(
+    scenes: &[&Scene],
+    bend: LensBend,
+    (width, height): (u32, u32),
+    threads: usize,
+    wanted: &[Output],
+) -> Result<Pictures> {
     let center = scenes[scenes.len() / 2];
     let bent = Bent::new(center, bend, (width, height))?;
     let wide: Vec<Scene> = scenes.iter().map(|scene| bent.widen(scene, height)).collect();
     let wide: Vec<&Scene> = wide.iter().collect();
-    let image = render_scenes(&wide, bent.wide.0, bent.wide.1, threads)?;
-    let image = bent.remap(&image, (width, height), threads);
-    Ok(match center.post.as_ref().filter(|post| post.is_post_pass_active() && center.output == Output::Color) {
+    let pictures = render_with_sides(&wide, bent.wide, None, threads, wanted)?;
+    let image = bent.remap(&pictures.image, (width, height), threads);
+    let image = match center.post.as_ref().filter(|post| post.is_post_pass_active() && center.output == Output::Color) {
         Some(post) => apply_post(&image, post, threads),
         None => image,
-    })
+    };
+    let sides = wanted.iter().zip(&pictures.sides).map(|(output, side)| {
+        let nearest = (*output == Output::ObjectId).then(|| bent.nearest());
+        nearest.as_ref().unwrap_or(&bent).remap(side, (width, height), threads)
+    });
+    Ok(Pictures { image, sides: sides.collect() })
 }
 
 pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<Image> {
-    render_one(scene, (width, height), None, threads)
+    render_scenes(&[scene], width, height, threads)
+}
+
+struct Pictures {
+    image: Image,
+    sides: Vec<Image>,
+}
+
+struct Radiance {
+    pixels: Vec<[f32; 4]>,
+    look: Look,
+    post: Option<PostFx>,
+    sides: Vec<Vec<[f32; 4]>>,
+}
+
+fn encode_sides(sides: &[Vec<[f32; 4]>], size: (u32, u32), wanted: &[Output]) -> Vec<Image> {
+    sides.iter().zip(wanted).map(|(radiance, output)| data::encode(radiance, size, output)).collect()
+}
+
+pub(crate) fn with_output(scene: &Scene, output: &Output) -> Scene {
+    Scene { output: output.clone(), outputs: Vec::new(), ..scene.clone() }
+}
+
+pub(crate) fn side_outputs(center: &Scene) -> Result<Vec<Output>> {
+    let mut wanted = Vec::with_capacity(center.outputs.len());
+    for (_, output) in &center.outputs {
+        output.check()?;
+        if *output != center.output && !wanted.contains(output) {
+            wanted.push(output.clone());
+        }
+    }
+    Ok(wanted)
+}
+
+pub(crate) fn in_order<T: Clone>(center: &Scene, wanted: &[Output], main: T, sides: &[T]) -> Vec<T> {
+    let named = center.outputs.iter().map(|(_, output)| {
+        let side = wanted.iter().position(|other| other == output).and_then(|index| sides.get(index));
+        side.unwrap_or(&main).clone()
+    });
+    let named: Vec<T> = named.collect();
+    std::iter::once(main).chain(named).collect()
+}
+
+pub fn render_outputs(scenes: &[&Scene], width: u32, height: u32, threads: usize) -> Result<Vec<Image>> {
+    let Some(&center) = scenes.get(scenes.len() / 2) else {
+        return Err(no_scenes());
+    };
+    let wanted = side_outputs(center)?;
+    let Pictures { image, sides } = render_with_sides(scenes, (width, height), None, threads, &wanted)?;
+    Ok(in_order(center, &wanted, image, &sides))
+}
+
+pub(crate) fn no_scenes() -> Error {
+    Error::new("Scene3D: motionBlur needs at least 1 scene")
 }
 
 pub(crate) type PathHook<'a> =
@@ -107,35 +171,46 @@ pub(crate) fn render_path_with(
 ) -> Result<Image> {
     let data = data_scene(scene, height, false)?;
     let scene = data.as_ref().unwrap_or(scene);
-    let (radiance, look, active_post) = render_radiance(scene, (width, height), None, threads, Some(path_hook))?;
+    let Radiance { pixels, look, post, .. } =
+        render_radiance(scene, (width, height), None, threads, Some(path_hook), &[])?;
     if scene.output != Output::Color {
-        return Ok(data::encode(&radiance, (width, height), &scene.output));
+        return Ok(data::encode(&pixels, (width, height), &scene.output));
     }
-    let image = finish(&radiance, (width, height), look, scene.bloom, threads);
-    Ok(match active_post {
+    let image = finish(&pixels, (width, height), look, scene.bloom, threads);
+    Ok(match post {
         Some(post) => apply_post(&image, &post, threads),
         None => image,
     })
 }
 
-fn render_one(scene: &Scene, (width, height): (u32, u32), window: Option<Window>, threads: usize) -> Result<Image> {
+fn render_one(
+    scene: &Scene,
+    (width, height): (u32, u32),
+    window: Option<Window>,
+    threads: usize,
+    wanted: &[Output],
+) -> Result<Pictures> {
     if scene.camera.equirect {
-        return equirect::render(scene, width, height, |face, side| render(face, side, side, threads));
+        let image = equirect::render(scene, width, height, |face, side| render(face, side, side, threads))?;
+        return Ok(Pictures { image, sides: Vec::new() });
     }
     if let Some(bend) = scene.lens {
-        return render_bent(&[scene], bend, (width, height), threads);
+        return render_bent(&[scene], bend, (width, height), threads, wanted);
     }
     let data = data_scene(scene, height, false)?;
     let scene = data.as_ref().unwrap_or(scene);
-    let (radiance, look, active_post) = render_radiance(scene, (width, height), window, threads, None)?;
+    let Radiance { pixels, look, post, sides } =
+        render_radiance(scene, (width, height), window, threads, None, wanted)?;
+    let sides = encode_sides(&sides, (width, height), wanted);
     if scene.output != Output::Color {
-        return Ok(data::encode(&radiance, (width, height), &scene.output));
+        return Ok(Pictures { image: data::encode(&pixels, (width, height), &scene.output), sides });
     }
-    let image = finish(&radiance, (width, height), look, scene.bloom, threads);
-    Ok(match active_post {
+    let image = finish(&pixels, (width, height), look, scene.bloom, threads);
+    let image = match post {
         Some(post) => apply_post(&image, &post, threads),
         None => image,
-    })
+    };
+    Ok(Pictures { image, sides })
 }
 
 pub fn render_scenes(scenes: &[&Scene], width: u32, height: u32, threads: usize) -> Result<Image> {
@@ -148,31 +223,65 @@ pub fn render_window(
     window: Option<Window>,
     threads: usize,
 ) -> Result<Image> {
+    Ok(render_with_sides(scenes, (width, height), window, threads, &[])?.image)
+}
+
+fn render_with_sides(
+    scenes: &[&Scene],
+    (width, height): (u32, u32),
+    window: Option<Window>,
+    threads: usize,
+    wanted: &[Output],
+) -> Result<Pictures> {
     let Some((&first, rest)) = scenes.split_first() else {
-        return Err(Error::new("Scene3D: motionBlur needs at least 1 scene"));
+        return Err(no_scenes());
     };
-    if rest.is_empty() {
-        return render_one(first, (width, height), window, threads);
-    }
     let center = scenes[scenes.len() / 2];
+    if !wanted.is_empty() && (center.camera.equirect || center.output != Output::Color) {
+        let image = render_window(scenes, (width, height), window, threads)?;
+        let alone = |output: &Output| {
+            let scenes: Vec<Scene> = scenes.iter().map(|scene| with_output(scene, output)).collect();
+            render_scenes(&scenes.iter().collect::<Vec<_>>(), width, height, threads)
+        };
+        return Ok(Pictures { image, sides: wanted.iter().map(alone).collect::<Result<_>>()? });
+    }
+    if rest.is_empty() {
+        return render_one(first, (width, height), window, threads, wanted);
+    }
     if center.camera.equirect {
         return Err(equirect::refused("motionBlur"));
     }
     if center.output.is_middle_frame_only() {
-        return render_one(center, (width, height), window, threads);
+        return render_one(center, (width, height), window, threads, wanted);
     }
     if let Some(bend) = center.lens {
-        return render_bent(scenes, bend, (width, height), threads);
+        return render_bent(scenes, bend, (width, height), threads, wanted);
     }
     check_image_size(width, height)?;
     let weight = 1.0 / scenes.len() as f32;
     let mut accum = vec![[0.0f32; 4]; width as usize * height as usize];
-    for &scene in scenes {
+    let mut side_accum: Vec<Vec<[f32; 4]>> = wanted.iter().map(|_| accum.clone()).collect();
+    let blurred: Vec<usize> = (0..wanted.len()).filter(|&index| !wanted[index].is_middle_frame_only()).collect();
+    let every: Vec<usize> = (0..wanted.len()).collect();
+    for (index, &scene) in scenes.iter().enumerate() {
         let data = data_scene(scene, height, false)?;
-        let (radiance, look, _) =
-            render_radiance(data.as_ref().unwrap_or(scene), (width, height), window, threads, None)?;
+        let drawn = if index == scenes.len() / 2 { &every } else { &blurred };
+        let outputs: Vec<Output> = drawn.iter().map(|&side| wanted[side].clone()).collect();
+        let Radiance { pixels, look, sides, .. } =
+            render_radiance(data.as_ref().unwrap_or(scene), (width, height), window, threads, None, &outputs)?;
+        for (&side, radiance) in drawn.iter().zip(sides) {
+            if wanted[side].is_middle_frame_only() {
+                side_accum[side] = radiance;
+                continue;
+            }
+            for (dst, src) in side_accum[side].iter_mut().zip(&radiance) {
+                for (sum, channel) in dst.iter_mut().zip(src) {
+                    *sum += channel * weight;
+                }
+            }
+        }
         if look.sky.is_some() {
-            let folded = snapshot(&radiance, &look, (width, height));
+            let folded = snapshot(&pixels, &look, (width, height));
             for (dst, src) in accum.iter_mut().zip(&folded) {
                 dst[0] += src.x * weight;
                 dst[1] += src.y * weight;
@@ -180,7 +289,7 @@ pub fn render_window(
                 dst[3] += src.w * weight;
             }
         } else {
-            for (dst, src) in accum.iter_mut().zip(&radiance) {
+            for (dst, src) in accum.iter_mut().zip(&pixels) {
                 dst[0] += src[0] * weight;
                 dst[1] += src[1] * weight;
                 dst[2] += src[2] * weight;
@@ -188,8 +297,9 @@ pub fn render_window(
             }
         }
     }
+    let sides = encode_sides(&side_accum, (width, height), wanted);
     if center.output != Output::Color {
-        return Ok(data::encode(&accum, (width, height), &center.output));
+        return Ok(Pictures { image: data::encode(&accum, (width, height), &center.output), sides });
     }
     let final_look = Look {
         tone: center.tone_mapping,
@@ -200,10 +310,11 @@ pub fn render_window(
     };
     let active_post = center.post.as_ref().filter(|post| post.is_post_pass_active());
     let image = finish(&accum, (width, height), final_look, center.bloom, threads);
-    Ok(match active_post {
+    let image = match active_post {
         Some(post) => apply_post(&image, post, threads),
         None => image,
-    })
+    };
+    Ok(Pictures { image, sides })
 }
 
 fn render_radiance(
@@ -212,7 +323,8 @@ fn render_radiance(
     window: Option<Window>,
     threads: usize,
     path_hook: Option<PathHook<'_>>,
-) -> Result<(Vec<[f32; 4]>, Look, Option<PostFx>)> {
+    wanted: &[Output],
+) -> Result<Radiance> {
     check_image_size(width, height)?;
     let traced = scene.traced_path();
     if let Some(settings) = traced {
@@ -235,7 +347,10 @@ fn render_radiance(
     let mut materials = Vec::new();
     let mut world = World::default();
     let mut reflector_specs = Vec::new();
-    for object in &scene.objects {
+    let outputs: Vec<SideOutput> =
+        wanted.iter().map(|output| SideOutput::new(&camera, scene.antialias, output)).collect();
+    let mut surfaces: Vec<Option<SideSurface>> = Vec::new();
+    for (index, object) in scene.objects.iter().enumerate() {
         check_material(object)?;
         if let Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } = object
             && let Some(shader) = &material.shader
@@ -244,11 +359,15 @@ fn render_radiance(
         }
         if let Object::Reflector { width, depth, matrix, color, reflectivity, fresnel, roughness } = *object {
             if reflectivity > 0.0 {
-                reflector_specs.push((width, depth, matrix, color, reflectivity, fresnel, roughness));
+                reflector_specs.push((index, width, depth, matrix, color, reflectivity, fresnel, roughness));
             }
             continue;
         }
         ingest(object, &camera, layout_height, &mut materials, &mut world)?;
+        if let Some(material) = materials.get(surfaces.len()).filter(|_| !wanted.is_empty()) {
+            let loose_normals = !matches!(object, Object::Mesh { .. } | Object::InstancedMesh { .. });
+            surfaces.push(Some(SideSurface::new(material, object_id(scene, index), index, loose_normals)));
+        }
     }
     if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
         return Err(Error::new(format!("Scene3D: exposure must be above 0, not {}", scene.exposure)));
@@ -300,13 +419,21 @@ fn render_radiance(
             })
             .flatten(),
     };
+    let view = View { view_projection, eye: camera.position, size: (width, height), mirrored: false };
     if let Some(settings) = traced {
+        let sides = SideRequest { surfaces: &surfaces, outputs: &outputs }.paint_alone(
+            &world,
+            &materials,
+            view,
+            &scene.clip_planes,
+            threads,
+        )?;
         let lens = Lens::new(&camera, (width, height), active_dof);
         if window.is_none()
             && let Some(hook) = path_hook
-            && let Some(radiance) = hook(&world, &materials, scene, &lens, (width, height), settings)?
+            && let Some(pixels) = hook(&world, &materials, scene, &lens, (width, height), settings)?
         {
-            return Ok((radiance, look, active_post.cloned()));
+            return Ok(Radiance { pixels, look, post: active_post.cloned(), sides });
         }
         let mut lighting = Lighting::new(
             &scene.lights,
@@ -323,14 +450,14 @@ fn render_radiance(
             (None, Some(color)) => Some((color.truncate() * color.w, color.w)),
             (None, None) => None,
         };
-        let radiance = Tracer::new(&world, &materials, &lighting, &scene.lights, &backdrop).render(
+        let pixels = Tracer::new(&world, &materials, &lighting, &scene.lights, &backdrop).render(
             &lens,
             (width, height),
             window.map(|window| window.grown(spread(scene, (width, height)), (width, height))),
             settings,
             threads,
         );
-        return Ok((radiance, look, active_post.cloned()));
+        return Ok(Radiance { pixels, look, post: active_post.cloned(), sides });
     }
     let acquired_lighting = acquire_lighting(scene, &world, &materials, threads)?;
     let lighting = acquired_lighting.get();
@@ -338,7 +465,7 @@ fn render_radiance(
     let mut reflectors: Vec<ReflectorTarget> = Vec::new();
     if !reflector_specs.is_empty() {
         let active_fog = scene.fog.filter(Fog::is_active);
-        for (rw, rd, matrix, color, reflectivity, fresnel, roughness) in reflector_specs {
+        for (object, rw, rd, matrix, color, reflectivity, fresnel, roughness) in reflector_specs {
             let (origin, normal, clip_plane) = reflector_plane(&matrix);
             if normal.dot(camera.position - origin) <= 0.0 {
                 continue;
@@ -367,8 +494,9 @@ fn render_radiance(
                 contacts: &[],
                 focus: None,
                 soft_range: None,
+                sides: None,
             };
-            let painted = paint(&reflect_drawing, (width, height), threads, None, false, false);
+            let painted = paint(&reflect_drawing, (width, height), threads, None, false, false, SideRequest::default());
             let reflect_look = Look {
                 tone: look.tone,
                 exposure: look.exposure,
@@ -391,6 +519,7 @@ fn render_radiance(
             });
             let material_index = materials.len() as u32;
             materials.push(Material { color: color.extend(1.0), unlit: true, ..Material::default() });
+            surfaces.push(Some(SideSurface::new(&Material::default(), object_id(scene, object), object, true)));
             for vertices in reflector_quad(rw, rd, &matrix, normal) {
                 world.add_triangle(vertices, material_index, None, Some(Overlay::Reflector(index)));
             }
@@ -405,11 +534,11 @@ fn render_radiance(
     for (index, map) in contacts.iter().enumerate() {
         let material = materials.len() as u32;
         materials.push(Material::default());
+        surfaces.push(None);
         for vertices in map.contact.quad() {
             world.add_triangle(vertices, material, None, Some(Overlay::Contact(index)));
         }
     }
-    let view = View { view_projection, eye: camera.position, size: (width, height), mirrored: false };
     let screen = Screen::project(&world, &materials, view, threads, |_| true);
     let range = DepthRange { near: camera.near, far: camera.far, ortho: camera.ortho_height.is_some() };
     let mut drawing = Drawing {
@@ -427,7 +556,9 @@ fn render_radiance(
         contacts: &contacts,
         focus: None,
         soft_range: materials.iter().any(|material| material.soft() > 0.0).then_some(range),
+        sides: None,
     };
+    let requested = SideRequest { surfaces: &surfaces, outputs: &outputs };
     let volumes = volume::prepare(scene, aspect)?;
     let capture_depth = active_ssao.is_some()
         || active_ssr.is_some()
@@ -438,7 +569,7 @@ fn render_radiance(
     let layered = lens.filter(|_| screen.is_layered());
     let painted = if screen.is_refractive() {
         drawing.pass = Pass::Opaque;
-        let opaque = paint(&drawing, (width, height), threads, None, true, false);
+        let opaque = paint(&drawing, (width, height), threads, None, true, false, SideRequest::default());
         let refraction = Refraction::new(
             Mip {
                 width,
@@ -451,11 +582,12 @@ fn render_radiance(
         drawing.pass = Pass::Transparent;
         drawing.refraction = Some(&refraction);
         drawing.focus = layered;
-        paint(&drawing, (width, height), threads, Some(&opaque.samples), false, capture_depth)
+        paint(&drawing, (width, height), threads, Some(&opaque.samples), false, capture_depth, requested)
     } else {
         drawing.focus = layered;
-        paint(&drawing, (width, height), threads, None, false, capture_depth)
+        paint(&drawing, (width, height), threads, None, false, capture_depth, requested)
     };
+    let sides = compose_sides(painted.sides, outputs.len(), (width, height));
     let mut radiance = compose_tiles(&painted.pixels, (width, height));
     let depth = capture_depth.then(|| compose_tiles(&painted.depths, (width, height)));
     if let (Some(ssao), Some(depth)) = (active_ssao, depth.as_deref()) {
@@ -504,7 +636,7 @@ fn render_radiance(
             }
         }
     }
-    Ok((radiance, look, active_post.cloned()))
+    Ok(Radiance { pixels: radiance, look, post: active_post.cloned(), sides })
 }
 
 fn snapshot(radiance: &[[f32; 4]], look: &Look, size: (u32, u32)) -> Vec<Vec4> {
@@ -1417,12 +1549,7 @@ fn shadow_lighting_key(scene: &Scene, world: &World, materials: &[Material]) -> 
     *hasher.finalize().as_bytes()
 }
 
-fn acquire_lighting(
-    scene: &Scene,
-    world: &World,
-    materials: &[Material],
-    threads: usize,
-) -> Result<AcquiredLighting> {
+fn acquire_lighting(scene: &Scene, world: &World, materials: &[Material], threads: usize) -> Result<AcquiredLighting> {
     let has_shadow = scene.shadows
         && world.parts.iter().any(|part| part.casts_shadow && !part.corners.is_empty())
         && scene.lights.iter().any(shadow::casts);
@@ -1469,12 +1596,7 @@ fn acquire_lighting(
         stats.set((builds + 1, hits));
     });
     Ok(AcquiredLighting::Cached(LightingGuard {
-        entry: Some(CachedLighting {
-            key,
-            env_map: scene.env_map.clone(),
-            gobos: scene.gobos.clone(),
-            lighting,
-        }),
+        entry: Some(CachedLighting { key, env_map: scene.env_map.clone(), gobos: scene.gobos.clone(), lighting }),
     }))
 }
 
@@ -1513,11 +1635,123 @@ struct Painted {
     samples: Vec<TileSamples>,
     depths: Vec<Vec<f32>>,
     focus: Vec<Vec<[f32; 4]>>,
+    sides: Vec<Vec<Vec<[f32; 4]>>>,
 }
 
 struct TileScratch {
     buffers: TileBuffers,
     list: Vec<(i32, u64, u32, u32)>,
+    side: SideScratch,
+}
+
+#[derive(Default)]
+struct SideScratch {
+    buffers: TileBuffers,
+    list: Vec<(i32, u64, u32, u32)>,
+    colors: Vec<[f32; 4]>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SideRequest<'a> {
+    surfaces: &'a [Option<SideSurface>],
+    outputs: &'a [SideOutput],
+}
+
+impl SideRequest<'_> {
+    fn paint_tile(&self, drawing: &Drawing, index: usize, tile: Tile, scratch: &mut SideScratch) -> Vec<Vec<[f32; 4]>> {
+        if self.outputs.is_empty() {
+            return Vec::new();
+        }
+        let SideScratch { buffers, list, colors } = scratch;
+        drawing.screen.gather_sides(index, self.surfaces, list);
+        if list.is_empty() {
+            return vec![vec![[0.0; 4]; tile.width as usize * tile.height as usize]; self.outputs.len()];
+        }
+        let mut resolved = vec![Vec::new(); self.outputs.len()];
+        for samples in [1, 2, 4] {
+            let group: Vec<usize> =
+                (0..self.outputs.len()).filter(|&output| self.outputs[output].samples == samples).collect();
+            if group.is_empty() {
+                continue;
+            }
+            let count = (tile.width * samples) as usize * (tile.height * samples) as usize;
+            if buffers.depth.len() < count {
+                buffers.depth.resize(count, 0.0);
+                buffers.sides.resize(count, SideSample::default());
+            }
+            let drawing = Drawing {
+                screen: drawing.screen,
+                pass: Pass::All,
+                materials: drawing.materials,
+                lighting: drawing.lighting,
+                eye: drawing.eye,
+                samples,
+                fog: None,
+                refraction: None,
+                reflect_clip: None,
+                clip_planes: drawing.clip_planes,
+                reflectors: &[],
+                contacts: &[],
+                focus: None,
+                soft_range: None,
+                sides: Some(self.surfaces),
+            };
+            raster::draw_tile(&drawing, tile, list, buffers, None);
+            for output in group {
+                colors.clear();
+                colors.extend(buffers.sides[..count].iter().map(|sample| self.outputs[output].color(sample)));
+                resolved[output] = resolve_tile(tile, colors, samples as usize);
+            }
+        }
+        resolved
+    }
+
+    fn paint_alone(
+        &self,
+        world: &World,
+        materials: &[Material],
+        view: View,
+        clip_planes: &[Vec4],
+        threads: usize,
+    ) -> Result<Vec<Vec<[f32; 4]>>> {
+        if self.outputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let screen = Screen::project(world, materials, view, threads, |_| true);
+        let lighting = Lighting::new(&[], Environment::None, None, 1.0, 0.0, Vec::new(), Vec::new())?;
+        let drawing = Drawing {
+            screen: &screen,
+            pass: Pass::All,
+            materials,
+            lighting: &lighting,
+            eye: view.eye,
+            samples: 1,
+            fog: None,
+            refraction: None,
+            reflect_clip: None,
+            clip_planes,
+            reflectors: &[],
+            contacts: &[],
+            focus: None,
+            soft_range: None,
+            sides: None,
+        };
+        let tiles = parallel::map_with(screen.tiles(), threads, SideScratch::default, |scratch, index| {
+            let tile = tile_rect(index, view.size.0.div_ceil(TILE), view.size);
+            self.paint_tile(&drawing, index, tile, scratch)
+        });
+        Ok(compose_sides(tiles, self.outputs.len(), view.size))
+    }
+}
+
+fn compose_sides(tiles: Vec<Vec<Vec<[f32; 4]>>>, count: usize, size: (u32, u32)) -> Vec<Vec<[f32; 4]>> {
+    let mut sides = vec![Vec::new(); count];
+    for tile in tiles {
+        for (side, pixels) in sides.iter_mut().zip(tile) {
+            side.push(pixels);
+        }
+    }
+    sides.iter().map(|tiles| compose_tiles(tiles, size)).collect()
 }
 
 fn paint(
@@ -1527,6 +1761,7 @@ fn paint(
     prior: Option<&[TileSamples]>,
     retain: bool,
     capture_depth: bool,
+    requested: SideRequest,
 ) -> Painted {
     let samples = drawing.samples as usize;
     let cells = (TILE as usize * samples).pow(2);
@@ -1538,19 +1773,22 @@ fn paint(
             focus: vec![[0.0; 4]; focused],
             stencil: Vec::new(),
             opaque_depth: Vec::new(),
+            sides: Vec::new(),
         },
         list: Vec::new(),
+        side: SideScratch::default(),
     };
     let tiles = parallel::map_with(drawing.screen.tiles(), threads, scratch, |scratch, index| {
-        let TileScratch { buffers, list } = scratch;
+        let TileScratch { buffers, list, side } = scratch;
         let tile = tile_rect(index, size.0.div_ceil(TILE), size);
+        let sides = requested.paint_tile(drawing, index, tile, side);
         drawing.screen.gather(index, drawing.pass, list);
         if list.is_empty() && prior.is_none() && !retain {
             let pixels = tile.width as usize * tile.height as usize;
             let depths = if capture_depth { vec![1.0; pixels] } else { Vec::new() };
             let clear = vec![[0.0; 4]; pixels];
             let unfocused = if drawing.focus.is_some() { clear.clone() } else { Vec::new() };
-            return (clear, TileSamples::default(), depths, unfocused);
+            return (clear, TileSamples::default(), depths, unfocused, sides);
         }
         raster::draw_tile(drawing, tile, list, buffers, prior.map(|prior| &prior[index]));
         let count = (tile.width as usize * samples) * (tile.height as usize * samples);
@@ -1562,14 +1800,16 @@ fn paint(
         let resolved_depth = if capture_depth { resolve_tile_depth(tile, &buffers.depth, samples) } else { Vec::new() };
         let resolved_focus =
             if drawing.focus.is_some() { resolve_tile(tile, &buffers.focus, samples) } else { Vec::new() };
-        (resolve_tile(tile, &buffers.color, samples), kept, resolved_depth, resolved_focus)
+        (resolve_tile(tile, &buffers.color, samples), kept, resolved_depth, resolved_focus, sides)
     });
-    let mut painted = Painted { pixels: Vec::new(), samples: Vec::new(), depths: Vec::new(), focus: Vec::new() };
-    for (pixels, kept, depths, focus) in tiles {
+    let mut painted =
+        Painted { pixels: Vec::new(), samples: Vec::new(), depths: Vec::new(), focus: Vec::new(), sides: Vec::new() };
+    for (pixels, kept, depths, focus, sides) in tiles {
         painted.pixels.push(pixels);
         painted.samples.push(kept);
         painted.depths.push(depths);
         painted.focus.push(focus);
+        painted.sides.push(sides);
     }
     painted
 }
@@ -2641,11 +2881,8 @@ fn apply_ssao(
         let noise = (52.982918 * (0.06711056 * px as f32 + 0.00583715 * py as f32).fract()).fract();
         if gtao {
             let view_dir = if ortho { Vec3::Z } else { (-p).normalize_or(Vec3::Z) };
-            let proj_scale = if ortho {
-                p11 * height as f32 * 0.5
-            } else {
-                p11 * height as f32 * 0.5 / (-p.z).max(1e-4)
-            };
+            let proj_scale =
+                if ortho { p11 * height as f32 * 0.5 } else { p11 * height as f32 * 0.5 / (-p.z).max(1e-4) };
             let screen_radius = (ssao.radius * proj_scale).clamp(2.0, 64.0);
             let max_dist = (ssao.radius * 2.0).max(1e-4);
             let mut vis_sum = 0.0f32;
@@ -2842,7 +3079,8 @@ fn apply_ssao(
                             if !vzn.is_nan() {
                                 let sx = (gxu * 2).min(width - 1);
                                 let diff = (vzc - vzn).abs() * inv_scale;
-                                let weight = (-2.0 * diff * diff).exp() * wy * SSAO_SPATIAL_WEIGHTS[sx.abs_diff(px).min(3)];
+                                let weight =
+                                    (-2.0 * diff * diff).exp() * wy * SSAO_SPATIAL_WEIGHTS[sx.abs_diff(px).min(3)];
                                 sum += occ_val * weight;
                                 wsum += weight;
                             }
@@ -3288,7 +3526,11 @@ mod tests {
                 Object::Mesh {
                     mesh: floor.clone(),
                     matrix: Mat4::from_translation(Vec3::new(0.0, -0.1, 0.0)),
-                    material: Material { color: Vec4::new(0.7, 0.7, 0.7, 1.0), cast_shadow: false, ..Material::default() },
+                    material: Material {
+                        color: Vec4::new(0.7, 0.7, 0.7, 1.0),
+                        cast_shadow: false,
+                        ..Material::default()
+                    },
                 },
                 Object::Mesh {
                     mesh: pillar.clone(),

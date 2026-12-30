@@ -1,6 +1,7 @@
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
 use crate::contact::ContactMap;
+use crate::data::SideSurface;
 use crate::parallel;
 use crate::refraction::{Refraction, refractive_output};
 use crate::render::{compute_coc, linearize_depth, reflector_strength};
@@ -66,6 +67,7 @@ pub(crate) struct ScreenTri {
     corners: [u32; 3],
     inv_area: f32,
     part: u32,
+    distance: f32,
     bounds: [u16; 4],
     render_order: i32,
     back: bool,
@@ -125,6 +127,13 @@ fn rank(transparent: bool, refractive: bool, overlay: Option<Overlay>, distance:
         };
         (layer << 32) | u64::from(ascending)
     }
+}
+
+fn side_rank(surface: &SideSurface, distance: f32) -> u64 {
+    let ascending = ordered_bits(distance);
+    let transparent = surface.material.is_transparent();
+    let nearness = if transparent { !ascending } else { ascending };
+    (u64::from(transparent) << 63) | (u64::from(nearness) << 31) | u64::from(surface.order)
 }
 
 #[derive(Clone, Copy)]
@@ -253,6 +262,35 @@ impl<'a> Screen<'a> {
         out.sort_unstable();
     }
 
+    pub(crate) fn gather_sides(
+        &self,
+        tile: usize,
+        surfaces: &[Option<SideSurface>],
+        out: &mut Vec<(i32, u64, u32, u32)>,
+    ) {
+        out.clear();
+        for (index, batch) in self.batches.iter().enumerate() {
+            let span = batch.tile_starts[tile] as usize..batch.tile_starts[tile + 1] as usize;
+            out.extend(batch.tiled[span].iter().filter_map(|&triangle| {
+                let tri = &batch.triangles[triangle as usize];
+                let surface = surfaces[self.world.parts[tri.part as usize].material as usize].as_ref()?;
+                Some((0, side_rank(surface, tri.distance), index as u32, triangle))
+            }));
+        }
+        out.sort_unstable();
+    }
+
+    fn unit_vertices(&self, batch: usize, tri: &ScreenTri) -> [WVertex; 3] {
+        let shared = self.world.positions.len();
+        let mut vertices = self.vertices(batch, tri);
+        for (vertex, &corner) in vertices.iter_mut().zip(&tri.corners) {
+            if (corner as usize) < shared {
+                vertex.normal = vertex.normal.normalize_or(Vec3::Y);
+            }
+        }
+        vertices
+    }
+
     fn vertices(&self, batch: usize, tri: &ScreenTri) -> [WVertex; 3] {
         let shared = self.world.positions.len();
         tri.corners.map(|index| match (index as usize).checked_sub(shared) {
@@ -278,7 +316,7 @@ impl Batch {
                 if codes[0] & codes[1] & codes[2] != 0 {
                     continue;
                 }
-                let distance = || part.sort_key.unwrap_or_else(|| world.distance_squared(part, triangle, view.eye));
+                let distance = || world.distance_squared(part, triangle, view.eye);
                 if (codes[0] | codes[1] | codes[2]) & 0b11_0000 == 0 {
                     out.add(world, part, *index, material, view, *face, clip, distance);
                     continue;
@@ -347,14 +385,16 @@ impl Batch {
         let refractive = material.transmission > 0.0;
         self.transparent |= transparent;
         self.refractive |= transparent && refractive;
+        let distance = distance();
         self.triangles.push(ScreenTri {
-            rank: rank(transparent, refractive, part.overlay, distance()),
+            rank: rank(transparent, refractive, part.overlay, part.sort_key.unwrap_or(distance)),
             pixels,
             depth: [0, 1, 2].map(|k| clip[k].z * inv_w[k]),
             inv_w,
             corners,
             inv_area: 1.0 / area,
             part: part_index as u32,
+            distance,
             bounds: [low.x as u16, low.y as u16, high.x as u16, high.y as u16],
             render_order: material.render_order(),
             back,
@@ -402,6 +442,14 @@ pub(crate) struct TileSamples {
     pub(crate) color: Vec<[f32; 4]>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SideSample {
+    pub(crate) world: Vec3,
+    pub(crate) normal: Vec3,
+    pub(crate) id: u8,
+    pub(crate) covered: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct TileBuffers {
     pub(crate) depth: Vec<f32>,
@@ -409,6 +457,7 @@ pub(crate) struct TileBuffers {
     pub(crate) focus: Vec<[f32; 4]>,
     pub(crate) stencil: Vec<u8>,
     pub(crate) opaque_depth: Vec<f32>,
+    pub(crate) sides: Vec<SideSample>,
 }
 
 #[derive(Clone, Copy)]
@@ -466,6 +515,7 @@ pub(crate) struct Drawing<'a> {
     pub contacts: &'a [ContactMap],
     pub focus: Option<FocusLens>,
     pub soft_range: Option<DepthRange>,
+    pub sides: Option<&'a [Option<SideSurface>]>,
 }
 
 fn stencil_passes(func: StencilFunc, ref_value: u8, mask: u8, buf: u8) -> bool {
@@ -602,11 +652,20 @@ struct TriContext<'a> {
     soft: f32,
     soft_range: Option<DepthRange>,
     is_transparent: bool,
+    side: Option<&'a SideSurface>,
+    sample: SideSample,
 }
 
 impl<'a> TriContext<'a> {
     fn shade(&mut self, weights: [f32; 3], pixel: (u32, u32)) -> Option<Shaded> {
-        let vertices = *self.vertices.get_or_insert_with(|| self.drawing.screen.vertices(self.batch, self.tri));
+        let vertices = *self.vertices.get_or_insert_with(|| {
+            let screen = self.drawing.screen;
+            if self.side.is_some_and(|side| side.loose_normals) {
+                screen.unit_vertices(self.batch, self.tri)
+            } else {
+                screen.vertices(self.batch, self.tri)
+            }
+        });
         shade_pixel(self, &vertices, weights, pixel)
     }
 
@@ -631,6 +690,7 @@ struct TileWrite<'a> {
     focus: &'a mut [[f32; 4]],
     stencil: Option<&'a mut [u8]>,
     opaque_depth: Option<&'a mut [f32]>,
+    sides: Option<&'a mut [SideSample]>,
     stride: usize,
     first_x: u32,
     first_y: u32,
@@ -678,6 +738,9 @@ fn apply_soft(ctx: &TriContext, write: &TileWrite, slot: usize, z_val: f32, shad
 
 #[inline(always)]
 fn write_depth_lane(ctx: &TriContext, write: &mut TileWrite, slot: usize, z_val: f32) -> usize {
+    if let Some(sides) = write.sides.as_deref_mut() {
+        sides[slot] = ctx.sample;
+    }
     if ctx.writes_depth {
         write.depth[slot] = z_val;
         if let Some(opaque) = write.opaque_depth.as_deref_mut().filter(|_| !ctx.is_transparent) {
@@ -699,7 +762,12 @@ fn blend_rgba_scalar(src: [f32; 4], below: [f32; 4], blend: BlendKind) -> [f32; 
             if behind == 0.0 {
                 src
             } else {
-                [red + below[0] * behind, green + below[1] * behind, blue + below[2] * behind, alpha + below[3] * behind]
+                [
+                    red + below[0] * behind,
+                    green + below[1] * behind,
+                    blue + below[2] * behind,
+                    alpha + below[3] * behind,
+                ]
             }
         }
         BlendKind::Additive => [red + below[0], green + below[1], blue + below[2], alpha + below[3] * behind],
@@ -718,12 +786,7 @@ fn max_depth_scalar(slice: &[f32]) -> f32 {
 }
 
 #[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
-fn raster_tri_1x_scalar(
-    ctx: &mut TriContext,
-    setup: &TriSetup,
-    bounds: [u32; 4],
-    write: &mut TileWrite,
-) -> usize {
+fn raster_tri_1x_scalar(ctx: &mut TriContext, setup: &TriSetup, bounds: [u32; 4], write: &mut TileWrite) -> usize {
     let [x0, y0, x1, y1] = bounds;
     let mut written = 0usize;
     let early_z = ctx.depth_test && ctx.stencil.is_none();
@@ -841,7 +904,8 @@ fn raster_tri_msaa_scalar(
                     continue;
                 }
             }
-            let z = [0, 1, 2, 3].map(|l| w0[l] * setup.depth[0] + w1[l] * setup.depth[1] + w2[l] * setup.depth[2] + setup.poly_bias);
+            let z = [0, 1, 2, 3]
+                .map(|l| w0[l] * setup.depth[0] + w1[l] * setup.depth[1] + w2[l] * setup.depth[2] + setup.poly_bias);
             let base = row_base + (first_column - write.first_x) as usize;
             if early_z {
                 for l in 0..4 {
@@ -1386,7 +1450,8 @@ mod simd_x86 {
                     // SAFETY: `z_a` holds 4 contiguous f32 values.
                     unsafe { _mm_storeu_ps(z_a.as_mut_ptr(), z) };
                     for l in 0..4 {
-                        if covered & (1 << l) != 0 && !stencil_and_depth_lane(ctx, write, base + slot_steps[l], z_a[l]) {
+                        if covered & (1 << l) != 0 && !stencil_and_depth_lane(ctx, write, base + slot_steps[l], z_a[l])
+                        {
                             covered &= !(1 << l);
                         }
                     }
@@ -1519,7 +1584,8 @@ mod simd_neon {
         let lane_off_arr = [0.5f32, 1.5, 2.5, 3.5];
         let bit_weights_arr = [1u32, 2, 4, 8];
         // SAFETY: both stack arrays hold 4 contiguous elements.
-        let (lane_off, bit_weights) = unsafe { (vld1q_f32(lane_off_arr.as_ptr()), vld1q_u32(bit_weights_arr.as_ptr())) };
+        let (lane_off, bit_weights) =
+            unsafe { (vld1q_f32(lane_off_arr.as_ptr()), vld1q_u32(bit_weights_arr.as_ptr())) };
         let ox = [vdupq_n_f32(setup.e_ox[0]), vdupq_n_f32(setup.e_ox[1]), vdupq_n_f32(setup.e_ox[2])];
         let sy = [vdupq_n_f32(setup.e_sy[0]), vdupq_n_f32(setup.e_sy[1]), vdupq_n_f32(setup.e_sy[2])];
         let p1x = vdupq_n_f32(setup.p1.x);
@@ -1574,10 +1640,8 @@ mod simd_neon {
                         continue;
                     }
                 }
-                let z = vaddq_f32(
-                    vaddq_f32(vaddq_f32(vmulq_f32(w0, d0), vmulq_f32(w1, d1)), vmulq_f32(w2, d2)),
-                    poly_bias,
-                );
+                let z =
+                    vaddq_f32(vaddq_f32(vaddq_f32(vmulq_f32(w0, d0), vmulq_f32(w1, d1)), vmulq_f32(w2, d2)), poly_bias);
                 let col_base = row_base + (px - write.first_x) as usize;
                 if early_z {
                     let cur = if rem == 4 {
@@ -1712,10 +1776,8 @@ mod simd_neon {
                         continue;
                     }
                 }
-                let z = vaddq_f32(
-                    vaddq_f32(vaddq_f32(vmulq_f32(w0, d0), vmulq_f32(w1, d1)), vmulq_f32(w2, d2)),
-                    poly_bias,
-                );
+                let z =
+                    vaddq_f32(vaddq_f32(vaddq_f32(vmulq_f32(w0, d0), vmulq_f32(w1, d1)), vmulq_f32(w2, d2)), poly_bias);
                 let base = row_base + (first_column - write.first_x) as usize;
                 let mut z_a = [0.0f32; 4];
                 if early_z {
@@ -1737,7 +1799,8 @@ mod simd_neon {
                     // SAFETY: `z_a` holds 4 contiguous f32 values.
                     unsafe { vst1q_f32(z_a.as_mut_ptr(), z) };
                     for l in 0..4 {
-                        if covered & (1 << l) != 0 && !stencil_and_depth_lane(ctx, write, base + slot_steps[l], z_a[l]) {
+                        if covered & (1 << l) != 0 && !stencil_and_depth_lane(ctx, write, base + slot_steps[l], z_a[l])
+                        {
                             covered &= !(1 << l);
                         }
                     }
@@ -1834,6 +1897,7 @@ fn draw_tile_with(
     let samples = drawing.samples;
     let stride = (tile.width * samples) as usize;
     let count = stride * (tile.height * samples) as usize;
+    let colored = if drawing.sides.is_some() { 0 } else { count };
     match resume {
         Some(saved) => {
             buffers.depth[..count].clone_from_slice(&saved.depth);
@@ -1841,8 +1905,11 @@ fn draw_tile_with(
         }
         None => {
             buffers.depth[..count].fill(f32::INFINITY);
-            buffers.color[..count].fill([0.0; 4]);
+            buffers.color[..colored].fill([0.0; 4]);
         }
+    }
+    if drawing.sides.is_some() {
+        buffers.sides[..count].fill(SideSample::default());
     }
     if drawing.focus.is_some() {
         buffers.focus[..count].fill([0.0; 4]);
@@ -1863,11 +1930,13 @@ fn draw_tile_with(
             continue;
         }
         let part = &screen.world.parts[tri.part as usize];
-        let material = &drawing.materials[part.material as usize];
+        let side = drawing.sides.and_then(|sides| sides[part.material as usize].as_ref());
+        let material = side.map_or(&drawing.materials[part.material as usize], |side| &side.material);
+        let is_transparent = side.map_or(tri.is_transparent(), |side| side.material.is_transparent());
         let writes_depth = material
             .depth_write()
-            .unwrap_or_else(|| !tri.is_transparent() && !matches!(part.overlay, Some(Overlay::Contact(_))));
-        let writes_color = material.color_write();
+            .unwrap_or_else(|| !is_transparent && !matches!(part.overlay, Some(Overlay::Contact(_))));
+        let writes_color = side.is_none() && material.color_write();
         let stencil = material.stencil();
         if stencil.is_some() && !has_stencil {
             buffers.stencil.clear();
@@ -1879,7 +1948,6 @@ fn draw_tile_with(
             Blending::Additive => BlendKind::Additive,
             Blending::Multiply => BlendKind::Multiply,
         };
-        let is_transparent = tri.is_transparent();
         let lens = drawing.focus.filter(|_| is_transparent && blend == BlendKind::Normal && writes_color);
         let soft = material.soft();
         let soft_range = drawing.soft_range.filter(|_| soft > 0.0 && material.depth_test);
@@ -1909,12 +1977,8 @@ fn draw_tile_with(
         } else {
             area
         };
-        let bounds = [
-            visible_area[0] + tile.x,
-            visible_area[1] + tile.y,
-            visible_area[2] + tile.x,
-            visible_area[3] + tile.y,
-        ];
+        let bounds =
+            [visible_area[0] + tile.x, visible_area[1] + tile.y, visible_area[2] + tile.x, visible_area[3] + tile.y];
         let setup = TriSetup::new(tri, poly_bias, material.wireframe);
         let any_clip = global_clips || material.clip_plane.is_some() || !material.clip_planes().is_empty();
         let mut ctx = TriContext {
@@ -1936,13 +2000,16 @@ fn draw_tile_with(
             soft,
             soft_range,
             is_transparent,
+            side,
+            sample: SideSample::default(),
         };
         let mut write = TileWrite {
             depth: &mut buffers.depth[..count],
-            color: &mut buffers.color[..count],
+            color: &mut buffers.color[..colored],
             focus: if drawing.focus.is_some() { &mut buffers.focus[..count] } else { &mut [] },
             stencil: has_stencil.then(|| &mut buffers.stencil[..count]),
             opaque_depth: has_opaque_depth.then(|| &mut buffers.opaque_depth[..count]),
+            sides: side.is_some().then(|| &mut buffers.sides[..count]),
             stride,
             first_x,
             first_y,
@@ -2029,8 +2096,7 @@ impl Occlusion {
         backend: SimdBackend,
     ) -> Option<[u32; 4]> {
         let [x0, y0, x1, y1] = area;
-        let [bx0, by0, bx1, by1] =
-            [x0 / BLOCK, y0 / BLOCK, (x1 - 1) / BLOCK, (y1 - 1) / BLOCK].map(|at| at as usize);
+        let [bx0, by0, bx1, by1] = [x0 / BLOCK, y0 / BLOCK, (x1 - 1) / BLOCK, (y1 - 1) / BLOCK].map(|at| at as usize);
         let mut min_bx = usize::MAX;
         let mut min_by = usize::MAX;
         let mut max_bx = 0usize;
@@ -2098,17 +2164,12 @@ impl From<[f32; 4]> for Shaded {
     }
 }
 
-fn shade_pixel(
-    ctx: &mut TriContext,
-    vertices: &[WVertex; 3],
-    weights: [f32; 3],
-    pixel: (u32, u32),
-) -> Option<Shaded> {
+fn shade_pixel(ctx: &mut TriContext, vertices: &[WVertex; 3], weights: [f32; 3], pixel: (u32, u32)) -> Option<Shaded> {
     let drawing = ctx.drawing;
     let tri = ctx.tri;
     let part = ctx.part;
     let material = ctx.material;
-    let overlay = part.overlay;
+    let overlay = part.overlay.filter(|_| ctx.side.is_none());
     let p0 = weights[0] * tri.inv_w[0];
     let p1 = weights[1] * tri.inv_w[1];
     let p2 = weights[2] * tri.inv_w[2];
@@ -2205,10 +2266,16 @@ fn shade_pixel(
     if alpha <= 0.0 {
         return None;
     }
+    let facing = || {
+        let unit = normal.try_normalize().unwrap_or(Vec3::Y);
+        if tri.back && material.double_sided { -unit } else { unit }
+    };
+    if let Some(side) = ctx.side {
+        ctx.sample = SideSample { world, normal: facing(), id: side.id, covered: true };
+        return Some([0.0; 4].into());
+    }
     if let Some(data) = material.data() {
-        let facing = normal.try_normalize().unwrap_or(Vec3::Y);
-        let facing = if tri.back && material.double_sided { -facing } else { facing };
-        return Some(data.color(world, facing).extend(1.0).to_array().into());
+        return Some(data.color(world, facing()).extend(1.0).to_array().into());
     }
     if let Some(matcap) = &material.matcap {
         let mut normal = normal.try_normalize().unwrap_or(Vec3::Y);
@@ -2423,10 +2490,7 @@ fn raw_tangents(vertices: &[WVertex; 3], uvs: [Vec2; 3]) -> Option<RawTangents> 
         return None;
     }
     let inv_det = 1.0 / det;
-    Some(RawTangents {
-        raw_t: (dp1 * duv2.y - dp2 * duv1.y) * inv_det,
-        raw_b: (dp2 * duv1.x - dp1 * duv2.x) * inv_det,
-    })
+    Some(RawTangents { raw_t: (dp1 * duv2.y - dp2 * duv1.y) * inv_det, raw_b: (dp2 * duv1.x - dp1 * duv2.x) * inv_det })
 }
 
 fn orthonormal_tangents(raw: RawTangents, normal: Vec3) -> (Vec3, Vec3) {
@@ -2716,7 +2780,8 @@ mod tests {
         let opaque_front = Material { color: Vec4::new(0.9, 0.3, 0.2, 1.0), unlit: true, ..Material::default() };
         push_mat(opaque_front, quad(-1.0, 0.6, Vec4::ONE));
 
-        let wire = Material { color: Vec4::new(1.0, 1.0, 0.0, 1.0), unlit: true, wireframe: true, ..Material::default() };
+        let wire =
+            Material { color: Vec4::new(1.0, 1.0, 0.0, 1.0), unlit: true, wireframe: true, ..Material::default() };
         push_mat(wire, quad(-0.8, 0.9, Vec4::ONE));
 
         let mut soft_alpha = Material {
@@ -2776,6 +2841,7 @@ mod tests {
                 contacts: &[],
                 focus: Some(lens),
                 soft_range: Some(range),
+                sides: None,
             };
             let cells = (TILE as usize * samples as usize).pow(2);
             let make_bufs = || TileBuffers {
@@ -2784,6 +2850,7 @@ mod tests {
                 focus: vec![[0.0; 4]; cells],
                 stencil: Vec::new(),
                 opaque_depth: Vec::new(),
+                sides: Vec::new(),
             };
             let mut scalar_bufs = make_bufs();
             draw_tile_with(&drawing, tile, &list, &mut scalar_bufs, None, SimdBackend::Scalar);

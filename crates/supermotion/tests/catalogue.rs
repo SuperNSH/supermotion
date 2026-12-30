@@ -33,6 +33,7 @@ const SETTING_TYPES: &[(&str, &str)] = &[
     ("motionBlur", "MotionBlur3D"),
     ("Camera3D", "Camera3D"),
     ("Scene3D", "Scene3DProps"),
+    ("SceneOutput", "SceneOutputProps"),
     ("Mesh", "MeshProps"),
     ("Light", "LightProps"),
     ("Group3D", "GroupProps"),
@@ -640,7 +641,7 @@ fn every_3d_scene_example_renders() {
         })
         .collect();
     let source = format!(
-        "import {{ AbsoluteFill, AxesHelper3D, Composition, Mesh, Scene3D, Sequence, depthMaterial, gridInstances, lambertMaterial, materials, normalMaterial, phongMaterial, proceduralTexture, ringInstances, shaderMaterial, surfaceMaterial, useCurrentFrame }} from \"supermotion\";\n\
+        "import {{ AbsoluteFill, AxesHelper3D, Composition, Mesh, Scene3D, SceneOutput, Sequence, depthMaterial, gridInstances, lambertMaterial, materials, normalMaterial, phongMaterial, proceduralTexture, ringInstances, shaderMaterial, surfaceMaterial, useCurrentFrame }} from \"supermotion\";\n\
          import {{ mount }} from \"nsh\";\n\
          const WGSL = `fn surface(input: CustomInput, s: Surface) -> Surface {{ return s; }}`;\n\
          const time = 0;\n\

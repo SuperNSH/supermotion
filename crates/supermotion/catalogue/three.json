@@ -918,6 +918,42 @@
     "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0] }} output={{ kind: \"matte\", ids: [1] }}><Mesh geometry=\"box\" objectId={1} /></Scene3D>"
   },
   {
+    "name": "Scene3D.outputs",
+    "kind": "setting",
+    "one_line": "Names extra pictures of one scene, each depth, normals, ids or a matte, for SceneOutput to show.",
+    "plain": ["several passes from one render", "reuse one 3d draw twice", "avoid drawing the scene again", "picture and mask in one go"],
+    "technical": ["multiple render targets", "render passes"],
+    "related": ["SceneOutput", "Scene3D.output", "Mesh.objectId"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0] }} outputs={{ ink: \"normal\" }}><Mesh geometry=\"box\" /><SceneOutput of=\"ink\" style={{ opacity: 0.4 }} /></Scene3D>"
+  },
+  {
+    "name": "SceneOutput",
+    "kind": "component",
+    "one_line": "Shows a named picture from Scene3D.outputs inside the same Scene3D, with no second Scene3D.",
+    "plain": ["lay the normals over the picture", "show an extra render pass", "overlay a second 3d pass", "mask from the same draw"],
+    "technical": ["render pass overlay", "aov compositing"],
+    "related": ["Scene3D.outputs", "Scene3D.output", "Layer"],
+    "example": "<SceneOutput of=\"ink\" style={{ opacity: 0.4 }} />"
+  },
+  {
+    "name": "SceneOutput.of",
+    "kind": "setting",
+    "one_line": "The name in Scene3D.outputs of the picture to show; an unknown name fails the render.",
+    "plain": ["which render pass to show", "pick the named pass", "choose the extra 3d picture", "switch to another pass"],
+    "technical": ["render pass name"],
+    "related": ["SceneOutput", "Scene3D.outputs"],
+    "example": "<SceneOutput of=\"ink\" />"
+  },
+  {
+    "name": "SceneOutput.style",
+    "kind": "setting",
+    "one_line": "Style of the shown picture; by default it covers the Scene3D exactly.",
+    "plain": ["fade the extra pass", "move the extra render pass", "make the pass half see-through", "resize the extra 3d picture"],
+    "technical": ["render pass opacity"],
+    "related": ["SceneOutput", "SceneOutput.of"],
+    "example": "<SceneOutput of=\"ink\" style={{ opacity: 0.4 }} />"
+  },
+  {
     "name": "material.matcap",
     "kind": "setting",
     "one_line": "Takes the look from a picture of a lit ball; lights, metalness and roughness are ignored.",

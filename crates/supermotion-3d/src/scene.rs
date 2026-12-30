@@ -420,6 +420,7 @@ pub struct ShaderMaterial {
     pub transparent: bool,
     pub surface: bool,
     pub(crate) point_attrs: Option<Arc<[String]>>,
+    pub(crate) side_targets: u8,
 }
 
 impl PartialEq for ShaderMaterial {
@@ -431,6 +432,7 @@ impl PartialEq for ShaderMaterial {
             && self.surface == other.surface
             && self.uniform_layout == other.uniform_layout
             && self.point_attrs == other.point_attrs
+            && self.side_targets == other.side_targets
             && self
                 .uniforms
                 .iter()
@@ -465,6 +467,7 @@ impl ShaderMaterial {
             transparent: false,
             surface: false,
             point_attrs: None,
+            side_targets: 0,
         }
     }
 
@@ -2747,6 +2750,7 @@ pub struct Scene {
     pub post: Option<PostFx>,
     pub motion_blur: Option<MotionBlur>,
     pub output: Output,
+    pub outputs: Vec<(String, Output)>,
     pub object_ids: Vec<u8>,
     pub path: Option<PathTrace>,
     pub output_color_space: OutputColorSpace,
@@ -2785,6 +2789,7 @@ impl Default for Scene {
             post: None,
             motion_blur: None,
             output: Output::Color,
+            outputs: Vec::new(),
             object_ids: Vec::new(),
             path: None,
             output_color_space: OutputColorSpace::Srgb,

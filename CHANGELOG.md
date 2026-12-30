@@ -17,6 +17,8 @@
 - `supermotion-3d`: the lists of Vulkan driver manifests are split and joined with `;` on Windows, so paths with a drive letter stay whole.
 - `supermotion`: `Emitter3D` throws particles inside a `Scene3D`: a rate, a burst, a moving `origin` that leaves a trail, gravity, drag, turbulence, a floor to bounce on, streaks, and colours over life. Up to 5000 particles; any frame renders alone.
 - `supermotion`, `supermotion-3d`: `soft` on `Points3D`, `Sprite3D`, `Emitter3D` and materials fades a see-through surface near the opaque one behind it, in place of a hard line. In `supermotion-3d`, `Object::Points` has the new fields `tails` and `soft`, and `Object::Sprite` has `soft`.
+- `supermotion`: `outputs` on `Scene3D` names extra pictures of the scene (depth, normals, object ids, mattes), and `SceneOutput` shows one of them inside it. The CPU takes them from the same draw; on the GPU they share one extra pass. A `Scene3D` without `outputs` draws the same bytes as before.
+- `supermotion-3d`: `render_outputs` and `GpuRenderer::encode_and_submit_outputs` return the picture and every named one in `Scene::outputs`.
 - `supermotion`: `supermotion find` answers "light only some objects", "portal to another room", "bend a 3d model" and "attach a prop to a hand".
 - `supermotion`: `GroupLook3D` and `RegionLook3D` give some objects, or a disc or ball in the world, their own effect look; `Ink3D` draws ink lines with a width per object, wobble and boil; `Portal3D` and `carry` draw linked doors and what walks through them.
 - `supermotion`: `faceRig` draws a talking, blinking face with moods for one part of a model. `shake3`, `Shake3D`, `cameraPath3D`, `Trail3D` and `hitStop` cover camera shake, camera flights, sword trails and held hits.
