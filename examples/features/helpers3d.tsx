@@ -64,9 +64,8 @@ function Person(props: PersonProps) {
   const { fps } = useVideoConfig();
   const matte = (color: string): Material3D => ({ color, roughness: 0.85, clipPlane: props.clipPlane ?? null });
   const swing = (side: number) => side * 32 * Math.sin((props.stride ?? 0) * Math.PI * 2);
-  const face = (): Material3D => ({
-    ...matte("#ffffff"),
-    ...faceRig({
+  const face = (): Material3D => {
+    const { map } = faceRig({
       part: "face",
       frame: frame(),
       fps,
@@ -76,8 +75,9 @@ function Person(props: PersonProps) {
       seed: props.seed ?? 1,
       skin: props.outfit.skin,
       brow: props.outfit.hair,
-    }).face,
-  });
+    }).face;
+    return { ...matte("#ffffff"), map: typeof map === "object" && map !== null ? { ...map, flipY: true } : map };
+  };
   return (
     <Group3D position={props.position ?? [0, 0, 0]} rotation={props.rotation ?? [0, 0, 0]} objectId={props.objectId}>
       {[-1, 1].map((side) => (
