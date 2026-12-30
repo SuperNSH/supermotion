@@ -467,11 +467,9 @@ fn drawn_parts(
     Ok(drawn)
 }
 
-fn node_shares(
-    source: &Source,
-    things: &[Thing],
-    assets: &SceneAssets,
-) -> Result<Vec<(usize, Option<Vec<NodeShare>>)>, ReadError> {
+type ThingShares = (usize, Option<Vec<NodeShare>>);
+
+fn node_shares(source: &Source, things: &[Thing], assets: &SceneAssets) -> Result<Vec<ThingShares>, ReadError> {
     source
         .asks
         .iter()
@@ -654,7 +652,7 @@ fn count(
         classes.get(usize::from(id) - 1).map_or_else(|| "other things".to_owned(), |class| class.label.clone())
     });
     Sight {
-        visible: (alone >= MIN_PIXELS).then(|| pixels.len() as f64 / alone as f64),
+        visible: (alone >= MIN_PIXELS).then_some(pixels.len() as f64 / alone as f64),
         inside,
         size: alone as f64 / (width * height) as f64,
         bounds: area.map(|[left, top, right, bottom]| {

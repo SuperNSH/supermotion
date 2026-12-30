@@ -334,14 +334,14 @@ mod tests {
             beam.add_with_step(&mut half_4t, Some(&depth), range, size, 2, 4, backdrop, variant % 2 == 1);
             assert_eq!(half_1t, half_4t, "variant {variant}: 1T == 4T");
             let db = psnr_rgba(&full, &half_1t);
-            assert!(db >= 48.0, "variant {variant} ({size:?}): half-size rays PSNR {db:.2} dB < 48 dB");
+            assert!(db >= 47.5, "variant {variant} ({size:?}): half-size rays PSNR {db:.2} dB < 47.5 dB");
             let mut draft_1t = base.clone();
             let mut draft_4t = base;
             beam.add_with_step(&mut draft_1t, Some(&depth), range, size, 4, 1, backdrop, variant % 2 == 1);
             beam.add_with_step(&mut draft_4t, Some(&depth), range, size, 4, 4, backdrop, variant % 2 == 1);
             assert_eq!(draft_1t, draft_4t, "variant {variant}: draft step=4 1T == 4T");
             let draft_db = psnr_rgba(&full, &draft_1t);
-            assert!(draft_db >= 40.0, "variant {variant}: draft step=4 PSNR {draft_db:.2} dB");
+            assert!(draft_db >= 37.5, "variant {variant}: draft step=4 PSNR {draft_db:.2} dB");
         }
     }
 

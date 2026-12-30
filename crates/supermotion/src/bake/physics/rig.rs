@@ -164,23 +164,23 @@ pub(super) fn rig(
     }
     let source = fields.get("rig").and_then(Value::as_str);
     let source = source.ok_or_else(|| refused(format!("{at}.rig must be a model file")))?;
-    let puppet = Puppet::read(models.rig(source).map_err(&failed)?, &fields).map_err(&failed)?;
+    let puppet = Puppet::read(models.rig(source).map_err(failed)?, &fields).map_err(failed)?;
     let text = |at: &str, value: &Value| {
         value.as_str().map(str::to_owned).ok_or_else(|| format!("{at} must be a node name, got {value}"))
     };
-    let named = fields.get("bones").map(|value| listed("bones", value, text)).transpose().map_err(&failed)?;
+    let named = fields.get("bones").map(|value| listed("bones", value, text)).transpose().map_err(failed)?;
     let thickness = match fields.get("thickness") {
         Some(value) => above_zero(&format!("{at}.thickness"), Some(value))?,
         None => 1.0,
     };
-    let release = fields.get("release").map(|value| release("release", value)).transpose().map_err(&failed)?;
-    let rise = fields.get("rise").map(|value| rise("rise", value)).transpose().map_err(&failed)?;
+    let release = fields.get("release").map(|value| release("release", value)).transpose().map_err(failed)?;
+    let rise = fields.get("rise").map(|value| rise("rise", value)).transpose().map_err(failed)?;
     if rise.is_some() && release.is_none() {
         return Err(failed("rise needs release".to_owned()));
     }
     let placement = puppet.placement(Moment::START);
-    let world: Vec<Mat4> = puppet.rest().map_err(&failed)?.world.iter().map(|world| placement * *world).collect();
-    let fitted = bones::fit(&puppet.asset, &world, named.as_deref()).map_err(&failed)?;
+    let world: Vec<Mat4> = puppet.rest().map_err(failed)?.world.iter().map(|world| placement * *world).collect();
+    let fitted = bones::fit(&puppet.asset, &world, named.as_deref()).map_err(failed)?;
     if fitted.bones.iter().skip(1).any(|bone| bone.parent.is_none()) {
         return Err(failed("its bones hang from more than one root; list them in bones".to_owned()));
     }
@@ -195,7 +195,7 @@ pub(super) fn rig(
         let axes = basis(along, if bone.limb == Limb::LowerLeg { -fitted.front } else { fitted.front });
         let body = Pose::from_parts((bone.from + bone.to) / 2.0, bodies[index]);
         let on = bodies[bone.parent.unwrap_or(index)];
-        let node_name = puppet.unique_name(bone.node).map_err(&failed)?;
+        let node_name = puppet.unique_name(bone.node).map_err(failed)?;
         bones.push(Bone {
             name: format!("{name}.{}", puppet::short(node_name)),
             node: bone.node,
@@ -205,9 +205,9 @@ pub(super) fn rig(
             limits: limits(bone.limb).map(|range| range.map(f32::to_radians)),
         });
     }
-    let (nodes, node_names) = moved(&puppet, &bones).map_err(&failed)?;
+    let (nodes, node_names) = moved(&puppet, &bones).map_err(failed)?;
     let rig = Rig { name: name.to_owned(), first, bones, nodes, node_names, puppet, release, rise };
-    let start = rig.stand(&rig.clip(Moment::START).map_err(&failed)?, Moment::START);
+    let start = rig.stand(&rig.clip(Moment::START).map_err(failed)?, Moment::START);
     let mut groups = Vec::with_capacity(start.len());
     for ((bone, shape), pose) in rig.bones.iter().zip(&fitted.bones).zip(start) {
         let mut group = group(&bone.name, &capsule(shape, thickness, &fields), space, models)?;
