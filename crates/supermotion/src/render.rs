@@ -3136,6 +3136,7 @@ fn paint(
             Task::Duplicate { sink, index } => sink.duplicate(index, Some(in_flight)),
         };
         if let Err(error) = outcome {
+            work.abort();
             return if writer_stopped(&error, PUMP_STOPPED) { Ok(()) } else { Err(error) };
         }
     }
@@ -8499,9 +8500,39 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
             )
             .unwrap();
         queue.close();
-        let (events, _received) = mpsc::channel();
-        let shared = LaneShared {
-            events,
+        let result = paint(queue, 0, painter_shared(), false);
+        assert!(result.is_ok(), "the pump records the encoder failure: {result:?}");
+    }
+
+    #[test]
+    fn a_painter_leaving_a_stopped_pump_releases_painters_that_cannot_take_the_queued_gpu_frames() {
+        let (pump, jobs) = mpsc::sync_channel(1);
+        drop(jobs);
+        let sink = Arc::new(Sink::pump(pump));
+        let queue = ChunkScheduler::new(1, 2, 2, 2, 2);
+        let failures = FailureSlot::default();
+        let cancel = Cancel::new();
+        let list = DisplayList::new(nsh_scene::display::Size::new(64.0, 64.0), 1.0, nsh_scene::display::Rgba::BLACK);
+        queue.push(0, Task::Duplicate { sink: Arc::clone(&sink), index: 0 }, false, &failures, &cancel).unwrap();
+        queue
+            .push(0, Task::Paint { sink, index: 1, key: [0; 32], list, on_gpu: true }, false, &failures, &cancel)
+            .unwrap();
+        queue.close();
+        paint(Arc::clone(&queue), 0, painter_shared(), true).unwrap();
+        let (exited, outcome) = mpsc::channel();
+        let (work, shared) = (Arc::clone(&queue), painter_shared());
+        let cpu_painter = thread::spawn(move || {
+            let _ = exited.send(paint(work, 1, shared, false).is_ok());
+        });
+        let outcome = outcome.recv_timeout(Duration::from_secs(5));
+        queue.abort();
+        cpu_painter.join().unwrap();
+        assert_eq!(outcome, Ok(true), "the CPU painter waits for a GPU frame that no painter is left to take");
+    }
+
+    fn painter_shared() -> LaneShared {
+        LaneShared {
+            events: mpsc::channel().0,
             failures: FailureSlot::default(),
             assets: assets_at(&PathBuf::new()),
             fonts: Arc::new(FontRegistry::new(false)),
@@ -8521,9 +8552,7 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
             renderer: Renderer::Auto,
             #[cfg(target_os = "macos")]
             apple_pool: Arc::default(),
-        };
-        let result = paint(queue, 0, shared, false);
-        assert!(result.is_ok(), "the pump records the encoder failure: {result:?}");
+        }
     }
 
     #[test]
