@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 
 use crate::attach::flatten_children;
 use crate::bake::{Bake, Track, TrackKind};
-use crate::cache::MeshKey;
+use crate::cache::{MeshKey, mesh_digest};
 use crate::decal::Decal;
 use crate::deform::{self, Deform, Lattice, Route, Streaks, Warp};
 use crate::emitter::{Emitted, Emitter, Floor, MAX_EMITTED, Origin, Toward, Turbulence};
@@ -38,7 +38,7 @@ use crate::sdf::{
 use crate::skeleton::NodeLocal;
 use crate::sky::Sky;
 use crate::slice::{self, Fill, Tool};
-use crate::surface_maps::{SurfaceMap, normal_from_height, texture_digest};
+use crate::surface_maps::{SurfaceMap, normal_from_height, texture_digest, variant_key};
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 use crate::volume::{MAX_STEPS, Ramp, Volume, VolumeKind};
 use crate::water::Water;
@@ -83,6 +83,9 @@ pub trait Assets {
     fn derived_texture(&mut self, _key: [u8; 32], build: &mut dyn FnMut() -> Result<Texture>) -> Result<Arc<Texture>> {
         build().map(Arc::new)
     }
+    fn variant_texture(&mut self, _key: [u8; 32], build: &mut dyn FnMut() -> Result<Texture>) -> Result<Arc<Texture>> {
+        build().map(Arc::new)
+    }
     fn env_map(&mut self, src: &str) -> Result<Arc<EnvMap>> {
         let bytes =
             std::fs::read(src).map_err(|error| Error::new(format!("reading environment map {src}: {error}")))?;
@@ -101,8 +104,17 @@ pub trait Assets {
     fn outline(&mut self, id: &str) -> Result<Arc<[Vec<Vec2>]>> {
         Err(Error::new(format!("the outline {id} was not stored")))
     }
+    fn outline_with_key(&mut self, id: &str) -> Result<(Arc<[Vec<Vec2>]>, Option<[u8; 32]>)> {
+        self.outline(id).map(|contours| (contours, None))
+    }
     fn stored(&mut self, id: &str) -> Result<Arc<[f64]>> {
         Err(Error::new(format!("the list {id} was not stored")))
+    }
+    fn stored_digest(&mut self, _id: &str) -> Option<[u8; 32]> {
+        None
+    }
+    fn cached_mesh(&mut self, _key: &MeshKey) -> Option<Arc<Mesh>> {
+        None
     }
     fn mesh(&mut self, _key: MeshKey, build: &mut dyn FnMut() -> Result<Mesh>) -> Result<Arc<Mesh>> {
         build().map(Arc::new)
@@ -1328,9 +1340,20 @@ fn shapes(
             push_decals(&[still], matrix, Mat4::IDENTITY, fields, assets, out).map_err(fail)
         }
         "custom" => {
-            let mesh = parse_custom_mesh(fields, assets).map_err(fail)?;
+            let mesh = if let Some(key) = custom_mesh_stored_key(fields, assets) {
+                if let Some(mesh) = assets.cached_mesh(&key) {
+                    mesh
+                } else {
+                    let mut parsed = parse_custom_mesh(fields, assets).map_err(fail)?;
+                    assets.mesh(key, &mut || Ok(std::mem::take(&mut parsed))).map_err(fail)?
+                }
+            } else {
+                let mut parsed = parse_custom_mesh(fields, assets).map_err(fail)?;
+                let key = MeshKey::hashed("custom", mesh_digest(&parsed));
+                assets.mesh(key, &mut || Ok(std::mem::take(&mut parsed))).map_err(fail)?
+            };
             let mat = material(fields.get("material"), assets).map_err(fail)?;
-            push_mesh_object(Arc::new(mesh), matrix, mat, fields, assets, out).map_err(fail)
+            push_mesh_object(mesh, matrix, mat, fields, assets, out).map_err(fail)
         }
         "lathe" => {
             let pts = points2(fields.get("points"), "lathe points").map_err(fail)?;
@@ -1546,11 +1569,11 @@ fn shapes(
                     }
                 }
             };
-            let contours: Arc<[Vec<Vec2>]> = match fields.get("outline").filter(|value| !value.is_null()) {
-                Some(id) => assets.outline(text(Some(id), "extrude outline").map_err(fail)?).map_err(fail)?,
-                None => outlines(fields.get("contours"), "extrude contours").map_err(fail)?.into(),
+            let (contours, contours_hash) = match fields.get("outline").filter(|value| !value.is_null()) {
+                Some(id) => assets.outline_with_key(text(Some(id), "extrude outline").map_err(fail)?).map_err(fail)?,
+                None => (outlines(fields.get("contours"), "extrude contours").map_err(fail)?.into(), None),
             };
-            let mesh = extruded(&contours, depth, bevel_size, bevel_segments, assets).map_err(fail)?;
+            let mesh = extruded(&contours, contours_hash, depth, bevel_size, bevel_segments, assets).map_err(fail)?;
             let mat = material(fields.get("material"), assets).map_err(fail)?;
             push_mesh_object(mesh, matrix, mat, fields, assets, out).map_err(fail)
         }
@@ -2073,7 +2096,8 @@ fn shapes(
             }
             let material = material(fields.get("material"), assets).map_err(fail)?;
             for (matrix, contours) in pieces {
-                let mesh = extruded(&contours, options.0.depth, bevel_size, bevel_segments, assets).map_err(fail)?;
+                let mesh =
+                    extruded(&contours, None, options.0.depth, bevel_size, bevel_segments, assets).map_err(fail)?;
                 out.push(Object::Mesh { mesh, matrix, material: material.clone() });
             }
             Ok(())
@@ -2272,14 +2296,17 @@ fn parse_water(fields: &Map<String, Value>) -> Result<Water> {
 
 fn extruded(
     contours: &[Vec<Vec2>],
+    contours_hash: Option<[u8; 32]>,
     depth: f32,
     bevel_size: f32,
     bevel_segments: u32,
     assets: &mut dyn Assets,
 ) -> Result<Arc<Mesh>> {
-    assets.mesh(MeshKey::extrusion_beveled(contours, depth, bevel_size, bevel_segments), &mut || {
-        extrude::extrusion_beveled(contours, depth, bevel_size, bevel_segments)
-    })
+    let key = match contours_hash {
+        Some(digest) => MeshKey::extrusion_beveled_hashed(digest, depth, bevel_size, bevel_segments),
+        None => MeshKey::extrusion_beveled(contours, depth, bevel_size, bevel_segments),
+    };
+    assets.mesh(key, &mut || extrude::extrusion_beveled(contours, depth, bevel_size, bevel_segments))
 }
 
 fn height_colors(points: &[Vec3]) -> Vec<Vec4> {
@@ -3072,17 +3099,16 @@ fn texture_field(
     let needs_flip_y = flip_y.is_some_and(|f| base.flip_y != f);
     let needs_anisotropy = anisotropy.is_some_and(|a| base.anisotropy != a);
     let needs_mipmaps = mipmaps.is_some_and(|m| base.mipmaps != Some(m));
-    let final_tex = if needs_linear
-        || needs_repeat
+    let needs_placing = needs_repeat
         || needs_offset
         || needs_rotation
         || needs_wrap
         || needs_filter
         || needs_flip_y
         || needs_anisotropy
-        || needs_mipmaps
-    {
-        let mut t = if needs_linear { base.as_linear_data() } else { (*base).clone() };
+        || needs_mipmaps;
+    let place = |texture: &Texture| {
+        let mut t = texture.clone();
         if needs_repeat {
             t = t.with_repeat(repeat);
         }
@@ -3107,11 +3133,33 @@ fn texture_field(
         if let Some(mipmaps) = mipmaps {
             t.mipmaps = Some(mipmaps);
         }
-        Arc::new(t)
-    } else {
-        base
+        t
     };
-    Ok(Some(final_tex))
+    let reusable = has_reusable_source(value);
+    let source = if !needs_linear {
+        base.clone()
+    } else if reusable {
+        assets.variant_texture(variant_key(&base, true), &mut || Ok(base.as_linear_data()))?
+    } else {
+        Arc::new(base.as_linear_data())
+    };
+    if !needs_placing {
+        return Ok(Some(source));
+    }
+    if !reusable {
+        return Ok(Some(Arc::new(place(&source))));
+    }
+    assets.variant_texture(variant_key(&place(&base), needs_linear), &mut || Ok(place(&source))).map(Some)
+}
+
+// why: svg, scene and canvas pictures can change every frame, and a data URI is decoded again on every parse.
+fn has_reusable_source(value: &Value) -> bool {
+    let src = match value {
+        Value::Object(fields) if fields.get("procedural").is_some_and(|kind| !kind.is_null()) => return true,
+        Value::Object(fields) => fields.get("src").and_then(Value::as_str),
+        other => other.as_str(),
+    };
+    src.is_some_and(|src| !src.starts_with("data:"))
 }
 
 fn load_texture_src(src: &str, linear: bool, assets: &mut dyn Assets) -> Result<Arc<Texture>> {
@@ -3342,6 +3390,39 @@ fn baked_triangles(value: &Value, frame: f64, assets: &mut dyn Assets) -> Result
     let bake = assets.bake(text(fields.get("key"), "baked key")?)?;
     let track = track_of(&bake, text(fields.get("track"), "baked track")?, TrackKind::Indices)?;
     Ok(bake.indices(track, frame.max(0.0) as u32).into_flattened())
+}
+
+fn stored_field_digest(value: Option<&Value>, assets: &mut dyn Assets) -> Option<Option<[u8; 32]>> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Some(None);
+    };
+    if baked_of(Some(value)).is_some() {
+        return None;
+    }
+    let obj = value.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    let id = obj.get("stored")?.as_str()?;
+    assets.stored_digest(id).map(Some)
+}
+
+fn custom_mesh_stored_key(fields: &Map<String, Value>, assets: &mut dyn Assets) -> Option<MeshKey> {
+    let positions = stored_field_digest(fields.get("positions"), assets)??;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&positions);
+    for name in ["indices", "normals", "uvs", "colors"] {
+        match stored_field_digest(fields.get(name), assets)? {
+            Some(digest) => {
+                hasher.update(&[1]);
+                hasher.update(&digest);
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+    }
+    Some(MeshKey::hashed("custom-stored", *hasher.finalize().as_bytes()))
 }
 
 fn parse_custom_mesh(fields: &Map<String, Value>, assets: &mut dyn Assets) -> Result<Mesh> {
@@ -4861,6 +4942,152 @@ mod tests {
     const SCENE_HEAD: &str = r#""camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"none","lights":[{"type":"ambient","color":[1,1,1],"intensity":1,"position":[0,0,0],"target":[0,0,0]}],"antialias":1"#;
 
     #[test]
+    fn an_unchanged_custom_mesh_is_one_mesh_in_every_frame() -> Result<()> {
+        struct CachedAssets(crate::MeshCache);
+        impl Assets for CachedAssets {
+            fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>> {
+                StubAssets.model(src)
+            }
+
+            fn texture(&mut self, src: &str) -> Result<Arc<Texture>> {
+                StubAssets.texture(src)
+            }
+
+            fn mesh(&mut self, key: MeshKey, build: &mut dyn FnMut() -> Result<Mesh>) -> Result<Arc<Mesh>> {
+                self.0.get_or_build(key, build)
+            }
+        }
+        let mut assets = CachedAssets(crate::MeshCache::new(2));
+        let mut frame = |width: f32, color: &str| {
+            let json = format!(
+                r#"{{{SCENE_HEAD},"objects":[{{"kind":"custom","component":"CustomMesh3D","positions":[[0,0,0],[{width},0,0],[0,1,0]],"matrix":{IDENTITY_M},"material":{{"color":{color}}}}}]}}"#
+            );
+            let mut scene = parse_scene(&json, &mut assets)?;
+            let Object::Mesh { mesh, .. } = scene.objects.remove(0) else { panic!("a mesh") };
+            Ok::<_, Error>(mesh)
+        };
+        let first = frame(1.0, "[1,0,0]")?;
+        assert_eq!(first.positions, [Vec3::ZERO, Vec3::X, Vec3::Y]);
+        assert!(Arc::ptr_eq(&first, &frame(1.0, "[0,1,0]")?), "the same geometry is the same mesh");
+        let wider = frame(2.0, "[1,0,0]")?;
+        assert_eq!(wider.positions[1], Vec3::X * 2.0, "changed geometry is a new mesh");
+        frame(3.0, "[1,0,0]")?;
+        assert_eq!(assets.0.len(), 2, "a mesh that changes every frame stays within the cache's limit");
+        Ok(())
+    }
+
+    struct VariantAssets {
+        image: Arc<Texture>,
+        variants: std::collections::HashMap<[u8; 32], Arc<Texture>>,
+    }
+
+    impl VariantAssets {
+        fn new(shade: u8) -> Result<Self> {
+            let image = Arc::new(Texture::from_srgb_rgba8(4, 4, &[shade; 64])?);
+            Ok(Self { image, variants: std::collections::HashMap::new() })
+        }
+
+        fn normal_map(&mut self, spec: &str) -> Result<Arc<Texture>> {
+            let spec: Value = serde_json::from_str(spec).expect("a texture spec");
+            texture_field(Some(&spec), "map", true, self).map(|map| map.expect("a map"))
+        }
+    }
+
+    impl Assets for VariantAssets {
+        fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>> {
+            StubAssets.model(src)
+        }
+
+        fn texture(&mut self, _src: &str) -> Result<Arc<Texture>> {
+            Ok(self.image.clone())
+        }
+
+        fn variant_texture(
+            &mut self,
+            key: [u8; 32],
+            build: &mut dyn FnMut() -> Result<Texture>,
+        ) -> Result<Arc<Texture>> {
+            if let Some(texture) = self.variants.get(&key) {
+                return Ok(texture.clone());
+            }
+            let texture = Arc::new(build()?);
+            self.variants.insert(key, texture.clone());
+            Ok(texture)
+        }
+
+        fn svg_texture(&mut self, _: &str, _: u32, _: u32, _: &[(String, SvgEmbed)]) -> Result<Arc<Texture>> {
+            Ok(self.image.clone())
+        }
+
+        fn scene_texture(&mut self, _: &str, _: u32, _: u32) -> Result<Arc<Texture>> {
+            Ok(self.image.clone())
+        }
+
+        fn canvas_texture(&mut self, _: &str, _: u32, _: u32, _: bool) -> Result<Arc<Texture>> {
+            Ok(self.image.clone())
+        }
+    }
+
+    #[test]
+    fn an_unchanged_map_is_one_texture_in_every_frame() -> Result<()> {
+        let mut assets = VariantAssets::new(9)?;
+        let spec = r#"{"src":"a.png","repeat":[2,3]}"#;
+        let first = assets.normal_map(spec)?;
+        assert!(first.linear);
+        assert_eq!((first.repeat, first.wrap_u), (Vec2::new(2.0, 3.0), TextureWrap::Repeat));
+        assert!(Arc::ptr_eq(&first, &assets.normal_map(spec)?));
+        let plain = assets.normal_map(r#""a.png""#)?;
+        assert!(Arc::ptr_eq(&plain, &assets.normal_map(r#""a.png""#)?));
+
+        let mut seen = vec![first.clone(), plain];
+        for change in [
+            r#""repeat":[2,4]"#,
+            r#""repeat":[2,3],"offset":[0.5,0]"#,
+            r#""repeat":[2,3],"rotation":1"#,
+            r#""repeat":[2,3],"wrap":"clamp""#,
+            r#""repeat":[2,3],"wrap":"mirror""#,
+            r#""repeat":[2,3],"filter":"nearest""#,
+            r#""repeat":[2,3],"flipY":true"#,
+            r#""repeat":[2,3],"anisotropy":1"#,
+            r#""repeat":[2,3],"mipmaps":false"#,
+            r#""repeat":[2,3],"mipmaps":true"#,
+        ] {
+            let map = assets.normal_map(&format!(r#"{{"src":"a.png",{change}}}"#))?;
+            assert!(seen.iter().all(|other| !Arc::ptr_eq(other, &map)), "{change} is a texture of its own");
+            seen.push(map);
+        }
+        let spec: Value = serde_json::from_str(spec).expect("a texture spec");
+        let color = texture_field(Some(&spec), "map", false, &mut assets)?.expect("a map");
+        assert!(!color.linear, "a color map does not take the data map's texture");
+
+        assets.image = VariantAssets::new(10)?.image;
+        let repainted = texture_field(Some(&spec), "map", true, &mut assets)?.expect("a map");
+        assert!(!Arc::ptr_eq(&first, &repainted), "other pixels under the same name are another texture");
+        assert_eq!(repainted.texels()[0].x, 10.0 / 255.0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_map_that_only_moves_keeps_its_mip_levels() -> Result<()> {
+        let mut assets = VariantAssets::new(9)?;
+        assets.normal_map(r#"{"src":"a.png","offset":[0.1,0]}"#)?.mip_chain(true);
+        assert!(assets.normal_map(r#"{"src":"a.png","offset":[0.2,0]}"#)?.mips_ready(true));
+        Ok(())
+    }
+
+    #[test]
+    fn a_map_drawn_from_svg_scene_or_canvas_is_not_held() -> Result<()> {
+        let mut assets = VariantAssets::new(9)?;
+        for source in [r#""svg":"<svg/>""#, r#""scene":"{}""#, r#""canvas":"hud""#] {
+            let map = assets.normal_map(&format!(r#"{{{source},"width":4,"height":4,"repeat":[2,2]}}"#))?;
+            assert!(map.linear);
+            assert_eq!(map.repeat, Vec2::splat(2.0));
+        }
+        assert!(assets.variants.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn material_map_decodes_jpeg_and_webp_data_uris() -> Result<()> {
         let mut jpeg_bytes = Vec::new();
         let rgb = image::RgbImage::from_raw(1, 1, vec![0, 255, 0]).expect("rgb");
@@ -6349,6 +6576,156 @@ mod tests {
             let scene = parse_scene(&json, &mut StubAssets)?;
             assert_eq!(scene.lights[0].shadow_cascades, 1);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn custom_mesh_stored_cache_hit_skips_reading_stored_lists_and_matches_inline() -> Result<()> {
+        struct CountingStoredAssets {
+            lists: rustc_hash::FxHashMap<String, ([u8; 32], Arc<[f64]>)>,
+            meshes: crate::cache::MeshCache,
+            stored_reads: usize,
+            mesh_builds: usize,
+        }
+
+        impl CountingStoredAssets {
+            fn insert(&mut self, id: &str, values: Vec<f64>) {
+                let mut hasher = blake3::Hasher::new();
+                for v in &values {
+                    hasher.update(&v.to_le_bytes());
+                }
+                let digest = *hasher.finalize().as_bytes();
+                self.lists.insert(id.to_owned(), (digest, values.into()));
+            }
+        }
+
+        impl Assets for CountingStoredAssets {
+            fn model(&mut self, _: &str) -> Result<Arc<Vec<ModelPart>>> {
+                Err(Error::new("no models"))
+            }
+            fn texture(&mut self, _: &str) -> Result<Arc<Texture>> {
+                Err(Error::new("no textures"))
+            }
+            fn stored(&mut self, id: &str) -> Result<Arc<[f64]>> {
+                self.stored_reads += 1;
+                self.lists
+                    .get(id)
+                    .map(|(_, values)| values.clone())
+                    .ok_or_else(|| Error::new(format!("the list {id} was not stored")))
+            }
+            fn stored_digest(&mut self, id: &str) -> Option<[u8; 32]> {
+                self.lists.get(id).map(|&(digest, _)| digest)
+            }
+            fn cached_mesh(&mut self, key: &MeshKey) -> Option<Arc<Mesh>> {
+                self.meshes.get(key)
+            }
+            fn mesh(&mut self, key: MeshKey, build: &mut dyn FnMut() -> Result<Mesh>) -> Result<Arc<Mesh>> {
+                if let Some(mesh) = self.meshes.get(&key) {
+                    return Ok(mesh);
+                }
+                self.mesh_builds += 1;
+                let mesh = Arc::new(build()?);
+                self.meshes.insert(key, mesh.clone());
+                Ok(mesh)
+            }
+        }
+
+        let mut assets = CountingStoredAssets {
+            lists: rustc_hash::FxHashMap::default(),
+            meshes: crate::cache::MeshCache::new(16),
+            stored_reads: 0,
+            mesh_builds: 0,
+        };
+        assets.insert("pos", vec![-1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        assets.insert("idx", vec![0.0, 1.0, 2.0]);
+        assets.insert("uv", vec![0.0, 0.0, 1.0, 0.0, 0.5, 1.0]);
+        assets.insert("idx_alt", vec![0.0, 2.0, 1.0]);
+
+        let stored_json = format!(
+            r#"{{{SCENE_HEAD},"objects":[{{"kind":"custom","component":"CustomMesh3D","positions":{{"stored":"pos"}},"indices":{{"stored":"idx"}},"normals":null,"uvs":{{"stored":"uv"}},"colors":null,"matrix":{IDENTITY_M}}}]}}"#
+        );
+        let inline_json = format!(
+            r#"{{{SCENE_HEAD},"objects":[{{"kind":"custom","component":"CustomMesh3D","positions":[[-1,0,0],[1,0,0],[0,1,0]],"indices":[0,1,2],"normals":null,"uvs":[[0,0],[1,0],[0.5,1]],"colors":null,"matrix":{IDENTITY_M}}}]}}"#
+        );
+        let first = parse_scene(&stored_json, &mut assets)?;
+        let reads_after_first = assets.stored_reads;
+        assert_eq!(assets.mesh_builds, 1);
+        let second = parse_scene(&stored_json, &mut assets)?;
+        assert_eq!(assets.stored_reads, reads_after_first, "cached stored custom mesh must not re-read lists");
+        assert_eq!(assets.mesh_builds, 1);
+
+        let inline = parse_scene(&inline_json, &mut StubAssets)?;
+        let (Object::Mesh { mesh: m1, .. }, Object::Mesh { mesh: m2, .. }, Object::Mesh { mesh: mi, .. }) =
+            (&first.objects[0], &second.objects[0], &inline.objects[0])
+        else {
+            panic!("expected custom meshes");
+        };
+        assert!(Arc::ptr_eq(m1, m2));
+        assert_eq!(m1.positions, mi.positions);
+        assert_eq!(m1.normals, mi.normals);
+        assert_eq!(m1.uvs, mi.uvs);
+        assert_eq!(m1.indices, mi.indices);
+
+        let changed_json = stored_json.replace(r#""stored":"idx""#, r#""stored":"idx_alt""#);
+        let changed = parse_scene(&changed_json, &mut assets)?;
+        assert_eq!(assets.mesh_builds, 2);
+        let Object::Mesh { mesh: m3, .. } = &changed.objects[0] else { panic!("expected custom mesh") };
+        assert!(!Arc::ptr_eq(m1, m3));
+        assert_eq!(m3.indices, vec![0, 2, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn outline_with_precomputed_key_matches_inline_extrude_key() -> Result<()> {
+        let contour = vec![vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)]];
+        let digest = crate::cache::contours_key(&contour);
+
+        struct OutlineAssets {
+            contours: Arc<[Vec<Vec2>]>,
+            digest: [u8; 32],
+            seen_keys: Vec<MeshKey>,
+            meshes: crate::cache::MeshCache,
+        }
+
+        impl Assets for OutlineAssets {
+            fn model(&mut self, _: &str) -> Result<Arc<Vec<ModelPart>>> {
+                Err(Error::new("no models"))
+            }
+            fn texture(&mut self, _: &str) -> Result<Arc<Texture>> {
+                Err(Error::new("no textures"))
+            }
+            fn outline(&mut self, id: &str) -> Result<Arc<[Vec<Vec2>]>> {
+                if id == "tri" { Ok(self.contours.clone()) } else { Err(Error::new("missing outline")) }
+            }
+            fn outline_with_key(&mut self, id: &str) -> Result<(Arc<[Vec<Vec2>]>, Option<[u8; 32]>)> {
+                self.outline(id).map(|c| (c, Some(self.digest)))
+            }
+            fn mesh(&mut self, key: MeshKey, build: &mut dyn FnMut() -> Result<Mesh>) -> Result<Arc<Mesh>> {
+                self.seen_keys.push(key.clone());
+                self.meshes.get_or_build(key, build)
+            }
+        }
+
+        let mut assets = OutlineAssets {
+            contours: contour.into(),
+            digest,
+            seen_keys: Vec::new(),
+            meshes: crate::cache::MeshCache::new(8),
+        };
+        let by_outline = format!(
+            r#"{{{SCENE_HEAD},"objects":[{{"kind":"extrude","component":"Extrude3D","depth":0.4,"outline":"tri","matrix":{IDENTITY_M}}}]}}"#
+        );
+        let inline = format!(
+            r#"{{{SCENE_HEAD},"objects":[{{"kind":"extrude","component":"Extrude3D","depth":0.4,"contours":[[0,0,1,0,0,1]],"matrix":{IDENTITY_M}}}]}}"#
+        );
+        let a = parse_scene(&by_outline, &mut assets)?;
+        let b = parse_scene(&inline, &mut assets)?;
+        assert_eq!(assets.seen_keys.len(), 2);
+        assert_eq!(assets.seen_keys[0], assets.seen_keys[1], "precomputed outline key must equal inline contours key");
+        let (Object::Mesh { mesh: ma, .. }, Object::Mesh { mesh: mb, .. }) = (&a.objects[0], &b.objects[0]) else {
+            panic!("expected extrude meshes");
+        };
+        assert!(Arc::ptr_eq(ma, mb));
         Ok(())
     }
 }

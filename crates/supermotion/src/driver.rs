@@ -56,6 +56,7 @@ pub const STUDIO_POST: &str = "supermotion:studio";
 pub const THREE_SCENE_POST: &str = "supermotion:three-scene";
 pub const THREE_SCENE_DROP: &str = "supermotion:three-scene-drop";
 pub const THREE_LIST_POST: &str = "supermotion:three-list";
+pub const THREE_OUTLINE_POST: &str = "supermotion:three-outline";
 pub const RUNTIME_SHADER_POST: &str = "supermotion:runtime-shader";
 pub const RUNTIME_SHADER_DROP: &str = "supermotion:runtime-shader-drop";
 const WGSL_CHECK_POST: &str = "supermotion:wgsl-check";
@@ -476,6 +477,17 @@ impl<M: TextEngine + 'static> Driver<M> {
         text_engine: M,
         options: DriverOptions,
     ) -> Result<Self, Error> {
+        Self::start_with_three_assets(bundle, viewport, pixel_ratio, text_engine, options, None)
+    }
+
+    pub(crate) fn start_with_three_assets(
+        bundle: &Bundle,
+        viewport: Size<Points>,
+        pixel_ratio: f32,
+        text_engine: M,
+        options: DriverOptions,
+        shared_three_assets: Option<Arc<crate::three::SceneAssets>>,
+    ) -> Result<Self, Error> {
         let clock = Clock::manual(manual_start());
         let sink = Sink::default();
         let host = HostChannel::new();
@@ -485,7 +497,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         let animated_inline_svg = Arc::new(AtomicBool::new(false));
         register_handlers(&host, &shared, &has_shared_error, &has_delays, &animated_inline_svg);
         let assets = Arc::new(AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?);
-        let kit = Kit::register(&host, assets.clone());
+        let kit = Kit::register_with(&host, assets.clone(), shared_three_assets);
         let three = kit.three.clone();
         let three_kit = kit.clone();
         let three_state = shared.clone();
@@ -551,6 +563,24 @@ impl<M: TextEngine + 'static> Driver<M> {
             if let Err(error) = stored {
                 lock(&list_state).errors.push(error.to_string());
                 list_err.store(true, Ordering::Release);
+            }
+        });
+        let outline_kit = kit.clone();
+        let outline_state = shared.clone();
+        let outline_err = has_shared_error.clone();
+        host.handle(THREE_OUTLINE_POST, move |call| {
+            if outline_kit.is_audio_pass() {
+                return;
+            }
+            let data = call.data();
+            let field = |name: &str| data.get(name).and_then(Value::as_str);
+            let stored = match (field("id"), field("contours")) {
+                (Some(id), Some(contours)) => outline_kit.three.store_outline_json(id, contours),
+                _ => Err(Error::invalid("Scene3D: a stored outline needs an id and the JSON text of its contours")),
+            };
+            if let Err(error) = stored {
+                lock(&outline_state).errors.push(error.to_string());
+                outline_err.store(true, Ordering::Release);
             }
         });
         let three_drop = kit.three.clone();

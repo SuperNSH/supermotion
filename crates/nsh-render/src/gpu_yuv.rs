@@ -1,6 +1,4 @@
-#[cfg(any(target_os = "linux", test))]
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, atomic::AtomicU8};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, atomic::AtomicBool};
 
 use crate::gpu_context::{QueueSync, SharedGpuContext, TrackedVram};
 
@@ -8,6 +6,7 @@ const WORKGROUP_X: u32 = 16;
 const WORKGROUP_Y: u32 = 4;
 pub(crate) const BLOCK_WIDTH: u32 = 8;
 const MAX_CACHED_GROUPS: usize = 16;
+const MAX_IDLE_READBACKS: usize = 4;
 #[cfg(any(target_os = "linux", test))]
 const MAX_EXT_CACHED_GROUPS: usize = 16;
 #[cfg(any(target_os = "macos", test))]
@@ -213,19 +212,60 @@ impl ExternalYuv {
     }
 }
 
+struct Readback {
+    buffer: wgpu::Buffer,
+    _vram: TrackedVram,
+}
+
+pub struct YuvRead {
+    device: wgpu::Device,
+    submission: wgpu::SubmissionIndex,
+    readback: Readback,
+    idle: Arc<Mutex<Vec<Readback>>>,
+}
+
+impl YuvRead {
+    pub(crate) fn submission(&self) -> wgpu::SubmissionIndex {
+        self.submission.clone()
+    }
+
+    pub fn finish(self, out: &mut [u8]) -> Result<(), String> {
+        let Self { device, submission, readback, idle } = self;
+        // why: a failed read can leave the buffer mapped, and a copy into a mapped buffer is invalid, so only a read one is reused.
+        crate::gpu_lane::read_mapped(&device, &readback.buffer, submission, "the YUV frame", out)?;
+        readback.buffer.unmap();
+        let mut idle = idle.lock().unwrap_or_else(PoisonError::into_inner);
+        if idle.len() < MAX_IDLE_READBACKS {
+            idle.push(readback);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct YuvBuffers {
     size: (u32, u32),
     planar: Option<bool>,
     planes: wgpu::Buffer,
-    readback: [wgpu::Buffer; 2],
-    map_state: [Arc<AtomicU8>; 2],
-    slot: usize,
+    idle: Arc<Mutex<Vec<Readback>>>,
     frame: wgpu::Buffer,
     groups: Vec<(wgpu::Texture, wgpu::BindGroup)>,
     _vram: TrackedVram,
 }
 
 impl YuvBuffers {
+    fn readback(&self, shared: &SharedGpuContext) -> Readback {
+        let idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        idle.unwrap_or_else(|| Readback {
+            buffer: shared.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nsh yuv readback"),
+                size: self.planes.size(),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+            _vram: shared.track_vram(self.planes.size()),
+        })
+    }
+
     fn group(
         &mut self,
         device: &wgpu::Device,
@@ -440,27 +480,16 @@ fn buffers<'a>(shared: &SharedGpuContext, held: &'a mut Option<YuvBuffers>, size
     if held.as_ref().is_none_or(|buffers| buffers.size != size) {
         let device = shared.device();
         let bytes = u64::from(size.0) * u64::from(size.1) * 3 / 2;
-        let buffer = |label, usage| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: bytes,
-                usage,
-                mapped_at_creation: false,
-            })
-        };
         *held = Some(YuvBuffers {
             size,
             planar: None,
-            planes: buffer("nsh yuv planes", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC),
-            readback: [
-                buffer("nsh yuv readback 0", wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ),
-                buffer("nsh yuv readback 1", wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ),
-            ],
-            map_state: [
-                Arc::new(AtomicU8::new(crate::gpu_lane::MAP_PENDING)),
-                Arc::new(AtomicU8::new(crate::gpu_lane::MAP_PENDING)),
-            ],
-            slot: 0,
+            planes: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nsh yuv planes"),
+                size: bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            idle: Arc::default(),
             frame: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("nsh yuv frame"),
                 size: 16,
@@ -468,7 +497,7 @@ fn buffers<'a>(shared: &SharedGpuContext, held: &'a mut Option<YuvBuffers>, size
                 mapped_at_creation: false,
             }),
             groups: Vec::new(),
-            _vram: shared.track_vram(bytes.saturating_mul(3).saturating_add(16)),
+            _vram: shared.track_vram(bytes.saturating_add(16)),
         });
     }
     held.as_mut().expect("the buffers were just made")
@@ -483,14 +512,27 @@ pub(crate) fn convert(
     out: &mut [u8],
 ) -> Result<(), String> {
     let (width, height) = (texture.width(), texture.height());
-    let (device, queue) = (shared.device(), shared.queue());
-    if !fits(width, height) || out.len() as u64 != u64::from(width) * u64::from(height) * 3 / 2 {
+    if out.len() as u64 != u64::from(width) * u64::from(height) * 3 / 2 {
         return Err(format!("a {width}x{height} frame does not fit a {} byte 4:2:0 buffer", out.len()));
+    }
+    submit(shared, held, texture, planar, waits)?.0.finish(out)
+}
+
+pub(crate) fn submit(
+    shared: &SharedGpuContext,
+    held: &mut Option<YuvBuffers>,
+    texture: &wgpu::Texture,
+    planar: bool,
+    waits: &mut Vec<QueueSync>,
+) -> Result<(YuvRead, Arc<AtomicBool>), String> {
+    let (width, height) = (texture.width(), texture.height());
+    let (device, queue) = (shared.device(), shared.queue());
+    if !fits(width, height) {
+        return Err(format!("a {width}x{height} frame does not fit the 4:2:0 converter"));
     }
     let converter = converter(shared);
     let buffers = buffers(shared, held, (width, height));
-    let slot = buffers.slot;
-    buffers.slot = (slot + 1) % 2;
+    let readback = buffers.readback(shared);
     if buffers.planar != Some(planar) {
         let words = [width, height, u32::from(planar), 0];
         queue.write_buffer(&buffers.frame, 0, bytemuck::cast_slice(&words));
@@ -506,23 +548,10 @@ pub(crate) fn convert(
         let blocks = (width / BLOCK_WIDTH, height / 2);
         pass.dispatch_workgroups(blocks.0.div_ceil(WORKGROUP_X), blocks.1.div_ceil(WORKGROUP_Y), 1);
     }
-    encoder.copy_buffer_to_buffer(&buffers.planes, 0, &buffers.readback[slot], 0, None);
-    let (submission, _) = shared.submit_wgpu(encoder.finish(), waits, false);
-    let read = crate::gpu_lane::read_mapped(
-        device,
-        &buffers.readback[slot],
-        &buffers.map_state[slot],
-        submission,
-        "the YUV frame",
-        out,
-    );
-    // why: a failed read can leave the readback mapped, and the next frame's copy into a mapped buffer is invalid.
-    if read.is_err() {
-        *held = None;
-    } else {
-        buffers.readback[slot].unmap();
-    }
-    read
+    encoder.copy_buffer_to_buffer(&buffers.planes, 0, &readback.buffer, 0, None);
+    let done = Arc::new(AtomicBool::new(false));
+    let submission = shared.submit_wgpu_tracked(encoder.finish(), waits, Arc::clone(&done));
+    Ok((YuvRead { device: device.clone(), submission, readback, idle: Arc::clone(&buffers.idle) }, done))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -646,7 +675,6 @@ struct DecodeReadbackSlot {
     padded_row: u32,
     dst: wgpu::Texture,
     readback: wgpu::Buffer,
-    map_state: Arc<AtomicU8>,
     scratch: Vec<u8>,
     _vram: TrackedVram,
 }
@@ -717,7 +745,6 @@ fn acquire_decode_readback_slot(
         padded_row,
         dst,
         readback,
-        map_state: Arc::new(AtomicU8::new(crate::gpu_lane::MAP_PENDING)),
         scratch,
         _vram: shared.track_vram(readback_bytes.saturating_add(tex_bytes)),
     })
@@ -853,16 +880,9 @@ pub fn decode_to_rgba(
     let mut waits = Vec::new();
     let (copy_sub, _) = shared.submit_wgpu(encoder.finish(), &mut waits, false);
     let read = if padded_row == row_bytes {
-        crate::gpu_lane::read_mapped(device, &slot.readback, &slot.map_state, copy_sub, "decoded RGBA", out_rgba)
+        crate::gpu_lane::read_mapped(device, &slot.readback, copy_sub, "decoded RGBA", out_rgba)
     } else {
-        let res = crate::gpu_lane::read_mapped(
-            device,
-            &slot.readback,
-            &slot.map_state,
-            copy_sub,
-            "decoded RGBA",
-            &mut slot.scratch,
-        );
+        let res = crate::gpu_lane::read_mapped(device, &slot.readback, copy_sub, "decoded RGBA", &mut slot.scratch);
         if res.is_ok() {
             for (y, dst_row) in out_rgba.chunks_exact_mut(row_bytes as usize).enumerate() {
                 let src_start = y * padded_row as usize;
@@ -924,6 +944,7 @@ mod tests {
         convert(shared, &mut held, &tex, true, &mut Vec::new(), &mut planar_b).expect("planar 2");
         assert_eq!(planar_a, planar_b);
         assert_eq!(held.as_ref().expect("buffers").groups.len(), 1, "reused texture reuses cached bind group");
+        assert_eq!(held.as_ref().expect("buffers").idle.lock().unwrap().len(), 1, "a read buffer is reused");
         convert(shared, &mut held, &tex, false, &mut Vec::new(), &mut nv12).expect("nv12");
         assert_eq!(held.as_ref().expect("buffers").groups.len(), 1);
         let y_len = (width * height) as usize;

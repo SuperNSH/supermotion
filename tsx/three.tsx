@@ -3738,8 +3738,9 @@ function bending(component: string, values: Bent3D, to: Collector): Collector {
   return { bump: to.bump, add: (emit) => to.add(bent(emit)) };
 }
 
-const MAX_INLINE_LIST = 64 * 1024;
+const MAX_INLINE_LIST = 1024;
 let nextStoredList = 0;
+let nextStoredOutline = 0;
 
 function storedList(): (json: string) => string {
   let lastJson = "";
@@ -3753,6 +3754,21 @@ function storedList(): (json: string) => string {
       send("supermotion:three-list", { id: lastId, values: json });
     }
     return `{"stored":"${lastId}"}`;
+  };
+}
+
+function storedOutline(): (json: string) => string {
+  let lastJson = "";
+  let lastId = "";
+  return (json) => {
+    if (isPreview()) return `"contours":${json}`;
+    if (json !== lastJson) {
+      lastJson = json;
+      nextStoredOutline += 1;
+      lastId = `o${nextStoredOutline}`;
+      send("supermotion:three-outline", { id: lastId, contours: json });
+    }
+    return `"outline":{"stored":"${lastId}"}`;
   };
 }
 
@@ -4152,6 +4168,7 @@ export function Tube3D(props: Tube3DProps): null {
 export function Extrude3D(props: Extrude3DProps): null {
   const component = "Extrude3D";
   const values = current(props);
+  const store = storedOutline();
   const shape: Part = () => {
     const { bevelSegments } = values;
     const depth = positive(component, "depth", values.depth);
@@ -4166,7 +4183,7 @@ export function Extrude3D(props: Extrude3DProps): null {
       }
       return ring.flatMap((p) => vec2(component, "contours", p));
     });
-    return `"kind":"extrude","component":"Extrude3D","depth":${depth},"bevelSize":${bevelSize},"bevelSegments":${bevels},"contours":${JSON.stringify(contours)}`;
+    return `"kind":"extrude","component":"Extrude3D","depth":${depth},"bevelSize":${bevelSize},"bevelSegments":${bevels},${store(JSON.stringify(contours))}`;
   };
   return addObject(component, values, () => localMatrix(component, values), [shape, ...solidParts(component, values)]);
 }

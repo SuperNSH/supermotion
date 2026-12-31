@@ -1,6 +1,6 @@
+use std::sync::OnceLock;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, OnceLock, atomic::AtomicU8};
+use std::sync::{Arc, atomic::AtomicBool};
 
 use crate::{
     blend::{LINEAR_TO_SRGB, SRGB_TO_LINEAR},
@@ -70,7 +70,6 @@ pub(crate) struct BlendBuffers {
     yuv: wgpu::Buffer,
     yuv_readback: [wgpu::Buffer; 2],
     yuv_full: bool,
-    map_state: [Arc<AtomicU8>; 2],
     slot: usize,
     last_slot: usize,
     params: wgpu::Buffer,
@@ -434,10 +433,6 @@ fn buffers<'a>(
                 ),
             ],
             yuv_full: need_yuv,
-            map_state: [
-                Arc::new(AtomicU8::new(crate::gpu_lane::MAP_PENDING)),
-                Arc::new(AtomicU8::new(crate::gpu_lane::MAP_PENDING)),
-            ],
             slot: 0,
             last_slot: 0,
             params: make_buffer(
@@ -913,14 +908,7 @@ fn read_buffer(
     if out.len() as u64 != readback.size() {
         return Err(format!("a {}x{} blend does not fit {} bytes", buffers.size.0, buffers.size.1, out.len()));
     }
-    let read = crate::gpu_lane::read_mapped(
-        shared.device(),
-        readback,
-        &buffers.map_state[slot],
-        submission,
-        "the blended frame",
-        out,
-    );
+    let read = crate::gpu_lane::read_mapped(shared.device(), readback, submission, "the blended frame", out);
     // why: a failed read can leave the readback mapped, and the next frame's copy into a mapped buffer is invalid.
     if read.is_err() {
         *held = None;

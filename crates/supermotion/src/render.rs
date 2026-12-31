@@ -55,6 +55,9 @@ const MAX_CPU_SW_CONCURRENCY: usize = 12;
 
 const MAX_CPU_LIGHT_CONCURRENCY: usize = 16;
 
+// why: one frame left on the GPU while the next is drawn keeps the GPU fed; each more costs a frame of video memory per painter.
+const MAX_UNREAD_FRAMES: usize = 1;
+
 const PAINTERS_STOPPED: &str = "the paint workers stopped";
 
 const PUMP_STOPPED: &str = "the frame pump stopped";
@@ -888,6 +891,7 @@ impl StillSession {
                 frames: initial_span,
                 gpu_active: gpu_active_for_bake,
                 shared_bakes: Some(shared_bakes.clone()),
+                shared_three_assets: None,
             },
             move || cancel.is_cancelled(),
         )?;
@@ -1111,6 +1115,7 @@ impl StillSession {
                 frames: Some(FrameRange { start: frame, end: frame }.into()),
                 gpu_active: self.gpu_active_for_bake,
                 shared_bakes: Some(self.shared_bakes.clone()),
+                shared_three_assets: None,
             },
             move || cancel.is_cancelled(),
         )?;
@@ -1855,7 +1860,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
         }
         gpu_adapter = Some(info);
     }
-    let is_discrete_vulkan = cfg!(target_os = "linux")
+    let is_discrete_vulkan = cfg!(any(target_os = "linux", target_os = "windows"))
         && gpu_adapter.as_ref().is_some_and(|info| info.device_type == "discrete" && info.backend == "vulkan");
     let concurrency = config
         .concurrency
@@ -1973,6 +1978,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             frames: config.frames,
             gpu_active: gpu_active_for_bake,
             shared_bakes: Some(shared_bakes.clone()),
+            shared_three_assets: None,
         },
         move || cancel.is_cancelled(),
     )?;
@@ -2435,6 +2441,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 answers: answers.clone(),
                 shared_bakes: Some(shared_bakes.clone()),
                 shared_fonts: shared_fonts_arc.clone(),
+                shared_three_assets: Some(stepper.three.shared_assets()),
                 frames: config.frames,
                 cancel: config.cancel.clone(),
                 strict_gpu,
@@ -2640,11 +2647,14 @@ struct ChunkSchedulerState<T> {
     in_flight: Vec<usize>,
     lane_tail: Vec<Option<(usize, u64)>>,
     lane_cursor: Vec<usize>,
+    gpu_workers: usize,
     max_in_flight: usize,
     max_queued: usize,
     chunk_size: usize,
     total_queued: usize,
     next_chunk_id: u64,
+    idle_gpu_workers: usize,
+    idle_cpu_workers: usize,
     idle_workers: usize,
     closed: bool,
 }
@@ -2652,6 +2662,7 @@ struct ChunkSchedulerState<T> {
 struct ChunkScheduler<T> {
     state: Mutex<ChunkSchedulerState<T>>,
     not_empty: Condvar,
+    cpu_not_empty: Condvar,
     not_full: Condvar,
 }
 
@@ -2678,9 +2689,9 @@ fn mailbox_task_count<T>(mailbox: &VecDeque<Chunk<T>>) -> usize {
     mailbox.iter().map(|chunk| chunk.tasks.len()).sum()
 }
 
-fn pick_worker_for_chunk<T>(state: &mut ChunkSchedulerState<T>, lane: usize) -> usize {
+fn pick_worker_for_chunk<T>(state: &mut ChunkSchedulerState<T>, lane: usize, worker_limit: usize) -> usize {
     let lane_count = state.in_flight.len();
-    let worker_count = state.mailboxes.len();
+    let worker_count = state.mailboxes.len().min(worker_limit).max(1);
     let range = affine_worker_range(lane, lane_count, worker_count);
     let span = range.len();
     let offset = state.lane_cursor[lane] % span;
@@ -2698,8 +2709,9 @@ fn pick_worker_for_chunk<T>(state: &mut ChunkSchedulerState<T>, lane: usize) -> 
     best
 }
 
-fn append_task<T>(state: &mut ChunkSchedulerState<T>, lane: usize, task: T) {
+fn append_task<T>(state: &mut ChunkSchedulerState<T>, lane: usize, task: T, worker_limit: usize) {
     if let Some((worker, tail_id)) = state.lane_tail[lane]
+        && worker < worker_limit
         && let Some(back) = state.mailboxes[worker].back_mut()
         && back.id == tail_id
         && back.lane == lane
@@ -2709,7 +2721,7 @@ fn append_task<T>(state: &mut ChunkSchedulerState<T>, lane: usize, task: T) {
         state.total_queued += 1;
         return;
     }
-    let worker = pick_worker_for_chunk(state, lane);
+    let worker = pick_worker_for_chunk(state, lane, worker_limit);
     let id = state.next_chunk_id;
     state.next_chunk_id = state.next_chunk_id.wrapping_add(1);
     let mut tasks = VecDeque::with_capacity(state.chunk_size);
@@ -2864,9 +2876,21 @@ fn take_oldest_stalled<T>(
 }
 
 impl<T> ChunkScheduler<T> {
+    #[cfg(test)]
     fn new(
         lane_count: usize,
         worker_count: usize,
+        chunk_size: usize,
+        max_in_flight: usize,
+        max_queued: usize,
+    ) -> Arc<Self> {
+        Self::with_gpu_workers(lane_count, worker_count, worker_count, chunk_size, max_in_flight, max_queued)
+    }
+
+    fn with_gpu_workers(
+        lane_count: usize,
+        worker_count: usize,
+        gpu_workers: usize,
         chunk_size: usize,
         max_in_flight: usize,
         max_queued: usize,
@@ -2880,20 +2904,37 @@ impl<T> ChunkScheduler<T> {
                 in_flight: vec![0; lanes],
                 lane_tail: vec![None; lanes],
                 lane_cursor: vec![0; lanes],
+                gpu_workers: gpu_workers.min(workers),
                 max_in_flight,
                 max_queued: max_queued.max(max_in_flight),
                 chunk_size: chunk_size.max(1),
                 total_queued: 0,
                 next_chunk_id: 0,
+                idle_gpu_workers: 0,
+                idle_cpu_workers: 0,
                 idle_workers: 0,
                 closed: false,
             }),
             not_empty: Condvar::new(),
+            cpu_not_empty: Condvar::new(),
             not_full: Condvar::new(),
         })
     }
 
+    #[cfg(test)]
     fn push(&self, lane: usize, task: T, tight: bool, failures: &FailureSlot, cancel: &Cancel) -> Result<(), Error> {
+        self.push_task(lane, task, tight, false, failures, cancel)
+    }
+
+    fn push_task(
+        &self,
+        lane: usize,
+        task: T,
+        tight: bool,
+        gpu_only: bool,
+        failures: &FailureSlot,
+        cancel: &Cancel,
+    ) -> Result<(), Error> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let limit = if tight { state.max_in_flight } else { state.max_queued };
         while !state.closed && state.total_queued >= limit {
@@ -2910,9 +2951,17 @@ impl<T> ChunkScheduler<T> {
         if state.closed {
             return Err(Error::engine(PAINTERS_STOPPED));
         }
-        append_task(&mut state, lane, task);
-        if state.idle_workers > 0 {
+        let worker_limit = if gpu_only && state.gpu_workers > 0 {
+            state.gpu_workers.min(state.mailboxes.len())
+        } else {
+            state.mailboxes.len()
+        };
+        append_task(&mut state, lane, task, worker_limit);
+        if state.idle_gpu_workers > 0 {
             self.not_empty.notify_all();
+        }
+        if !gpu_only && state.idle_cpu_workers > 0 {
+            self.cpu_not_empty.notify_all();
         }
         Ok(())
     }
@@ -2958,14 +3007,24 @@ impl<T> ChunkScheduler<T> {
                 self.not_full.notify_one();
                 if state.closed && state.total_queued == 0 && state.idle_workers > 0 {
                     self.not_empty.notify_all();
+                    self.cpu_not_empty.notify_all();
                 }
                 return Some((task, SchedulerGuard { queue: Arc::clone(self), lane }));
             }
             if state.closed && state.total_queued == 0 {
                 return None;
             }
+            let is_gpu_worker = worker_id < state.gpu_workers;
             state.idle_workers += 1;
-            state = self.not_empty.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+            if is_gpu_worker {
+                state.idle_gpu_workers += 1;
+                state = self.not_empty.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.idle_gpu_workers = state.idle_gpu_workers.saturating_sub(1);
+            } else {
+                state.idle_cpu_workers += 1;
+                state = self.cpu_not_empty.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.idle_cpu_workers = state.idle_cpu_workers.saturating_sub(1);
+            }
             state.idle_workers = state.idle_workers.saturating_sub(1);
         }
     }
@@ -2985,6 +3044,7 @@ impl<T> ChunkScheduler<T> {
         self.not_full.notify_one();
         if state.closed && state.total_queued == 0 && state.idle_workers > 0 {
             self.not_empty.notify_all();
+            self.cpu_not_empty.notify_all();
         }
         Some((task, SchedulerGuard { queue: Arc::clone(self), lane }))
     }
@@ -2993,8 +3053,13 @@ impl<T> ChunkScheduler<T> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let was_full = state.in_flight[lane] >= state.max_in_flight;
         state.in_flight[lane] = state.in_flight[lane].saturating_sub(1);
-        if was_full && state.idle_workers > 0 {
-            self.not_empty.notify_all();
+        if was_full {
+            if state.idle_gpu_workers > 0 {
+                self.not_empty.notify_all();
+            }
+            if state.idle_cpu_workers > 0 {
+                self.cpu_not_empty.notify_all();
+            }
         }
     }
 
@@ -3002,6 +3067,7 @@ impl<T> ChunkScheduler<T> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.closed = true;
         self.not_empty.notify_all();
+        self.cpu_not_empty.notify_all();
         self.not_full.notify_all();
     }
 
@@ -3018,6 +3084,7 @@ impl<T> ChunkScheduler<T> {
                 }
             }
             self.not_empty.notify_all();
+            self.cpu_not_empty.notify_all();
             self.not_full.notify_all();
             drained
         };
@@ -3077,6 +3144,7 @@ fn paint(
     let mut painters = LanePainters::default();
     let mut blur = BlurBuffers::default();
     let mut scratch = Vec::new();
+    let mut unread = VecDeque::new();
     while let Some((task, in_flight)) =
         work.pop_matching_ordered(worker_id, |task| can_paint_gpu || !task.is_gpu(), Some(Task::index))
     {
@@ -3107,7 +3175,11 @@ fn paint(
                         nvenc_pool,
                     )
                 })
-                .and_then(|frame| sink.store(index, frame, &shared.events, Some(in_flight)))
+                .and_then(|frame| {
+                    unread.extend(frame.is_unread().then(|| frame.clone()));
+                    sink.store(index, frame, &shared.events, Some(in_flight))?;
+                    read_oldest_frames(&mut unread, &shared.profiler)
+                })
             }
             Task::Blend { sink, index, key, parts, total, on_gpu } => {
                 let painter = painters.get(
@@ -3151,6 +3223,22 @@ fn paint(
         std::mem::forget(scratch);
     }
     Ok(())
+}
+
+fn read_oldest_frames(unread: &mut VecDeque<Frame>, profiler: &Profiler) -> Result<(), Error> {
+    unread.retain(Frame::is_unread);
+    while unread.len() > MAX_UNREAD_FRAMES
+        && let Some(frame) = unread.pop_front()
+    {
+        let started = Instant::now();
+        finish_read(&frame)?;
+        profiler.add_paint(started.elapsed());
+    }
+    Ok(())
+}
+
+fn finish_read(frame: &Frame) -> Result<(), Error> {
+    frame.finish_read().map_err(|message| nsh_render::RenderError::gpu_renderer(message).into())
 }
 
 #[derive(Clone)]
@@ -3474,8 +3562,12 @@ fn paint_list(
             Ok(Frame::pooled(size, FrameLayout::Rgba, buffer, &output.pool)?)
         }
         layout => {
+            let planar = layout == FrameLayout::Yuv420p;
+            if let Some(read) = painter.paint_yuv_deferred(list, planar)? {
+                return Ok(Frame::unread(size, layout, &output.pool, move |bytes| read.finish(bytes))?);
+            }
             let mut buffer = output.pool.take(size.pixel_count() * 3 / 2);
-            if painter.paint_yuv(list, layout == FrameLayout::Yuv420p, &mut buffer)? {
+            if painter.paint_yuv(list, planar, &mut buffer)? {
                 return Ok(Frame::pooled(size, layout, buffer, &output.pool)?);
             }
             scratch.resize(size.rgba_len(), 0);
@@ -3646,7 +3738,8 @@ impl Lanes {
         } else {
             unsegmented_scheduler_limits(threads, &total)
         };
-        let queue = ChunkScheduler::new(first.len(), threads, chunk_size, max_in_flight, max_queued);
+        let queue =
+            ChunkScheduler::with_gpu_workers(first.len(), threads, gpu_workers, chunk_size, max_in_flight, max_queued);
         let mut painters = Vec::with_capacity(threads);
         struct PainterAbortGuard<T> {
             queue: Arc<ChunkScheduler<T>>,
@@ -3919,7 +4012,11 @@ impl Lanes {
 
     fn dispatch(&self, lane: usize, task: Task, failures: &FailureSlot, cancel: &Cancel) -> Result<(), Error> {
         let tight = task_has_eager_pixels(&task);
-        self.queue.as_ref().ok_or_else(|| Error::engine(PAINTERS_STOPPED))?.push(lane, task, tight, failures, cancel)
+        let gpu_only = task.is_gpu();
+        self.queue
+            .as_ref()
+            .ok_or_else(|| Error::engine(PAINTERS_STOPPED))?
+            .push_task(lane, task, tight, gpu_only, failures, cancel)
     }
 
     fn abort_audio(&self) {
@@ -4340,6 +4437,7 @@ struct StepRuntime {
     frames: Option<FrameSpan>,
     gpu_active: bool,
     shared_bakes: Option<crate::driver::SharedBakes>,
+    shared_three_assets: Option<Arc<crate::three::SceneAssets>>,
 }
 
 impl Stepper {
@@ -4359,12 +4457,13 @@ impl Stepper {
     ) -> Result<Self, Error> {
         let viewport = Size::new(Points(1920.0), Points(1080.0));
         let fonts = runtime.shared_fonts.unwrap_or_else(|| Arc::new(FontRegistry::new(setup.system_fonts)));
-        let mut driver = Driver::start_with(
+        let mut driver = Driver::start_with_three_assets(
             bundle,
             viewport,
             setup.scale,
             SkiaTextEngine::with_fonts(fonts.clone()).warnings(setup.warnings),
             DriverOptions { track_animations: false, delay_timeout: setup.delay_timeout },
+            runtime.shared_three_assets,
         )?;
         let assets = driver.assets();
         driver.set_fonts(fonts.clone());
@@ -5448,6 +5547,7 @@ fn drain_ordered_frames(
         while let Some((kind, _guard)) = pending.remove(&next) {
             match kind {
                 FrameKind::Paint(frame) => {
+                    finish_read(&frame)?;
                     let frame = if flatten { flatten_over_black(&frame)? } else { frame };
                     let is_last = next.saturating_sub(first).saturating_add(1) == total;
                     if !is_last {
@@ -6288,6 +6388,7 @@ struct ParallelDriverSetup {
     answers: KitAnswers,
     shared_bakes: Option<crate::driver::SharedBakes>,
     shared_fonts: Arc<FontRegistry>,
+    shared_three_assets: Option<Arc<crate::three::SceneAssets>>,
     frames: Option<FrameSpan>,
     cancel: Cancel,
     strict_gpu: bool,
@@ -6555,6 +6656,7 @@ fn run_parallel_stepping(
                             frames: extra.frames,
                             gpu_active: extra.gpu_active,
                             shared_bakes: extra.shared_bakes.clone(),
+                            shared_three_assets: extra.shared_three_assets.clone(),
                         },
                         move || cancel.is_cancelled(),
                     ) {
@@ -7629,8 +7731,8 @@ fn resolve_range(frames: Option<FrameSpan>, meta: &CompositionMeta) -> Result<Fr
 }
 
 fn auto_gpu_concurrency(cores: usize, is_discrete_vulkan: bool) -> usize {
-    let cap = if is_discrete_vulkan && cores >= 16 {
-        (cores / 4).clamp(6, MAX_DISCRETE_VULKAN_GPU_CONCURRENCY)
+    let cap = if is_discrete_vulkan && cores >= 10 {
+        (cores * 2 / 3).clamp(MAX_AUTO_GPU_CONCURRENCY, MAX_DISCRETE_VULKAN_GPU_CONCURRENCY)
     } else {
         MAX_AUTO_GPU_CONCURRENCY
     };
@@ -9334,6 +9436,49 @@ mod plane_tests {
         assert_eq!(super::segment_threads(4, 4), Some(2));
     }
 
+    fn unread_frame(pool: &BufferPool, index: u8, fails: bool) -> Frame {
+        Frame::unread(FrameSize::new(4, 2), FrameLayout::Yuv420p, pool, move |out| {
+            out.fill(index);
+            if fails { Err("the device is lost".to_owned()) } else { Ok(()) }
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn the_pump_reads_unread_frames_in_order_and_stops_at_a_failed_read() {
+        let pool = BufferPool::default();
+        let (jobs, queued) = mpsc::channel();
+        for index in [2u8, 0, 3, 1] {
+            let kind = FrameKind::Paint(unread_frame(&pool, index, index == 3));
+            jobs.send(FrameJob { index: u32::from(index), kind, _in_flight: None }).unwrap();
+        }
+        drop(jobs);
+        let mut written = Vec::new();
+        let error = drain_ordered_frames(queued, 0, 5, &Cancel::new(), false, |index, frame, _| {
+            written.push((index, frame.data().to_vec()));
+            Ok(())
+        })
+        .expect_err("frame 3 cannot be read");
+        assert_eq!(written, [(0, vec![0; 12]), (1, vec![1; 12]), (2, vec![2; 12])]);
+        assert!(error.to_string().contains("the device is lost"), "{error}");
+    }
+
+    #[test]
+    fn a_painter_leaves_one_frame_unread_and_reads_the_ones_before_it() {
+        let pool = BufferPool::default();
+        let frames: Vec<Frame> = (0..3).map(|index| unread_frame(&pool, index, false)).collect();
+        let mut unread = VecDeque::new();
+        let mut left = Vec::new();
+        for frame in &frames {
+            unread.push_back(frame.clone());
+            read_oldest_frames(&mut unread, &Profiler::default()).unwrap();
+            left.push(frames.iter().map(Frame::is_unread).collect::<Vec<bool>>());
+        }
+        assert_eq!(left, [[true, true, true], [false, true, true], [false, false, true]]);
+        unread.push_front(unread_frame(&pool, 9, true));
+        assert!(read_oldest_frames(&mut unread, &Profiler::default()).is_err(), "a failed read stops the painter");
+    }
+
     #[test]
     fn pump_frames_aborts_empty_segment_when_failure_flag_is_set() {
         if !nsh_media::ffmpeg_installed() {
@@ -9610,7 +9755,8 @@ mod plane_tests {
             assert_eq!(default_concurrency_for(Renderer::Gpu, &sequence, cores, false), expected);
         }
 
-        for (cores, expected) in [(1, 1), (2, 2), (4, 4), (8, 4), (12, 4), (16, 6), (24, 6), (32, 8), (48, 8)] {
+        for (cores, expected) in [(1, 1), (2, 2), (4, 4), (8, 4), (10, 6), (12, 8), (16, 8), (24, 8), (32, 8), (48, 8)]
+        {
             assert_eq!(auto_gpu_concurrency(cores, true), expected);
             assert_eq!(default_concurrency_for(Renderer::Gpu, &sw_video, cores, true), expected);
         }
@@ -9758,7 +9904,8 @@ mod plane_tests {
         assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 6, 8, false), 4);
         assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 12, 16, false), 4);
         assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 16, 32, false), 4);
-        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 12, 16, true), 6);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 9, 12, true), 8);
+        assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 12, 16, true), 8);
         assert_eq!(gpu_concurrency_for(Renderer::Auto, None, 16, 48, true), 8);
         assert_eq!(gpu_concurrency_for(Renderer::Auto, Some(8), 8, 16, false), 8);
         assert_eq!(gpu_concurrency_for(Renderer::Auto, Some(2), 2, 16, false), 2);
@@ -9798,6 +9945,57 @@ mod plane_tests {
         drop(gpu_guard);
         queue.close();
         assert!(queue.pop_matching(1, |_| true).is_none());
+    }
+
+    #[test]
+    fn gpu_only_tasks_route_only_to_gpu_mailboxes_without_waking_cpu_workers() {
+        let queue = ChunkScheduler::with_gpu_workers(1, 9, 4, 2, 16, 32);
+        let failures = FailureSlot::default();
+        let cancel = Cancel::new();
+
+        for i in 0..12u32 {
+            queue.push_task(0, (i, true), false, true, &failures, &cancel).unwrap();
+        }
+        {
+            let state = queue.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let gpu_queued: usize = state.mailboxes[..4].iter().map(mailbox_task_count).sum();
+            let cpu_queued: usize = state.mailboxes[4..].iter().map(mailbox_task_count).sum();
+            assert_eq!(gpu_queued, 12, "all GPU tasks must land in GPU worker mailboxes");
+            assert_eq!(cpu_queued, 0, "no GPU tasks should land in CPU-only worker mailboxes");
+        }
+        while queue.try_pop(0).is_some() {}
+
+        let cpu_wakes = Arc::new(AtomicU64::new(0));
+        let cpu_wakes_worker = Arc::clone(&cpu_wakes);
+        let cpu_queue = Arc::clone(&queue);
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let _ = cpu_queue.pop_matching_ordered(
+                    4,
+                    |&(_, is_gpu)| {
+                        cpu_wakes_worker.fetch_add(1, Ordering::SeqCst);
+                        !is_gpu
+                    },
+                    Some(|&(idx, _): &(u32, bool)| idx),
+                );
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while queue.state.lock().unwrap_or_else(PoisonError::into_inner).idle_cpu_workers < 1 {
+                assert!(Instant::now() < deadline, "CPU worker did not park");
+                thread::yield_now();
+            }
+            let wakes_before = cpu_wakes.load(Ordering::SeqCst);
+            for i in 0..8u32 {
+                queue.push_task(0, (i, true), false, true, &failures, &cancel).unwrap();
+            }
+            while queue.try_pop(0).is_some() {}
+            assert_eq!(
+                cpu_wakes.load(Ordering::SeqCst),
+                wakes_before,
+                "GPU-only pushes must not wake parked CPU-only workers"
+            );
+            queue.close();
+        });
     }
 
     #[test]
@@ -10824,6 +11022,7 @@ mount(() => <Composition id="det" width={128} height={64} fps={30} durationInFra
                     frames,
                     gpu_active: false,
                     shared_bakes: None,
+                    shared_three_assets: None,
                 },
                 || false,
             )
@@ -10850,6 +11049,7 @@ mount(() => <Composition id="det" width={128} height={64} fps={30} durationInFra
                     answers,
                     shared_bakes: None,
                     shared_fonts,
+                    shared_three_assets: Some(primary.three.shared_assets()),
                     frames,
                     cancel,
                     strict_gpu: false,

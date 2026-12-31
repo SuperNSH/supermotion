@@ -152,7 +152,10 @@ moment it starts (the whole screen, for a screen transition), so painters need n
 The program runs on the process's shared wgpu device (`SharedGpuContext`), the one Skia Ganesh and Scene3D use too.
 `nsh_render::Gpu` opens it at the first shader a job needs, so a composition without shaders opens no device for them.
 Painters share it: each one builds its own pictures, submits work, and polls on its own `submission_index`
-(`PollType::Wait`). On Vulkan the queue lock covers only the submit, never the wait. Each frame runs inside a validation
+(`PollType::Wait`). On Vulkan the queue lock covers only the submit, never the wait. `Scene3D` takes it through the
+submit guard of its renderer, inside the renderer's own locks, so a thread that holds the queue lock must not draw a scene.
+On Vulkan a painter leaves its last 4:2:0 frame unread (`Frame::unread`) and draws the next one; the pump, or the painter
+one frame later, waits for it, and the pump still writes the frames in order. Each frame runs inside a validation
 error scope, which wgpu keeps per thread, so one painter's GPU error never fails another painter's frame. A program's pipeline is compiled once per program and kept. On the CPU painter
 frames are premultiplied RGBA8, read back as the painter's input. On the GPU painter a frame stays a wgpu texture that Ganesh
 borrows (`RenderedFrame::GpuTexture`), and the pictures a program reads are painted by Ganesh into wgpu textures, so nothing is

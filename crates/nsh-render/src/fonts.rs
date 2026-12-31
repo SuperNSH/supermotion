@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
 };
 
@@ -19,6 +19,15 @@ use skia_safe::{
 use crate::text::NATURAL_WIDTH;
 
 static UNDRAWN_WARNED: AtomicBool = AtomicBool::new(false);
+static NEXT_FONT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
+const MAX_CACHED_SVG_FONT_MGRS: usize = 16;
+
+type SvgFontMgrKey = (u64, u32, Vec<String>);
+
+thread_local! {
+    // why: Skia's FontMgr is neither Send nor Sync, so SVG font managers cache per thread.
+    static SVG_FONT_MGR_CACHE: RefCell<Vec<(SvgFontMgrKey, FontMgr)>> = const { RefCell::new(Vec::new()) };
+}
 
 pub const DEFAULT_FONT_FAMILY: &str = "Inter";
 pub const MONOSPACE_FONT_FAMILY: &str = "JetBrains Mono";
@@ -66,6 +75,7 @@ pub(crate) struct RegisteredFont {
 }
 
 pub struct FontRegistry {
+    id: u64,
     system_fonts: bool,
     fonts: Mutex<Vec<RegisteredFont>>,
     version: AtomicU32,
@@ -73,7 +83,12 @@ pub struct FontRegistry {
 
 impl FontRegistry {
     pub fn new(system_fonts: bool) -> Self {
-        Self { system_fonts, fonts: Mutex::new(Vec::new()), version: AtomicU32::new(0) }
+        Self {
+            id: NEXT_FONT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
+            system_fonts,
+            fonts: Mutex::new(Vec::new()),
+            version: AtomicU32::new(0),
+        }
     }
 
     pub fn system_fonts(&self) -> bool {
@@ -118,39 +133,78 @@ impl FontRegistry {
     }
 
     pub fn svg_font_mgr_for(&self, svg_bytes: &[u8]) -> FontMgr {
-        let registered: Vec<(Arc<str>, Typeface)> = self
-            .lock()
-            .iter()
-            .filter(|font| font.drawable)
-            .map(|font| (font.family.clone(), font.typeface.clone()))
-            .collect();
         let bundled = bundled_faces();
-        let mut prov = svg_provider_for(&registered, bundled);
-        if self.system_fonts
-            && let Ok(text) = std::str::from_utf8(svg_bytes)
-        {
-            let families = svg_font_families(text);
-            let missing: Vec<&str> = families
+        let families = if self.system_fonts {
+            std::str::from_utf8(svg_bytes).ok().map(svg_font_families).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let (version, missing) = if families.is_empty() {
+            (self.version(), Vec::new())
+        } else {
+            let fonts = self.lock();
+            let version = fonts.len() as u32;
+            let mut missing: Vec<String> = families
                 .iter()
-                .map(String::as_str)
+                .filter(|family| {
+                    !fonts.iter().any(|font| font.drawable && font.family.eq_ignore_ascii_case(family))
+                        && !bundled.iter().any(|(name, _)| name.eq_ignore_ascii_case(family))
+                })
+                .cloned()
+                .collect();
+            missing.sort();
+            (version, missing)
+        };
+        if let Some(cached) = SVG_FONT_MGR_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let pos =
+                cache.iter().position(|((id, ver, fam), _)| *id == self.id && *ver == version && *fam == missing)?;
+            let entry = cache.remove(pos);
+            let mgr = entry.1.clone();
+            cache.push(entry);
+            Some(mgr)
+        }) {
+            return cached;
+        }
+        let (version, registered, missing) = {
+            let fonts = self.lock();
+            let version = fonts.len() as u32;
+            let registered: Vec<(Arc<str>, Typeface)> = fonts
+                .iter()
+                .filter(|font| font.drawable)
+                .map(|font| (font.family.clone(), font.typeface.clone()))
+                .collect();
+            let mut missing: Vec<String> = families
+                .into_iter()
                 .filter(|family| {
                     !registered.iter().any(|(name, _)| name.eq_ignore_ascii_case(family))
                         && !bundled.iter().any(|(name, _)| name.eq_ignore_ascii_case(family))
                 })
                 .collect();
-            if !missing.is_empty() {
-                let installed = system_font_mgr();
-                for family in missing {
-                    let mut set = installed.match_family(family);
-                    for index in 0..set.count() {
-                        if let Some(face) = set.new_typeface(index) {
-                            prov.register_typeface(face, Some(family));
-                        }
+            missing.sort();
+            (version, registered, missing)
+        };
+        let mut prov = svg_provider_for(&registered, bundled);
+        if !missing.is_empty() {
+            let installed = system_font_mgr();
+            for family in &missing {
+                let mut set = installed.match_family(family);
+                for index in 0..set.count() {
+                    if let Some(face) = set.new_typeface(index) {
+                        prov.register_typeface(face, Some(family.as_str()));
                     }
                 }
             }
         }
-        FontMgr::from(prov)
+        let mgr = FontMgr::from(prov);
+        SVG_FONT_MGR_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= MAX_CACHED_SVG_FONT_MGRS {
+                cache.remove(0);
+            }
+            cache.push(((self.id, version, missing), mgr.clone()));
+        });
+        mgr
     }
 
     pub(crate) fn emoji_family(&self) -> Option<Arc<str>> {
@@ -1212,5 +1266,26 @@ mod tests {
         assert!(dirs.contains(&std::path::PathBuf::from("/system/fonts")));
         assert!(dirs.contains(&std::path::PathBuf::from("/data/data/com.termux/files/usr/share/fonts")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn svg_font_mgr_cache_reuses_same_key_and_invalidates_on_register() {
+        let registry = FontRegistry::new(false);
+        let svg_a = br#"<svg xmlns="http://www.w3.org/2000/svg"><text font-family="Inter">A</text></svg>"#;
+        let svg_b = br#"<svg xmlns="http://www.w3.org/2000/svg"><text font-family="Inter">B</text></svg>"#;
+        let first = registry.svg_font_mgr_for(svg_a);
+        let second = registry.svg_font_mgr_for(svg_b);
+        assert_eq!(first.count_families(), second.count_families());
+        assert!(
+            SVG_FONT_MGR_CACHE.with(|c| c.borrow().iter().any(|((id, ver, _), _)| *id == registry.id && *ver == 0)),
+            "SVG font manager should be cached per thread"
+        );
+        registry.register(include_bytes!("../fonts/Inter-Regular.ttf")).expect("registers font");
+        let after = registry.svg_font_mgr_for(svg_a);
+        assert!(after.count_families() >= first.count_families());
+        assert!(
+            SVG_FONT_MGR_CACHE.with(|c| c.borrow().iter().any(|((id, ver, _), _)| *id == registry.id && *ver == 1)),
+            "registering a font must advance cache version"
+        );
     }
 }

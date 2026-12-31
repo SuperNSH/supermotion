@@ -55,26 +55,29 @@ impl Check {
 
 pub(crate) fn run() -> Vec<Check> {
     nsh_render::prepare_vulkan_icd();
-    let (ffmpeg, ffprobe, encoders_listing, filters_listing, gpu, speech, transcribe) = thread::scope(|scope| {
+    let (ffmpeg, ffprobe, encoders_listing, filters_listing, gpu_result, speech, transcribe) = thread::scope(|scope| {
         let ffmpeg = scope.spawn(|| version_line(&ffmpeg_binary()));
         let ffprobe = scope.spawn(|| version_line(&ffprobe_binary()));
         let encoders = scope.spawn(probe_encoders_listing);
         let filters = scope.spawn(probe_filters_listing);
-        let gpu = scope.spawn(gpu_check);
+        let gpu = scope.spawn(probe_gpu_adapter);
         let voice_tools = scope.spawn(|| (speech_check(), transcribe_check()));
         let ffmpeg = ffmpeg.join().unwrap_or(None);
         let ffprobe = ffprobe.join().unwrap_or(None);
         let encoders = encoders.join().unwrap_or_default();
         let filters = filters.join().unwrap_or_default();
-        let gpu = gpu.join().unwrap_or_else(|_| Check::new("gpu", Status::Warn, "GPU probe panicked"));
+        let gpu_result = gpu.join().unwrap_or_else(|_| Err("GPU probe panicked".to_owned()));
         let (speech, transcribe) = voice_tools.join().unwrap_or_else(|_| {
             (
                 Check::new("speech", Status::Warn, "speech probe panicked"),
                 Check::new("transcribe", Status::Warn, "transcribe probe panicked"),
             )
         });
-        (ffmpeg, ffprobe, encoders, filters, gpu, speech, transcribe)
+        (ffmpeg, ffprobe, encoders, filters, gpu_result, speech, transcribe)
     });
+    let discrete_vulkan = cfg!(any(target_os = "linux", target_os = "windows"))
+        && gpu_result.as_ref().is_ok_and(|info| info.device_type == "discrete" && info.backend == "vulkan");
+    let gpu = gpu_check_from(gpu_result);
     let encoders = if ffmpeg.is_some() {
         encoders_summary(&encoders_listing)
     } else {
@@ -100,7 +103,7 @@ pub(crate) fn run() -> Vec<Check> {
         native_check(),
         fonts_check(),
         gpu,
-        painters_check(),
+        painters_check(discrete_vulkan),
         speech,
         transcribe,
     ]
@@ -352,10 +355,6 @@ fn probe_gpu_adapter() -> Result<GpuAdapterInfo, String> {
     Err(last)
 }
 
-fn gpu_check() -> Check {
-    gpu_check_from(probe_gpu_adapter())
-}
-
 fn gpu_check_from(result: Result<GpuAdapterInfo, String>) -> Check {
     match result {
         Ok(info) => {
@@ -396,11 +395,12 @@ fn transcribe_check() -> Check {
     }
 }
 
-fn painters_check() -> Check {
+fn painters_check(discrete_vulkan: bool) -> Check {
     let cores = thread::available_parallelism().map_or(1, usize::from);
     let sw = (cores * 3 / 4).clamp(1, 12);
     let light = cores.saturating_sub(2).clamp(1, 16);
-    let gpu = cores.clamp(1, 4);
+    let gpu_cap = if discrete_vulkan && cores >= 10 { (cores * 2 / 3).clamp(4, 8) } else { 4 };
+    let gpu = cores.clamp(1, gpu_cap);
     Check::new(
         "painters",
         Status::Ok,
