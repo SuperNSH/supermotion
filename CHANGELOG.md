@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - `supermotion`: a render with a missing `<Audio src>` file returns the error instead of sometimes hanging; a paint worker that finds the frame pump stopped now stops the other paint workers too.
+- `supermotion-3d`: the GPU renderer follows `renderOrder` between see-through and custom-shader meshes, as the CPU renderer does for see-through ones, instead of sorting them by distance alone; **pixels change** on the GPU for scenes that set `renderOrder` on them.
 
 ## [0.2.3] - 2026-12-31
 

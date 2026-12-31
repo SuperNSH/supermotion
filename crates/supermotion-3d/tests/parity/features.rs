@@ -668,3 +668,31 @@ fn the_outline_is_the_same_line_on_both_renderers() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn render_order_outranks_distance_between_see_through_meshes_on_both_renderers() -> Result<()> {
+    let sheet = |z: f32, color: Vec4, order: i32| -> Result<Object> {
+        let mut material = unlit(color);
+        material.alpha_mode = AlphaMode::Blend;
+        material.set_render_order(order);
+        mesh("plane", &[1.2, 1.2], Mat4::from_translation(Vec3::new(0.0, 0.0, z)), material)
+    };
+    let red = Vec4::new(1.0, 0.0, 0.0, 0.8);
+    let blue = Vec4::new(0.0, 0.0, 1.0, 0.8);
+    for (near_order, far_order, near_on_top) in [(0, 0, true), (0, 1, false), (-1, 0, false), (1, 0, true)] {
+        for near_first in [true, false] {
+            let mut objects = vec![sheet(0.5, red, near_order)?, sheet(-0.5, blue, far_order)?];
+            if !near_first {
+                objects.reverse();
+            }
+            let what = format!("near {near_order}, far {far_order}, near listed first {near_first}");
+            let images = both(&front_scene(objects), SIZE)?;
+            for (name, image) in &images {
+                let [red, _, blue, _] = pixel(image, 60, 60);
+                assert_eq!(red > blue, near_on_top, "{name} {what}: red {red}, blue {blue}");
+            }
+            assert_alike(&images, &what, 40.0);
+        }
+    }
+    Ok(())
+}

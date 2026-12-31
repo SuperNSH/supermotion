@@ -9,8 +9,8 @@ use glam::{Mat4, Vec3, Vec4};
 use graphics_card::device;
 use supermotion_3d::gpu::GpuRenderer;
 use supermotion_3d::{
-    Blending, Bloom, Environment, Fog, Image, Instance, Light, LightKind, MAX_SHADER_BYTES, Material, Object, Result,
-    Scene, ShaderMaterial, ShaderUniformKind, Texture, ToneMapping, primitive, render,
+    AlphaMode, Blending, Bloom, Environment, Fog, Image, Instance, Light, LightKind, MAX_SHADER_BYTES, Material,
+    Object, Result, Scene, ShaderMaterial, ShaderUniformKind, Texture, ToneMapping, primitive, render,
 };
 
 fn base_scene() -> Scene {
@@ -871,6 +871,31 @@ fn a_custom_shader_is_cut_by_the_planes_of_the_scene() -> Result<()> {
         let image = renderer.encode_and_submit(&scene, 64, 64)?.read(&device, &queue)?;
         let kept = [(16, 16), (48, 16), (16, 48), (48, 48)].map(|(x, y)| pixel(&image, x, y)[1] > 200);
         assert_eq!(kept, [false, true, false, false], "{count} lights");
+    }
+    Ok(())
+}
+
+#[test]
+fn render_order_outranks_distance_between_custom_shaders() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    let wgsl = "fn shade_custom(input: CustomInput) -> vec4f { return params.u[0]; }";
+    let sheet = |z: f32, color: Vec4, order: i32| -> Result<Object> {
+        let mut material = mat_with(named_shader(wgsl, 0.0, vec![], &[color]));
+        material.alpha_mode = AlphaMode::Blend;
+        material.set_render_order(order);
+        let mesh = Arc::new(primitive("plane", &[2.0, 2.0])?);
+        Ok(Object::Mesh { mesh, matrix: Mat4::from_translation(Vec3::new(0.0, 0.0, z)), material })
+    };
+    for (far_order, near_on_top) in [(0, true), (1, false)] {
+        let mut scene = base_scene();
+        scene.objects =
+            vec![sheet(0.5, Vec4::new(1.0, 0.0, 0.0, 0.8), 0)?, sheet(-0.5, Vec4::new(0.0, 0.0, 1.0, 0.8), far_order)?];
+        let image = renderer.encode_and_submit(&scene, 64, 64)?.read(&device, &queue)?;
+        let [red, _, blue, _] = pixel(&image, 32, 32);
+        assert_eq!(red > blue, near_on_top, "far renderOrder {far_order}: red {red}, blue {blue}");
     }
     Ok(())
 }
