@@ -1923,13 +1923,26 @@ fn a_render_applies_the_edits_and_matches_the_preview() {
     assert!(mean < 4.0, "frame 5 of the MP4 is far from the preview: mean channel difference {mean}");
     assert!(far < (width * height * 3 / 100) as usize, "{far} channels differ by more than 32");
 
-    let hashes = dir.path().join("hashes.txt");
     let output = dir.path().join("direct.mp4");
     let mut job = RenderJob::new(&entry, &output);
     job.studio = Some((COMPOSITION.to_owned(), EditDocument::from_value(&document, 30.0).expect("the document")));
-    job.frame_hashes = Some(hashes.clone());
     let summary = render(&job, |_| {}).expect("renders");
     assert_eq!(summary.frames, 12);
+    let direct = decode_video_frame(&output, 5, "rgb24");
+    let mut total = 0u64;
+    for (a, b) in direct.iter().zip(&encoded) {
+        total += u64::abs_diff(u64::from(*a), u64::from(*b));
+    }
+    let direct_mean = total as f64 / direct.len() as f64;
+    assert!(direct_mean < 1.0, "the server's MP4 and a direct render agree: mean channel difference {direct_mean}");
+
+    let hashes = dir.path().join("hashes.txt");
+    let hashed_output = dir.path().join("direct-hashed.mp4");
+    let mut hashed_job = RenderJob::new(&entry, &hashed_output);
+    hashed_job.studio =
+        Some((COMPOSITION.to_owned(), EditDocument::from_value(&document, 30.0).expect("the document")));
+    hashed_job.frame_hashes = Some(hashes.clone());
+    assert_eq!(render(&hashed_job, |_| {}).expect("renders").frames, 12);
     let hash_of = |frame: u32| {
         std::fs::read_to_string(&hashes)
             .expect("the hashes")
@@ -1940,12 +1953,6 @@ fn a_render_applies_the_edits_and_matches_the_preview() {
     };
     let digest = blake3::hash(&preview.2).to_hex().to_string();
     assert_eq!(hash_of(5), digest, "the render pipeline paints frame 5 exactly as the preview");
-    let direct = decode_video_frame(&output, 5, "rgb24");
-    let mut total = 0u64;
-    for (a, b) in direct.iter().zip(&encoded) {
-        total += u64::abs_diff(u64::from(*a), u64::from(*b));
-    }
-    assert!((total as f64 / direct.len() as f64) < 1.0, "the server's MP4 and a direct render agree");
 
     let frames = dir.path().join("frames");
     let mut job = FramesJob::new(&entry, &frames);
