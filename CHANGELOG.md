@@ -2,8 +2,16 @@
 
 ## [Unreleased]
 
+## [0.2.4] - 2027-01-01
+
 - `supermotion`: a render with a missing `<Audio src>` file returns the error instead of sometimes hanging; a paint worker that finds the frame pump stopped now stops the other paint workers too.
 - `supermotion-3d`: the GPU renderer follows `renderOrder` between see-through and custom-shader meshes, as the CPU renderer does for see-through ones, instead of sorting them by distance alone; **pixels change** on the GPU for scenes that set `renderOrder` on them.
+- `nsh-render`: a GPU render with several paint workers no longer stops now and then with `the YUV frame was never mapped`.
+- `supermotion`, `supermotion-3d`: paint workers wait less for each other in 3D scenes whose textures change every frame, such as an animated `svgTexture`. Mip levels are built, and nested scenes are read back, outside the GPU locks, and a `CustomMesh3D` that stays the same between frames is uploaded once. So is an image map with `repeat`, `offset`, `rotation`, `wrap`, `filter` or a data map such as `normalMap`, which was prepared again on every frame. Pixels do not change.
+- `supermotion`, `supermotion-3d`: on Vulkan a 3D scene holds the shared queue lock only while it submits, not while it prepares, uploads and records. `GpuRenderer::with_submit_guard` takes the lock to use. Pixels do not change.
+- `nsh-render`, `nsh-media`, `supermotion`: on Vulkan a paint worker that sends 4:2:0 frames to ffmpeg starts the next frame while the GPU finishes the last one, through `Painter::paint_yuv_deferred` and `Frame::unread`. Frames with motion blur are still read back at once. Pixels do not change.
+- `supermotion`, `supermotion-3d`: an `Extrude3D` outline and any 3D list over 1 KB is sent to the renderer once and kept, instead of being written into the scene text and parsed again on every frame. Parallel drivers share one set of 3D assets. Pixels do not change.
+- `supermotion`: on Linux and Windows with a discrete Vulkan GPU, the default number of GPU paint workers is two thirds of the logical cores, from 4 to 8, on machines with 10 or more. It was 4 below 16 cores on Linux, and 4 on Windows. `--concurrency` still sets it.
 
 ## [0.2.3] - 2026-12-31
 

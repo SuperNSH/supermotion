@@ -1,4 +1,5 @@
 use std::io::Cursor;
+use std::mem::MaybeUninit;
 use std::sync::{Arc, OnceLock};
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
@@ -873,64 +874,291 @@ fn encode_rgba8(texels: &[Vec4], linear: bool) -> Arc<[u8]> {
     Arc::from(encoded)
 }
 
-fn downsample_mip_rgba8(src: &[u8], src_w: u32, src_h: u32, linear: bool, normal_map: bool) -> (u32, u32, Arc<[u8]>) {
-    let dst_w = (src_w / 2).max(1);
-    let dst_h = (src_h / 2).max(1);
-    let lut = srgb_u8_to_linear_lut();
-    let mut dst = Vec::with_capacity((dst_w * dst_h * 4) as usize);
-    let read_chan = |byte: u8| if linear { f32::from(byte) / 255.0 } else { lut[usize::from(byte)] };
-    let write_chan = |value: f32| {
-        let clamped = value.clamp(0.0, 1.0);
-        let encoded = if linear { clamped } else { linear_to_srgb(clamped) };
-        (encoded * 255.0).round() as u8
-    };
-    for oy in 0..dst_h {
-        let sy0 = oy * 2;
-        let sy1 = (sy0 + 1).min(src_h - 1);
-        for ox in 0..dst_w {
-            let sx0 = ox * 2;
-            let sx1 = (sx0 + 1).min(src_w - 1);
-            let coords = [(sx0, sy0), (sx1, sy0), (sx0, sy1), (sx1, sy1)];
-            if normal_map {
-                let mut sum_n = Vec3::ZERO;
-                let mut sum_a = 0.0f32;
-                for (sx, sy) in coords {
-                    let i = ((sy * src_w + sx) * 4) as usize;
-                    sum_n += Vec3::new(
-                        f32::from(src[i]) / 255.0 * 2.0 - 1.0,
-                        f32::from(src[i + 1]) / 255.0 * 2.0 - 1.0,
-                        f32::from(src[i + 2]) / 255.0 * 2.0 - 1.0,
-                    );
-                    sum_a += f32::from(src[i + 3]) / 255.0;
+const DIV_255_LUT: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = (i as f32) / 255.0;
+        i += 1;
+    }
+    lut
+};
+
+const NORM_LUT: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = (i as f32) / 255.0 * 2.0 - 1.0;
+        i += 1;
+    }
+    lut
+};
+
+struct LinearToSrgbU8Lut {
+    thresholds: [f32; 256],
+    bucket_base: [u8; Self::BUCKET_COUNT],
+}
+
+impl LinearToSrgbU8Lut {
+    // why: 2^-13 is below the 0->1 sRGB rounding threshold (~1.52e-4), and 8 mantissa bits per exponent leave at most one threshold per bucket.
+    const BASE_BITS: u32 = 0x3900_0000;
+    const ONE_BITS: u32 = 0x3F80_0000;
+    const SHIFT: u32 = 15;
+    const BUCKET_COUNT: usize = ((Self::ONE_BITS - Self::BASE_BITS) >> Self::SHIFT) as usize + 1;
+
+    fn get() -> &'static Self {
+        static LUT: OnceLock<LinearToSrgbU8Lut> = OnceLock::new();
+        LUT.get_or_init(Self::build)
+    }
+
+    fn build() -> Self {
+        let exact = |v: f32| (linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8;
+        let mut thresholds = [f32::NAN; 256];
+        for (k, slot) in thresholds.iter_mut().take(255).enumerate() {
+            let target = k as u8;
+            let mut lo = 0u32;
+            let mut hi = Self::ONE_BITS;
+            while lo < hi {
+                let mid = lo.midpoint(hi);
+                if exact(f32::from_bits(mid)) > target {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
                 }
-                let n = sum_n.normalize_or(Vec3::Z);
-                dst.extend([
-                    ((n.x * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
-                    ((n.y * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
-                    ((n.z * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
-                    ((sum_a * 0.25).clamp(0.0, 1.0) * 255.0).round() as u8,
-                ]);
-            } else {
-                let mut sum_rgb = Vec3::ZERO;
-                let mut sum_a = 0.0f32;
-                for (sx, sy) in coords {
-                    let i = ((sy * src_w + sx) * 4) as usize;
-                    let a = f32::from(src[i + 3]) / 255.0;
-                    sum_rgb += Vec3::new(read_chan(src[i]), read_chan(src[i + 1]), read_chan(src[i + 2])) * a;
-                    sum_a += a;
-                }
-                let avg_a = sum_a * 0.25;
-                let rgb = if sum_a > 1e-6 { sum_rgb / sum_a } else { Vec3::ZERO };
-                dst.extend([
-                    write_chan(rgb.x),
-                    write_chan(rgb.y),
-                    write_chan(rgb.z),
-                    (avg_a.clamp(0.0, 1.0) * 255.0).round() as u8,
-                ]);
+            }
+            *slot = f32::from_bits(lo);
+        }
+        let mut bucket_base = [0u8; Self::BUCKET_COUNT];
+        for (b, slot) in bucket_base.iter_mut().enumerate() {
+            let bits = Self::BASE_BITS + ((b as u32) << Self::SHIFT);
+            *slot = exact(f32::from_bits(bits));
+        }
+        Self { thresholds, bucket_base }
+    }
+
+    #[inline(always)]
+    fn encode(&self, value: f32) -> u8 {
+        let v = if value > 0.0 { value } else { 0.0 };
+        let clamped = v.to_bits().clamp(Self::BASE_BITS, Self::ONE_BITS);
+        let idx = ((clamped - Self::BASE_BITS) >> Self::SHIFT) as usize;
+        let base = self.bucket_base[idx];
+        base + u8::from(v >= self.thresholds[usize::from(base)])
+    }
+}
+
+#[inline(always)]
+fn write_rgba_uninit(out: &mut [MaybeUninit<u8>; 4], rgba: [u8; 4]) {
+    out[0].write(rgba[0]);
+    out[1].write(rgba[1]);
+    out[2].write(rgba[2]);
+    out[3].write(rgba[3]);
+}
+
+#[inline(always)]
+fn downsample_srgb_quad(
+    p0: [u8; 4],
+    p1: [u8; 4],
+    p2: [u8; 4],
+    p3: [u8; 4],
+    srgb_lut: &[f32; 256],
+    enc: &LinearToSrgbU8Lut,
+) -> [u8; 4] {
+    let (a0, a1, a2, a3) = (p0[3], p1[3], p2[3], p3[3]);
+    if (a0 & a1 & a2 & a3) == 255 {
+        if p0 == p1 && p0 == p2 && p0 == p3 {
+            return p0;
+        }
+        let r = (((srgb_lut[usize::from(p0[0])] + srgb_lut[usize::from(p1[0])]) + srgb_lut[usize::from(p2[0])])
+            + srgb_lut[usize::from(p3[0])])
+            * 0.25;
+        let g = (((srgb_lut[usize::from(p0[1])] + srgb_lut[usize::from(p1[1])]) + srgb_lut[usize::from(p2[1])])
+            + srgb_lut[usize::from(p3[1])])
+            * 0.25;
+        let b = (((srgb_lut[usize::from(p0[2])] + srgb_lut[usize::from(p1[2])]) + srgb_lut[usize::from(p2[2])])
+            + srgb_lut[usize::from(p3[2])])
+            * 0.25;
+        return [enc.encode(r), enc.encode(g), enc.encode(b), 255];
+    }
+    if (a0 | a1 | a2 | a3) == 0 {
+        return [0, 0, 0, 0];
+    }
+    let fa0 = DIV_255_LUT[usize::from(a0)];
+    let fa1 = DIV_255_LUT[usize::from(a1)];
+    let fa2 = DIV_255_LUT[usize::from(a2)];
+    let fa3 = DIV_255_LUT[usize::from(a3)];
+    let sum_a = ((fa0 + fa1) + fa2) + fa3;
+    let a_out = ((sum_a * 0.25).clamp(0.0, 1.0) * 255.0).round() as u8;
+    if sum_a > 1e-6 {
+        let sum_r = ((srgb_lut[usize::from(p0[0])] * fa0 + srgb_lut[usize::from(p1[0])] * fa1)
+            + srgb_lut[usize::from(p2[0])] * fa2)
+            + srgb_lut[usize::from(p3[0])] * fa3;
+        let sum_g = ((srgb_lut[usize::from(p0[1])] * fa0 + srgb_lut[usize::from(p1[1])] * fa1)
+            + srgb_lut[usize::from(p2[1])] * fa2)
+            + srgb_lut[usize::from(p3[1])] * fa3;
+        let sum_b = ((srgb_lut[usize::from(p0[2])] * fa0 + srgb_lut[usize::from(p1[2])] * fa1)
+            + srgb_lut[usize::from(p2[2])] * fa2)
+            + srgb_lut[usize::from(p3[2])] * fa3;
+        [enc.encode(sum_r / sum_a), enc.encode(sum_g / sum_a), enc.encode(sum_b / sum_a), a_out]
+    } else {
+        [0, 0, 0, a_out]
+    }
+}
+
+#[inline(always)]
+fn downsample_linear_quad(p0: [u8; 4], p1: [u8; 4], p2: [u8; 4], p3: [u8; 4]) -> [u8; 4] {
+    let (a0, a1, a2, a3) = (p0[3], p1[3], p2[3], p3[3]);
+    if (a0 & a1 & a2 & a3) == 255 {
+        if p0 == p1 && p0 == p2 && p0 == p3 {
+            return p0;
+        }
+        let r = (((DIV_255_LUT[usize::from(p0[0])] + DIV_255_LUT[usize::from(p1[0])])
+            + DIV_255_LUT[usize::from(p2[0])])
+            + DIV_255_LUT[usize::from(p3[0])])
+            * 0.25;
+        let g = (((DIV_255_LUT[usize::from(p0[1])] + DIV_255_LUT[usize::from(p1[1])])
+            + DIV_255_LUT[usize::from(p2[1])])
+            + DIV_255_LUT[usize::from(p3[1])])
+            * 0.25;
+        let b = (((DIV_255_LUT[usize::from(p0[2])] + DIV_255_LUT[usize::from(p1[2])])
+            + DIV_255_LUT[usize::from(p2[2])])
+            + DIV_255_LUT[usize::from(p3[2])])
+            * 0.25;
+        return [
+            (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            255,
+        ];
+    }
+    if (a0 | a1 | a2 | a3) == 0 {
+        return [0, 0, 0, 0];
+    }
+    let fa0 = DIV_255_LUT[usize::from(a0)];
+    let fa1 = DIV_255_LUT[usize::from(a1)];
+    let fa2 = DIV_255_LUT[usize::from(a2)];
+    let fa3 = DIV_255_LUT[usize::from(a3)];
+    let sum_a = ((fa0 + fa1) + fa2) + fa3;
+    let a_out = ((sum_a * 0.25).clamp(0.0, 1.0) * 255.0).round() as u8;
+    if sum_a > 1e-6 {
+        let sum_r = ((DIV_255_LUT[usize::from(p0[0])] * fa0 + DIV_255_LUT[usize::from(p1[0])] * fa1)
+            + DIV_255_LUT[usize::from(p2[0])] * fa2)
+            + DIV_255_LUT[usize::from(p3[0])] * fa3;
+        let sum_g = ((DIV_255_LUT[usize::from(p0[1])] * fa0 + DIV_255_LUT[usize::from(p1[1])] * fa1)
+            + DIV_255_LUT[usize::from(p2[1])] * fa2)
+            + DIV_255_LUT[usize::from(p3[1])] * fa3;
+        let sum_b = ((DIV_255_LUT[usize::from(p0[2])] * fa0 + DIV_255_LUT[usize::from(p1[2])] * fa1)
+            + DIV_255_LUT[usize::from(p2[2])] * fa2)
+            + DIV_255_LUT[usize::from(p3[2])] * fa3;
+        [
+            ((sum_r / sum_a).clamp(0.0, 1.0) * 255.0).round() as u8,
+            ((sum_g / sum_a).clamp(0.0, 1.0) * 255.0).round() as u8,
+            ((sum_b / sum_a).clamp(0.0, 1.0) * 255.0).round() as u8,
+            a_out,
+        ]
+    } else {
+        [0, 0, 0, a_out]
+    }
+}
+
+#[inline(always)]
+fn downsample_normal_quad(p0: [u8; 4], p1: [u8; 4], p2: [u8; 4], p3: [u8; 4]) -> [u8; 4] {
+    let sum_x = ((NORM_LUT[usize::from(p0[0])] + NORM_LUT[usize::from(p1[0])]) + NORM_LUT[usize::from(p2[0])])
+        + NORM_LUT[usize::from(p3[0])];
+    let sum_y = ((NORM_LUT[usize::from(p0[1])] + NORM_LUT[usize::from(p1[1])]) + NORM_LUT[usize::from(p2[1])])
+        + NORM_LUT[usize::from(p3[1])];
+    let sum_z = ((NORM_LUT[usize::from(p0[2])] + NORM_LUT[usize::from(p1[2])]) + NORM_LUT[usize::from(p2[2])])
+        + NORM_LUT[usize::from(p3[2])];
+    let sum_a = ((DIV_255_LUT[usize::from(p0[3])] + DIV_255_LUT[usize::from(p1[3])]) + DIV_255_LUT[usize::from(p2[3])])
+        + DIV_255_LUT[usize::from(p3[3])];
+    let n = Vec3::new(sum_x, sum_y, sum_z).normalize_or(Vec3::Z);
+    [
+        ((n.x * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((n.y * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((n.z * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((sum_a * 0.25).clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+fn downsample_rows(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    dst_pixels: &mut [[MaybeUninit<u8>; 4]],
+    mut quad: impl FnMut([u8; 4], [u8; 4], [u8; 4], [u8; 4]) -> [u8; 4],
+) {
+    if src_w >= 2 && src_h >= 2 {
+        let dw = dst_w as usize;
+        let dh = dst_h as usize;
+        let src_row_bytes = src_w as usize * 4;
+        let pair_bytes = dw * 8;
+        for (oy, dst_row) in dst_pixels.chunks_exact_mut(dw).take(dh).enumerate() {
+            let row0_start = oy * 2 * src_row_bytes;
+            let row1_start = (oy * 2 + 1) * src_row_bytes;
+            let row0 = src[row0_start..row0_start + pair_bytes].as_chunks::<8>().0;
+            let row1 = src[row1_start..row1_start + pair_bytes].as_chunks::<8>().0;
+            for (out, (top, bot)) in dst_row.iter_mut().zip(row0.iter().zip(row1)) {
+                let p0 = [top[0], top[1], top[2], top[3]];
+                let p1 = [top[4], top[5], top[6], top[7]];
+                let p2 = [bot[0], bot[1], bot[2], bot[3]];
+                let p3 = [bot[4], bot[5], bot[6], bot[7]];
+                write_rgba_uninit(out, quad(p0, p1, p2, p3));
+            }
+        }
+    } else {
+        let pixel_at = |sx: u32, sy: u32| -> [u8; 4] {
+            let i = ((sy * src_w + sx) * 4) as usize;
+            [src[i], src[i + 1], src[i + 2], src[i + 3]]
+        };
+        for oy in 0..dst_h {
+            let sy0 = oy * 2;
+            let sy1 = (sy0 + 1).min(src_h - 1);
+            for ox in 0..dst_w {
+                let sx0 = ox * 2;
+                let sx1 = (sx0 + 1).min(src_w - 1);
+                let out = &mut dst_pixels[(oy * dst_w + ox) as usize];
+                write_rgba_uninit(
+                    out,
+                    quad(pixel_at(sx0, sy0), pixel_at(sx1, sy0), pixel_at(sx0, sy1), pixel_at(sx1, sy1)),
+                );
             }
         }
     }
-    (dst_w, dst_h, Arc::from(dst))
+}
+
+fn downsample_mip_rgba8(src: &[u8], src_w: u32, src_h: u32, linear: bool, normal_map: bool) -> (u32, u32, Arc<[u8]>) {
+    let dst_w = (src_w / 2).max(1);
+    let dst_h = (src_h / 2).max(1);
+    let mut dst = Arc::<[u8]>::new_uninit_slice(dst_w as usize * dst_h as usize * 4);
+    {
+        let uninit = Arc::get_mut(&mut dst).expect("fresh Arc is unique");
+        let dst_pixels = uninit.as_chunks_mut::<4>().0;
+        if normal_map {
+            downsample_rows(src, src_w, src_h, dst_w, dst_h, dst_pixels, downsample_normal_quad);
+        } else if linear {
+            downsample_rows(src, src_w, src_h, dst_w, dst_h, dst_pixels, downsample_linear_quad);
+        } else {
+            let srgb_lut = srgb_u8_to_linear_lut();
+            let enc = LinearToSrgbU8Lut::get();
+            downsample_rows(src, src_w, src_h, dst_w, dst_h, dst_pixels, |p0, p1, p2, p3| {
+                downsample_srgb_quad(p0, p1, p2, p3, srgb_lut, enc)
+            });
+        }
+    }
+    // SAFETY: downsample_rows writes every element of dst_pixels, covering all dst_w * dst_h * 4 bytes.
+    let dst = unsafe { dst.assume_init() };
+    (dst_w, dst_h, dst)
+}
+
+fn rgba_has_alpha(rgba: &[u8]) -> bool {
+    let (chunks, rest) = rgba.as_chunks::<16>();
+    for chunk in chunks {
+        if (chunk[3] & chunk[7] & chunk[11] & chunk[15]) < 255 {
+            return true;
+        }
+    }
+    rest.as_chunks::<4>().0.iter().any(|texel| texel[3] < 255)
 }
 
 fn ktx2_mips_from_vec(mips: Vec<(u32, u32, Vec<u8>)>) -> Option<Ktx2Mips> {
@@ -985,6 +1213,11 @@ impl Texture {
         if self.use_mipmaps() && self.filter == TextureFilter::Linear { self.anisotropy.clamp(1, 16) } else { 1 }
     }
 
+    pub fn mips_ready(&self, normal_map: bool) -> bool {
+        let cache = if normal_map { &self.normal_mips } else { &self.color_mips };
+        cache.get().is_some()
+    }
+
     pub(crate) fn mip_chain(&self, normal_map: bool) -> Arc<[MipLevel]> {
         let level0 = || self.raw_rgba8.as_ref().map_or_else(|| encode_rgba8(self.texels(), self.linear), Arc::clone);
         if !self.use_mipmaps() || (self.width <= 1 && self.height <= 1) {
@@ -1036,12 +1269,20 @@ impl Texture {
         Self::from_srgb_rgba8_owned(width, height, rgba.to_vec())
     }
 
-    pub(crate) fn from_srgb_rgba8_owned(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self> {
+    pub fn from_srgb_rgba8_owned(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self> {
         let count = width as usize * height as usize;
         if width == 0 || height == 0 || rgba.len() != count * 4 {
             return Err(Error::new(format!("a texture of {width}x{height} needs {} bytes of RGBA", count * 4)));
         }
-        let has_alpha = rgba.as_chunks::<4>().0.iter().any(|texel| texel[3] < 255);
+        Self::from_srgb_rgba8_arc(width, height, Arc::from(rgba))
+    }
+
+    pub fn from_srgb_rgba8_arc(width: u32, height: u32, rgba: Arc<[u8]>) -> Result<Self> {
+        let count = width as usize * height as usize;
+        if width == 0 || height == 0 || rgba.len() != count * 4 {
+            return Err(Error::new(format!("a texture of {width}x{height} needs {} bytes of RGBA", count * 4)));
+        }
+        let has_alpha = rgba_has_alpha(&rgba);
         Ok(Self {
             width,
             height,
@@ -1057,7 +1298,7 @@ impl Texture {
             flip_y: false,
             anisotropy: 8,
             mipmaps: None,
-            raw_rgba8: Some(Arc::from(rgba)),
+            raw_rgba8: Some(rgba),
             unconverted_rgba8: None,
             ktx2_mips: None,
             texels: Arc::default(),
@@ -1075,12 +1316,12 @@ impl Texture {
         Self::from_linear_rgba8_owned(width, height, rgba.to_vec())
     }
 
-    pub(crate) fn from_linear_rgba8_owned(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self> {
+    pub fn from_linear_rgba8_owned(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self> {
         let count = width as usize * height as usize;
         if width == 0 || height == 0 || rgba.len() != count * 4 {
             return Err(Error::new(format!("a texture of {width}x{height} needs {} bytes of RGBA", count * 4)));
         }
-        let has_alpha = rgba.as_chunks::<4>().0.iter().any(|texel| texel[3] < 255);
+        let has_alpha = rgba_has_alpha(&rgba);
         Ok(Self {
             width,
             height,
@@ -1234,6 +1475,11 @@ impl Texture {
         *self.pixel_digest.get_or_init(|| {
             let mut hasher = blake3::Hasher::new();
             hasher.update(&[u8::from(self.linear)]);
+            for (width, height, bytes) in self.ktx2_mips.iter().flat_map(|mips| mips.iter()) {
+                hasher.update(&width.to_le_bytes());
+                hasher.update(&height.to_le_bytes());
+                hasher.update(bytes);
+            }
             if let Some(raw) = &self.raw_rgba8 {
                 hasher.update(raw);
                 if let Some(unconverted) = &self.unconverted_rgba8 {
@@ -3320,5 +3566,157 @@ mod tests {
         let linear_chain = linear.mip_chain(false);
         assert_eq!(linear_chain.len(), 3);
         assert_eq!(&*linear_chain[1].rgba8, &*authored_l1);
+    }
+
+    #[test]
+    fn linear_to_srgb_u8_lut_matches_exact_formula() {
+        let lut = LinearToSrgbU8Lut::get();
+        let exact = |v: f32| (linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8;
+        for v in [-1.0, -0.0, 0.0, 1.0, 1.0001, 2.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert_eq!(lut.encode(v), exact(v), "special value {v:?}");
+        }
+        for (k, &threshold) in lut.thresholds[..255].iter().enumerate() {
+            let center = threshold.to_bits();
+            for bits in center.saturating_sub(64)..=center.saturating_add(64) {
+                let v = f32::from_bits(bits);
+                assert_eq!(lut.encode(v), exact(v), "threshold {k} bits {bits:#x}");
+            }
+        }
+        for b in 0..LinearToSrgbU8Lut::BUCKET_COUNT {
+            let start = LinearToSrgbU8Lut::BASE_BITS + ((b as u32) << LinearToSrgbU8Lut::SHIFT);
+            let end = (start + (1 << LinearToSrgbU8Lut::SHIFT) - 1).min(LinearToSrgbU8Lut::ONE_BITS);
+            for bits in [start, end] {
+                let v = f32::from_bits(bits);
+                assert_eq!(lut.encode(v), exact(v), "bucket {b} bits {bits:#x}");
+            }
+        }
+        let step = LinearToSrgbU8Lut::ONE_BITS / 262_144;
+        for i in 0..=262_144u32 {
+            let bits = (i * step).min(LinearToSrgbU8Lut::ONE_BITS);
+            let v = f32::from_bits(bits);
+            assert_eq!(lut.encode(v), exact(v), "sweep bits {bits:#x}");
+        }
+        for i in 0..=255u8 {
+            assert_eq!(DIV_255_LUT[usize::from(i)].to_bits(), (f32::from(i) / 255.0).to_bits());
+            assert_eq!(NORM_LUT[usize::from(i)].to_bits(), (f32::from(i) / 255.0 * 2.0 - 1.0).to_bits());
+        }
+    }
+
+    #[test]
+    fn downsample_mip_rgba8_matches_reference_bit_for_bit() {
+        fn reference(src: &[u8], src_w: u32, src_h: u32, linear: bool, normal_map: bool) -> (u32, u32, Vec<u8>) {
+            let dst_w = (src_w / 2).max(1);
+            let dst_h = (src_h / 2).max(1);
+            let lut = srgb_u8_to_linear_lut();
+            let mut dst = Vec::with_capacity((dst_w * dst_h * 4) as usize);
+            let read_chan = |byte: u8| if linear { f32::from(byte) / 255.0 } else { lut[usize::from(byte)] };
+            let write_chan = |value: f32| {
+                let clamped = value.clamp(0.0, 1.0);
+                let encoded = if linear { clamped } else { linear_to_srgb(clamped) };
+                (encoded * 255.0).round() as u8
+            };
+            for oy in 0..dst_h {
+                let sy0 = oy * 2;
+                let sy1 = (sy0 + 1).min(src_h - 1);
+                for ox in 0..dst_w {
+                    let sx0 = ox * 2;
+                    let sx1 = (sx0 + 1).min(src_w - 1);
+                    let coords = [(sx0, sy0), (sx1, sy0), (sx0, sy1), (sx1, sy1)];
+                    if normal_map {
+                        let mut sum_n = Vec3::ZERO;
+                        let mut sum_a = 0.0f32;
+                        for (sx, sy) in coords {
+                            let i = ((sy * src_w + sx) * 4) as usize;
+                            sum_n += Vec3::new(
+                                f32::from(src[i]) / 255.0 * 2.0 - 1.0,
+                                f32::from(src[i + 1]) / 255.0 * 2.0 - 1.0,
+                                f32::from(src[i + 2]) / 255.0 * 2.0 - 1.0,
+                            );
+                            sum_a += f32::from(src[i + 3]) / 255.0;
+                        }
+                        let n = sum_n.normalize_or(Vec3::Z);
+                        dst.extend([
+                            ((n.x * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+                            ((n.y * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+                            ((n.z * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+                            ((sum_a * 0.25).clamp(0.0, 1.0) * 255.0).round() as u8,
+                        ]);
+                    } else {
+                        let mut sum_rgb = Vec3::ZERO;
+                        let mut sum_a = 0.0f32;
+                        for (sx, sy) in coords {
+                            let i = ((sy * src_w + sx) * 4) as usize;
+                            let a = f32::from(src[i + 3]) / 255.0;
+                            sum_rgb += Vec3::new(read_chan(src[i]), read_chan(src[i + 1]), read_chan(src[i + 2])) * a;
+                            sum_a += a;
+                        }
+                        let avg_a = sum_a * 0.25;
+                        let rgb = if sum_a > 1e-6 { sum_rgb / sum_a } else { Vec3::ZERO };
+                        dst.extend([
+                            write_chan(rgb.x),
+                            write_chan(rgb.y),
+                            write_chan(rgb.z),
+                            (avg_a.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        ]);
+                    }
+                }
+            }
+            (dst_w, dst_h, dst)
+        }
+
+        for v in 0..=255u8 {
+            let uniform = [v, 255 - v, v.wrapping_mul(3), 255].repeat(4);
+            for linear in [false, true] {
+                let (gw, gh, got) = downsample_mip_rgba8(&uniform, 2, 2, linear, false);
+                let (ew, eh, exp) = reference(&uniform, 2, 2, linear, false);
+                assert_eq!((gw, gh), (ew, eh));
+                assert_eq!(&*got, exp.as_slice(), "uniform v={v} linear={linear}");
+            }
+        }
+
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_byte = || -> u8 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 56) as u8
+        };
+        for (w, h) in [(16, 10), (7, 5), (5, 3), (2, 1), (1, 2), (1, 5), (5, 1), (1, 1)] {
+            let count = (w * h) as usize;
+            let mut mixed = Vec::with_capacity(count * 4);
+            for idx in 0..count {
+                let pixel = match idx % 7 {
+                    0 => [13, 17, 23, 255],
+                    1 => [0, 0, 0, 0],
+                    2 => [200, 100, 50, 0],
+                    3 => [next_byte(), next_byte(), next_byte(), 255],
+                    4 => [128, 128, 128, 255],
+                    5 => [next_byte(), next_byte(), next_byte(), 1],
+                    _ => [next_byte(), next_byte(), next_byte(), next_byte()],
+                };
+                mixed.extend_from_slice(&pixel);
+            }
+            for (linear, normal_map) in [(false, false), (true, false), (true, true), (false, true)] {
+                let (gw, gh, got) = downsample_mip_rgba8(&mixed, w, h, linear, normal_map);
+                let (ew, eh, exp) = reference(&mixed, w, h, linear, normal_map);
+                assert_eq!((gw, gh), (ew, eh));
+                assert_eq!(&*got, exp.as_slice(), "{w}x{h} linear={linear} normal={normal_map}");
+            }
+        }
+    }
+
+    #[test]
+    fn from_srgb_rgba8_arc_reuses_buffer_and_detects_alpha() {
+        let opaque: Arc<[u8]> = Arc::from([10, 20, 30, 255].repeat(7));
+        let tex = Texture::from_srgb_rgba8_arc(7, 1, Arc::clone(&opaque)).expect("opaque arc texture");
+        assert!(!tex.has_alpha);
+        assert!(Arc::ptr_eq(tex.raw_rgba8.as_ref().expect("raw bytes"), &opaque));
+
+        for alpha_at in [0, 3, 6] {
+            let mut bytes = [10, 20, 30, 255].repeat(7);
+            bytes[alpha_at * 4 + 3] = 254;
+            let tex = Texture::from_srgb_rgba8_arc(7, 1, Arc::from(bytes)).expect("alpha arc texture");
+            assert!(tex.has_alpha, "alpha at pixel {alpha_at}");
+        }
+        assert!(Texture::from_srgb_rgba8_arc(0, 1, Arc::from([])).is_err());
+        assert!(Texture::from_srgb_rgba8_arc(2, 2, Arc::from([255u8; 4])).is_err());
     }
 }

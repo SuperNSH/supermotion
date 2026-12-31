@@ -168,7 +168,16 @@ pub(crate) fn draw_svg_content(
     }
 }
 
-type SvgImageResolver = Box<dyn Fn(&str) -> Option<Vec<u8>>>;
+#[derive(Clone)]
+pub struct SvgImageData(skia_safe::Data);
+
+impl SvgImageData {
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        Self(skia_safe::Data::new_with_owner(bytes))
+    }
+}
+
+type SvgImageResolver = Box<dyn Fn(&str) -> Option<skia_safe::Data>>;
 
 struct SvgResourceProvider {
     font_mgr: FontMgr,
@@ -188,8 +197,8 @@ impl skia_safe::resources::ResourceProvider for SvgResourceProvider {
         } else {
             format!("{resource_path}/{resource_name}")
         };
-        if let Some(bytes) = (self.resolve_image)(&href) {
-            return Some(skia_safe::Data::new_copy(&bytes));
+        if let Some(data) = (self.resolve_image)(&href) {
+            return Some(data);
         }
         // why: skia-safe's data URI reader indexes past the end when there is no comma, and a panic cannot cross Skia.
         if !resource_name.contains(',') {
@@ -277,9 +286,9 @@ fn normalize_svg_image_hrefs(svg: &[u8]) -> std::borrow::Cow<'_, [u8]> {
             i = tag_end;
             continue;
         }
-        let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        let next = bytes[i + 1..].iter().position(|&b| b == b'<').map_or(bytes.len(), |pos| i + 1 + pos);
+        out.push_str(&text[i..next]);
+        i = next;
     }
     if !changed {
         return std::borrow::Cow::Borrowed(svg);
@@ -381,13 +390,58 @@ fn rewrite_image_tag_href(tag: &str) -> String {
     out
 }
 
-pub fn rasterize_svg(
+fn row_needs_unpremul(row: &[u8]) -> bool {
+    let (chunks, rest) = row.as_chunks::<16>();
+    let mut all_opaque = 0xFFu8;
+    for chunk in chunks {
+        all_opaque &= chunk[3] & chunk[7] & chunk[11] & chunk[15];
+    }
+    for pixel in rest.as_chunks::<4>().0 {
+        all_opaque &= pixel[3];
+    }
+    if all_opaque == 0xFF {
+        return false;
+    }
+    row.as_chunks::<4>().0.iter().any(|&[r, g, b, a]| a != 255 && !(a == 0 && (r | g | b) == 0))
+}
+
+fn unpremul_rgba8_in_place(pixels: &mut [u8], width: u32) {
+    let row_bytes = width as usize * 4;
+    let premul_row = skia_safe::ImageInfo::new(
+        (width as i32, 1),
+        skia_safe::ColorType::RGBA8888,
+        skia_safe::AlphaType::Premul,
+        None,
+    );
+    let unpremul_row = skia_safe::ImageInfo::new(
+        (width as i32, 1),
+        skia_safe::ColorType::RGBA8888,
+        skia_safe::AlphaType::Unpremul,
+        None,
+    );
+    let mut scratch = Vec::new();
+    for row in pixels.chunks_exact_mut(row_bytes) {
+        if !row_needs_unpremul(row) {
+            continue;
+        }
+        if scratch.is_empty() {
+            scratch.resize(row_bytes, 0);
+        }
+        let pixmap = skia_safe::Pixmap::new(&premul_row, row, row_bytes).expect("valid premultiplied RGBA8888 row");
+        let ok = pixmap.read_pixels(&unpremul_row, &mut scratch, row_bytes, (0, 0));
+        debug_assert!(ok);
+        drop(pixmap);
+        row.copy_from_slice(&scratch);
+    }
+}
+
+pub fn rasterize_svg_rgba8(
     svg: &[u8],
     width: u32,
     height: u32,
     fonts: &crate::fonts::FontRegistry,
-    resolve_image: impl Fn(&str) -> Option<Vec<u8>> + 'static,
-) -> Result<Vec<u8>, String> {
+    resolve_image: impl Fn(&str) -> Option<SvgImageData> + 'static,
+) -> Result<Arc<[u8]>, String> {
     if width == 0 || height == 0 || width > MAX_SVG_RASTER_SIDE || height > MAX_SVG_RASTER_SIDE {
         return Err(format!("SVG texture dimensions must be from 1 to {MAX_SVG_RASTER_SIDE}, not {width}x{height}"));
     }
@@ -397,7 +451,7 @@ pub fn rasterize_svg(
     let normalized = name_font_in_svg(&normalized, fonts.emoji_family().as_deref());
     let provider = SvgResourceProvider {
         font_mgr: fonts.svg_font_mgr_for(normalized.as_ref()),
-        resolve_image: Box::new(resolve_image),
+        resolve_image: Box::new(move |href| resolve_image(href).map(|data| data.0)),
     };
     let mut dom = svg::Dom::from_bytes(normalized.as_ref(), provider)
         .map_err(|_| "SVG texture is not a valid SVG document".to_owned())?;
@@ -408,25 +462,40 @@ pub fn rasterize_svg(
         skia_safe::AlphaType::Premul,
         None,
     );
-    let mut surface = skia_safe::surfaces::raster(&info, None, None)
-        .ok_or_else(|| "could not allocate surface for SVG texture".to_owned())?;
-    let canvas = surface.canvas();
-    canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
-    if intrinsic.width.is_finite() && intrinsic.height.is_finite() && intrinsic.width > 0.0 && intrinsic.height > 0.0 {
-        canvas.scale((width as f32 / intrinsic.width, height as f32 / intrinsic.height));
-    } else {
-        dom.set_container_size((width as f32, height as f32));
+    let row_bytes = width as usize * 4;
+    let byte_len = row_bytes * height as usize;
+    // SAFETY: new_zeroed_slice initializes every byte to 0, which is valid u8 and transparent Premul RGBA8888.
+    let mut rgba = unsafe { Arc::<[u8]>::new_zeroed_slice(byte_len).assume_init() };
+    {
+        let pixels = Arc::get_mut(&mut rgba).expect("fresh Arc is unique");
+        let mut surface = skia_safe::surfaces::wrap_pixels(&info, pixels, Some(row_bytes), None)
+            .ok_or_else(|| "could not allocate surface for SVG texture".to_owned())?;
+        let canvas = surface.canvas();
+        if intrinsic.width.is_finite()
+            && intrinsic.height.is_finite()
+            && intrinsic.width > 0.0
+            && intrinsic.height > 0.0
+        {
+            canvas.scale((width as f32 / intrinsic.width, height as f32 / intrinsic.height));
+        } else {
+            dom.set_container_size((width as f32, height as f32));
+        }
+        dom.render(canvas);
     }
-    dom.render(canvas);
-    let unpremul = skia_safe::ImageInfo::new(
-        (width as i32, height as i32),
-        skia_safe::ColorType::RGBA8888,
-        skia_safe::AlphaType::Unpremul,
-        None,
-    );
-    let mut rgba = vec![0u8; width as usize * height as usize * 4];
-    surface.read_pixels(&unpremul, &mut rgba, width as usize * 4, (0, 0));
+    let pixels = Arc::get_mut(&mut rgba).expect("fresh Arc is unique");
+    unpremul_rgba8_in_place(pixels, width);
     Ok(rgba)
+}
+
+pub fn rasterize_svg(
+    svg: &[u8],
+    width: u32,
+    height: u32,
+    fonts: &crate::fonts::FontRegistry,
+    resolve_image: impl Fn(&str) -> Option<Vec<u8>> + 'static,
+) -> Result<Vec<u8>, String> {
+    rasterize_svg_rgba8(svg, width, height, fonts, move |href| resolve_image(href).map(SvgImageData::from_vec))
+        .map(|rgba| rgba.to_vec())
 }
 
 pub(crate) fn draw_canvas(painter: &mut Painter, canvas: &Canvas, item: &CanvasItem) {
@@ -1849,5 +1918,96 @@ mod tests {
         let tall = rasterize_svg(svg, 16, 8193, &fonts, |_| None).expect_err("height > 8192 rejected");
         assert!(wide.contains("8192"), "wide error names limit: {wide}");
         assert!(tall.contains("8192"), "tall error names limit: {tall}");
+    }
+
+    #[test]
+    fn rasterize_svg_rgba8_matches_surface_read_pixels_for_opaque_and_alpha_svgs() {
+        fn reference(svg: &[u8], width: u32, height: u32, fonts: &FontRegistry, embed: Option<Vec<u8>>) -> Vec<u8> {
+            let normalized = normalize_svg_image_hrefs(svg);
+            let normalized = name_font_in_svg(&normalized, fonts.emoji_family().as_deref());
+            let provider = SvgResourceProvider {
+                font_mgr: fonts.svg_font_mgr_for(normalized.as_ref()),
+                resolve_image: Box::new(move |href| {
+                    if href == "embed:tile" { embed.as_deref().map(skia_safe::Data::new_copy) } else { None }
+                }),
+            };
+            let mut dom = svg::Dom::from_bytes(normalized.as_ref(), provider).expect("valid SVG");
+            let intrinsic = dom.root().intrinsic_size();
+            let info = skia_safe::ImageInfo::new(
+                (width as i32, height as i32),
+                skia_safe::ColorType::RGBA8888,
+                skia_safe::AlphaType::Premul,
+                None,
+            );
+            let mut surface = skia_safe::surfaces::raster(&info, None, None).expect("surface");
+            let canvas = surface.canvas();
+            canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
+            if intrinsic.width.is_finite()
+                && intrinsic.height.is_finite()
+                && intrinsic.width > 0.0
+                && intrinsic.height > 0.0
+            {
+                canvas.scale((width as f32 / intrinsic.width, height as f32 / intrinsic.height));
+            } else {
+                dom.set_container_size((width as f32, height as f32));
+            }
+            dom.render(canvas);
+            let unpremul = skia_safe::ImageInfo::new(
+                (width as i32, height as i32),
+                skia_safe::ColorType::RGBA8888,
+                skia_safe::AlphaType::Unpremul,
+                None,
+            );
+            let mut rgba = vec![0u8; width as usize * height as usize * 4];
+            surface.read_pixels(&unpremul, &mut rgba, width as usize * 4, (0, 0));
+            rgba
+        }
+
+        let info =
+            skia_safe::ImageInfo::new((16, 16), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Unpremul, None);
+        let mut tile = Vec::with_capacity(16 * 16 * 4);
+        for y in 0..16u8 {
+            for x in 0..16u8 {
+                let a = x.wrapping_mul(17);
+                tile.extend_from_slice(&[x.wrapping_mul(15), y.wrapping_mul(16), 220, a]);
+            }
+        }
+        let img = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&tile), 16 * 4).unwrap();
+        let png = skia_safe::png_encoder::encode_image(None, &img, &Default::default()).unwrap().as_bytes().to_vec();
+
+        let fonts = FontRegistry::new(false);
+        let cases: &[(&str, &[u8])] = &[
+            (
+                "opaque",
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48" viewBox="0 0 64 48"><rect width="64" height="48" fill="#0d1117"/><rect x="4" y="4" width="56" height="40" rx="6" fill="#161b22"/><image href="embed:tile" x="8" y="8" width="16" height="16"/><text x="28" y="30" font-family="Inter" font-size="14" fill="#e6edf3">a→b</text></svg>"##.as_bytes(),
+            ),
+            (
+                "binary_alpha",
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="37" height="29" viewBox="0 0 37 29"><rect x="4" y="5" width="12" height="10" fill="#2f81f7"/></svg>"##,
+            ),
+            (
+                "partial_alpha",
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48" viewBox="0 0 64 48"><circle cx="24" cy="24" r="18" fill="#ff7b72" opacity="0.43"/><image href="embed:tile" x="32" y="10" width="24" height="24"/></svg>"##,
+            ),
+        ];
+
+        for &(label, svg) in cases {
+            let (w, h) = if label == "binary_alpha" { (37, 29) } else { (64, 48) };
+            let data = SvgImageData::from_vec(png.clone());
+            let got = rasterize_svg_rgba8(svg, w, h, &fonts, move |href| (href == "embed:tile").then(|| data.clone()))
+                .expect("rasterizes");
+            let expected = reference(svg, w, h, &fonts, Some(png.clone()));
+            assert_eq!(&*got, expected.as_slice(), "mismatch for {label}");
+        }
+    }
+
+    #[test]
+    fn normalize_svg_image_hrefs_preserves_multibyte_utf8() {
+        let input = r#"<svg xmlns="http://www.w3.org/2000/svg"><text>svg→3D café</text><image href="embed:cube" x="0" y="0" width="8" height="8"/><text>3D→frame</text></svg>"#;
+        let out = normalize_svg_image_hrefs(input.as_bytes());
+        let text = std::str::from_utf8(out.as_ref()).expect("valid utf8");
+        assert!(text.contains("<text>svg→3D café</text>"), "{text}");
+        assert!(text.contains(r#"<image xlink:href="embed:cube""#), "{text}");
+        assert!(text.contains("<text>3D→frame</text>"), "{text}");
     }
 }

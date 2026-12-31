@@ -72,7 +72,7 @@ pub use gltf_model::{
 };
 pub use grid::{ImageGrid, image_grid};
 pub use ik::{LookAt, Reach};
-pub use json::{Assets, ModelPart, PartNames, SvgEmbed, parse_scene};
+pub use json::{Assets, KeyedOutline, ModelPart, PartNames, SvgEmbed, parse_scene};
 pub use lut::Lut3D;
 pub use mesh_files::load_model_asset_with;
 pub use model::{Bind, ClipInfo, ClipLayer, Cut, ModelAsset, ModelInfo, Posing, RigNode, Selector};

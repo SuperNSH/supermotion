@@ -1,9 +1,8 @@
 use std::collections::VecDeque;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::sync::atomic::AtomicBool;
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, Ordering},
+    mpsc,
 };
 
 use nsh_scene::display::Pixels;
@@ -25,7 +24,7 @@ use crate::{
     gpu_blend::{self, Batch, BlendBuffers},
     gpu_context::{GaneshContext, QueueGuard, QueueSync, SharedGpuContext},
     gpu_filter::{self, FilterAtlas, FilterTile},
-    gpu_yuv::{self, YuvBuffers},
+    gpu_yuv::{self, YuvBuffers, YuvRead},
 };
 
 const RESOURCE_CACHE_BYTES: usize = 512 << 20;
@@ -38,48 +37,32 @@ const DEFERRED_DROP_FRAMES: u64 = 2;
 const MAX_IOSURFACE_CACHE: usize = 16;
 #[cfg(target_os = "macos")]
 const IOSURFACE_CACHE_TTL_FRAMES: u64 = 64;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_ASYNC_IN_FLIGHT_FRAMES: usize = 4;
-pub(crate) const MAP_PENDING: u8 = 0;
-const MAP_READY: u8 = 1;
-const MAP_FAILED: u8 = 2;
 
 pub(crate) fn read_mapped(
     device: &wgpu::Device,
     readback: &wgpu::Buffer,
-    map_state: &Arc<AtomicU8>,
     submission: wgpu::SubmissionIndex,
     label: &str,
     out: &mut [u8],
 ) -> Result<(), String> {
-    let state = Arc::clone(map_state);
-    state.store(MAP_PENDING, Ordering::Release);
+    let (sender, receiver) = mpsc::channel();
     readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-        state.store(if result.is_ok() { MAP_READY } else { MAP_FAILED }, Ordering::Release);
+        let _ = sender.send(result);
     });
     device
         .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
         .map_err(|error| format!("waiting for {label}: {error}"))?;
-    let mut status = map_state.load(Ordering::Acquire);
-    if status == MAP_PENDING {
-        device.poll(wgpu::PollType::Poll).map_err(|error| format!("waiting for {label}: {error}"))?;
-        status = map_state.load(Ordering::Acquire);
-    }
-    if status == MAP_PENDING {
-        device.poll(wgpu::PollType::wait_indefinitely()).map_err(|error| format!("waiting for {label}: {error}"))?;
-        status = map_state.load(Ordering::Acquire);
-    }
-    match status {
-        MAP_READY => {}
-        MAP_FAILED => return Err(format!("mapping {label} failed")),
-        _ => return Err(format!("{label} was never mapped")),
-    }
+    // why: another worker's poll can take this callback and run it after this poll returns, so block until it has run.
+    receiver
+        .recv()
+        .map_err(|_| format!("{label} was never mapped"))?
+        .map_err(|error| format!("mapping {label}: {error}"))?;
     let data = readback.slice(..).get_mapped_range().map_err(|error| format!("reading {label}: {error}"))?;
     out.copy_from_slice(&data);
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct AsyncInFlight {
     submission: wgpu::SubmissionIndex,
     done: Arc<AtomicBool>,
@@ -108,7 +91,6 @@ pub(crate) struct GpuLane {
     ext_yuv: Option<ExternalYuv>,
     #[cfg(target_os = "macos")]
     biplanar_yuv: BiplanarYuv,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async_in_flight: VecDeque<AsyncInFlight>,
     #[cfg(target_os = "macos")]
     metal_fence_buf: Option<wgpu::Buffer>,
@@ -125,6 +107,7 @@ pub(crate) struct GpuLane {
     pending_wgpu_waits: Vec<QueueSync>,
     pending_skia_waits: Vec<QueueSync>,
     gpu_in_flight: bool,
+    reads_reused_textures: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,7 +274,6 @@ impl GpuLane {
             ext_yuv: None,
             #[cfg(target_os = "macos")]
             biplanar_yuv: BiplanarYuv::default(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             async_in_flight: VecDeque::new(),
             #[cfg(target_os = "macos")]
             metal_fence_buf: None,
@@ -308,6 +290,7 @@ impl GpuLane {
             pending_wgpu_waits: Vec::new(),
             pending_skia_waits: Vec::new(),
             gpu_in_flight: false,
+            reads_reused_textures: false,
         })
     }
 
@@ -618,7 +601,6 @@ impl GpuLane {
         Some(submission)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn track_async_submission(
         &mut self,
         submission: wgpu::SubmissionIndex,
@@ -813,6 +795,18 @@ impl GpuLane {
         result
     }
 
+    pub(crate) fn submit_yuv(&mut self, texture: &wgpu::Texture, planar: bool) -> Result<YuvRead, String> {
+        let (read, done) = gpu_yuv::submit(self.shared, &mut self.yuv, texture, planar, &mut self.pending_wgpu_waits)?;
+        self.set_texture_layout(texture, ImageLayout::ShaderReadOnly);
+        if self.reads_reused_textures {
+            self.shared.wait_submission(read.submission())?;
+            self.gpu_in_flight = false;
+        } else {
+            self.track_async_submission(read.submission(), done, vec![texture.clone()]);
+        }
+        Ok(read)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn write_external_nv12(
         &mut self,
@@ -832,7 +826,6 @@ impl GpuLane {
         Ok(submission)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn reclaim_async_entry(&mut self, entry: AsyncInFlight) {
         for texture in entry.pooled {
             if self.pool.len() >= POOLED_TEXTURES {
@@ -851,7 +844,6 @@ impl GpuLane {
         drop(entry._keep_alive);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn reclaim_async_in_flight(&mut self) {
         if self.async_in_flight.is_empty() {
             return;
@@ -1041,21 +1033,20 @@ impl GpuLane {
         if let Some(image) = &borrowed.images[usize::from(premultiplied)] {
             return Some(image.clone());
         }
-        let alpha = if premultiplied { AlphaType::Premul } else { AlphaType::Unpremul };
-        let image = gpu::images::borrow_texture_from(
-            &mut self.context,
-            &borrowed.backend,
-            SurfaceOrigin::TopLeft,
-            ColorType::RGBA8888,
-            alpha,
-            None,
-        )?;
+        let image = borrow_image(&mut self.context, &borrowed.backend, premultiplied)?;
         borrowed.images[usize::from(premultiplied)] = Some(image.clone());
         self.gpu_in_flight = true;
         Some(image)
     }
 
+    pub(crate) fn can_wrap(&mut self, texture: &wgpu::Texture, premultiplied: bool) -> bool {
+        backend_texture(self.shared, texture, self.texture_layout(texture))
+            .is_some_and(|backend| borrow_image(&mut self.context, &backend, premultiplied).is_some())
+    }
+
     pub(crate) fn import_readonly_texture(&mut self, texture: &Arc<wgpu::Texture>) -> Option<Image> {
+        // why: another lane reuses a retired shared texture after two frames, and wgpu does not see Skia's reads of it.
+        self.reads_reused_textures = true;
         let index = match self.borrowed.iter().position(|borrowed| borrowed.readonly && borrowed.texture == **texture) {
             Some(index) => index,
             None => {
@@ -1202,7 +1193,6 @@ impl GpuLane {
             }
             self.pool.push(texture);
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.reclaim_async_in_flight();
         let shader_targets = std::mem::take(&mut self.shader_targets_used);
         for texture in shader_targets {
@@ -1307,6 +1297,7 @@ impl GpuLane {
             self.io_surface_targets.retain(|entry| frame.saturating_sub(entry.used) <= IOSURFACE_CACHE_TTL_FRAMES);
             self.io_surface_planes.retain(|entry| frame.saturating_sub(entry.used) <= IOSURFACE_CACHE_TTL_FRAMES);
         }
+        self.reads_reused_textures = false;
         self.frame += 1;
     }
 
@@ -1359,6 +1350,7 @@ impl GpuLane {
     }
 
     pub(crate) fn prepare_filter_atlas(&mut self, size: (u32, u32)) -> wgpu::Texture {
+        self.reads_reused_textures = true;
         let prev_keys: [Option<u64>; 3] = self
             .filter_atlas
             .as_ref()
@@ -1545,11 +1537,64 @@ fn readonly_handed_back_state(_shared: &SharedGpuContext) -> Option<gpu::Mutable
 }
 
 #[cfg(test)]
+thread_local! {
+    pub(crate) static REFUSE_TO_WRAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn borrow_image(context: &mut gpu::DirectContext, backend: &BackendTexture, premultiplied: bool) -> Option<Image> {
+    #[cfg(test)]
+    if REFUSE_TO_WRAP.get() {
+        return None;
+    }
+    let alpha = if premultiplied { AlphaType::Premul } else { AlphaType::Unpremul };
+    gpu::images::borrow_texture_from(context, backend, SurfaceOrigin::TopLeft, ColorType::RGBA8888, alpha, None)
+}
+
+#[cfg(test)]
 mod tests {
     use std::{sync::mpsc, time::Duration};
 
-    use super::{GpuLane, ImageLayout, LayoutTracker};
+    use super::{GpuLane, ImageLayout, LayoutTracker, read_mapped};
     use crate::SharedGpuContext;
+
+    #[test]
+    fn every_worker_gets_its_frame_when_many_poll_one_device() {
+        const BYTES: u64 = 256;
+        let Ok(shared) = SharedGpuContext::get() else {
+            return;
+        };
+        std::thread::scope(|scope| {
+            for worker in 0..24u8 {
+                scope.spawn(move || {
+                    let buffer = |usage| {
+                        shared.device().create_buffer(&wgpu::BufferDescriptor {
+                            label: None,
+                            size: BYTES,
+                            usage,
+                            mapped_at_creation: false,
+                        })
+                    };
+                    let source = buffer(wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
+                    let readback = buffer(wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+                    let mut out = [0; BYTES as usize];
+                    for turn in 0..2000 {
+                        let expected = [worker.wrapping_add(turn as u8); BYTES as usize];
+                        let submission = {
+                            let _queue = shared.lock_queue();
+                            shared.queue().write_buffer(&source, 0, &expected);
+                            let mut encoder = shared.device().create_command_encoder(&Default::default());
+                            encoder.copy_buffer_to_buffer(&source, 0, &readback, 0, None);
+                            shared.queue().submit([encoder.finish()])
+                        };
+                        read_mapped(shared.device(), &readback, submission, "the frame", &mut out)
+                            .unwrap_or_else(|error| panic!("worker {worker}, turn {turn}: {error}"));
+                        readback.unmap();
+                        assert_eq!(out, expected);
+                    }
+                });
+            }
+        });
+    }
 
     #[test]
     fn layout_tracker_defaults_tracks_general_and_shader_read_only_and_resets_to_color_attachment() {

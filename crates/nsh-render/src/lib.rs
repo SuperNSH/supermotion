@@ -26,7 +26,7 @@ mod svg_motion;
 mod text;
 mod vulkan_icd;
 
-pub use canvas::{rasterize_svg, render_canvas_png, render_canvas_rgba};
+pub use canvas::{SvgImageData, rasterize_svg, rasterize_svg_rgba8, render_canvas_png, render_canvas_rgba};
 pub use data_uri::decode_data_uri;
 pub use emoji::emoji_font_advice;
 pub use error::{RenderError, code};
@@ -37,7 +37,7 @@ pub use gpu_context::VulkanExternalBuffer;
 pub use gpu_context::{GpuAdapterInfo, NO_GANESH, QueueGuard, SharedGpuContext};
 pub use gpu_view::{GPU_VIEW_FRAME, GpuViewTextures, GpuViews};
 pub use gpu_yuv::{
-    DecodeMatrix, DecodeParams, DecodePlaneFormat, DecodeToneMapping, DecodeTransfer, decode_to_rgba,
+    DecodeMatrix, DecodeParams, DecodePlaneFormat, DecodeToneMapping, DecodeTransfer, YuvRead, decode_to_rgba,
     decode_to_rgba_texture,
 };
 pub use images::{ImageStore, StillSvg};

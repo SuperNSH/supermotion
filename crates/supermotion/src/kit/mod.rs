@@ -131,8 +131,15 @@ pub(crate) struct Kit {
 }
 
 impl Kit {
-    pub(crate) fn register(host: &HostChannel, assets: Arc<AssetResolver>) -> Arc<Self> {
-        let three = Arc::new(crate::three::ThreeScenes::new(assets.clone()));
+    pub(crate) fn register(
+        host: &HostChannel,
+        assets: Arc<AssetResolver>,
+        three_assets: Option<Arc<crate::three::SceneAssets>>,
+    ) -> Arc<Self> {
+        let three = Arc::new(match three_assets {
+            Some(scene_assets) => crate::three::ThreeScenes::with_assets(scene_assets),
+            None => crate::three::ThreeScenes::new(assets.clone()),
+        });
         let sksl = Arc::new(crate::sksl::SkslShaders::new(assets.clone()));
         let lottie = Arc::new(crate::lottie::LottieSlots::new(assets.clone()));
         let kit = Arc::new(Self {

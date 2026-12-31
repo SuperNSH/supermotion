@@ -44,7 +44,7 @@ use crate::{
     gpu_context::{SharedGpuContext, paint_text},
     gpu_filter::{self, FilterTile},
     gpu_lane::GpuLane,
-    gpu_yuv,
+    gpu_yuv::{self, YuvRead},
     hash::Fnv,
     images::{Asset, ImageStore, Key},
     layer_cache::{self, Cached, LayerCache, Placement, SharedCached, SharedLayerCache, SharedPixels},
@@ -1034,49 +1034,67 @@ impl Painter {
         if out.len() as u64 != u64::from(width) * u64::from(height) * 3 / 2 {
             return Err(failed);
         }
-        if let Err(error) = self.prepare_frame_inputs(list) {
-            self.end_lane_frame();
-            self.invalidate_prefix_cache();
-            return Err(error);
-        }
-        let texture = {
-            #[cfg(target_os = "macos")]
-            let _metal =
-                if has_dense_canvas(list) { self.lane.as_ref().and_then(GpuLane::lock_metal_canvas) } else { None };
-            let _queue = self.lane_mut().lock_ganesh_queue();
-            let texture = self.lane_mut().shared_texture((width, height));
-            let Some(target) = self.lane_mut().texture_surface(&texture) else {
-                drop(_queue);
-                #[cfg(target_os = "macos")]
-                drop(_metal);
-                self.end_lane_frame();
-                self.invalidate_prefix_cache();
-                return Err(RenderError::surface(width, height));
-            };
-            let drawn = self.draw_list_prepared(list, true, Some(target)).and_then(|mut surface| {
-                let lane = self.lane_mut();
-                if !lane.hand_back_final(&mut surface, &texture) {
-                    return Err(RenderError::readback(width, height));
-                }
-                drop(surface);
-                Ok(())
-            });
-            drop(_queue);
-            #[cfg(target_os = "macos")]
-            drop(_metal);
-            if let Err(error) = drawn {
-                self.end_lane_frame();
-                self.invalidate_prefix_cache();
-                return Err(error);
-            }
-            texture
-        };
+        let texture = self.draw_for_yuv(list, (width, height))?;
         let converted = self.lane_mut().read_yuv(&texture, planar, out).map_err(RenderError::gpu_renderer);
         self.end_lane_frame();
         if converted.is_err() {
             self.invalidate_prefix_cache();
         }
         converted.map(|()| true)
+    }
+
+    pub fn paint_yuv_deferred(&mut self, list: &DisplayList, planar: bool) -> Result<Option<YuvRead>, RenderError> {
+        let width = list.size().width.round().max(1.0) as u32;
+        let height = list.size().height.round().max(1.0) as u32;
+        let on_vulkan = self.lane.as_ref().is_some_and(|lane| lane.shared().backend() == wgpu::Backend::Vulkan);
+        if !on_vulkan || !gpu_yuv::fits(width, height) {
+            return Ok(None);
+        }
+        let texture = self.draw_for_yuv(list, (width, height))?;
+        let submitted = self.lane_mut().submit_yuv(&texture, planar).map_err(RenderError::gpu_renderer);
+        self.end_lane_frame();
+        if submitted.is_err() {
+            self.invalidate_prefix_cache();
+        }
+        submitted.map(Some)
+    }
+
+    fn draw_for_yuv(&mut self, list: &DisplayList, (width, height): (u32, u32)) -> Result<wgpu::Texture, RenderError> {
+        if let Err(error) = self.prepare_frame_inputs(list) {
+            self.end_lane_frame();
+            self.invalidate_prefix_cache();
+            return Err(error);
+        }
+        #[cfg(target_os = "macos")]
+        let _metal =
+            if has_dense_canvas(list) { self.lane.as_ref().and_then(GpuLane::lock_metal_canvas) } else { None };
+        let _queue = self.lane_mut().lock_ganesh_queue();
+        let texture = self.lane_mut().shared_texture((width, height));
+        let Some(target) = self.lane_mut().texture_surface(&texture) else {
+            drop(_queue);
+            #[cfg(target_os = "macos")]
+            drop(_metal);
+            self.end_lane_frame();
+            self.invalidate_prefix_cache();
+            return Err(RenderError::surface(width, height));
+        };
+        let drawn = self.draw_list_prepared(list, true, Some(target)).and_then(|mut surface| {
+            let lane = self.lane_mut();
+            if !lane.hand_back_final(&mut surface, &texture) {
+                return Err(RenderError::readback(width, height));
+            }
+            drop(surface);
+            Ok(())
+        });
+        drop(_queue);
+        #[cfg(target_os = "macos")]
+        drop(_metal);
+        if let Err(error) = drawn {
+            self.end_lane_frame();
+            self.invalidate_prefix_cache();
+            return Err(error);
+        }
+        Ok(texture)
     }
 
     #[cfg(target_os = "linux")]
@@ -1185,14 +1203,20 @@ impl Painter {
             }) {
                 Some((lane, Ok(texture))) => {
                     lane.mark_external_wgpu_texture();
-                    resident.insert(key, texture);
-                }
-                Some((_, Err(message))) => failure = Some(RenderError::gpu_renderer(message)),
-                None => {
-                    if let Err(message) = pixels.rgba.load() {
-                        failure = Some(RenderError::image_decode(&image.key, message));
+                    if lane.can_wrap(&texture, pixels.premultiplied) {
+                        resident.insert(key, texture);
+                        return;
                     }
                 }
+                Some((_, Err(message))) => {
+                    failure = Some(RenderError::gpu_renderer(message));
+                    return;
+                }
+                None => {}
+            }
+            // why: drawing holds a Vulkan queue lock, and making these pixels can redraw a whole 3D scene on the CPU.
+            if let Err(message) = pixels.rgba.load() {
+                failure = Some(RenderError::image_decode(&image.key, message));
             }
         });
         failure.map_or(Ok(()), Err)
@@ -6177,6 +6201,50 @@ mod tests {
     }
 
     #[test]
+    fn yuv_frames_read_after_later_frames_are_drawn_match_frames_read_at_once() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let on_vulkan = gpu.gpu_context().is_some_and(|shared| shared.backend() == wgpu::Backend::Vulkan);
+        let lists: Vec<DisplayList> = (0..8).map(filtered_scene).collect();
+        let expected: Vec<Vec<u8>> = lists
+            .iter()
+            .map(|list| {
+                let mut out = vec![0u8; 160 * 120 * 3 / 2];
+                assert!(gpu.paint_yuv(list, true, &mut out).expect("a YUV paint"));
+                out
+            })
+            .collect();
+        let caches = Painter::new_shared_caches();
+        std::thread::scope(|scope| {
+            for worker in 0..4usize {
+                let (caches, lists, expected) = (&caches, &lists, &expected);
+                scope.spawn(move || {
+                    let check = |(index, read): (usize, YuvRead)| {
+                        let mut out = vec![0u8; expected[index].len()];
+                        read.finish(&mut out).expect("a read");
+                        assert!(out == expected[index], "worker {worker}: frame {index} differs");
+                    };
+                    let mut painter = Painter::with_gpu().expect("a worker's painter");
+                    painter.attach_shared_caches(caches);
+                    let mut unread = VecDeque::new();
+                    for step in 0..lists.len() * 3 {
+                        let index = (step + worker) % lists.len();
+                        let read = painter.paint_yuv_deferred(&lists[index], true).expect("a deferred paint");
+                        assert_eq!(read.is_some(), on_vulkan);
+                        unread.extend(read.map(|read| (index, read)));
+                        if unread.len() > 3 {
+                            unread.remove(1).into_iter().for_each(check);
+                        }
+                    }
+                    drop(painter);
+                    unread.into_iter().rev().for_each(check);
+                });
+            }
+        });
+    }
+
+    #[test]
     fn a_painter_keeps_the_items_it_painted_without_copying_them() {
         let list = filtered_scene(1);
         let mut painter = Painter::new();
@@ -6476,6 +6544,32 @@ mod tests {
         let error = gpu.paint(&resident_image_list(), &mut vec![0u8; 16 * 16 * 4]).expect_err("the paint fails");
         assert_eq!(error.code(), crate::code::GPU_RENDERER);
         assert!(error.to_string().contains("the scene's texture is gone"), "{error}");
+    }
+
+    #[test]
+    fn a_texture_skia_cannot_wrap_is_drawn_from_pixels_made_outside_the_queue_lock() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let shared = gpu.lane_mut().shared();
+        resident(&mut gpu, picture_texture);
+        let made_under_lock = Arc::new(Mutex::new(Vec::new()));
+        let seen = made_under_lock.clone();
+        let mut list = resident_image_list();
+        list.visit_mut(&mut |item| {
+            let DisplayItem::Image(image) = item else { return };
+            let seen = seen.clone();
+            let rgba = scene::PixelBytes::lazy(move || {
+                seen.lock().unwrap().push(shared.holds_any_queue());
+                Ok([10, 200, 30, 255].repeat(16))
+            });
+            image.pixels = Some(Arc::new(Pixels { width: 4, height: 4, rgba, premultiplied: true }));
+        });
+        let mut out = vec![0u8; 16 * 16 * 4];
+        crate::gpu_lane::REFUSE_TO_WRAP.set(true);
+        gpu.paint(&list, &mut out).expect("a paint from the pixels");
+        assert_eq!(*made_under_lock.lock().unwrap(), [false], "made once, with no queue lock held");
+        assert!(out.as_chunks::<4>().0.iter().all(|pixel| *pixel == [10, 200, 30, 255]), "the picture is still drawn");
     }
 
     #[test]

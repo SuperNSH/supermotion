@@ -3,6 +3,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fs::{self, File},
     io::Write,
+    ops::Deref,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
@@ -142,7 +143,7 @@ const TONE_BYTES: usize = 48 + 16 * 5;
 const MAX_TARGETS: usize = 8;
 const MAX_LANES: usize = 16;
 const MAX_POOLED_OUTPUTS: usize = 16;
-const MAX_POOLED_READBACKS: usize = 4;
+const MAX_POOLED_READBACKS: usize = 16;
 const DRAW_GROUPS_CAP: usize = 1024;
 const STAGING_CHUNK_BYTES: u64 = 256 * 1024;
 const DISCRETE_VULKAN_STAGING_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
@@ -182,6 +183,17 @@ pub struct GpuImage {
     pub texture: wgpu::Texture,
     pub width: u32,
     pub height: u32,
+}
+
+pub struct PendingRead {
+    width: u32,
+    height: u32,
+    stride: u32,
+    needed: u64,
+    buffer: wgpu::Buffer,
+    size: u64,
+    submission: wgpu::SubmissionIndex,
+    receiver: mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
 }
 
 impl GpuImage {
@@ -246,9 +258,36 @@ pub fn render_gpu(
     renderer.encode_and_submit(scene, width, height)
 }
 
+pub type SubmitGuard = Arc<dyn Fn(&mut dyn FnMut()) + Send + Sync>;
+
+pub(crate) struct SubmitQueue {
+    queue: wgpu::Queue,
+    guard: Option<SubmitGuard>,
+}
+
+impl SubmitQueue {
+    pub(crate) fn submit(&self, commands: impl IntoIterator<Item = wgpu::CommandBuffer>) -> wgpu::SubmissionIndex {
+        let Some(guard) = &self.guard else {
+            return self.queue.submit(commands);
+        };
+        let mut commands = Some(commands);
+        let mut submission = None;
+        guard(&mut || submission = commands.take().map(|commands| self.queue.submit(commands)));
+        submission.expect("the submit guard runs the submit it is given")
+    }
+}
+
+impl Deref for SubmitQueue {
+    type Target = wgpu::Queue;
+
+    fn deref(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+}
+
 pub struct GpuRenderer {
     device: wgpu::Device,
-    queue: wgpu::Queue,
+    queue: SubmitQueue,
     frame_layout: wgpu::BindGroupLayout,
     shadow_frame_layout: wgpu::BindGroupLayout,
     draw_layout: wgpu::BindGroupLayout,
@@ -887,15 +926,23 @@ struct WorldScene {
 
 impl GpuRenderer {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self> {
+        Self::open(device, queue, None)
+    }
+
+    pub fn with_submit_guard(device: &wgpu::Device, queue: &wgpu::Queue, guard: SubmitGuard) -> Result<Self> {
+        Self::open(device, queue, Some(guard))
+    }
+
+    fn open(device: &wgpu::Device, queue: &wgpu::Queue, guard: Option<SubmitGuard>) -> Result<Self> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let renderer = Self::build(device, queue);
+        let renderer = Self::build(device, queue, guard);
         match pollster::block_on(scope.pop()) {
             Some(error) => Err(Error::new(format!("Scene3D: the GPU refused the 3D pipeline: {error}"))),
             None => Ok(renderer),
         }
     }
 
-    fn build(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+    fn build(device: &wgpu::Device, queue: &wgpu::Queue, guard: Option<SubmitGuard>) -> Self {
         let adapter_info = device.adapter_info();
         let features = device.features();
         // why: DX12 root 32-bit constants shift CBV bindings to space1 and fault on WARP.
@@ -1587,7 +1634,7 @@ impl GpuRenderer {
         });
         let renderer = Self {
             device: device.clone(),
-            queue: queue.clone(),
+            queue: SubmitQueue { queue: queue.clone(), guard },
             frame_layout,
             shadow_frame_layout,
             draw_layout,
@@ -2102,6 +2149,10 @@ impl GpuRenderer {
     }
 
     pub fn read_image(&self, image: &GpuImage) -> Result<Image> {
+        self.finish_read(self.submit_read(image))
+    }
+
+    pub fn submit_read(&self, image: &GpuImage) -> PendingRead {
         let (width, height) = (image.width, image.height);
         let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let needed = u64::from(stride) * u64::from(height);
@@ -2124,6 +2175,11 @@ impl GpuRenderer {
         buffer.slice(..needed).map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
+        PendingRead { width, height, stride, needed, buffer, size, submission, receiver }
+    }
+
+    pub fn finish_read(&self, read: PendingRead) -> Result<Image> {
+        let PendingRead { width, height, stride, needed, buffer, size, submission, receiver } = read;
         self.device
             .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
             .map_err(|error| Error::new(format!("Scene3D: waiting for the GPU image: {error}")))?;
@@ -2192,7 +2248,7 @@ impl GpuRenderer {
     pub fn encode_and_submit(&self, scene: &Scene, width: u32, height: u32) -> Result<GpuImage> {
         if scene.camera.equirect {
             let joined = equirect::render(scene, width, height, |face, side| {
-                self.encode_and_submit(face, side, side)?.read(&self.device, &self.queue)
+                self.read_image(&self.encode_and_submit(face, side, side)?)
             })?;
             return Ok(self.upload(&joined));
         }
@@ -2221,6 +2277,8 @@ impl GpuRenderer {
                         return Ok(None);
                     };
                     let inputs = path::PathTraceInputs { world, materials, scene, lens, size, settings };
+                    // why: an encode reuses the tracer's pooled buffers until its own submit, so a trace must not write them in between.
+                    let _encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
                     tracer.render(&self.device, &self.queue, &inputs).map(Some)
                 })?;
             return Ok(self.upload(&image));
@@ -2234,7 +2292,7 @@ impl GpuRenderer {
         let prepared = self.prepare(scene, (width, height), samples, factor)?;
         let output = self.output(width, height);
         // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
-        let _encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
+        let encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
         let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_back().unwrap_or_default();
         lane.forget_gone_textures();
         lane.bypass_staging_belt = self.bypass_staging_belt;
@@ -2245,6 +2303,8 @@ impl GpuRenderer {
         if lanes.len() < MAX_LANES {
             lanes.push_back(lane);
         }
+        drop(lanes);
+        drop(encoding);
         self.sample_vram_bytes();
         Ok(image)
     }
@@ -2713,7 +2773,7 @@ impl GpuRenderer {
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("supermotion-3d") });
         let source = post.is_some().then(|| lane.post_source(&self.device, (width, height)));
         self.lens_pass().encode(
-            (&self.device, &self.queue),
+            (&self.device, &*self.queue),
             &mut encoder,
             &mut lane.lens_state,
             center,
@@ -4474,20 +4534,13 @@ impl GpuRenderer {
         let frame_group = lane.frame_group(self, has_shadow, shadow_view, point_shadow_view, env_view, &prepared.gobos);
 
         if let (true, Some(set), Some(default_group)) = (has_shadow, &prepared.shadow, &default_group) {
-            lane.write_buffer(
-                &self.device,
-                &self.queue,
-                encoder,
-                self.direct_mappable_ring,
-                &shadow_layer_buffer,
-                &set.bytes,
-            );
             if lane.shadow_layer_keys.len() != set.dir_layers as usize {
                 lane.shadow_layer_keys.resize(set.dir_layers as usize, u64::MAX);
             }
             if lane.point_shadow_layer_keys.len() != set.point_layers as usize {
                 lane.point_shadow_layer_keys.resize(set.point_layers as usize, u64::MAX);
             }
+            let mut wrote_shadow_layers = false;
             for (index, layer) in set.layers.iter().enumerate() {
                 let target_maps = if layer.is_point {
                     point_maps.as_ref().expect("point shadow maps allocated")
@@ -4516,13 +4569,24 @@ impl GpuRenderer {
                     bytemuck::cast_slice(&prepared.instance_floats),
                     &prepared.shader_bytes,
                 );
-                let cached_slot = if layer.is_point {
-                    &mut lane.point_shadow_layer_keys[array_idx]
+                let cached = if layer.is_point {
+                    lane.point_shadow_layer_keys[array_idx]
                 } else {
-                    &mut lane.shadow_layer_keys[array_idx]
+                    lane.shadow_layer_keys[array_idx]
                 };
-                if *cached_slot == key {
+                if cached == key {
                     continue;
+                }
+                if !is_empty && !wrote_shadow_layers {
+                    lane.write_buffer(
+                        &self.device,
+                        &self.queue,
+                        encoder,
+                        self.direct_mappable_ring,
+                        &shadow_layer_buffer,
+                        &set.bytes,
+                    );
+                    wrote_shadow_layers = true;
                 }
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some(if layer.is_point { "supermotion-3d point shadow" } else { "supermotion-3d shadow" }),
@@ -4551,7 +4615,11 @@ impl GpuRenderer {
                         (world_buffer.as_ref(), instance_buffer.as_ref()),
                     );
                 }
-                *cached_slot = key;
+                if layer.is_point {
+                    lane.point_shadow_layer_keys[array_idx] = key;
+                } else {
+                    lane.shadow_layer_keys[array_idx] = key;
+                }
             }
         }
         let mut contact_groups: Vec<wgpu::BindGroup> = Vec::with_capacity(prepared.contacts.len());
@@ -5295,7 +5363,7 @@ impl GpuRenderer {
             } else {
                 sampled_depth.clone()
             };
-            let gpu = (&self.device, &self.queue);
+            let gpu = (&self.device, &*self.queue);
             self.volume_pass().encode(
                 gpu,
                 encoder,
@@ -5508,7 +5576,7 @@ impl GpuRenderer {
             let beams = lane.ray_radiance(&self.device, full_size);
             let env = prepared.env.as_ref().map_or(&self.env_dummy_group, |env| &env.tone_group);
             self.ray_passes().encode(
-                (&self.device, &self.queue),
+                (&self.device, &*self.queue),
                 encoder,
                 &mut lane.ray_state,
                 rays,
@@ -9075,6 +9143,58 @@ fn encoded_rgba8(texture: &Texture) -> Cow<'_, [u8]> {
     }
 }
 
+// why: a mip chain takes tens of ms of CPU time, so callers build it before they take the queue and cache locks.
+pub fn build_mips(scene: &Scene) {
+    if scene.output != Output::Color || scene.traced_path().is_some() {
+        return;
+    }
+    let build = |texture: &Arc<Texture>, normal_map: bool| {
+        if texture.use_mipmaps() && (texture.width > 1 || texture.height > 1) {
+            texture.mip_chain(normal_map);
+        }
+    };
+    let build_shader = |shader: &ShaderMaterial| {
+        for (_, texture) in shader.maps.iter().take(MAX_SHADER_MAPS) {
+            build(texture, false);
+        }
+    };
+    let build_material = |material: &Material| {
+        let second = material.matcap.as_ref().or(material.emissive_map.as_ref());
+        for texture in [material.texture.as_ref(), second, material.roughness_map.as_ref(), material.ao_map.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            build(texture, false);
+        }
+        if let Some(texture) = &material.normal_map {
+            build(texture, true);
+        }
+        if let Some(shader) = &material.shader {
+            build_shader(shader);
+        }
+    };
+    for object in &scene.objects {
+        match object {
+            Object::Mesh { mesh, material, .. } if !mesh.indices.is_empty() => build_material(material),
+            Object::InstancedMesh { mesh, material, instances, .. }
+                if !mesh.indices.is_empty() && !instances.is_empty() =>
+            {
+                build_material(material);
+            }
+            Object::Points { positions, texture, shader, .. } if !positions.is_empty() => {
+                if let Some(texture) = texture {
+                    build(texture, false);
+                }
+                if let Some(shader) = shader {
+                    build_shader(shader);
+                }
+            }
+            Object::Sprite { texture: Some(texture), .. } => build(texture, false),
+            _ => {}
+        }
+    }
+}
+
 fn upload_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -10254,6 +10374,56 @@ fn shadow_face_is_empty(layer: &ShadowLayer, has_casters_in_frustum: bool) -> bo
     !has_casters_in_frustum || layer.bounds[0] >= layer.bounds[2] || layer.bounds[1] >= layer.bounds[3]
 }
 
+const DRAW_MODEL_END: usize = 64;
+const DRAW_FLAGS_W_OFFSET: usize = 348;
+const DRAW_CLIP_PLANE_OFFSET: usize = 352;
+const DRAW_CLIP_PLANE_END: usize = 368;
+const DRAW_EXTRA_CLIPS_OFFSET: usize = 480;
+const DRAW_EXTRA_CLIPS_END: usize = 544;
+const DRAW_EXTRA_CLIP_COUNT_OFFSET: usize = 544;
+const DRAW_EXTRA_CLIP_COUNT_END: usize = 548;
+const DRAW_PRIMARY_CLIP_BIT: u32 = 1 << 10;
+
+fn hash_shadow_draw_uniforms(
+    clipped: bool,
+    custom: Option<(usize, u32)>,
+    draw_offset: u32,
+    draw_bytes: &[u8],
+    shader_bytes: &[u8],
+    hasher: &mut rustc_hash::FxHasher,
+) {
+    use std::hash::Hash;
+    clipped.hash(hasher);
+    let draw_start = draw_offset as usize;
+    let draw_end = (draw_start + DRAW_BYTES as usize).min(draw_bytes.len());
+    if draw_start < draw_end {
+        let slice = &draw_bytes[draw_start..draw_end];
+        if custom.is_some() || slice.len() < DRAW_BYTES as usize {
+            slice.hash(hasher);
+        } else {
+            slice[..DRAW_MODEL_END].hash(hasher);
+            if clipped {
+                let bits = u32::from_le_bytes(
+                    slice[DRAW_FLAGS_W_OFFSET..DRAW_FLAGS_W_OFFSET + 4].try_into().expect("4 bytes"),
+                );
+                (bits & DRAW_PRIMARY_CLIP_BIT).hash(hasher);
+                slice[DRAW_CLIP_PLANE_OFFSET..DRAW_CLIP_PLANE_END].hash(hasher);
+                slice[DRAW_EXTRA_CLIPS_OFFSET..DRAW_EXTRA_CLIPS_END].hash(hasher);
+                slice[DRAW_EXTRA_CLIP_COUNT_OFFSET..DRAW_EXTRA_CLIP_COUNT_END].hash(hasher);
+            }
+        }
+    }
+    if let Some((idx, offset)) = custom {
+        idx.hash(hasher);
+        offset.hash(hasher);
+        let s_start = offset as usize;
+        let s_end = (s_start + SHADER_PARAMS_BYTES as usize).min(shader_bytes.len());
+        if s_start < s_end {
+            shader_bytes[s_start..s_end].hash(hasher);
+        }
+    }
+}
+
 fn shadow_layer_key(
     layer: &ShadowLayer,
     is_empty: bool,
@@ -10301,21 +10471,7 @@ fn shadow_layer_key(
         }
         draw.range.start.hash(&mut hasher);
         draw.range.end.hash(&mut hasher);
-        draw.clipped.hash(&mut hasher);
-        let draw_start = draw.draw_offset as usize;
-        let draw_end = (draw_start + DRAW_BYTES as usize).min(draw_bytes.len());
-        if draw_start < draw_end {
-            draw_bytes[draw_start..draw_end].hash(&mut hasher);
-        }
-        if let Some((idx, offset)) = draw.custom {
-            idx.hash(&mut hasher);
-            offset.hash(&mut hasher);
-            let s_start = offset as usize;
-            let s_end = shader_bytes.len();
-            if s_start < s_end {
-                shader_bytes[s_start..s_end].hash(&mut hasher);
-            }
-        }
+        hash_shadow_draw_uniforms(draw.clipped, draw.custom, draw.draw_offset, draw_bytes, shader_bytes, &mut hasher);
     }
     hasher.finish()
 }
@@ -11930,7 +12086,10 @@ fn build_path_scene(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, PoisonError};
+    use std::sync::{
+        Arc, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     use glam::{Mat4, Vec3, Vec4};
 
@@ -12087,6 +12246,58 @@ mod tests {
     }
 
     #[test]
+    fn built_mips_are_the_ones_a_draw_uploads() {
+        let map = || Arc::new(crate::Texture::from_srgb_rgba8(2, 2, &[120; 16]).expect("a texture"));
+        let material = Material {
+            texture: Some(map()),
+            matcap: Some(map()),
+            emissive_map: Some(map()),
+            normal_map: Some(map()),
+            roughness_map: Some(map()),
+            ao_map: Some(map()),
+            ..Material::default()
+        };
+        let (dot, sprite, unmipped, unused) = (
+            map(),
+            map(),
+            Arc::new((*map()).clone().with_mipmaps(false)),
+            Material { texture: Some(map()), ..Material::default() },
+        );
+        let plane = Arc::new(primitive("plane", &[1.0, 1.0]).expect("a plane"));
+        let object = |mesh: &Arc<crate::Mesh>, material: &Material| Object::Mesh {
+            mesh: mesh.clone(),
+            matrix: Mat4::IDENTITY,
+            material: material.clone(),
+        };
+        let json = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"none","objects":[{"kind":"points","component":"Points3D","positions":[0,0,0],"size":1,"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]},{"kind":"sprite","component":"Sprite3D","position":[0,0,0],"size":[1,1],"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}]}"#;
+        let mut scene = crate::parse_scene(json, &mut Cached(crate::MeshCache::new(1))).expect("the scene parses");
+        for held in &mut scene.objects {
+            match held {
+                Object::Points { texture, .. } => *texture = Some(dot.clone()),
+                Object::Sprite { texture, .. } => *texture = Some(sprite.clone()),
+                _ => unreachable!("points and a sprite"),
+            }
+        }
+        scene.objects.push(object(&plane, &material));
+        scene.objects.push(object(&plane, &Material { texture: Some(unmipped.clone()), ..Material::default() }));
+        scene.objects.push(object(&Arc::default(), &unused));
+        super::build_mips(&scene);
+        let built = |texture: &Option<Arc<crate::Texture>>| {
+            let texture = texture.as_ref().expect("a map");
+            (texture.mips_ready(false), texture.mips_ready(true))
+        };
+        for texture in [&material.texture, &material.matcap, &material.roughness_map, &material.ao_map] {
+            assert_eq!(built(texture), (true, false));
+        }
+        assert_eq!(built(&material.normal_map), (false, true));
+        assert_eq!(built(&material.emissive_map), (false, false), "a matcap takes the emissive map's slot");
+        assert_eq!(built(&Some(dot)), (true, false));
+        assert_eq!(built(&Some(sprite)), (true, false));
+        assert_eq!(built(&Some(unmipped)), (false, false));
+        assert_eq!(built(&unused.texture), (false, false), "an empty mesh draws nothing");
+    }
+
+    #[test]
     fn an_encode_while_a_lane_is_busy_draws_into_its_own_shadow_map_and_targets() {
         let Some((device, queue)) = open_device() else {
             return;
@@ -12120,6 +12331,53 @@ mod tests {
         assert_eq!(second.read(&device, &queue).expect("a readback").rgba, pixels);
         let third = renderer.encode_and_submit(&scene, 24, 16).expect("a third frame encodes");
         assert!(third.texture != first.texture, "a texture in use is not handed out twice");
+    }
+
+    #[test]
+    fn every_submit_of_a_draw_runs_inside_the_submit_guard() {
+        let Some((device, queue)) = open_device() else {
+            return;
+        };
+        let submits = Arc::new(AtomicUsize::new(0));
+        let guard: super::SubmitGuard = {
+            let submits = submits.clone();
+            Arc::new(move |submit: &mut dyn FnMut()| {
+                submits.fetch_add(1, Ordering::Relaxed);
+                submit();
+            })
+        };
+        let guarded = GpuRenderer::with_submit_guard(&device, &queue, guard).expect("a guarded renderer");
+        let plain = GpuRenderer::new(&device, &queue).expect("a renderer");
+        let mut around = shadowed_scene(1);
+        around.camera.equirect = true;
+        for (scene, size, expected) in [(shadowed_scene(1), (24, 16), 2), (around, (64, 32), 14)] {
+            submits.store(0, Ordering::Relaxed);
+            let draw = |renderer: &GpuRenderer| {
+                let image = renderer.encode_and_submit(&scene, size.0, size.1).expect("the scene encodes");
+                renderer.read_image(&image).expect("a readback").rgba
+            };
+            assert_eq!(draw(&guarded), draw(&plain));
+            assert_eq!(submits.load(Ordering::Relaxed), expected);
+        }
+    }
+
+    #[test]
+    fn reads_in_flight_together_keep_their_own_pixels() {
+        let Some((device, queue)) = open_device() else {
+            return;
+        };
+        let renderer = GpuRenderer::new(&device, &queue).expect("a renderer");
+        let image = |background: Vec4| {
+            let scene = crate::Scene { background: Some(background), ..shadowed_scene(1) };
+            renderer.encode_and_submit(&scene, 24, 16).expect("the scene encodes")
+        };
+        let (red, blue) = (image(Vec4::new(1.0, 0.0, 0.0, 1.0)), image(Vec4::new(0.0, 0.0, 1.0, 1.0)));
+        let alone = [&red, &blue].map(|image| image.read(&device, &queue).expect("a readback").rgba);
+        assert_ne!(alone[0], alone[1]);
+        let (first, second) = (renderer.submit_read(&red), renderer.submit_read(&blue));
+        let second = renderer.finish_read(second).expect("the second read").rgba;
+        let first = renderer.finish_read(first).expect("the first read").rgba;
+        assert!([first, second] == alone, "each read returns its own picture");
     }
 
     enum Corners {
@@ -12930,6 +13188,62 @@ mod tests {
         let k_moved = super::shadow_layer_key(&moved_layer, false, &[], &[], &[], &[]);
         assert_ne!(k_active, k_moved);
         assert_ne!(k_empty_a, k_active);
+
+        let alignment = super::DRAW_BYTES.next_multiple_of(256);
+        let mat_a = Material {
+            color: Vec4::new(1.0, 0.0, 0.0, 1.0),
+            emissive: Vec3::new(0.1, 0.2, 0.3),
+            ..Material::default()
+        };
+        let mat_b = Material {
+            color: Vec4::new(0.0, 1.0, 0.0, 1.0),
+            emissive: Vec3::new(0.9, 0.8, 0.7),
+            roughness: 0.2,
+            ..mat_a.clone()
+        };
+
+        let mut bytes_a = Vec::new();
+        super::push_draw(&mut bytes_a, &mat_a, &Mat4::IDENTITY, false, alignment);
+        let mut bytes_b = Vec::new();
+        super::push_draw(&mut bytes_b, &mat_b, &Mat4::IDENTITY, false, alignment);
+        let mut bytes_moved = Vec::new();
+        super::push_draw(&mut bytes_moved, &mat_a, &Mat4::from_translation(Vec3::Y), false, alignment);
+
+        let hash_one = |clipped: bool, custom: Option<(usize, u32)>, draw_bytes: &[u8], shader_bytes: &[u8]| {
+            use std::hash::Hasher;
+            let mut hasher = rustc_hash::FxHasher::default();
+            super::hash_shadow_draw_uniforms(clipped, custom, 0, draw_bytes, shader_bytes, &mut hasher);
+            hasher.finish()
+        };
+        let ka = hash_one(false, None, &bytes_a, &[]);
+        let kb = hash_one(false, None, &bytes_b, &[]);
+        let km = hash_one(false, None, &bytes_moved, &[]);
+        assert_eq!(ka, kb, "non-shadow material fields must not invalidate shadow key");
+        assert_ne!(ka, km, "model matrix change must invalidate shadow key");
+
+        let mat_clip_1 = Material { clip_plane: Some(Vec4::new(0.0, 1.0, 0.0, 0.0)), ..mat_a.clone() };
+        let mat_clip_2 = Material { clip_plane: Some(Vec4::new(0.0, 1.0, 0.0, 0.5)), ..mat_a.clone() };
+        let mut bytes_c1 = Vec::new();
+        super::push_draw(&mut bytes_c1, &mat_clip_1, &Mat4::IDENTITY, false, alignment);
+        let mut bytes_c2 = Vec::new();
+        super::push_draw(&mut bytes_c2, &mat_clip_2, &Mat4::IDENTITY, false, alignment);
+        let kc1 = hash_one(true, None, &bytes_c1, &[]);
+        let kc2 = hash_one(true, None, &bytes_c2, &[]);
+        assert_ne!(kc1, kc2, "clip plane change must invalidate clipped shadow key");
+
+        let shader_stride = super::SHADER_PARAMS_BYTES.next_multiple_of(256) as usize;
+        let mut shader_a = vec![0u8; shader_stride * 2];
+        shader_a[0] = 1;
+        shader_a[shader_stride] = 10;
+        let mut shader_b = shader_a.clone();
+        shader_b[shader_stride] = 99;
+        let mut shader_c = shader_a.clone();
+        shader_c[0] = 2;
+        let ks_a = hash_one(false, Some((0, 0)), &bytes_a, &shader_a);
+        let ks_b = hash_one(false, Some((0, 0)), &bytes_a, &shader_b);
+        let ks_c = hash_one(false, Some((0, 0)), &bytes_a, &shader_c);
+        assert_eq!(ks_a, ks_b, "later custom draw shader params must not invalidate earlier shadow caster");
+        assert_ne!(ks_a, ks_c, "own custom draw shader params must invalidate shadow caster");
     }
 
     fn read_f32_buffer(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer, count: usize) -> Vec<f32> {

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec3, Vec4};
 
-use super::RADIANCE;
+use super::{RADIANCE, SubmitQueue};
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::path::Lens;
@@ -1565,7 +1565,7 @@ impl GpuPathTracer {
         &self,
         pool: &mut PathBufferPool,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        queue: &SubmitQueue,
         mut final_encoder: Option<&mut wgpu::CommandEncoder>,
         inputs: &PathTraceInputs<'_>,
     ) -> Result<u64> {
@@ -2265,7 +2265,7 @@ impl GpuPathTracer {
     pub(crate) fn render_to_radiance_texture(
         &self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        queue: &SubmitQueue,
         encoder: &mut wgpu::CommandEncoder,
         inputs: &PathTraceInputs<'_>,
         target: &wgpu::TextureView,
@@ -2323,7 +2323,7 @@ impl GpuPathTracer {
     pub(crate) fn render(
         &self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        queue: &SubmitQueue,
         inputs: &PathTraceInputs<'_>,
     ) -> Result<Vec<[f32; 4]>> {
         let mut guard = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2713,6 +2713,7 @@ mod tests {
         if !device_supports(device) {
             return;
         }
+        let queue = &SubmitQueue { queue: queue.clone(), guard: None };
         let tracer = GpuPathTracer::new(device, None);
         let mut masked_and_rect = mixed_shadow_scene(false, true, false);
         let mut mask_mat = Material {

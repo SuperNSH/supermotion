@@ -25,12 +25,11 @@ impl MeshKey {
     }
 
     pub fn extrusion_beveled(contours: &[Vec<Vec2>], depth: f32, bevel_size: f32, bevel_segments: u32) -> Self {
-        Self::Extrusion {
-            contours: contours_key(contours),
-            depth: depth.to_bits(),
-            bevel_size: bevel_size.to_bits(),
-            bevel_segments,
-        }
+        Self::extrusion_beveled_hashed(contours_key(contours), depth, bevel_size, bevel_segments)
+    }
+
+    pub fn extrusion_beveled_hashed(contours: [u8; 32], depth: f32, bevel_size: f32, bevel_segments: u32) -> Self {
+        Self::Extrusion { contours, depth: depth.to_bits(), bevel_size: bevel_size.to_bits(), bevel_segments }
     }
 
     pub fn hashed(kind: &'static str, digest: [u8; 32]) -> Self {

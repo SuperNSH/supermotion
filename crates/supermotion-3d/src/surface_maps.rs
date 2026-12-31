@@ -100,6 +100,34 @@ pub(crate) fn texture_digest(texture: &Texture, purpose: &str, amount: f32) -> [
     *hasher.finalize().as_bytes()
 }
 
+pub(crate) fn variant_key(texture: &Texture, as_linear: bool) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"variant");
+    for value in [
+        u32::from(as_linear),
+        u32::from(texture.linear),
+        texture.width,
+        texture.height,
+        u32::from(texture.has_alpha),
+        texture.wrap_u as u32,
+        texture.wrap_v as u32,
+        texture.filter as u32,
+        u32::from(texture.uv_set),
+        u32::from(texture.flip_y),
+        u32::from(texture.anisotropy),
+        texture.mipmaps.map_or(2, u32::from),
+    ] {
+        hasher.update(&value.to_le_bytes());
+    }
+    let [repeat_u, repeat_v] = texture.repeat.to_array();
+    let [offset_u, offset_v] = texture.offset.to_array();
+    for value in [repeat_u, repeat_v, offset_u, offset_v, texture.rotation] {
+        hasher.update(&value.to_bits().to_le_bytes());
+    }
+    hasher.update(&texture.pixel_digest());
+    *hasher.finalize().as_bytes()
+}
+
 pub(crate) fn normal_from_height(heights: &Texture, scale: f32) -> Result<Texture> {
     let (width, height) = (heights.width as usize, heights.height as usize);
     let beside = |at: usize, step: isize, size: usize, wrap: TextureWrap| {

@@ -421,6 +421,19 @@ impl SharedGpuContext {
         }
     }
 
+    pub fn holds_queue(&self) -> bool {
+        HOLDS_QUEUE.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_any_queue(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if HOLDS_GANESH_QUEUE.get().is_some() {
+            return true;
+        }
+        self.holds_queue()
+    }
+
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(crate) fn lock_ganesh_queue(&self, queue_index: usize) -> QueueGuard<'_> {
         if self.backend != wgpu::Backend::Vulkan {
@@ -517,7 +530,6 @@ impl SharedGpuContext {
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub(crate) fn submit_wgpu_tracked(
         &self,
         commands: wgpu::CommandBuffer,
@@ -637,7 +649,7 @@ impl SharedGpuContext {
         (self.queue.submit([commands]), None)
     }
 
-    #[cfg(any(target_os = "macos", all(test, not(any(target_os = "linux", target_os = "windows")))))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     pub(crate) fn submit_wgpu_tracked(
         &self,
         commands: wgpu::CommandBuffer,
