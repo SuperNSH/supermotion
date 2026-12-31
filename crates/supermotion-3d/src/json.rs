@@ -73,6 +73,8 @@ pub enum SvgEmbed {
     Image(String),
 }
 
+pub type KeyedOutline = (Arc<[Vec<Vec2>]>, Option<[u8; 32]>);
+
 pub trait Assets {
     fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>>;
     fn model_asset(&mut self, src: &str) -> Result<Option<Arc<ModelAsset>>> {
@@ -104,7 +106,7 @@ pub trait Assets {
     fn outline(&mut self, id: &str) -> Result<Arc<[Vec<Vec2>]>> {
         Err(Error::new(format!("the outline {id} was not stored")))
     }
-    fn outline_with_key(&mut self, id: &str) -> Result<(Arc<[Vec<Vec2>]>, Option<[u8; 32]>)> {
+    fn outline_with_key(&mut self, id: &str) -> Result<KeyedOutline> {
         self.outline(id).map(|contours| (contours, None))
     }
     fn stored(&mut self, id: &str) -> Result<Arc<[f64]>> {
@@ -6697,7 +6699,7 @@ mod tests {
             fn outline(&mut self, id: &str) -> Result<Arc<[Vec<Vec2>]>> {
                 if id == "tri" { Ok(self.contours.clone()) } else { Err(Error::new("missing outline")) }
             }
-            fn outline_with_key(&mut self, id: &str) -> Result<(Arc<[Vec<Vec2>]>, Option<[u8; 32]>)> {
+            fn outline_with_key(&mut self, id: &str) -> Result<KeyedOutline> {
                 self.outline(id).map(|c| (c, Some(self.digest)))
             }
             fn mesh(&mut self, key: MeshKey, build: &mut dyn FnMut() -> Result<Mesh>) -> Result<Arc<Mesh>> {

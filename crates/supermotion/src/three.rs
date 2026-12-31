@@ -75,6 +75,8 @@ struct GpuPictures {
     held: FxHashMap<usize, (Weak<Pixels>, Arc<GpuPicture>)>,
 }
 
+type NamedList = (String, [u8; 32], Weak<[f64]>);
+type NamedOutline = (String, [u8; 32], Weak<[Vec<Vec2>]>);
 type Lists = FxHashMap<String, ([u8; 32], Arc<[f64]>)>;
 type Outlines = FxHashMap<String, ([u8; 32], Outline)>;
 
@@ -93,7 +95,7 @@ enum StoredScene {
 
 struct ListStore {
     held: Lru<([u8; 32], Arc<[f64]>)>,
-    names: FxHashMap<String, (String, [u8; 32], Weak<[f64]>)>,
+    names: FxHashMap<String, NamedList>,
     bytes: usize,
     max_bytes: usize,
     prune_at: usize,
@@ -172,7 +174,7 @@ fn outline_bytes(contours: &[Vec<Vec2>]) -> usize {
 
 struct OutlineStore {
     held: Lru<([u8; 32], Outline)>,
-    names: FxHashMap<String, (String, [u8; 32], Weak<[Vec<Vec2>]>)>,
+    names: FxHashMap<String, NamedOutline>,
     bytes: usize,
     max_bytes: usize,
     prune_at: usize,
@@ -2250,7 +2252,7 @@ impl Assets for SharedLoader<'_> {
         self.outline_with_key(id).map(|(outline, _)| outline)
     }
 
-    fn outline_with_key(&mut self, id: &str) -> supermotion_3d::Result<(Outline, Option<[u8; 32]>)> {
+    fn outline_with_key(&mut self, id: &str) -> supermotion_3d::Result<supermotion_3d::KeyedOutline> {
         if let Some((digest, outline)) = self.outlines.and_then(|outlines| outlines.get(id)) {
             return Ok((outline.clone(), Some(*digest)));
         }
