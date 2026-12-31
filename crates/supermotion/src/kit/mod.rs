@@ -131,11 +131,7 @@ pub(crate) struct Kit {
 }
 
 impl Kit {
-    pub(crate) fn register(host: &HostChannel, assets: Arc<AssetResolver>) -> Arc<Self> {
-        Self::register_with(host, assets, None)
-    }
-
-    pub(crate) fn register_with(
+    pub(crate) fn register(
         host: &HostChannel,
         assets: Arc<AssetResolver>,
         three_assets: Option<Arc<crate::three::SceneAssets>>,

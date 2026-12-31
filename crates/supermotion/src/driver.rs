@@ -497,7 +497,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         let animated_inline_svg = Arc::new(AtomicBool::new(false));
         register_handlers(&host, &shared, &has_shared_error, &has_delays, &animated_inline_svg);
         let assets = Arc::new(AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?);
-        let kit = Kit::register_with(&host, assets.clone(), shared_three_assets);
+        let kit = Kit::register(&host, assets.clone(), shared_three_assets);
         let three = kit.three.clone();
         let three_kit = kit.clone();
         let three_state = shared.clone();

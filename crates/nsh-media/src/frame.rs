@@ -391,7 +391,8 @@ mod tests {
         let address = frame.data().as_ptr();
         drop(frame);
         assert_eq!(copy.into_data(), vec![7; 12]);
-        assert_eq!(pool.take(12).as_ptr(), address, "the last clone gives the buffer back");
+        let reused = pool.take(12);
+        assert_eq!(reused.as_ptr(), address, "the last clone gives the buffer back");
     }
 
     #[test]
@@ -405,7 +406,8 @@ mod tests {
         let copy = frame.clone();
         assert_eq!(frame.finish_read(), Err("the device is lost"));
         assert_eq!(copy.finish_read(), Err("the device is lost"));
-        assert_eq!(pool.take(12).as_ptr(), address);
+        let reused = pool.take(12);
+        assert_eq!(reused.as_ptr(), address);
     }
 
     #[test]
