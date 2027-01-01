@@ -9,6 +9,8 @@ supermotion renders a TSX composition to MP4, MOV, WebM, GIF, WebP, APNG, or PNG
 
 ## 1. Creative Direction & Hard Anti-Slop Bans
 
+**Visual effects (sparks, beams, magic, explosions):** the storyboard, one-effect limit and Section 9 process below are for promos and explainers; use whatever method suits the effect. Useful pieces, if you want them: `Emitter3D`, `Points3D`, `Volume3D`, `Trail3D`, `CustomMesh3D`, `shaderMaterial`, `cameraPath3D`, `shake3`; `supermotion show NAME` explains each.
+
 Plan the film before writing a single line of TSX. Read `reference/design.md` for the full 10-style token matrix, typography scale, motion physics, and genre playbooks. For a new look, read Sections 7–8 there: six dissected style recipes and the 5-step art-direction workflow with a fill-in brief. To rebuild a reference video, pick a fidelity tier first (Section 9.0): `1` Inspired borrows palette, type and pacing; `2` Faithful matches every beat and major transition at 0.93–0.96 SSIM; `3` Exact 1:1 runs a Per-Scene Swarm (one worker per `beat-NN.tsx`) for frame-accurate masks, wipes and match cuts. Then follow Section 9 exactly: in-between frames per window, the 5-question motion forensic check, and 1:1 `[nsh | ref]` frame pairs at every transition, motion midpoint and hold. A 12/16-tile grid finds scene boundaries only; never read or match motion on one.
 
 ### Plan First

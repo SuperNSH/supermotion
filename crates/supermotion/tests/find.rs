@@ -375,3 +375,24 @@ fn shown_entries_are_one_json_object() {
     assert_eq!(report["results"][1]["name"], "qqqqzzzz");
     assert_eq!(report["results"][1]["found"], false);
 }
+
+#[test]
+fn effects_work_is_found_by_its_common_names() {
+    let finder = Finder::load().unwrap();
+    let vfx = top(&finder, "vfx", 9);
+    for name in ["Emitter3D", "Volume3D", "Trail3D", "shaderMaterial", "Fx", "Effects"] {
+        assert!(vfx.iter().any(|found| found == name), "{name} missing from {vfx:?}");
+    }
+    let camera = top(&finder, "camera motion", 3);
+    for name in ["cameraPath3D", "shake3"] {
+        assert!(camera.iter().any(|found| found == name), "{name} missing from {camera:?}");
+    }
+}
+
+#[test]
+fn effects_keywords_leave_the_better_answer_first() {
+    let finder = Finder::load().unwrap();
+    for (need, wanted) in [("2d camera motion", "Camera"), ("fire vfx", "Fire"), ("smoke vfx", "Smoke")] {
+        assert_eq!(top(&finder, need, 1), [wanted], "{need}");
+    }
+}

@@ -737,3 +737,45 @@ fn every_recipe_bundles_and_renders() {
         .collect();
     assert!(blank.is_empty(), "nothing visible: {blank:?}");
 }
+
+#[test]
+fn material_examples_use_only_known_keys() {
+    let examples: Vec<String> =
+        entries().into_iter().map(|entry| entry.example).filter(|example| example.contains("material={{")).collect();
+    let tags: BTreeSet<&str> = examples
+        .iter()
+        .flat_map(|example| example.split('<').skip(1))
+        .map(|rest| rest.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default())
+        .filter(|tag| tag.starts_with(|c: char| c.is_ascii_uppercase()))
+        .chain(["Mesh"])
+        .collect();
+    let tags = tags.into_iter().collect::<Vec<_>>().join(", ");
+    let meshes: String = examples
+        .iter()
+        .map(
+            |example| {
+                if example.starts_with('<') { format!("{example},\n") } else { format!("<Mesh {example} />,\n") }
+            },
+        )
+        .collect();
+    let source = format!(
+        "import {{ AbsoluteFill, Composition, materials, shaderMaterial, {tags} }} from \"supermotion\";\n\
+         import {{ mount }} from \"nsh\";\n\
+         export const examples = () => [\n{meshes}];\n\
+         mount(() => <Composition id=\"keys\" component={{AbsoluteFill}} width={{320}} height={{180}} fps={{30}} \
+         durationInFrames={{1}} />);\n"
+    );
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let entry = scratch.path().join("keys.tsx");
+    std::fs::write(&entry, source).expect("the key entry");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_supermotion"))
+        .arg("still")
+        .arg(&entry)
+        .args(["--renderer", "cpu", "--out"])
+        .arg(scratch.path().join("keys.png"))
+        .output()
+        .expect("supermotion runs");
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    assert!(!log.contains("MOTION_E008"), "{log}");
+}

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- `supermotion`: `shaderMaterial` passes `renderOrder` and `depthWrite` to the material instead of dropping them; **pixels change** for scenes that already passed them, and a `renderOrder` that is not a whole number, ignored before, now fails.
+- `supermotion`: a video render (`render`, `batch`, MCP) refused for an odd size now names a scale that gives even sides, or an even size when `--size` was given.
+- `supermotion`: `find` answers `vfx` and ranks `cameraPath3D` and `shake3` for `camera motion`; the `material.alphaMap`, `material.depthWrite` and `material.renderOrder` examples use `alphaMode: "blend"` in place of the ignored `transparent`.
+- `skills/supermotion`: the storyboard, one-effect limit and reference-matching process are marked as meant for promos and explainers, not visual effects.
 - `nsh-render`: on Vulkan, animated blurs and drop shadows read back as RGBA, as `--frame-hashes` does, come out the same for any number of paint workers. A semaphore that Skia had signalled and nothing had waited on was used again, so a blur could start before its layer was drawn.
 - `supermotion`: a scene whose inline array callbacks only read outer values now runs its script on several workers. One that changes an array, map or set that outlives the frame still gets one. Pixels do not change.
 - `supermotion`: a render that keeps the script on one worker says why in its warnings.

@@ -319,6 +319,7 @@ pub struct RenderJob {
     pub spherical: Option<SphericalProjection>,
     pub studio: Option<(String, EditDocument)>,
     pub subtitles: Vec<SubtitleTrack>,
+    pub(crate) sized: bool,
 }
 
 impl RenderJob {
@@ -354,6 +355,7 @@ impl RenderJob {
             spherical: None,
             studio: None,
             subtitles: Vec::new(),
+            sized: false,
         }
     }
 }
@@ -625,6 +627,7 @@ fn render_inner(
             cache: job.cache.clone(),
             spherical: job.spherical,
             subtitles: job.subtitles.clone(),
+            sized: job.sized,
         },
     };
     let (mut outcome, painted, deduped) = spawn(config, progress)?;
@@ -1331,6 +1334,7 @@ enum Mode {
         cache: Option<PathBuf>,
         spherical: Option<SphericalProjection>,
         subtitles: Vec<SubtitleTrack>,
+        sized: bool,
     },
     Sequence {
         dir: PathBuf,
@@ -1813,13 +1817,56 @@ fn spawn(
 
 fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     let cancel = config.cancel.clone();
-    match run_pass(config, events) {
+    let scale = config.scale;
+    let sized = matches!(config.mode, Mode::Video { sized: true, .. });
+    let mut composition = None;
+    match run_pass(config, events, &mut composition) {
         Err(error) if cancel.is_cancelled() && !matches!(error, Error::Cancelled) => Err(Error::Cancelled),
-        result => result,
+        result => result.map_err(|error| match composition {
+            Some(composition) => with_even_sides_advice(error, composition, scale, sized),
+            None => error,
+        }),
     }
 }
 
-fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
+fn with_even_sides_advice(error: Error, composition: (u32, u32), scale: f32, sized: bool) -> Error {
+    let Error::Media(media) = &error else { return error };
+    let text = media.to_string();
+    match text.strip_prefix(media.code()).and_then(|rest| rest.strip_prefix(": ")) {
+        Some(message) if media.code() == nsh_media::code::INVALID_CONFIG && message.contains(" even ") => {
+            let advice = even_sides_advice(composition, scale, sized);
+            Error::Media(nsh_media::MediaError::invalid_config(format!("{message}; {advice}")))
+        }
+        _ => error,
+    }
+}
+
+fn even_sides_advice((width, height): (u32, u32), scale: f32, sized: bool) -> String {
+    if sized {
+        let (mut divisor, mut rest) = (width, height);
+        while rest != 0 {
+            (divisor, rest) = (rest, divisor % rest);
+        }
+        let (step_width, step_height) = (2 * width / divisor, 2 * height / divisor);
+        let steps = (width as f32 * scale / step_width as f32).round().max(1.0) as u32;
+        let (width, height) = (step_width * steps, step_height * steps);
+        return format!("a size of {width}x{height} keeps the proportions with even sides");
+    }
+    let even = even_scale(width, height, scale);
+    let side = |pixels: u32| (pixels as f32 * even).round().max(1.0) as u32;
+    let (width, height) = (side(width), side(height));
+    if width.is_multiple_of(2) && height.is_multiple_of(2) {
+        format!("a scale of {even} gives {width}x{height}")
+    } else {
+        "choose a scale that gives an even width and height".to_owned()
+    }
+}
+
+fn run_pass(
+    mut config: RunConfig,
+    events: Sender<Event>,
+    composition: &mut Option<(u32, u32)>,
+) -> Result<RunOutcome, Error> {
     config.props = props_over_studio(config.studio.as_ref(), config.props.take());
     if config.cancel.is_cancelled() {
         return Err(Error::Cancelled);
@@ -2020,6 +2067,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             range.start, range.end
         )));
     }
+    *composition = Some((meta.width, meta.height));
     let width = ((meta.width as f32) * config.scale).round().max(1.0) as u32;
     let height = ((meta.height as f32) * config.scale).round().max(1.0) as u32;
     let size = FrameSize::new(width, height);
@@ -9901,6 +9949,7 @@ mod plane_tests {
             cache: None,
             spherical: None,
             subtitles: Vec::new(),
+            sized: false,
         }
     }
 

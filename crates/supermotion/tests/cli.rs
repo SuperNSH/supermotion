@@ -2402,3 +2402,106 @@ fn add_diff_marks_a_missing_final_newline_and_numbers_a_new_file() {
         "-export const Badge = () => null;\n\\ No newline at end of file\n+export const Badge = () => null;\n";
     assert!(stdout.contains(expected), "{stdout:?}");
 }
+
+fn write_sized_composition(dir: &Path, width: u32, height: u32) -> PathBuf {
+    let entry = dir.join("video.tsx");
+    std::fs::write(
+        &entry,
+        format!(
+            r#"import {{ mount }} from "nsh";
+import {{ AbsoluteFill, Composition }} from "supermotion";
+mount(() => <Composition id="v" component={{AbsoluteFill}} width={{{width}}} height={{{height}}} fps={{30}} durationInFrames={{2}} />);
+"#
+        ),
+    )
+    .unwrap();
+    entry
+}
+
+fn advised_scale(text: &str) -> String {
+    let (_, rest) = text.split_once("; a scale of ").unwrap_or_else(|| panic!("no scale advised: {text}"));
+    rest.split(' ').next().unwrap().to_owned()
+}
+
+#[test]
+fn an_odd_scaled_size_advises_a_scale_that_renders() {
+    for (width, height, asked) in [(1000, 562, Some("0.5")), (1001, 563, None)] {
+        let dir = scratch("odd-scale");
+        let entry = write_sized_composition(dir.path(), width, height);
+        let out = dir.path().join("out.mp4");
+        let render = |scale: Option<&str>| {
+            let mut command = Command::new(binary());
+            command.arg("render").arg(&entry).arg("--out").arg(&out);
+            if let Some(scale) = scale {
+                command.args(["--scale", scale]);
+            }
+            run(&mut command)
+        };
+        let odd = render(asked);
+        let stderr = String::from_utf8_lossy(&odd.stderr);
+        assert!(!odd.status.success(), "{stderr}");
+        assert!(!stderr.contains("--draft"), "{stderr}");
+        let advised = render(Some(&advised_scale(&stderr)));
+        assert!(advised.status.success(), "{}", String::from_utf8_lossy(&advised.stderr));
+    }
+}
+
+#[test]
+fn an_odd_size_advises_an_even_size_with_the_same_proportions() {
+    let dir = scratch("odd-size");
+    let entry = write_sized_composition(dir.path(), 1000, 562);
+    let out = dir.path().join("out.mp4");
+    let render = |size: &str| {
+        run(Command::new(binary()).arg("render").arg(&entry).arg("--out").arg(&out).args(["--size", size]))
+    };
+    let odd = render("500x281");
+    let stderr = String::from_utf8_lossy(&odd.stderr);
+    assert!(!odd.status.success(), "{stderr}");
+    assert!(stderr.contains("; a size of 1000x562 ") && !stderr.contains("--draft"), "{stderr}");
+    let advised = render("1000x562");
+    assert!(advised.status.success(), "{}", String::from_utf8_lossy(&advised.stderr));
+}
+
+#[test]
+fn an_odd_batch_row_advises_a_scale_that_renders() {
+    let dir = scratch("odd-batch");
+    let entry = write_sized_composition(dir.path(), 1000, 562);
+    let data = dir.path().join("rows.json");
+    std::fs::write(&data, r#"[{"id":"a"}]"#).unwrap();
+    let batch = |scale: &str| {
+        run(Command::new(binary())
+            .arg("batch")
+            .arg(&entry)
+            .arg("--data")
+            .arg(&data)
+            .arg("--out")
+            .arg(dir.path().join("{id}.mp4"))
+            .args(["--scale", scale]))
+    };
+    let odd = batch("0.5");
+    let log = format!("{}{}", String::from_utf8_lossy(&odd.stdout), String::from_utf8_lossy(&odd.stderr));
+    assert!(!odd.status.success(), "{log}");
+    let advised = batch(&advised_scale(&log));
+    assert!(advised.status.success(), "{}", String::from_utf8_lossy(&advised.stderr));
+}
+
+#[test]
+fn shader_material_keeps_render_order_and_depth_write() {
+    let dir = scratch("shader-order");
+    let entry = dir.path().join("video.tsx");
+    std::fs::write(
+        &entry,
+        r#"import { mount } from "nsh";
+import { AbsoluteFill, Composition, shaderMaterial } from "supermotion";
+const material = shaderMaterial("fn shade_custom(input: CustomInput) -> vec4f { return vec4f(1.0); }", {
+  renderOrder: 3,
+  depthWrite: false,
+});
+if (material.renderOrder !== 3 || material.depthWrite !== false) throw new Error("dropped " + Object.keys(material));
+mount(() => <Composition id="v" component={AbsoluteFill} width={64} height={36} fps={30} durationInFrames={1} />);
+"#,
+    )
+    .unwrap();
+    let result = run(Command::new(binary()).arg("still").arg(&entry).arg("--out").arg(dir.path().join("out.png")));
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+}

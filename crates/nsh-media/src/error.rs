@@ -102,7 +102,7 @@ impl MediaError {
         Self(Box::new(MediaErrorKind::FfprobeFailed { message: message.into(), stderr_tail: stderr_tail.into() }))
     }
 
-    pub(crate) fn invalid_config(message: impl Into<String>) -> Self {
+    pub fn invalid_config(message: impl Into<String>) -> Self {
         Self(Box::new(MediaErrorKind::InvalidConfig(message.into())))
     }
 

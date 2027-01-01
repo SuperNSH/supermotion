@@ -189,6 +189,8 @@ export type ShaderMaterialOptions3D = {
   flatShading?: boolean;
   color?: string;
   opacity?: number;
+  renderOrder?: number;
+  depthWrite?: boolean;
   defines?: Record<string, string | number | boolean>;
   includes?: Record<string, string>;
 };
@@ -6179,6 +6181,8 @@ export function shaderMaterial(wgsl: string, options: ShaderMaterialOptions3D = 
   if (options.flatShading !== undefined) mat.flatShading = options.flatShading;
   if (options.color !== undefined) mat.color = options.color;
   if (options.opacity !== undefined) mat.opacity = options.opacity;
+  if (options.renderOrder !== undefined) mat.renderOrder = options.renderOrder;
+  if (options.depthWrite !== undefined) mat.depthWrite = options.depthWrite;
   return mat;
 }
 
