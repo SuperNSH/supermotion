@@ -160,6 +160,25 @@ fn metal_requests_offer_the_polished_metal_recipe() {
 }
 
 #[test]
+fn a_fault_in_the_picture_is_answered_with_its_fix() {
+    let finder = Finder::load().unwrap();
+    for (need, wanted) in [
+        ("fix grain in a 3D render", "recipe:fix-grain"),
+        ("my 3D picture is noisy", "recipe:fix-grain"),
+        ("the render looks grainy", "recipe:fix-grain"),
+        ("get rid of speckles", "recipe:fix-grain"),
+        ("soft shadow has steps", "recipe:fix-stepped-shadow"),
+        ("shadow looks like several copies", "recipe:fix-stepped-shadow"),
+        ("render is too slow", "recipe:fix-slow-3d"),
+        ("3d takes forever to render", "recipe:fix-slow-3d"),
+        ("add film grain", "Fx.filmGrain"),
+        ("remove grain from a video", "cli:prep denoise"),
+    ] {
+        assert_eq!(top(&finder, need, 1), [wanted], "{need}");
+    }
+}
+
+#[test]
 fn an_exact_name_ranks_first() {
     let finder = Finder::load().unwrap();
     let names: Vec<&str> = finder.entries().map(|entry| entry.name.as_str()).collect();

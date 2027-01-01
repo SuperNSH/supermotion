@@ -321,7 +321,7 @@
     "plain": ["make it look like film", "darken the picture corners", "more vivid or faded colours", "grainy retro camera look"],
     "technical": ["post processing", "colour grading", "lut", "film grain"],
     "related": ["Scene3D.toneMapping", "Scene3D.bloom", "Scene3D.motionBlur"],
-    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} post={{ vignette: 0.4, grain: 0.04, grainSeed: frame() }}>{children}</Scene3D>"
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} post={{ vignette: 0.4, contrast: 1.1 }}>{children}</Scene3D>"
   },
   {
     "name": "Scene3D.shadows",
