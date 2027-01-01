@@ -22,6 +22,7 @@ import {
 } from "./path";
 import { hatchPath, type HatchOptions } from "./hatch";
 import { scanSvg, type SvgShape, type SvgViewBox } from "./svg";
+import { drawsAsImage } from "./svg-image";
 import { emitArrowHead, emitRibbon, headLength, ribbonOf } from "./stroke";
 import { emitPath, fillAlpha, mapShape, paintShape } from "./svg-paint";
 
@@ -258,7 +259,33 @@ function strokeInk(cx: CanvasRenderingContext2D, data: PathData, stroke: string 
   return ink;
 }
 
+function isFinitePath(data: PathData): boolean {
+  return data.every(
+    (sub) =>
+      Number.isFinite(sub.x + sub.y) && sub.curves.every((curve) => Number.isFinite(curve[0] + curve[1] + curve[2] + curve[3] + curve[4] + curve[5])),
+  );
+}
+
+function strokeWhole(cx: CanvasRenderingContext2D, data: PathData, paint: ResolvedPaint, ink: CanvasRenderingContext2D["strokeStyle"]): void {
+  cx.strokeStyle = ink;
+  cx.lineWidth = paint.strokeWidth;
+  cx.lineCap = paint.cap;
+  cx.lineJoin = paint.join;
+  cx.setLineDash(paint.dash);
+  cx.beginPath();
+  emitPath(cx, data);
+  cx.stroke();
+}
+
 function paintStroke(cx: CanvasRenderingContext2D, data: PathData, paint: ResolvedPaint, progress: number): void {
+  const { stroke } = paint;
+  const isWhole = progress >= 1 && paint.halfAt === null && !paint.arrowStart && !paint.arrowEnd;
+  // why: measuring samples every curve 64 times, and a whole stroke in one colour needs no lengths.
+  if (isWhole && typeof stroke === "string" && isFinitePath(data)) {
+    cx.globalAlpha = 1;
+    strokeWhole(cx, data, paint, stroke);
+    return;
+  }
   const total = pathLength(data);
   if (total === 0 && (typeof paint.stroke !== "string" || paint.arrowStart || paint.arrowEnd)) return;
   const head = headLength(paint.strokeWidth);
@@ -274,14 +301,7 @@ function paintStroke(cx: CanvasRenderingContext2D, data: PathData, paint: Resolv
     cx.fill();
   } else if (from === 0 || to > from) {
     const whole = from === 0 && to >= total;
-    cx.strokeStyle = ink;
-    cx.lineWidth = paint.strokeWidth;
-    cx.lineCap = paint.cap;
-    cx.lineJoin = paint.join;
-    cx.setLineDash(paint.dash);
-    cx.beginPath();
-    emitPath(cx, whole ? data : subpath(data, Math.min(from, total), Math.max(0, to)));
-    cx.stroke();
+    strokeWhole(cx, whole ? data : subpath(data, Math.min(from, total), Math.max(0, to)), paint, ink);
   }
   if (!paint.arrowStart && !paint.arrowEnd) return;
   cx.beginPath();
@@ -317,12 +337,14 @@ function styleOf(style: ViewStyle | undefined, box: Box): ViewStyle {
 export function Path(props: PathProps) {
   if (isAudioPass()) return null;
   const paint = (): ResolvedPaint => resolvePaint("Path", props);
-  const box = () => boxOf(dataOf(props.d), paint());
+  // why: a fresh object each time, so a `d` that returns the same edited array still redraws.
+  const path = computed(() => ({ data: dataOf(props.d) }));
+  const box = () => boxOf(path().data, paint());
   return (
     <Canvas
       style={styleOf(props.style, box())}
       draw={(cx) => {
-        const data = dataOf(props.d);
+        const { data } = path();
         const resolved = paint();
         paintPath(cx, data, resolved, unitOf("Path", "draw", props.draw), boxOf(data, resolved));
       }}
@@ -415,7 +437,8 @@ function strokeProgress(progress: number, index: number, count: number): number 
 }
 
 function svgDataUri(source: string): string {
-  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(source)}`;
+  // why: NSH turns only %xx back into bytes, so nothing else in what can be megabytes of SVG has to be escaped.
+  return `data:image/svg+xml;charset=utf-8,${source.replaceAll("%", "%25")}`;
 }
 
 export function Svg(props: SvgProps) {
@@ -425,11 +448,12 @@ export function Svg(props: SvgProps) {
     <>
       {() => {
         const src = source();
-        const scan = scanSvg(src);
         const size: ViewStyle = {
           ...(props.width === undefined ? {} : { width: props.width }),
           ...(props.height === undefined ? {} : { height: props.height }),
         };
+        if (props.draw === undefined && drawsAsImage(src)) return <Image src={svgDataUri(src)} style={{ ...props.style, ...size }} />;
+        const scan = scanSvg(src);
         if ("unsupported" in scan) {
           if (props.draw !== undefined) {
             throw new Error(`Svg: draw needs SVG that can be drawn on, got an unsupported source: ${scan.unsupported}`);

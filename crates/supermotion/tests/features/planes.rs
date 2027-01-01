@@ -1,6 +1,10 @@
 use std::{
     path::{Path, PathBuf},
     process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use nsh_media::{Codec, Hardware, ffmpeg_binary, probe};
@@ -227,6 +231,56 @@ fn three_segments_hold_the_frames_and_the_sound_of_one_encode() {
         "one encode has {one_samples} samples, three have {three_samples}"
     );
     assert!(leftovers(dir.path()).is_empty(), "the segments and their list are removed");
+}
+
+#[test]
+fn a_render_with_sound_encodes_the_video_before_the_sound_is_added() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("sound-later");
+    let entry = composition_in(dir.path(), 45);
+    let output = dir.path().join("out.mp4");
+    let mut job = RenderJob::new(&entry, &output);
+    job.hardware = Hardware::Software;
+    let beside = dir.path().to_path_buf();
+    let video_apart = Arc::new(AtomicBool::new(false));
+    let seen = video_apart.clone();
+    render(&job, move |_| {
+        if leftovers(&beside).iter().any(|name| name.starts_with(".nsh-segments-")) {
+            seen.store(true, Ordering::Release);
+        }
+    })
+    .expect("renders");
+    assert!(video_apart.load(Ordering::Acquire), "the video waited for the sound");
+    let info = probe(&output).expect("probes");
+    assert_eq!(info.frames, 45);
+    assert!(info.has_audio);
+    let samples = audio_samples(&output);
+    assert!(samples.abs_diff(48_000) <= 2048, "the 1 s tone, got {samples} samples");
+    let bytes = std::fs::read(&output).expect("the video");
+    let atom = |name: &[u8]| bytes.windows(4).position(|window| window == name).expect("the atom");
+    assert!(atom(b"moov") < atom(b"mdat"), "faststart");
+    assert!(leftovers(dir.path()).is_empty());
+}
+
+#[test]
+fn auto_segments_write_the_same_file_for_any_concurrency() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("auto-workers");
+    let entry = composition_in(dir.path(), 150);
+    let render_with = |workers: usize| -> Vec<u8> {
+        let output = dir.path().join(format!("{workers}.mp4"));
+        let mut job = RenderJob::new(&entry, &output);
+        job.hardware = Hardware::Software;
+        job.segments = Segments::Auto;
+        job.concurrency = Some(workers);
+        render(&job, |_| {}).expect("renders");
+        std::fs::read(&output).expect("the video")
+    };
+    assert!(render_with(1) == render_with(4), "the file follows --concurrency");
 }
 
 #[test]

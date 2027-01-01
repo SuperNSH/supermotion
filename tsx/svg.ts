@@ -11,6 +11,7 @@ import {
 import { determinant, IDENTITY, keepsCircles, mapped, multiply } from "./affine";
 import { fadedColor } from "./color-parse";
 import { declaredOn, readStyleSheet, SvgUnsupported, type StyleSheet } from "./svg-css";
+import { ANIMATION_ELEMENTS, INERT_ELEMENTS, NEWER_PROPERTIES, OLD_INERT_ELEMENTS } from "./svg-image";
 import { bisector, verticesOf, type Vertex } from "./svg-vertices";
 import { readXml, type XmlNode } from "./svg-xml";
 
@@ -103,6 +104,7 @@ type Document = {
 type Read = (name: string) => string | undefined;
 
 const CACHE_LIMIT = 256;
+const CACHE_CHARACTERS = 1 << 20;
 const MAX_NESTED_USES = 32;
 const LENGTH = /^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*([a-zA-Z]*|%)\s*$/;
 const UNIT_POINTS: Readonly<Record<string, number>> = {
@@ -122,38 +124,6 @@ const REFERENCE = /^url\(\s*["']?#([^"')]+)["']?\s*\)\s*(.*)$/;
 const VARIABLE = /var\(\s*(--[\w-]+)\s*(?:,((?:[^()]|\([^()]*\))*))?\)/;
 const KEYFRAMES = /@(?:-webkit-)?keyframes/;
 const XML_COMMENT = /<!--[^]*?-->/g;
-const ANIMATION_ELEMENTS = new Set(["animate", "animateTransform", "animateMotion", "animateColor", "set", "discard"]);
-const OLD_INERT_ELEMENTS = new Set(["defs", "title", "desc", "metadata"]);
-const INERT_ELEMENTS = new Set([
-  ...OLD_INERT_ELEMENTS,
-  ...ANIMATION_ELEMENTS,
-  "style",
-  "script",
-  "view",
-  "linearGradient",
-  "radialGradient",
-  "clipPath",
-  "symbol",
-  "mask",
-  "pattern",
-  "filter",
-  "marker",
-]);
-const NEWER_PROPERTIES = [
-  "opacity",
-  "fill-opacity",
-  "stroke-opacity",
-  "fill-rule",
-  "clip-rule",
-  "clip-path",
-  "mask",
-  "filter",
-  "display",
-  "visibility",
-  "stroke-miterlimit",
-  "stroke-dasharray",
-  "stroke-dashoffset",
-];
 const REFUSED_PROPERTIES: readonly (readonly [string, readonly string[]])[] = [
   ["mask", ["none"]],
   ["mask-image", ["none"]],
@@ -168,7 +138,8 @@ const FILL_RULES: readonly FillRule[] = ["nonzero", "evenodd"];
 const SPREADS: readonly SvgGradient["spread"][] = ["pad", "reflect", "repeat"];
 const ALIGNMENTS: Readonly<Record<string, number>> = { Min: 0, Mid: 0.5, Max: 1 };
 
-const scanCache = new Map<string, SvgScan>();
+const scanCache: { readonly source: string; readonly scan: SvgScan }[] = [];
+let cachedCharacters = 0;
 
 export function svgPaths(source: string): SvgPaths {
   const scan = scanSvg(source);
@@ -178,20 +149,28 @@ export function svgPaths(source: string): SvgPaths {
 
 export function scanSvg(source: string): SvgScan {
   if (typeof source !== "string") throw new Error(`svgPaths: source must be an SVG string, got ${String(source)}`);
-  const hit = scanCache.get(source);
-  if (hit !== undefined) return hit;
+  const hit = scanCache.find((kept) => kept.source === source);
+  if (hit !== undefined) return hit.scan;
   let scan: SvgScan;
   try {
     const root = readXml(source);
-    const animated = hasAnimation(root) || KEYFRAMES.test(source.replace(XML_COMMENT, ""));
+    const animated = hasAnimation(root) || (source.includes("keyframes") && KEYFRAMES.test(source.replace(XML_COMMENT, "")));
     scan = { ...readSvg(root), animated };
   } catch (error) {
     if (!(error instanceof SvgUnsupported)) throw error;
     scan = { unsupported: error.message };
   }
-  if (scanCache.size >= CACHE_LIMIT) scanCache.clear();
-  scanCache.set(source, scan);
+  keepScan(source, scan);
   return scan;
+}
+
+// why: an SVG drawn anew on every frame is never asked for again, and each scan takes many times its source's memory.
+function keepScan(source: string, scan: SvgScan): void {
+  cachedCharacters += source.length;
+  while (scanCache.length > 0 && (cachedCharacters > CACHE_CHARACTERS || scanCache.length >= CACHE_LIMIT)) {
+    cachedCharacters -= scanCache.shift()?.source.length ?? 0;
+  }
+  scanCache.push({ source, scan });
 }
 
 function hasAnimation(node: XmlNode): boolean {
