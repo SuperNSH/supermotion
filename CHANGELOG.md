@@ -20,6 +20,8 @@
 - `supermotion-3d`: the 3D shaders that one frame needs are compiled side by side, except on DirectX 12. On an NVIDIA A100 a first 3D render with no saved shaders takes 1 to 5 s less. Pixels do not change.
 - `supermotion-3d`: on a software graphics device (Mesa's llvmpipe, Windows' WARP) the GPU renderer filters mipmapped image maps the way the CPU renderer does, instead of leaving it to the driver; **pixels change** there. Graphics cards keep their driver's filtering.
 - `supermotion-3d`: on DX12 the 3D shaders are compiled on a thread with a larger stack, because compiling them could overflow the stack on Windows.
+- `supermotion-3d`, `supermotion`: `quality={{ mode: "path" }}` smooths grain by default; `denoise: false` gives the raw samples (**pixels change** in path mode without `denoise`).
+- `supermotion find` answers faults in the picture (grain, stepped soft shadows, slow 3D renders) with a fix, and the skill starts with a short "Start Here" section. Its examples no longer add film grain.
 
 ## [0.2.4] - 2027-01-01
 

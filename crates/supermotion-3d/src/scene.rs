@@ -3163,7 +3163,7 @@ pub struct PathTrace {
 
 impl Default for PathTrace {
     fn default() -> Self {
-        Self { samples: 64, bounces: 4, seed: 0, denoise: false, caustics: false }
+        Self { samples: 64, bounces: 4, seed: 0, denoise: true, caustics: false }
     }
 }
 

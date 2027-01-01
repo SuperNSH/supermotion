@@ -34,7 +34,7 @@ function message(run: () => unknown): string {
 }
 
 const camera: Camera3D = { position: [0, 1, 4], target: [0, 0, 0], fov: 40 };
-const traced: Quality3D = { mode: "path", samples: 4, bounces: 2 };
+const traced: Quality3D = { mode: "path", samples: 4, bounces: 2, denoise: false };
 
 const sent = (quality: unknown): unknown => sceneTexture({ camera, quality: quality as Quality3D }, 64, 48).scene;
 const expect = (quality: unknown, text: string) =>

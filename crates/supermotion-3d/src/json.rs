@@ -5390,6 +5390,10 @@ mod tests {
         assert_eq!(parse(r#","quality":{"mode":"path"}"#)?.path, Some(PathTrace::default()));
         let settings = parse(r#","quality":{"mode":"path","samples":9,"bounces":2,"seed":4294967295}"#)?.path;
         assert_eq!(settings.map(|path| (path.samples, path.bounces, path.seed)), Some((9, 2, u32::MAX)));
+        let denoise = |quality: &str| Ok::<_, Error>(parse(quality)?.path.map(|path| path.denoise));
+        assert_eq!(denoise(r#","quality":{"mode":"path"}"#)?, Some(true));
+        assert_eq!(denoise(r#","quality":{"mode":"path","denoise":null}"#)?, Some(true));
+        assert_eq!(denoise(r#","quality":{"mode":"path","denoise":false}"#)?, Some(false));
         let extras = parse(r#","quality":{"mode":"path","denoise":true,"caustics":true}"#)?.path;
         assert_eq!(extras.map(|settings| (settings.denoise, settings.caustics)), Some((true, true)));
         for (quality, wanted) in [

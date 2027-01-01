@@ -178,7 +178,7 @@ fn non_tty_cli_blocks_cpu_path_tracing_and_caustics_across_commands_and_allows_o
     assert!(!out.status.success(), "must refuse non-tty cpu path+caustics");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("ERR_MOTION_SLOW_CPU"), "{stderr}");
-    assert!(stderr.contains("path tracing (1 samples, 1 bounces)"), "{stderr}");
+    assert!(stderr.contains("path tracing (1 samples, 1 bounces, denoise)"), "{stderr}");
     assert!(stderr.contains("caustics (photon mapping)"), "{stderr}");
     assert!(stderr.contains("--allow-slow-cpu"), "{stderr}");
     assert!(stderr.contains("--renderer gpu"), "{stderr}");
