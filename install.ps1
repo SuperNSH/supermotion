@@ -16,8 +16,8 @@ function Install-SuperMotion {
 
 function Invoke-Install {
     $versionPattern = '\A[0-9][0-9A-Za-z.-]*\z'
-    $noRelease = 'no release has been published yet, so there is no prebuilt supermotion to install. Build it with Rust instead: cargo install --locked --git https://github.com/SuperNSH/supermotion supermotion'
-    $base = 'https://github.com/SuperNSH/supermotion'
+    $noRelease = 'no release has been published yet, so there is no prebuilt supermotion to install. Build it with Rust instead: cargo install --locked --git https://github.com/supermotionfyi/supermotion supermotion'
+    $base = 'https://github.com/supermotionfyi/supermotion'
     if ($env:SUPERMOTION_BASE_URL) { $base = $env:SUPERMOTION_BASE_URL.TrimEnd('/') }
     $installDir = Join-Path $env:LOCALAPPDATA 'Programs\supermotion'
     if ($env:SUPERMOTION_INSTALL_DIR) { $installDir = $env:SUPERMOTION_INSTALL_DIR }
@@ -27,7 +27,7 @@ function Invoke-Install {
         ([System.Runtime.InteropServices.Architecture]::X64) { $target = 'x86_64-pc-windows-msvc' }
         ([System.Runtime.InteropServices.Architecture]::Arm64) { $target = 'aarch64-pc-windows-msvc' }
         default {
-            throw "no prebuilt supermotion for Windows $architecture (published: Windows x64 and arm64). Build it with Rust instead: cargo install --locked --git https://github.com/SuperNSH/supermotion supermotion"
+            throw "no prebuilt supermotion for Windows $architecture (published: Windows x64 and arm64). Build it with Rust instead: cargo install --locked --git https://github.com/supermotionfyi/supermotion supermotion"
         }
     }
 
@@ -85,11 +85,11 @@ function Invoke-Install {
         $line = Get-Content -Path "$archivePath.sha256" -TotalCount 1
         $expected = ([string]$line -split '\s+')[0]
         if ($expected -cnotmatch '\A[0-9a-f]{64}\z') {
-            throw "$archive.sha256 does not hold a 64-character SHA-256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/SuperNSH/supermotion/issues"
+            throw "$archive.sha256 does not hold a 64-character SHA-256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/supermotionfyi/supermotion/issues"
         }
         $actual = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
         if ($actual -ne $expected) {
-            throw "the checksum of $archive does not match $archive.sha256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/SuperNSH/supermotion/issues"
+            throw "the checksum of $archive does not match $archive.sha256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/supermotionfyi/supermotion/issues"
         }
         Expand-Archive -Path $archivePath -DestinationPath $work -Force
         New-Item -ItemType Directory -Path $installDir -Force | Out-Null

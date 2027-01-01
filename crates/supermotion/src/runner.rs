@@ -232,7 +232,7 @@ fn motion_source(checkout: Option<&OsStr>, built_from: &Path) -> Result<PathBuf,
         return canonical(built_from).map_err(|error| Error::io(format!("finding {}", built_from.display()), error));
     }
     Err(Error::runner(format!(
-        "this app has Rust crates (nsh.json \"rust\"), which need Rust and a checkout of supermotion. supermotion's source is not at {}, where this binary was built. Run `git clone https://github.com/SuperNSH/supermotion` in the directory you are in, then `export {SOURCE_ENV}=$PWD/supermotion` (PowerShell: `$env:{SOURCE_ENV} = \"$PWD\\supermotion\"`) and run this command again",
+        "this app has Rust crates (nsh.json \"rust\"), which need Rust and a checkout of supermotion. supermotion's source is not at {}, where this binary was built. Run `git clone https://github.com/supermotionfyi/supermotion` in the directory you are in, then `export {SOURCE_ENV}=$PWD/supermotion` (PowerShell: `$env:{SOURCE_ENV} = \"$PWD\\supermotion\"`) and run this command again",
         built_from.display()
     )))
 }
@@ -566,7 +566,7 @@ mod tests {
         let gone = temp("gone-message").path().join("missing");
         let error = motion_source(None, &gone).unwrap_err().to_string();
         assert!(error.contains("this app has Rust crates"), "{error}");
-        assert!(error.contains("git clone https://github.com/SuperNSH/supermotion"), "{error}");
+        assert!(error.contains("git clone https://github.com/supermotionfyi/supermotion"), "{error}");
         assert!(error.contains("SUPERMOTION_PATH=$PWD/supermotion"), "{error}");
     }
 

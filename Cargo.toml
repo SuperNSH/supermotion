@@ -9,7 +9,7 @@ edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 authors = ["hmziqrs"]
-repository = "https://github.com/SuperNSH/supermotion"
+repository = "https://github.com/supermotionfyi/supermotion"
 homepage = "https://supermotion.fyi"
 
 [workspace.dependencies]

@@ -11,7 +11,7 @@ say() {
 }
 
 no_release() {
-    fail "no release has been published yet, so there is no prebuilt supermotion to install. Build it with Rust instead: cargo install --locked --git https://github.com/SuperNSH/supermotion supermotion"
+    fail "no release has been published yet, so there is no prebuilt supermotion to install. Build it with Rust instead: cargo install --locked --git https://github.com/supermotionfyi/supermotion supermotion"
 }
 
 detect_target() {
@@ -23,7 +23,7 @@ detect_target() {
         Linux-x86_64 | Linux-amd64) target=x86_64-unknown-linux-gnu ;;
         Linux-aarch64 | Linux-arm64) target=aarch64-unknown-linux-gnu ;;
         *)
-            fail "no prebuilt supermotion for $os $machine (published: macOS arm64/x86_64, Linux x86_64/arm64). Build it with Rust instead: cargo install --locked --git https://github.com/SuperNSH/supermotion supermotion"
+            fail "no prebuilt supermotion for $os $machine (published: macOS arm64/x86_64, Linux x86_64/arm64). Build it with Rust instead: cargo install --locked --git https://github.com/supermotionfyi/supermotion supermotion"
             ;;
     esac
 }
@@ -74,11 +74,11 @@ download() {
 verify() {
     expected=$(awk 'NR == 1 { print $1 }' "$2")
     if [ "${#expected}" -ne 64 ]; then
-        fail "$archive.sha256 does not hold a 64-character SHA-256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/SuperNSH/supermotion/issues"
+        fail "$archive.sha256 does not hold a 64-character SHA-256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/supermotionfyi/supermotion/issues"
     fi
     case "$expected" in
         *[!0-9a-f]*)
-            fail "$archive.sha256 does not hold a lowercase hexadecimal SHA-256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/SuperNSH/supermotion/issues"
+            fail "$archive.sha256 does not hold a lowercase hexadecimal SHA-256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/supermotionfyi/supermotion/issues"
             ;;
     esac
     if command -v sha256sum >/dev/null 2>&1; then
@@ -90,7 +90,7 @@ verify() {
     fi
     actual=${digest%% *}
     if [ "$actual" != "$expected" ]; then
-        fail "the checksum of $archive does not match $archive.sha256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/SuperNSH/supermotion/issues"
+        fail "the checksum of $archive does not match $archive.sha256, so nothing was installed. Run the installer again; if it repeats, report it at https://github.com/supermotionfyi/supermotion/issues"
     fi
 }
 
@@ -270,7 +270,7 @@ tool_hints() {
 }
 
 main() {
-    base=${SUPERMOTION_BASE_URL:-https://github.com/SuperNSH/supermotion}
+    base=${SUPERMOTION_BASE_URL:-https://github.com/supermotionfyi/supermotion}
     base=${base%/}
     if [ -n "${SUPERMOTION_INSTALL_DIR:-}" ]; then
         install_dir=$SUPERMOTION_INSTALL_DIR

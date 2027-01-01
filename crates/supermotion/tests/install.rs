@@ -11,7 +11,7 @@ use std::{
 
 const VERSION: &str = "0.1.0";
 const ARCHIVE: &str = "supermotion-0.1.0-x86_64-unknown-linux-gnu.tar.gz";
-const CARGO_INSTALL: &str = "cargo install --locked --git https://github.com/SuperNSH/supermotion supermotion";
+const CARGO_INSTALL: &str = "cargo install --locked --git https://github.com/supermotionfyi/supermotion supermotion";
 const NO_RELEASE: &str = "no release has been published yet";
 
 enum Reply {

@@ -13,8 +13,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SuperNSH/supermotion/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/SuperNSH/supermotion/actions/workflows/ci.yml/badge.svg?branch=master"></a>
-  <a href="https://github.com/SuperNSH/supermotion/releases/tag/latest"><img alt="Release" src="https://github.com/SuperNSH/supermotion/actions/workflows/release.yml/badge.svg?branch=master"></a>
+  <a href="https://github.com/supermotionfyi/supermotion/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/supermotionfyi/supermotion/actions/workflows/ci.yml/badge.svg?branch=master"></a>
+  <a href="https://github.com/supermotionfyi/supermotion/releases/tag/latest"><img alt="Release" src="https://github.com/supermotionfyi/supermotion/actions/workflows/release.yml/badge.svg?branch=master"></a>
   <a href="Cargo.toml"><img alt="Rust 1.97+" src="https://img.shields.io/badge/rust-1.97%2B-orange?logo=rust"></a>
   <a href="https://github.com/SuperNSH/nsh"><img alt="NSH 0.12.0" src="https://img.shields.io/badge/NSH-0.12.0-8B5CF6"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
@@ -46,7 +46,7 @@ unless the platform's own encoder writes the video (`--encoder native`), and som
 see [Install](#install).
 
 Status: **in development**, with no versioned release yet. Every push to `master` replaces the
-[latest build](https://github.com/SuperNSH/supermotion/releases/tag/latest). It is tested on macOS; the Linux and Windows builds are tested by CI only.
+[latest build](https://github.com/supermotionfyi/supermotion/releases/tag/latest). It is tested on macOS; the Linux and Windows builds are tested by CI only.
 
 ## What it does
 
@@ -88,13 +88,13 @@ To run a reproducible suite across scenes (`simple`, `kinetic`, `hold`, `blur16`
 macOS and Linux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/SuperNSH/supermotion/master/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/supermotionfyi/supermotion/master/install.sh | sh
 ```
 
 Windows (PowerShell):
 
 ```powershell
-irm https://raw.githubusercontent.com/SuperNSH/supermotion/master/install.ps1 | iex
+irm https://raw.githubusercontent.com/supermotionfyi/supermotion/master/install.ps1 | iex
 ```
 
 Both take the newest versioned release, or the latest build of `master` while there is none. `SUPERMOTION_VERSION` chooses:
@@ -105,7 +105,7 @@ the full tests. When a platform's build fails, `latest` keeps the previous one, 
 From source:
 
 ```sh
-cargo install --locked --git https://github.com/SuperNSH/supermotion supermotion
+cargo install --locked --git https://github.com/supermotionfyi/supermotion supermotion
 ```
 
 `--locked` builds with the repository's `Cargo.lock`. The NSH crates are pinned to 0.12.0 from crates.io, so a newer NSH does
