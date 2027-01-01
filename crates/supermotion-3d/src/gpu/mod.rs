@@ -455,6 +455,7 @@ impl PipelineKind {
 struct PipelineKey {
     samples: u32,
     kind: PipelineKind,
+    solid: bool,
     clipped: bool,
     depth_write: bool,
     color_write: bool,
@@ -3996,6 +3997,7 @@ impl GpuRenderer {
         let reflector_key = PipelineKey {
             samples,
             kind: PipelineKind::Reflector,
+            solid: false,
             clipped: false,
             depth_write: true,
             color_write: true,
@@ -4076,6 +4078,7 @@ impl GpuRenderer {
         let contact_key = PipelineKey {
             samples,
             kind: PipelineKind::Contact,
+            solid: false,
             clipped: false,
             depth_write: false,
             color_write: true,
@@ -5820,6 +5823,12 @@ impl GpuRenderer {
             | PipelineKind::CustomMultiply => {
                 unreachable!("custom shader materials compile their own pipeline")
             }
+        };
+        // why: on Metal, culling back faces here instead of discarding them moves MSAA edge pixels.
+        let (vs_entry, v_layout, fs_entry) = match (key.solid, instanced) {
+            (true, true) => ("vs_instanced_no_coat", opaque_no_coat_vertex_layout(), "fs_solid"),
+            (true, false) => ("vs_opaque_no_coat", opaque_no_coat_vertex_layout(), "fs_solid"),
+            (false, _) => (vs_entry, v_layout, fs_entry),
         };
         let depth_test = !matches!(
             kind,
@@ -9596,6 +9605,23 @@ fn material_clipped(material: &Material) -> bool {
     material.clip_plane.is_some() || !material.clip_planes().is_empty()
 }
 
+fn uses_solid_shader(kind: PipelineKind, material: &Material) -> bool {
+    let maps = [&material.emissive_map, &material.normal_map, &material.roughness_map, &material.ao_map];
+    matches!(kind, PipelineKind::OpaqueInstanced | PipelineKind::AlphaTest)
+        && !matches!(material.alpha_mode, AlphaMode::Mask { .. })
+        && !material.wireframe
+        && !material.unlit
+        && !material.point_disc
+        && !material.smooth_clearcoat
+        && !material.uv_anisotropy
+        && !material.dithering()
+        && !material_has_surface_maps(material)
+        && material.shadow_catcher.is_none()
+        && material.matcap.is_none()
+        && material.triplanar.is_none()
+        && maps.into_iter().all(|map| uv_set(map.as_ref()) == 0)
+}
+
 fn draw_pipeline_key(
     samples: u32,
     kind: PipelineKind,
@@ -9607,6 +9633,7 @@ fn draw_pipeline_key(
     PipelineKey {
         samples,
         kind,
+        solid: uses_solid_shader(kind, material),
         clipped: scene_clipped || material_clipped(material),
         depth_write: material.depth_write().unwrap_or(default_depth_write),
         color_write: material.color_write(),
@@ -12868,6 +12895,70 @@ mod tests {
         assert_eq!(prepared.draws[2].pipeline, super::PipelineKind::OpaquePlainBack);
         assert_eq!(prepared.draws[3].pipeline, super::PipelineKind::OpaquePlainBack);
         assert!(prepared.draws[0].camera_dist_sq <= prepared.draws[1].camera_dist_sq);
+    }
+
+    #[test]
+    fn solid_instanced_and_mapped_meshes_match_the_general_shader_bit_for_bit() {
+        let Some((device, queue)) = open_device() else {
+            return;
+        };
+        let renderer = GpuRenderer::new(&device, &queue).expect("renderer");
+        let texels = (0..64u8).flat_map(|i| [i * 3, 255 - i * 2, 90 + i, 255]).collect::<Vec<u8>>();
+        let map = Arc::new(crate::Texture::from_linear_rgba8(8, 8, &texels).expect("texture"));
+        let scene = |general: bool, double_sided: bool| {
+            let material = Material {
+                color: Vec4::new(0.8, 0.4, 0.2, 1.0),
+                roughness: 0.4,
+                clearcoat: 0.5,
+                uv_anisotropy: general,
+                double_sided,
+                ..Material::default()
+            };
+            let at = |x: f32, flip: f32| crate::Instance {
+                matrix: Mat4::from_translation(Vec3::new(x, 0.2, 0.6)) * Mat4::from_scale(Vec3::new(flip, 1.0, 1.0)),
+                color: Vec4::new(0.9, 0.7, 1.0, 1.0),
+                ..crate::Instance::default()
+            };
+            let mapped = Material {
+                normal_map: Some(map.clone()),
+                roughness_map: Some(map.clone()),
+                ao_map: Some(map.clone()),
+                texture: Some(map.clone()),
+                ..material.clone()
+            };
+            let mut scene = shadowed_scene(4);
+            scene.objects = vec![
+                Object::InstancedMesh {
+                    mesh: Arc::new(primitive("torus", &[0.3, 0.1]).expect("torus")),
+                    matrix: Mat4::IDENTITY,
+                    material,
+                    instances: vec![at(-0.5, 1.0), at(0.5, -1.0)],
+                },
+                Object::Mesh {
+                    mesh: Arc::new(primitive("box", &[3.0, 0.1, 3.0]).expect("box")),
+                    matrix: Mat4::from_translation(Vec3::new(0.0, -0.4, 0.0)),
+                    material: mapped,
+                },
+            ];
+            scene
+        };
+        for double_sided in [false, true] {
+            for general in [false, true] {
+                let prepared = renderer.prepare(&scene(general, double_sided), (256, 256), 4, 1).expect("prepare");
+                let drawn: Vec<_> = prepared.draws.iter().map(|draw| draw.pipeline).collect();
+                let mapped = drawn.iter().filter(|&&kind| kind == super::PipelineKind::AlphaTest).count();
+                let instanced = drawn.iter().filter(|&&kind| kind == super::PipelineKind::OpaqueInstanced).count();
+                assert_eq!((mapped, instanced), (1, 2));
+                assert!(prepared.draws.iter().all(|draw| draw.pipeline_key.solid != general));
+            }
+            let image = |general: bool| {
+                let scene = scene(general, double_sided);
+                renderer.encode_and_submit(&scene, 256, 256).expect("gpu").read(&device, &queue).expect("read").rgba
+            };
+            let solid = image(false);
+            assert!(solid.as_chunks::<4>().0.iter().any(|pixel| pixel != &solid[..4]), "the scene draws something");
+            assert!(solid == image(true), "double_sided={double_sided}");
+        }
     }
 
     #[test]
