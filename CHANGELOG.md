@@ -14,6 +14,8 @@
 - `supermotion`, `nsh-render`, `supermotion-3d`: a short GPU render on Linux takes 0.8 to 1.0 s less on an NVIDIA A100. The Vulkan device opens 5 queues instead of 16, and it opens while the scene is bundled; the NVIDIA driver is no longer loaded and unloaded twice before use. **Rust API:** new `SharedGpuContext::open_early`. Pixels do not change.
 - `supermotion-3d`: on Vulkan the compiled 3D scene shaders are saved on disk, so the first 3D render after an update no longer compiles them again when the shaders and the driver are the same. A saved file that grows too large is deleted and started again. Pixels do not change.
 - `supermotion-3d`: the 3D shaders that one frame needs are compiled side by side, except on DirectX 12. On an NVIDIA A100 a first 3D render with no saved shaders takes 1 to 5 s less. Pixels do not change.
+- `supermotion-3d`: on a software graphics device (Mesa's llvmpipe, Windows' WARP) the GPU renderer filters mipmapped image maps the way the CPU renderer does, instead of leaving it to the driver; **pixels change** there. Graphics cards keep their driver's filtering.
+- `supermotion-3d`: on DX12 the 3D shaders are compiled on a thread with a larger stack, because compiling them could overflow the stack on Windows.
 
 ## [0.2.4] - 2027-01-01
 

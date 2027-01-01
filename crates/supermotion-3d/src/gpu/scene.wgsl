@@ -1703,9 +1703,16 @@ fn transform_uv_grad(duv: vec2f, repeat: vec2f, xform: vec4f) -> vec2f {
     );
 }
 
+const ALBEDO_SLOT: u32 = 0u;
+const GLOW_SLOT: u32 = 1u;
+const NORMAL_SLOT: u32 = 2u;
+const ROUGHNESS_SLOT: u32 = 3u;
+const AO_SLOT: u32 = 4u;
+
 fn sample_map_grad(
     image: texture_2d<f32>,
     image_sampler: sampler,
+    slot: u32,
     uv: vec2f,
     duv_dx: vec2f,
     duv_dy: vec2f,
@@ -1724,6 +1731,7 @@ fn sample_map_grad(
 fn projected_texel(
     image: texture_2d<f32>,
     image_sampler: sampler,
+    slot: u32,
     input: VertexOut,
     uv: vec2f,
     duv_dx: vec2f,
@@ -1734,7 +1742,7 @@ fn projected_texel(
     xform: vec4f,
 ) -> vec4f {
     if (draw.flags.w & 0x2000000u) == 0u {
-        return sample_map_grad(image, image_sampler, uv, duv_dx, duv_dy, repeat, xform);
+        return sample_map_grad(image, image_sampler, slot, uv, duv_dx, duv_dy, repeat, xform);
     }
     let inv_size = 1.0 / draw.triplanar.x;
     let point = input.local * inv_size;
@@ -1748,6 +1756,7 @@ fn projected_texel(
     let cx = sample_map_grad(
         image,
         image_sampler,
+        slot,
         vec2f(-point.z * side.x, -point.y) + half,
         vec2f(-dx.z * side.x, -dx.y),
         vec2f(-dy.z * side.x, -dy.y),
@@ -1757,6 +1766,7 @@ fn projected_texel(
     let cy = sample_map_grad(
         image,
         image_sampler,
+        slot,
         vec2f(point.x, point.z * side.y) + half,
         vec2f(dx.x, dx.z * side.y),
         vec2f(dy.x, dy.z * side.y),
@@ -1766,6 +1776,7 @@ fn projected_texel(
     let cz = sample_map_grad(
         image,
         image_sampler,
+        slot,
         vec2f(point.x * side.z, -point.y) + half,
         vec2f(dx.x * side.z, -dx.y),
         vec2f(dy.x * side.z, -dy.y),
@@ -1782,6 +1793,7 @@ fn shade_opaque(input: VertexOut, normal: vec3f, grads: UvGrads) -> vec4f {
         let texel = projected_texel(
             albedo_map,
             albedo_sampler,
+            ALBEDO_SLOT,
             input,
             safe_uv,
             grads.duv_dx,
@@ -2112,6 +2124,7 @@ fn shade_opaque_no_coat(input: VertexOutOpaqueNoCoat, normal: vec3f, grads: UvGr
         let texel = sample_map_grad(
             albedo_map,
             albedo_sampler,
+            ALBEDO_SLOT,
             safe_uv,
             grads.duv_dx,
             grads.duv_dy,
@@ -2228,6 +2241,7 @@ fn shade_transparent(input: VertexOut, normal: vec3f, grads: UvGrads) -> vec4f {
         let texel = projected_texel(
             albedo_map,
             albedo_sampler,
+            ALBEDO_SLOT,
             input,
             safe_uv,
             grads.duv_dx,
@@ -2619,6 +2633,7 @@ fn shade_surface(input: VertexOut, front_facing: bool, grads: UvGrads, solid: bo
         let texel = projected_texel(
             albedo_map,
             albedo_sampler,
+            ALBEDO_SLOT,
             input,
             safe_uv,
             grads.duv_dx,
@@ -2662,6 +2677,7 @@ fn shade_surface(input: VertexOut, front_facing: bool, grads: UvGrads, solid: bo
             let n_sample = sample_map_grad(
                 normal_map,
                 normal_sampler,
+                NORMAL_SLOT,
                 normal_uv,
                 normal_duv_dx,
                 normal_duv_dy,
@@ -2692,6 +2708,7 @@ fn shade_surface(input: VertexOut, front_facing: bool, grads: UvGrads, solid: bo
             let n_sample = sample_map_grad(
                 normal_map,
                 normal_sampler,
+                NORMAL_SLOT,
                 normal_uv,
                 normal_duv_dx,
                 normal_duv_dy,
@@ -2708,6 +2725,7 @@ fn shade_surface(input: VertexOut, front_facing: bool, grads: UvGrads, solid: bo
             let r_sample = projected_texel(
                 roughness_map,
                 roughness_sampler,
+                ROUGHNESS_SLOT,
                 input,
                 roughness_uv,
                 roughness_duv_dx,
@@ -2727,6 +2745,7 @@ fn shade_surface(input: VertexOut, front_facing: bool, grads: UvGrads, solid: bo
             emissive *= sample_map_grad(
                 emissive_map,
                 emissive_sampler,
+                GLOW_SLOT,
                 emissive_uv,
                 emissive_duv_dx,
                 emissive_duv_dy,
@@ -2741,6 +2760,7 @@ fn shade_surface(input: VertexOut, front_facing: bool, grads: UvGrads, solid: bo
             ao = sample_map_grad(
                 ao_map,
                 ao_sampler,
+                AO_SLOT,
                 ao_uv,
                 ao_duv_dx,
                 ao_duv_dy,
