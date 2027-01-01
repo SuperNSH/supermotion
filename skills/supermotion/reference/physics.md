@@ -458,4 +458,7 @@ Pieces collide as their convex hulls: a piece of a hollow wall is solid to the o
 - A scene that drops three copies of a small OBJ model onto the floor rendered 60 frames on the CPU with equal frame hashes at 1 and 8 workers.
 - `examples/features/ragdoll.tsx` (a ragdoll thrown down steps and an arm that follows a goal through crates) rendered 150 frames on the CPU with equal frame hashes at 1 and 8 workers.
 - `examples/features/vehicle.tsx` (a car driving over bumps into crates) rendered 120 frames on the CPU with equal frame hashes at 1 and 8 workers.
-- This was on macOS (Apple silicon). Equal results on Linux and Windows have not been checked.
+- The runs above were on macOS (Apple silicon).
+- On Linux (Ubuntu 24.04, NVIDIA L4) nine physics scenes, water included, rendered 150 frames each on the GPU and on the CPU. The bakes and the GPU frame hashes were equal at 1 and 4 workers.
+- A bake can differ between systems. Seven of the nine were equal on Linux and macOS; the balloon moved by up to 1.9 cm, and the pieces of the broken pane landed in other places. Render every part of a video on the same system.
+- Windows, Intel Macs and other GPUs have not been checked.
