@@ -196,9 +196,11 @@ jobs:
             Copy-Item (Join-Path $unpacked 'build\native\bin\x64\d3d10warp.dll') $dir
           }
       - name: Test
-        timeout-minutes: 90
+        timeout-minutes: 150
         env:
           NSH_REQUIRE_GPU: ${{ runner.os != 'Windows' && '1' || '' }}
+          # why: GitHub's Linux runners have only Mesa's software Vulkan, which `--renderer gpu` rejects unless allowed.
+          SUPERMOTION_ALLOW_SOFTWARE_GPU: ${{ runner.os == 'Linux' && '1' || '' }}
           RUNNER_OS_NAME: ${{ runner.os }}
         shell: bash
         run: |
