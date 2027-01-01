@@ -21,6 +21,8 @@
 - `supermotion-3d`: on a software graphics device (Mesa's llvmpipe, Windows' WARP) the GPU renderer filters mipmapped image maps the way the CPU renderer does, instead of leaving it to the driver; **pixels change** there. Graphics cards keep their driver's filtering.
 - `supermotion-3d`: on DX12 the 3D shaders are compiled on a thread with a larger stack, because compiling them could overflow the stack on Windows.
 - `supermotion-3d`, `supermotion`: `quality={{ mode: "path" }}` smooths grain by default; `denoise: false` gives the raw samples (**pixels change** in path mode without `denoise`).
+- `supermotion-3d`: a denoised `--crop` gives exactly the pixels of the whole picture when something outside the crop is see-through, and the CPU denoiser holds less memory; **pixels change** slightly in denoised scenes with see-through parts.
+- `supermotion`: `supermotion lights` measures path-mode lights without `denoise`, so their strengths add up.
 - `supermotion find` answers faults in the picture (grain, stepped soft shadows, slow 3D renders) with a fix, and the skill starts with a short "Start Here" section. Its examples no longer add film grain.
 
 ## [0.2.4] - 2027-01-01

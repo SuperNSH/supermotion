@@ -3782,7 +3782,7 @@ fn quality(value: Option<&Value>) -> Result<Option<PathTrace>> {
             "samples" => path.samples = read(1, MAX_PATH_SAMPLES)?,
             "bounces" => path.bounces = read(1, MAX_PATH_BOUNCES)?,
             "seed" => path.seed = read(0, u32::MAX)?,
-            "denoise" => path.denoise = flag(Some(value), "quality denoise", false)?,
+            "denoise" => path.denoise = flag(Some(value), "quality denoise", path.denoise)?,
             "caustics" => path.caustics = flag(Some(value), "quality caustics", false)?,
             other => {
                 return Err(Error::new(format!(

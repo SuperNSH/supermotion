@@ -295,8 +295,9 @@ pub(super) fn filter(pixels: &[Pixel], size: (u32, u32), samples: u32, threads: 
             }
         }
     });
+    drop(seen);
     let dist = distances();
-    let mut next = values.clone();
+    let mut next = vec![Value::default(); total];
     for pass in 0..PASSES {
         let reach_u = 1usize << pass;
         let reach = reach_u as isize;
@@ -508,7 +509,7 @@ pub(super) fn filter(pixels: &[Pixel], size: (u32, u32), samples: u32, threads: 
                         }
                         if alpha_total > 0.0 {
                             let inv_alpha_total = 1.0 / alpha_total;
-                            value.alpha = alpha * inv_alpha_total;
+                            value.alpha = alpha / alpha_total;
                             value.alpha_variance = alpha_variance * (inv_alpha_total * inv_alpha_total);
                         }
                         *slot = value;
@@ -518,6 +519,7 @@ pub(super) fn filter(pixels: &[Pixel], size: (u32, u32), samples: u32, threads: 
         });
         std::mem::swap(&mut values, &mut next);
     }
+    drop(next);
     let mut output = vec![[0.0f32; 4]; total];
     fill_bands(&mut output, width, rows_per_band, workers, |y_start, chunk| {
         for (local_y, row) in chunk.chunks_exact_mut(width).enumerate() {
@@ -607,6 +609,20 @@ mod tests {
         for threads in [2, 3, 4, 8] {
             let result = filter(&pixels, (width as u32, height as u32), 8, threads);
             assert_bit_identical(&reference, &result);
+        }
+    }
+
+    #[test]
+    fn a_see_through_pixel_out_of_reach_changes_nothing() {
+        let (width, height) = (140, 12);
+        let solid = sample_pixels(width, height, true);
+        let mut open = solid.clone();
+        open[width - 1].color = [0.0; 4];
+        let size = (width as u32, height as u32);
+        let (solid, open) = (filter(&solid, size, 8, 2), filter(&open, size, 8, 2));
+        let near = width - 1 - REACH as usize;
+        for (a, b) in solid.chunks_exact(width).zip(open.chunks_exact(width)) {
+            assert_bit_identical(&a[..near], &b[..near]);
         }
     }
 
