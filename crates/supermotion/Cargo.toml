@@ -74,7 +74,20 @@ serde_json = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSEnumerator", "NSString"] }
 objc2-io-surface = { workspace = true, features = ["std", "IOSurfaceRef", "objc2-core-foundation"] }
+objc2-metal = { workspace = true, features = ["std", "MTLDevice"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 libmimalloc-sys = { version = "0.1", features = ["extended"] }

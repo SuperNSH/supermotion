@@ -756,6 +756,42 @@
     "example": "supermotion strip video.tsx -o sheet.png --count 12"
   },
   {
+    "name": "cli:telemetry",
+    "kind": "cli",
+    "one_line": "Turns the launch ping off or on, or says whether it is on.",
+    "plain": ["what data does this send", "privacy settings for the tool", "does it phone home", "usage reporting"],
+    "technical": ["telemetry", "launch ping"],
+    "related": ["cli:telemetry off", "cli:telemetry on", "cli:telemetry status"],
+    "example": "supermotion telemetry status"
+  },
+  {
+    "name": "cli:telemetry off",
+    "kind": "cli",
+    "one_line": "Stops launch pings from this user account.",
+    "plain": ["stop sending usage data", "opt out of tracking", "do not phone home", "disable usage reporting"],
+    "technical": ["telemetry opt-out"],
+    "related": ["cli:telemetry", "cli:telemetry on", "cli:telemetry status"],
+    "example": "supermotion telemetry off"
+  },
+  {
+    "name": "cli:telemetry on",
+    "kind": "cli",
+    "one_line": "Sends launch pings again.",
+    "plain": ["share usage data again", "opt back in", "enable usage reporting", "undo telemetry opt out"],
+    "technical": ["telemetry opt-in"],
+    "related": ["cli:telemetry", "cli:telemetry off", "cli:telemetry status"],
+    "example": "supermotion telemetry on"
+  },
+  {
+    "name": "cli:telemetry status",
+    "kind": "cli",
+    "one_line": "Says whether launch pings are sent, and if not, why.",
+    "plain": ["is tracking turned on", "am i sending usage data", "check my privacy setting", "why is reporting disabled"],
+    "technical": ["telemetry state"],
+    "related": ["cli:telemetry", "cli:telemetry off", "cli:telemetry on"],
+    "example": "supermotion telemetry status"
+  },
+  {
     "name": "cli:timeline",
     "kind": "cli",
     "one_line": "Prints a composition's size, fps, length, its Sequence scenes and its audio and video clips.",

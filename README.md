@@ -45,7 +45,7 @@ the command that drives a headless browser, and the legacy `preview --exact` sho
 unless the platform's own encoder writes the video (`--encoder native`), and some inputs and outputs need it either way:
 see [Install](#install).
 
-Status: **in development**, with no versioned release yet. Every push to `master` replaces the
+Status: **in development**. Every push to `master` replaces the
 [latest build](https://github.com/supermotionfyi/supermotion/releases/tag/latest). It is tested on macOS; the Linux and Windows builds are tested by CI only.
 
 ## What it does
@@ -382,6 +382,10 @@ Video is written to `.mp4`, `.mov` or `.mkv` as 8-bit H.264 (MPEG-4 Part 2 when 
 ### `supermotion cache info [--json]` and `supermotion cache clear [--json]`
 
 The content cache holds the downloaded remote files in `.supermotion/cache/media`, the segments of `render --cache` in `.supermotion/cache/segments` and saved bakes in `.supermotion/cache/bakes` (or under the folder `SUPERMOTION_CACHE` names). `info` prints the three folders with their file counts and sizes; `clear` empties them. Both accept `--json`. Segments kept elsewhere with `--cache DIR` are not covered: delete that folder yourself.
+
+### `supermotion telemetry off|on|status`
+
+Turns the launch ping described under [Telemetry](#telemetry) off or on for your user account, or says whether it is on.
 
 ### `supermotion mcp`
 
@@ -809,6 +813,22 @@ unchanged balanced item prefixes in `nsh-render` (`PrefixSnapshot`), reuse decod
 repeat held stretches via the writer; `--segments` with `--cache` reuses encoded segments on disk while the files they were made from are unchanged.
 [docs/architecture.md](docs/architecture.md) has the crate roles, threads and bounded channels, and
 [docs/weak-spots.md](docs/weak-spots.md) lists what is slow, missing or half done today.
+
+## Telemetry
+
+Each launch of `supermotion` sends one ping to `ping.supermotion.fyi`, from a separate process that the command does not wait for. It holds:
+
+- the supermotion version
+- the operating system, its version and the architecture
+- the CPU model and the number of logical cores
+- the memory in GB
+- the GPU models
+
+It holds no install id, command, argument, path, host name or user name.
+
+The server derives your approximate location (country, region and city) from your IP address and stores that. The IP address itself is not stored.
+
+To turn it off, run `supermotion telemetry off`, or set `SUPERMOTION_TELEMETRY=0` or `DO_NOT_TRACK=1`. Nothing is sent when `CI` is set, or from a debug build or one that cargo starts.
 
 ## Workspace
 

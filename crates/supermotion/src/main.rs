@@ -5,6 +5,11 @@ use std::process::ExitCode;
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> ExitCode {
+    if supermotion::telemetry::is_sender() {
+        supermotion::telemetry::send();
+        return ExitCode::SUCCESS;
+    }
+    supermotion::telemetry::launched();
     let (code, fast_exit) = supermotion::cli::run_default_for_main();
     if fast_exit {
         let _ = std::io::stdout().flush();

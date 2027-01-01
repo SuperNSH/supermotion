@@ -1987,7 +1987,7 @@ fn a_check_runs_in_the_background_and_reports_its_findings() {
         return;
     }
     let dir = scratch("edits-check");
-    let (server, _) = start(&long_composition(dir.path(), 3000));
+    let (server, _) = start(&long_composition(dir.path(), 30000));
     let port = server.port();
     let initial = get(port, "/api/check/status").json();
     assert_eq!(
@@ -1997,7 +1997,7 @@ fn a_check_runs_in_the_background_and_reports_its_findings() {
     let started = post(
         port,
         "/api/check",
-        &json!({ "composition": COMPOSITION, "every": "10", "safeArea": true, "captionZone": 20 }).to_string(),
+        &json!({ "composition": COMPOSITION, "every": "1", "safeArea": true, "captionZone": 20 }).to_string(),
     );
     assert_eq!(started.status, 202, "{}", String::from_utf8_lossy(&started.body));
     assert_eq!(started.json()["state"], "running");
@@ -2022,8 +2022,8 @@ fn a_check_runs_in_the_background_and_reports_its_findings() {
     };
     assert_eq!(status["state"], "done", "{status}");
     assert_eq!(status["composition"], COMPOSITION);
-    assert_eq!(status["frames"], 3000);
-    assert_eq!(status["checked"], json!({ "start": 0, "end": 2999 }));
+    assert_eq!(status["frames"], 30000);
+    assert_eq!(status["checked"], json!({ "start": 0, "end": 29999 }));
     assert!(status["findings"].is_array());
     assert!(status["error"].is_null());
     let frames: Vec<u64> = status["findings"]
