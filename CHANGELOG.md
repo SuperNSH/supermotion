@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - `supermotion`: a scene whose inline array callbacks only read outer values now runs its script on several workers. One that changes an array, map or set that outlives the frame still gets one. Pixels do not change.
+- `nsh-render`: on Vulkan, animated blurs and drop shadows read back as RGBA, as `--frame-hashes` does, come out the same for any number of paint workers. A semaphore that Skia had signalled and nothing had waited on was used again, so a blur could start before its layer was drawn.
 - `supermotion`: a render that keeps the script on one worker says why in its warnings.
 - `supermotion`, `nsh-media`: H.264, HEVC, VP9 and AV1 renders with sound encode the video while the sound is still being mixed, and join the two at the end. This needs about twice the temporary disk space.
 - `supermotion`: an `<Svg>` or path string that changes on every frame no longer fills the script's 256 MB heap. The two caches that kept the last 256 sources now also stop at 1 million characters. Pixels do not change.

@@ -676,7 +676,7 @@ impl GpuLane {
             if !surface.wait(&backend, true) {
                 let _ = self.shared.device().poll(wgpu::PollType::wait_indefinitely());
                 for sync in syncs {
-                    self.shared.recycle_unused_sync(sync);
+                    self.shared.destroy_sync(sync);
                 }
             }
         }
@@ -697,7 +697,7 @@ impl GpuLane {
         } else {
             let _ = self.shared.device().poll(wgpu::PollType::wait_indefinitely());
             for sync in self.pending_skia_waits.drain(..) {
-                self.shared.recycle_unused_sync(sync);
+                self.shared.destroy_sync(sync);
             }
         }
     }
@@ -1169,13 +1169,13 @@ impl GpuLane {
             let _ = self.context.submit(gpu::SyncCpu::Yes);
             self.gpu_in_flight = false;
             for sync in self.pending_wgpu_waits.drain(..) {
-                self.shared.recycle_unused_sync(sync);
+                self.shared.destroy_sync(sync);
             }
         }
         if !self.pending_skia_waits.is_empty() {
             let _ = self.shared.device().poll(wgpu::PollType::wait_indefinitely());
             for sync in self.pending_skia_waits.drain(..) {
-                self.shared.recycle_unused_sync(sync);
+                self.shared.destroy_sync(sync);
             }
         }
         if self.shared.is_multi_queue() && self.gpu_in_flight && !self.held.is_empty() {
