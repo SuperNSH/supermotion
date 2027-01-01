@@ -1277,7 +1277,7 @@ impl GpuRenderer {
         };
         let scene_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("supermotion-3d scene"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("scene.wgsl"))),
+            source: wgpu::ShaderSource::Wgsl(filtered_wgsl(include_str!("scene.wgsl"), adapter_info.device_type)),
         });
         let shadow_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("supermotion-3d shadow"),
@@ -5922,7 +5922,7 @@ impl GpuRenderer {
         let module_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("supermotion-3d custom material"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl)),
+            source: wgpu::ShaderSource::Wgsl(filtered_wgsl(wgsl, self.device.adapter_info().device_type)),
         });
         if let Some(error) = pollster::block_on(module_scope.pop()) {
             return Err(Error::new(format!("Material: custom shader failed to compile: {error}")));
@@ -6267,6 +6267,19 @@ fn load_{name}(cell: vec2i) -> vec4f {{
 }}"#
         );
     }
+}
+
+// why: each software driver picks its own anisotropic taps, so mipmapped maps came out unlike on graphics cards.
+fn filtered_wgsl(wgsl: &str, device_type: wgpu::DeviceType) -> Cow<'_, str> {
+    const BY_DRIVER: &str =
+        "fn sample_map_grad(\n    image: texture_2d<f32>,\n    image_sampler: sampler,\n    slot: u32,";
+    if device_type != wgpu::DeviceType::Cpu || !wgsl.contains(BY_DRIVER) {
+        return Cow::Borrowed(wgsl);
+    }
+    let by_driver = BY_DRIVER.replace("sample_map_grad", "sample_map_by_driver");
+    let mut out = wgsl.replacen(BY_DRIVER, &by_driver, 1);
+    out.push_str(include_str!("software_filter.wgsl"));
+    Cow::Owned(out)
 }
 
 fn compose_surface_wgsl(shader: &ShaderMaterial) -> String {
@@ -8737,7 +8750,8 @@ impl Cache {
                     TextureFilter::Nearest => wgpu::FilterMode::Nearest,
                 };
                 let use_mips = key.3 && key.2 == TextureFilter::Linear;
-                let anisotropy = if use_mips { key.4.clamp(1, 16) } else { 1 };
+                let by_driver = device.adapter_info().device_type != wgpu::DeviceType::Cpu;
+                let anisotropy = if use_mips && by_driver { key.4.clamp(1, 16) } else { 1 };
                 device.create_sampler(&wgpu::SamplerDescriptor {
                     label: Some("supermotion-3d texture"),
                     address_mode_u: address(key.0),
@@ -10747,6 +10761,10 @@ fn uv_set(texture: Option<&Arc<Texture>>) -> u32 {
     texture.map_or(0, |texture| u32::from(texture.uv_set != 0))
 }
 
+fn anisotropy_bits(texture: Option<&Arc<Texture>>, slot: u32) -> u32 {
+    texture.map_or(0, |texture| u32::from(texture.effective_anisotropy()) << (slot * 5))
+}
+
 fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: bool, alignment: u64) {
     let start = bytes.len();
     let stride = alignment as usize;
@@ -10839,7 +10857,12 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         | flip_y_flag(material.normal_map.as_ref(), 2)
         | flip_y_flag(material.roughness_map.as_ref(), 3)
         | flip_y_flag(material.ao_map.as_ref(), 4);
-    draw.u32s(&[extra_count, u32::from(material.dithering()), flip_y_flags, 0]);
+    let anisotropy = anisotropy_bits(material.texture.as_ref(), 0)
+        | anisotropy_bits(glow_slot, 1)
+        | anisotropy_bits(material.normal_map.as_ref(), 2)
+        | anisotropy_bits(material.roughness_map.as_ref(), 3)
+        | anisotropy_bits(material.ao_map.as_ref(), 4);
+    draw.u32s(&[extra_count, u32::from(material.dithering()), flip_y_flags, anisotropy]);
     draw.f32s(&[material.light_map_intensity(), material.soft(), 0.0, 0.0]);
     let mask = material.light_mask();
     draw.u32s(&[mask as u32, (mask >> 32) as u32, (mask >> 64) as u32, (mask >> 96) as u32]);
@@ -13119,6 +13142,51 @@ mod tests {
             let early = src.find("if dc >= 1.0").expect("early depth exit");
             assert!(qx < early && qy < early);
         }
+    }
+
+    #[test]
+    fn only_software_devices_get_the_shader_that_filters_by_itself() {
+        let scene = include_str!("scene.wgsl");
+        for device_type in [wgpu::DeviceType::DiscreteGpu, wgpu::DeviceType::IntegratedGpu] {
+            assert_eq!(super::filtered_wgsl(scene, device_type), scene);
+        }
+        let own = "fn sample_map_grad(uv: vec2f) -> vec4f { return vec4f(uv, 0.0, 1.0); }";
+        assert_eq!(super::filtered_wgsl(own, wgpu::DeviceType::Cpu), own, "a custom shader keeps its own function");
+        let filtered = super::filtered_wgsl(scene, wgpu::DeviceType::Cpu);
+        assert!(filtered.contains("fn sample_map_by_driver("));
+        let module = wgpu::naga::front::wgsl::parse_str(&filtered).expect("the software shader parses");
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        );
+        validator.validate(&module).expect("the software shader validates");
+    }
+
+    #[test]
+    fn a_draw_carries_the_anisotropy_of_each_map() {
+        let map = |anisotropy: u16| {
+            let texture = crate::Texture::from_srgb_rgba8(2, 2, &[255; 16]).expect("texture");
+            Some(Arc::new(texture.with_mipmaps(true).with_anisotropy(anisotropy)))
+        };
+        let material = Material {
+            texture: map(1),
+            emissive_map: map(2),
+            normal_map: map(4),
+            roughness_map: map(8),
+            ao_map: map(16),
+            ..Material::default()
+        };
+        let mut bytes = Vec::new();
+        super::push_draw(&mut bytes, &material, &Mat4::IDENTITY, false, 1024);
+        let scene = wgpu::naga::front::wgsl::parse_str(include_str!("scene.wgsl")).expect("scene.wgsl parses");
+        let draw = scene.types.iter().map(|(_, kind)| kind).find(|kind| kind.name.as_deref() == Some("Draw"));
+        let Some(wgpu::naga::TypeInner::Struct { members, .. }) = draw.map(|kind| &kind.inner) else {
+            panic!("no struct Draw")
+        };
+        let info = members.iter().find(|member| member.name.as_deref() == Some("extra_clip_info")).expect("the field");
+        let at = info.offset as usize + 12;
+        let bits = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
+        assert_eq!([0, 1, 2, 3, 4].map(|slot| (bits >> (slot * 5)) & 31), [1, 2, 4, 8, 16]);
     }
 
     #[test]
