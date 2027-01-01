@@ -12,6 +12,7 @@
 - `nsh-render`, `supermotion`: an inline SVG image of a `<RuntimeShader>` with a `width` and `height` is drawn by the paint worker that needs it, not by the script worker. **Rust API:** new `runtime_shader::lazy_svg_pixels`. Pixels do not change.
 - `supermotion`, `nsh-render`, `supermotion-3d`: a GPU render on Linux takes about 0.8 s less to start and finish on an NVIDIA A100. The Vulkan device opens 5 queues instead of 16, and it opens while the scene is bundled; the NVIDIA driver is loaded once instead of three times. Pixels do not change.
 - `supermotion-3d`: on a software graphics device (Mesa's llvmpipe, Windows' WARP) the GPU renderer filters mipmapped image maps the way the CPU renderer does, instead of leaving it to the driver; **pixels change** there. Graphics cards are not affected.
+- `supermotion-3d`: on DX12 the 3D shaders are compiled on a thread with a 16 MB stack, because compiling them could overflow the stack on Windows.
 
 ## [0.2.4] - 2027-01-01
 

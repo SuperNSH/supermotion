@@ -115,6 +115,7 @@ fn strict_gpu_enabled() -> bool {
 }
 
 const LIGHT_BYTES: usize = 96;
+const COMPILE_STACK_BYTES: usize = 16 << 20;
 const SHADOW_LAYER_BYTES: u64 = 64;
 const FRAME_HEAD_BYTES: usize = 64 + 16 + 16 + 16 * 9 + 16 + 16 + 16 + 16 + 16;
 const SHADOWS_OFFSET: usize = FRAME_HEAD_BYTES;
@@ -5674,6 +5675,21 @@ impl GpuRenderer {
         }
     }
 
+    // why: Windows' DX12 shader compiler recurses past a Rust thread's default 2 MB stack on the scene shader.
+    fn with_compile_stack<T: Send>(&self, compile: impl FnOnce() -> T + Send) -> T {
+        if self.device.adapter_info().backend != wgpu::Backend::Dx12 {
+            return compile();
+        }
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(COMPILE_STACK_BYTES)
+                .spawn_scoped(scope, compile)
+                .expect("the shader compile thread starts")
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
+
     fn scene_pipeline(&self, key: PipelineKey, reflected: bool, mrt: bool) -> wgpu::RenderPipeline {
         let samples = key.samples;
         let kind = key.kind;
@@ -8916,19 +8932,25 @@ impl Cache {
     }
 
     fn pipeline(&mut self, renderer: &GpuRenderer, key: PipelineKey) -> wgpu::RenderPipeline {
-        self.pipelines.entry(key).or_insert_with(|| renderer.scene_pipeline(key, false, false)).clone()
+        self.pipelines
+            .entry(key)
+            .or_insert_with(|| renderer.with_compile_stack(|| renderer.scene_pipeline(key, false, false)))
+            .clone()
     }
 
     fn reflected_pipeline(&mut self, renderer: &GpuRenderer, key: PipelineKey) -> wgpu::RenderPipeline {
         let reflected_key = PipelineKey { clipped: true, ..key };
         self.reflected_pipelines
             .entry(reflected_key)
-            .or_insert_with(|| renderer.scene_pipeline(reflected_key, true, false))
+            .or_insert_with(|| renderer.with_compile_stack(|| renderer.scene_pipeline(reflected_key, true, false)))
             .clone()
     }
 
     fn focus_pipeline(&mut self, renderer: &GpuRenderer, key: PipelineKey) -> wgpu::RenderPipeline {
-        self.focus_pipelines.entry(key).or_insert_with(|| renderer.scene_pipeline(key, false, true)).clone()
+        self.focus_pipelines
+            .entry(key)
+            .or_insert_with(|| renderer.with_compile_stack(|| renderer.scene_pipeline(key, false, true)))
+            .clone()
     }
 
     fn get_custom_pipeline(&self, key: &CustomPipelineKey) -> Option<wgpu::RenderPipeline> {
@@ -8950,7 +8972,7 @@ impl Cache {
             return Ok(self.custom_pipelines[&key].0.clone());
         }
         let wgsl = compose_custom_wgsl(shader);
-        let pipe = renderer.compile_custom_pipeline(&wgsl, key)?;
+        let pipe = renderer.with_compile_stack(|| renderer.compile_custom_pipeline(&wgsl, key))?;
         self.custom_pipeline_compiles += 1;
         while self.custom_pipelines.len() >= MAX_CUSTOM_PIPELINES {
             let Some((_, oldest)) = self.custom_order.pop_first() else {
