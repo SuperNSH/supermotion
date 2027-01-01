@@ -582,7 +582,7 @@ fn analyze_scene_value(
                 quality.get("samples").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(64);
             let bounces =
                 quality.get("bounces").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(4);
-            let denoise = quality.get("denoise").and_then(Value::as_bool).unwrap_or(false);
+            let denoise = quality.get("denoise").and_then(Value::as_bool).unwrap_or(true);
             let label = if denoise {
                 format!("path tracing ({samples} samples, {bounces} bounces, denoise)")
             } else {
@@ -2827,7 +2827,7 @@ mount(() => <Composition id="grid" width={64} height={36} fps={10} durationInFra
     #[test]
     fn a_crop_traces_only_its_part_and_a_filter_or_blur_takes_the_whole_picture() {
         let (_dir, scenes) = scenes();
-        let traced = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"none","quality":{"mode":"path","samples":1,"bounces":1},"objects":[{"kind":"mesh","component":"Mesh","geometry":"plane","args":[30,30],"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"material":{"unlit":true}}]}"#;
+        let traced = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"none","quality":{"mode":"path","samples":1,"bounces":1,"denoise":false},"objects":[{"kind":"mesh","component":"Mesh","geometry":"plane","args":[30,30],"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"material":{"unlit":true}}]}"#;
         let hash = stored(&scenes, traced);
         let crop = Crop::new(8, 8, 8, 8);
         let corner_alpha = |blur: f32, layer: Option<DisplayItem>| {
@@ -3967,7 +3967,7 @@ mount(() => <Composition id="grid" width={64} height={36} fps={10} durationInFra
         let list = resolve_single_3d(&scenes, &nested, 320, 180);
         let workload = super::slow_cpu_workload(&[(list, 1)], 1, 1).expect("nested path tracing detected");
         assert!(workload.has_path_tracing);
-        assert!(workload.features.iter().any(|f| f.contains("path tracing (16 samples, 3 bounces)")));
+        assert!(workload.features.iter().any(|f| f.contains("path tracing (16 samples, 3 bounces, denoise)")));
     }
 
     #[test]

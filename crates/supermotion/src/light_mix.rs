@@ -221,6 +221,9 @@ fn without_effects(root: &Value) -> Value {
             fields.remove(name);
         }
     }
+    if plain["quality"].is_object() {
+        plain["quality"]["denoise"] = json!(false);
+    }
     plain
 }
 
@@ -737,6 +740,13 @@ mount(() => <Composition id="scene" width={{160}} height={{90}} fps={{10}} durat
             assert!(off_by(target.asked, target.before) <= REACHED, "{target:?}");
         }
         assert!(dir.path().join("sheet.png").is_file());
+    }
+
+    #[test]
+    fn lights_are_measured_without_denoise() {
+        let measured = without_effects(&json!({ "quality": { "mode": "path", "samples": 8 } }));
+        assert_eq!(measured["quality"], json!({ "mode": "path", "samples": 8, "denoise": false }));
+        assert!(without_effects(&json!({ "quality": null }))["quality"].is_null());
     }
 
     #[test]

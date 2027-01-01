@@ -7,6 +7,19 @@ description: Makes, edits and renders launch, promo and explainer videos, social
 
 supermotion renders a TSX composition to MP4, MOV, WebM, GIF, WebP, APNG, or PNG/JPEG stills. Every frame is a pure function of its frame number, so the same file produces bit-identical frames at any worker count. Run `supermotion skill` to print this guide, or `supermotion skill <page>` for any reference page in Section 4.
 
+## Start Here
+
+1. `supermotion find "what you want or what looks wrong"`: the component, setting or fix, with an example to paste.
+2. `supermotion show NAME`: its props, types and guide page.
+3. `supermotion check video.tsx`, then `mkdir -p out && supermotion still video.tsx --frame 1s -o out/still.png --renderer gpu`. Look at the picture before rendering the video.
+
+| The picture | Do this |
+|---|---|
+| is grainy | Keep `denoise` on (the default) in `quality={{ mode: "path" }}`. Remove `post.grain`, `Fx.filmGrain` and `Fx.grain`: add film grain only when the user asks for it |
+| has a soft shadow made of separate copies | Raise `shadowSamples` on the `rectArea` light, up to 16 |
+| is too dark or washed out | Set `exposure`, or get light strengths from `supermotion lights` |
+| takes too long | Pass `--renderer gpu`, leave out `quality`, or lower its `samples` |
+
 ## 1. Creative Direction & Hard Anti-Slop Bans
 
 **Visual effects (sparks, beams, magic, explosions):** the storyboard, one-effect limit and Section 9 process below are for promos and explainers; use whatever method suits the effect. Useful pieces, if you want them: `Emitter3D`, `Points3D`, `Volume3D`, `Trail3D`, `CustomMesh3D`, `shaderMaterial`, `cameraPath3D`, `shake3`; `supermotion show NAME` explains each.
@@ -71,7 +84,7 @@ Dark `<BrowserFrame theme="dark">` containing a single `<Video>` wrapped inside 
 
 ```tsx
 <BrowserFrame theme="dark" url="app.example.com/grade" style={{ width: 1120, height: 680 }}>
-  <Effects split={splitAt} chain={[Fx.bloom({ intensity: 0.45, threshold: 0.78 }), Fx.chromaticAberration(3), Fx.filmGrain({ amount: 0.05 })]}>
+  <Effects split={splitAt} chain={[Fx.bloom({ intensity: 0.45, threshold: 0.78 }), Fx.chromaticAberration(3)]}>
     <Video src={clip} muted style={{ width: "100%", height: "100%" }} />
   </Effects>
 </BrowserFrame>

@@ -721,7 +721,7 @@ fn every_recipe_bundles_and_renders() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_supermotion"))
         .arg("still")
         .arg(&entry)
-        .args(["--frame", &frames.join(","), "--size", "480x270", "--renderer", "cpu", "--out"])
+        .args(["--frame", &frames.join(","), "--size", "480x270", "--renderer", "cpu", "--allow-slow-cpu", "--out"])
         .arg(directory.join("recipe.png"))
         .output()
         .expect("supermotion runs");

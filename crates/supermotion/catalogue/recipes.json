@@ -148,5 +148,32 @@
     "technical": ["lightformer", "ibl", "softbox"],
     "related": ["Scene3D.environment", "recipe:physical-sky", "materials.chrome"],
     "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 0, 4], target: [0, 0, 0], fov: 35 }} environment={{ base: \"studio\", panels: [{ direction: [1, 1, 1], width: 40, height: 10, intensity: 4 }] }}>\n  <Mesh geometry=\"sphere\" material={materials.chrome} />\n</Scene3D>"
+  },
+  {
+    "name": "recipe:fix-grain",
+    "kind": "recipe",
+    "one_line": "The 3D picture is grainy: keep `denoise` on in realistic mode, raise `samples` if patches remain, and take out `post.grain`, Fx.filmGrain and Fx.grain.",
+    "plain": ["fix grain in a 3d render", "my 3d picture is noisy", "render looks grainy", "get rid of speckles", "grainy dark scene", "noisy realistic render"],
+    "technical": ["monte carlo noise", "denoise path tracing", "sampling noise"],
+    "related": ["Scene3D.quality", "post.grain", "cli:prep denoise"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} quality={{ mode: \"path\", samples: 64, denoise: true }}>\n  <Mesh geometry=\"sphere\" material={materials.plastic} />\n</Scene3D>"
+  },
+  {
+    "name": "recipe:fix-stepped-shadow",
+    "kind": "recipe",
+    "one_line": "A soft shadow shows as separate overlapping copies: raise `shadowSamples` (16 at most) or make the light panel smaller.",
+    "plain": ["soft shadow has steps", "shadow looks like several copies", "stripes in the soft shadow", "shadow edge is not smooth"],
+    "technical": ["shadow banding", "area light undersampling"],
+    "related": ["Light.shadowSamples", "Scene3D.quality"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} shadows>\n  <Light type=\"rectArea\" width={1.5} height={1.5} position={[2, 4, 2]} target={[0, 0, 0]} intensity={6} shadowSamples={16} />\n  <Mesh geometry=\"sphere\" material={materials.plastic} />\n  <Mesh geometry=\"plane\" args={[20, 20]} rotation={[-90, 0, 0]} position={[0, -1, 0]} material={materials.matte} />\n</Scene3D>"
+  },
+  {
+    "name": "recipe:fix-slow-3d",
+    "kind": "recipe",
+    "one_line": "A 3D render is slow: pass --renderer gpu, take out `quality` for the fast mode, or lower its `samples` and keep `denoise` on.",
+    "plain": ["render is too slow", "3d takes forever to render", "speed up a 3d scene", "realistic mode is slow"],
+    "technical": ["render performance", "sample count"],
+    "related": ["Scene3D.quality", "cli:render", "cli:bench"],
+    "example": "<Scene3D width={1920} height={1080} camera={{ position: [0, 1, 5], target: [0, 0, 0], fov: 35 }} quality={{ mode: \"path\", samples: 16, denoise: true }}>\n  <Mesh geometry=\"sphere\" material={materials.plastic} />\n</Scene3D>"
   }
 ]

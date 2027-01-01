@@ -181,7 +181,7 @@ transitionSeries([
 
 ```tsx
 <BrowserFrame theme="dark" url="app.example.com/grade" style={{ width: 1120, height: 680 }}>
-  <Effects split={() => interpolate(frame(), [15, 95], [0.2, 0.8], { extrapolateLeft: "clamp", extrapolateRight: "clamp" })} chain={[Fx.bloom({ intensity: 0.4, threshold: 0.8 }), Fx.chromaticAberration(3), Fx.filmGrain({ amount: 0.05 })]}>
+  <Effects split={() => interpolate(frame(), [15, 95], [0.2, 0.8], { extrapolateLeft: "clamp", extrapolateRight: "clamp" })} chain={[Fx.bloom({ intensity: 0.4, threshold: 0.8 }), Fx.chromaticAberration(3)]}>
     <Video src={clip} muted style={{ width: "100%", height: "100%" }} />
   </Effects>
 </BrowserFrame>

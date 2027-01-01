@@ -287,7 +287,7 @@ mod gpu_path_tests {
             "environment": { "sky": { "sunElevation": 18, "sunAzimuth": 180, "turbidity": 2.5 } },
             "background": "environment",
             "toneMapping": "aces",
-            "quality": { "mode": "path", "samples": 8, "bounces": 2, "seed": 7 },
+            "quality": { "mode": "path", "samples": 8, "bounces": 2, "seed": 7, "denoise": false },
             "objects": [{
                 "kind": "mesh",
                 "geometry": "sphere",

@@ -31,6 +31,7 @@ fn traced(objects: Vec<Object>, samples: u32, bounces: u32) -> Scene {
     let mut settings = PathTrace::default();
     settings.samples = samples;
     settings.bounces = bounces;
+    settings.denoise = false;
     let mut scene = Scene::default();
     scene.environment = Environment::None;
     scene.tone_mapping = ToneMapping::Linear;
