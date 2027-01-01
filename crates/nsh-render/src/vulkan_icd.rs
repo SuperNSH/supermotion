@@ -238,9 +238,10 @@ fn probe_vk_driver_version(library: &str) -> Option<String> {
             }
         }
     };
-    // SAFETY: handle was returned non-null by dlopen above and is closed once.
-    unsafe { libc::dlclose(handle) };
+    // why: loading the NVIDIA driver takes about 0.1 s, so a working driver stays loaded for the Vulkan loader.
     if version.is_none() {
+        // SAFETY: handle was returned non-null by dlopen above and is closed once.
+        unsafe { libc::dlclose(handle) };
         for open in preloaded {
             // SAFETY: each handle in preloaded was returned non-null by dlopen and is closed once.
             unsafe { libc::dlclose(open) };
@@ -679,6 +680,18 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_driver_that_passes_the_probe_stays_loaded() {
+        for library in [c"libGLX_nvidia.so.0", c"libEGL_nvidia.so.0"] {
+            if probe_vk_driver_version(library.to_str().unwrap()).is_some() {
+                // SAFETY: RTLD_NOLOAD only looks up a library that is already loaded.
+                let loaded = unsafe { libc::dlopen(library.as_ptr(), libc::RTLD_LAZY | libc::RTLD_NOLOAD) };
+                assert!(!loaded.is_null(), "{library:?} was unloaded after the probe");
+            }
         }
     }
 

@@ -45,6 +45,7 @@ const TSX_FILE_NAMES: &[&str] = &[
     "svg-paint.ts",
     "svg.ts",
     "svg-vertices.ts",
+    "svg-image.ts",
     "svg-css.ts",
     "svg-xml.ts",
     "hatch.ts",

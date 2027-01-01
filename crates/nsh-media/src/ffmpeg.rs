@@ -957,19 +957,19 @@ impl EncoderConfig {
         for name in ["-hide_banner", "-loglevel", "error", "-y"] {
             flag(&mut args, name);
         }
-        pair(&mut args, "-f", "concat");
-        pair(&mut args, "-safe", "0");
-        pair(&mut args, "-i", list.as_os_str().to_owned());
+        let whole = push_join_input(&mut args, list);
         pair(&mut args, "-i", audio.as_os_str().to_owned());
         push_subtitle_inputs(&mut args, &self.subtitles);
         pair(&mut args, "-map", "0:v:0");
         pair(&mut args, "-map", "1:a:0");
         pair(&mut args, "-c:v", "copy");
         pair(&mut args, "-c:a", "copy");
-        push_subtitle_args(&mut args, &self.subtitles, 2, container)?;
-        if self.faststart && container.supports_faststart() {
-            pair(&mut args, "-movflags", "+faststart");
+        // why: one encode ends its subtitles with the video; segment joins have never cut them.
+        if whole && !self.subtitles.is_empty() {
+            pair(&mut args, "-t", seconds(self.duration_s()));
         }
+        push_subtitle_args(&mut args, &self.subtitles, 2, container)?;
+        self.push_join_faststart(&mut args, container, whole, true);
         args.push(self.output.as_os_str().to_owned());
         Ok(args)
     }
@@ -980,9 +980,7 @@ impl EncoderConfig {
         for name in ["-hide_banner", "-loglevel", "error", "-y"] {
             flag(&mut args, name);
         }
-        pair(&mut args, "-f", "concat");
-        pair(&mut args, "-safe", "0");
-        pair(&mut args, "-i", list.as_os_str().to_owned());
+        let whole = push_join_input(&mut args, list);
         push_audio_inputs(&mut args, &self.audio);
         push_subtitle_inputs(&mut args, &self.subtitles);
         pair(&mut args, "-c:v", "copy");
@@ -1002,11 +1000,21 @@ impl EncoderConfig {
         }
         let first_subtitle_input = 1 + audio_files(&self.audio).0.len();
         push_subtitle_args(&mut args, &self.subtitles, first_subtitle_input, container)?;
-        if self.faststart && container.supports_faststart() {
-            pair(&mut args, "-movflags", "+faststart");
-        }
+        self.push_join_faststart(&mut args, container, whole, filter.is_some());
         args.push(self.output.as_os_str().to_owned());
         Ok(args)
+    }
+
+    // why: a video encoded in one piece keeps the moov layout that the encoder writes directly.
+    fn push_join_faststart(&self, args: &mut Vec<OsString>, container: Container, whole: bool, has_audio: bool) {
+        if !self.faststart || !container.supports_faststart() {
+            return;
+        }
+        if whole && container == Container::Mp4 && self.frames > 0 && self.subtitles.is_empty() {
+            pair(args, "-moov_size", reserved_moov_size(self.frames, has_audio, self.duration_s()).to_string());
+        } else {
+            pair(args, "-movflags", "+faststart");
+        }
     }
 
     fn needs_software(&self) -> bool {
@@ -2709,6 +2717,17 @@ fn pair(args: &mut Vec<OsString>, name: &str, value: impl Into<OsString>) {
     args.push(value.into());
 }
 
+// why: the only list is a .txt file; anything else is a video that holds every frame.
+fn push_join_input(args: &mut Vec<OsString>, input: &Path) -> bool {
+    let whole = input.extension().is_none_or(|extension| extension != "txt");
+    if !whole {
+        pair(args, "-f", "concat");
+        pair(args, "-safe", "0");
+    }
+    pair(args, "-i", input.as_os_str().to_owned());
+    whole
+}
+
 fn seconds(value: f64) -> String {
     format!("{value:.6}")
 }
@@ -2734,7 +2753,7 @@ fn gif_palette_graph(size: FrameSize, frames: u64) -> &'static str {
 }
 
 pub fn join_segments(config: &EncoderConfig, segments: &[PathBuf], list: &Path) -> Result<(), MediaError> {
-    join_segments_with_audio(config, segments, list, None)
+    join_segments_with_audio(config, segments, list, None, || false)
 }
 
 pub fn join_segments_with_audio(
@@ -2742,18 +2761,24 @@ pub fn join_segments_with_audio(
     segments: &[PathBuf],
     list: &Path,
     pre_encoded_audio: Option<&Path>,
+    cancelled: impl Fn() -> bool,
 ) -> Result<(), MediaError> {
     require_ffmpeg()?;
     config.validate()?;
-    let mut text = String::new();
-    for segment in segments {
-        let quoted = segment.to_string_lossy().replace('\'', "'\\''");
-        text.push_str(&format!("file '{quoted}'\n"));
-    }
-    std::fs::write(list, text).map_err(|error| MediaError::io(format!("writing {}", list.display()), error))?;
+    let video = if let [whole] = segments {
+        whole.as_path()
+    } else {
+        let mut text = String::new();
+        for segment in segments {
+            let quoted = segment.to_string_lossy().replace('\'', "'\\''");
+            text.push_str(&format!("file '{quoted}'\n"));
+        }
+        std::fs::write(list, text).map_err(|error| MediaError::io(format!("writing {}", list.display()), error))?;
+        list
+    };
     let mut _filter: Option<AudioFilter> = None;
     let args = if let Some(audio_path) = pre_encoded_audio {
-        config.join_arguments_with_audio(list, audio_path)?
+        config.join_arguments_with_audio(video, audio_path)?
     } else {
         let measured = match &config.loudness {
             Some(loudness) if !config.audio.is_empty() => {
@@ -2762,28 +2787,9 @@ pub fn join_segments_with_audio(
             _ => None,
         };
         _filter = config.filtergraph(measured)?.map(AudioFilter::new).transpose()?;
-        config.join_arguments(list, _filter.as_ref())?
+        config.join_arguments(video, _filter.as_ref())?
     };
-    let binary = ffmpeg_binary();
-    let output = Command::new(&binary)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                MediaError::ffmpeg_not_found(&binary)
-            } else {
-                MediaError::io(format!("spawn {binary}"), error)
-            }
-        })?;
-    if !output.status.success() {
-        return Err(MediaError::ffmpeg_failed(
-            output.status.to_string(),
-            stderr_tail(&String::from_utf8_lossy(&output.stderr)),
-        ));
-    }
+    run_cancellable(&ffmpeg_binary(), &args, "nsh-media-ffmpeg-join", cancelled)?;
     if let Some(projection) = config.spherical {
         inject_spherical_metadata(&config.output, projection)?;
     }
@@ -5753,6 +5759,18 @@ mod nv12_and_segment_tests {
         assert_eq!(args.iter().filter(|arg| arg.as_str() == "-c:v").count(), 1);
         assert_eq!(args.last().map(String::as_str), Some("out.mp4"));
         assert!(audio_graph(&joined.audio, &[], f64::INFINITY, 1, None).contains("[1:a]"));
+    }
+
+    #[test]
+    fn a_single_video_is_joined_directly_with_the_moov_reserved_as_one_encode_does() {
+        let joined = h264("out.mp4");
+        let args = strings(
+            joined.join_arguments_with_audio(Path::new("video.mp4"), Path::new("audio.m4a")).expect("arguments"),
+        );
+        assert!(has_pair(&args, "-i", "video.mp4"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "concat" || arg == "-movflags"), "{args:?}");
+        let reserved = super::reserved_moov_size(joined.frames, true, joined.duration_s()).to_string();
+        assert!(has_pair(&args, "-moov_size", &reserved), "{args:?}");
     }
 
     #[test]

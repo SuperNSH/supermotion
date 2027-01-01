@@ -3,8 +3,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use nsh_render::{
     FontRegistry, Painter, SkiaImageContext, SkiaImageSource,
     runtime_shader::{
-        ChildImage, CoordSpace, Filter, RuntimeShaderSpec, Tile, UniformValue, decode_image_pixels, parse_color,
-        rasterize_svg_pixels, render_on_gpu, render_rgba, validate,
+        ChildImage, CoordSpace, Filter, RuntimeShaderSpec, Tile, UniformValue, decode_image_pixels, lazy_svg_pixels,
+        parse_color, rasterize_svg_pixels, render_on_gpu, render_rgba, validate,
     },
 };
 use nsh_scene::{
@@ -147,6 +147,28 @@ fn standalone_sksl_uniforms_render_with_cpu_gpu_parity() {
         assert!(psnr > 40.0, "CPU vs GPU PSNR too low: {psnr:.2} dB");
         assert!(score > 0.995, "CPU vs GPU SSIM too low: {score:.6}");
     }
+}
+
+#[test]
+fn a_lazy_svg_is_drawn_on_first_use_with_the_fonts_it_was_made_with() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><text y="24" font-family="Custom" font-size="24">Wide</text></svg>"##;
+    let fonts = FontRegistry::new(false);
+    let drawn = rasterize_svg_pixels(svg.as_bytes(), Some(&fonts), Some((64, 32))).expect("draws");
+    let lazy = lazy_svg_pixels(svg, &fonts, (64, 32)).expect("is made");
+    assert_eq!(format!("{:?}", lazy.rgba), "lazy bytes");
+    fonts.register(include_bytes!("../../supermotion/tests/fixtures/fonts/Custom.ttf")).expect("registers");
+    let redrawn = rasterize_svg_pixels(svg.as_bytes(), Some(&fonts), Some((64, 32))).expect("draws");
+    assert_ne!(
+        redrawn.rgba.load().expect("drew"),
+        drawn.rgba.load().expect("drew"),
+        "the new font is used from now on"
+    );
+    assert_eq!(lazy.rgba.load().expect("draws later"), drawn.rgba.load().expect("drew"));
+    let lazy = lazy_svg_pixels(svg, &fonts, (64, 32)).expect("is made");
+    assert_eq!(lazy.rgba.load().expect("draws later"), redrawn.rgba.load().expect("drew"));
+    assert!(lazy_svg_pixels(svg, &fonts, (0, 32)).is_err(), "a wrong size is an error at once");
+    let broken = lazy_svg_pixels("<svg", &fonts, (64, 32)).expect("is made");
+    assert!(broken.rgba.load().is_err(), "a broken document is an error when it is drawn");
 }
 
 #[test]

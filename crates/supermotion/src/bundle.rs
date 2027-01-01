@@ -108,7 +108,7 @@ impl LazySourceMap {
 pub(crate) struct BundleAnalysis {
     pub(crate) user_regions: OnceLock<Vec<Range<usize>>>,
     pub(crate) can_direct_seek: OnceLock<bool>,
-    pub(crate) can_parallel_step: OnceLock<bool>,
+    pub(crate) parallel_refusal: OnceLock<Option<String>>,
     pub(crate) needs_layout_for_audio: OnceLock<bool>,
     pub(crate) has_dynamic_layout: OnceLock<bool>,
     pub(crate) timeline_plan: OnceLock<Option<crate::driver::timeline::TimelinePlan>>,

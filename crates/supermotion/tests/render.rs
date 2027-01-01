@@ -1226,6 +1226,43 @@ fn a_vp9_render_with_a_transparent_background_keeps_its_alpha() {
 }
 
 #[test]
+fn a_vp9_render_keeps_its_alpha_when_the_sound_is_added_after_it() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let encoders = Command::new(ffmpeg_binary()).args(["-hide_banner", "-encoders"]).output().expect("ffmpeg runs");
+    if !String::from_utf8_lossy(&encoders.stdout).contains("libvpx-vp9") {
+        eprintln!("skipping: ffmpeg has no libvpx-vp9");
+        return;
+    }
+    let dir = scratch("vp9-alpha-sound");
+    let status = Command::new(ffmpeg_binary())
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+        .arg(dir.path().join("clip.wav"))
+        .status()
+        .expect("ffmpeg runs");
+    assert!(status.success());
+    let source = std::fs::read_to_string(fixture("alpha-box.tsx"))
+        .expect("the composition")
+        .replace("AbsoluteFill, Composition", "AbsoluteFill, Audio, Composition")
+        .replace("<AbsoluteFill>", "<AbsoluteFill><Audio src=\"clip.wav\" />");
+    std::fs::write(dir.path().join("alpha-box.tsx"), source).expect("the composition is written");
+    let output = dir.path().join("alpha.webm");
+    let mut job = RenderJob::new(dir.path().join("alpha-box.tsx"), &output);
+    job.codec = Codec::Vp9;
+    render(&job, |_| {}).expect("renders");
+    assert!(probe(&output).expect("probes").has_audio);
+    let decoded = Command::new(ffmpeg_binary())
+        .args(["-v", "error", "-c:v", "libvpx-vp9", "-i"])
+        .arg(&output)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .output()
+        .expect("ffmpeg runs");
+    assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
+    assert!(decoded.stdout[(5 * 320 + 5) * 4 + 3] <= 4, "the alpha was lost");
+}
+
+#[test]
 fn renders_an_animated_gif_with_every_frame_and_no_sound() {
     if !have_ffmpeg() {
         return;

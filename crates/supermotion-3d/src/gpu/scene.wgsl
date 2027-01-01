@@ -222,6 +222,20 @@ fn vs_opaque_no_coat(vertex: VertexOpaqueNoCoatIn) -> VertexOutOpaqueNoCoat {
 }
 
 @vertex
+fn vs_instanced_no_coat(vertex: VertexOpaqueNoCoatIn, inst: InstanceIn) -> VertexOutOpaqueNoCoat {
+    var out: VertexOutOpaqueNoCoat;
+    let model = mat4x4f(inst.m0, inst.m1, inst.m2, inst.m3);
+    let world = model * vec4f(vertex.position, 1.0);
+    let normal_matrix = mat3x3f(inst.n0, inst.n1, inst.n2);
+    out.clip = frame.view_projection * world;
+    out.world = world.xyz;
+    out.normal = normalize_or(normal_matrix * vertex.normal, vec3f(0.0, 1.0, 0.0));
+    out.uv = vertex.uv;
+    out.color = vertex.color * inst.color;
+    return out;
+}
+
+@vertex
 fn vs_shadow_catcher(vertex: VertexShadowCatcherIn) -> VertexOutShadow {
     var out: VertexOutShadow;
     let world = draw.model * vec4f(vertex.position, 1.0);
@@ -2515,6 +2529,7 @@ struct Surface {
 }
 
 const SURFACE_HOOKED: bool = false;
+const SOLID_FLAGS: u32 = 0xfc01f7e7u;
 
 fn surface_hook(input: VertexOut, normal: vec3f, front: bool, s: Surface) -> Surface { return s; }
 
@@ -2532,14 +2547,20 @@ struct ShadedMain {
 }
 
 fn shade_main(input: VertexOut, front_facing: bool, grads: UvGrads) -> ShadedMain {
-    let wireframe = draw.flags.y != 0u;
-    let mapped = (draw.flags.w & 0x200000u) != 0u;
+    return shade_surface(input, front_facing, grads, false);
+}
+
+// why: a literal true for solid lets the driver drop the branches below; removing the map or coat ones moves rounding on Metal.
+fn shade_surface(input: VertexOut, front_facing: bool, grads: UvGrads, solid: bool) -> ShadedMain {
+    let flags = select(draw.flags.w, draw.flags.w & SOLID_FLAGS, solid);
+    let wireframe = !solid && draw.flags.y != 0u;
+    let mapped = (flags & 0x200000u) != 0u;
     let safe_uv = safe_uv_coord(input.uv);
     let safe_uv1 = safe_uv_coord(input.uv1);
-    let emissive_second = (draw.flags.w & 0x20000u) != 0u;
-    let normal_second = (draw.flags.w & 0x40000u) != 0u;
-    let roughness_second = (draw.flags.w & 0x80000u) != 0u;
-    let ao_second = (draw.flags.w & 0x100000u) != 0u;
+    let emissive_second = (flags & 0x20000u) != 0u;
+    let normal_second = (flags & 0x40000u) != 0u;
+    let roughness_second = (flags & 0x80000u) != 0u;
+    let ao_second = (flags & 0x100000u) != 0u;
     let emissive_uv = select(safe_uv, safe_uv1, emissive_second);
     let emissive_duv_dx = select(grads.duv_dx, grads.duv1_dx, emissive_second);
     let emissive_duv_dy = select(grads.duv_dy, grads.duv1_dy, emissive_second);
@@ -2552,15 +2573,15 @@ fn shade_main(input: VertexOut, front_facing: bool, grads: UvGrads) -> ShadedMai
     let ao_uv = select(safe_uv, safe_uv1, ao_second);
     let ao_duv_dx = select(grads.duv_dx, grads.duv1_dx, ao_second);
     let ao_duv_dy = select(grads.duv_dy, grads.duv1_dy, ao_second);
-    let no_pbr_deriv = wireframe || (draw.flags.w & 8u) != 0u;
+    let no_pbr_deriv = wireframe || (flags & 8u) != 0u;
     let need_normal_deriv = !no_pbr_deriv
-        && (draw.flags.w & 64u) != 0u
-        && ((draw.flags.w & 16u) == 0u || (draw.flags.w & 0x1000000u) != 0u);
-    let is_pbr_path = !no_pbr_deriv && (draw.flags.w & 16u) == 0u && (draw.flags.w & 0x1000000u) == 0u;
+        && (flags & 64u) != 0u
+        && ((flags & 16u) == 0u || (flags & 0x1000000u) != 0u);
+    let is_pbr_path = !no_pbr_deriv && (flags & 16u) == 0u && (flags & 0x1000000u) == 0u;
     let coat_normal_bits = select(0u, surface_maps[CLEARCOAT_NORMAL_MAP].place.w, mapped);
     let need_coat_deriv = is_pbr_path && coat_normal_bits != 0u;
     let aniso_bits = select(0u, surface_maps[ANISOTROPY_MAP].place.w, mapped);
-    let need_aniso_deriv = is_pbr_path && draw.aniso.x > 0.0 && (aniso_bits != 0u || (draw.flags.w & 0x800000u) != 0u);
+    let need_aniso_deriv = is_pbr_path && draw.aniso.x > 0.0 && (aniso_bits != 0u || (flags & 0x800000u) != 0u);
     let need_dp = need_normal_deriv || need_coat_deriv || need_aniso_deriv;
     var dp1 = vec3f(0.0);
     var dp2 = vec3f(0.0);
@@ -2573,7 +2594,7 @@ fn shade_main(input: VertexOut, front_facing: bool, grads: UvGrads) -> ShadedMai
     let second_duv1 = grads.duv1_dx;
     let second_duv2 = grads.duv1_dy;
     let double_sided = draw.flags.z != 0u;
-    let mirrored = (draw.flags.w & 2u) != 0u;
+    let mirrored = (flags & 2u) != 0u;
     let back = front_facing == mirrored;
     if wireframe {
         let edges = vec3f(edge_distance(input.bary.x), edge_distance(input.bary.y), edge_distance(input.bary.z));
@@ -2589,12 +2610,12 @@ fn shade_main(input: VertexOut, front_facing: bool, grads: UvGrads) -> ShadedMai
     }
     var albedo = draw.color.xyz * input.color.xyz;
     var alpha = draw.color.w * input.color.w;
-    if (draw.flags.w & 2048u) != 0u {
+    if (flags & 2048u) != 0u {
         let d = length(safe_uv - vec2f(0.5));
         let t = clamp((0.5 - d) / (0.5 - 0.32), 0.0, 1.0);
         alpha *= t * t * (3.0 - 2.0 * t);
     }
-    if (draw.flags.w & 1u) != 0u {
+    if (flags & 1u) != 0u {
         let texel = projected_texel(
             albedo_map,
             albedo_sampler,
@@ -2615,7 +2636,7 @@ fn shade_main(input: VertexOut, front_facing: bool, grads: UvGrads) -> ShadedMai
     }
     if draw.flags.x == 1u {
         alpha = 1.0;
-    } else if draw.flags.x == 2u {
+    } else if !solid && draw.flags.x == 2u {
         if alpha < draw.surface.z {
             discard;
         }
@@ -2628,16 +2649,16 @@ fn shade_main(input: VertexOut, front_facing: bool, grads: UvGrads) -> ShadedMai
     if back && double_sided {
         normal = -normal;
     }
-    if (draw.flags.w & 8u) != 0u {
+    if (flags & 8u) != 0u {
         let darkness = draw.surface.w * (1.0 - shadow_mask(input.world, normal));
         if darkness <= 0.0 {
             discard;
         }
         return ShadedMain(vec4f(0.0, 0.0, 0.0, darkness), input.world, normal, albedo, vec3f(0.0), alpha, 0.0, false, 0.0, 0.0);
     }
-    if (draw.flags.w & 0x1000000u) != 0u {
+    if (flags & 0x1000000u) != 0u {
         var facing = normal;
-        if !wireframe && (draw.flags.w & 64u) != 0u {
+        if !wireframe && (flags & 64u) != 0u {
             let n_sample = sample_map_grad(
                 normal_map,
                 normal_sampler,
@@ -2647,7 +2668,7 @@ fn shade_main(input: VertexOut, front_facing: bool, grads: UvGrads) -> ShadedMai
                 draw.uv_repeat_1.xy,
                 draw.uv_xform_normal,
             ).xyz;
-            let second = (draw.flags.w & 0x40000u) != 0u;
+            let second = (flags & 0x40000u) != 0u;
             let tangents = uv_tangents(dp1, dp2, select(duv1, second_duv1, second), select(duv2, second_duv2, second), normal);
             facing = perturb_normal(tangents, normal, n_sample, draw.iridescence.w);
         }
@@ -2658,16 +2679,16 @@ fn shade_main(input: VertexOut, front_facing: bool, grads: UvGrads) -> ShadedMai
         }
         return ShadedMain(vec4f(painted * alpha, alpha), input.world, facing, albedo, vec3f(0.0), alpha, 0.0, false, 0.0, 0.0);
     }
-    if (draw.flags.w & 16u) != 0u {
+    if (flags & 16u) != 0u {
         return ShadedMain(vec4f(albedo * alpha, alpha), input.world, normal, albedo, vec3f(0.0), alpha, 0.0, false, 0.0, 0.0);
     }
     var shaded = albedo;
     var roughness = 0.0;
-    var transmission = draw.transmission.x;
+    var transmission = select(draw.transmission.x, 0.0, solid);
     var thickness = draw.transmission.z;
     if !wireframe {
         let smooth_normal = normal;
-        if (draw.flags.w & 64u) != 0u {
+        if (flags & 64u) != 0u {
             let n_sample = sample_map_grad(
                 normal_map,
                 normal_sampler,
@@ -2677,13 +2698,13 @@ fn shade_main(input: VertexOut, front_facing: bool, grads: UvGrads) -> ShadedMai
                 draw.uv_repeat_1.xy,
                 draw.uv_xform_normal,
             ).xyz;
-            let second = (draw.flags.w & 0x40000u) != 0u;
+            let second = (flags & 0x40000u) != 0u;
             let tangents = uv_tangents(dp1, dp2, select(duv1, second_duv1, second), select(duv2, second_duv2, second), normal);
             normal = perturb_normal(tangents, normal, n_sample, draw.iridescence.w);
         }
         var metalness = draw.surface.x;
         roughness = draw.surface.y;
-        if (draw.flags.w & 128u) != 0u {
+        if (flags & 128u) != 0u {
             let r_sample = projected_texel(
                 roughness_map,
                 roughness_sampler,
@@ -2697,12 +2718,12 @@ fn shade_main(input: VertexOut, front_facing: bool, grads: UvGrads) -> ShadedMai
                 draw.uv_xform_roughness,
             );
             roughness *= r_sample.y;
-            if (draw.flags.w & 256u) != 0u {
+            if (flags & 256u) != 0u {
                 metalness *= r_sample.z;
             }
         }
         var emissive = draw.emissive.xyz;
-        if (draw.flags.w & 32u) != 0u {
+        if (flags & 32u) != 0u {
             emissive *= sample_map_grad(
                 emissive_map,
                 emissive_sampler,
@@ -2715,7 +2736,7 @@ fn shade_main(input: VertexOut, front_facing: bool, grads: UvGrads) -> ShadedMai
         }
         emissive += albedo * draw.extra.w;
         var ao = 1.0;
-        if (draw.flags.w & 512u) != 0u {
+        if (flags & 512u) != 0u {
             let strength = draw.attenuation.w;
             ao = sample_map_grad(
                 ao_map,
@@ -2727,11 +2748,11 @@ fn shade_main(input: VertexOut, front_facing: bool, grads: UvGrads) -> ShadedMai
                 draw.uv_xform_ao,
             ).x * strength + (1.0 - strength);
         }
-        let receive = (draw.flags.w & 4u) == 0u;
+        let receive = (flags & 4u) == 0u;
         var coat = draw.coat.x;
         var coat_roughness = draw.coat.y;
         var coat_normal = normal;
-        if (draw.flags.w & 0x400000u) != 0u {
+        if (flags & 0x400000u) != 0u {
             coat_normal = smooth_normal;
         }
         var sheen_color = draw.sheen.xyz;
@@ -2826,7 +2847,7 @@ fn shade_main(input: VertexOut, front_facing: bool, grads: UvGrads) -> ShadedMai
             normal = hooked_normal;
         }
         var layers = dielectric_layers(specular.xyz, specular.w, coat_normal);
-        if anisotropy > 0.0 && (tangent_uvs != 0u || (draw.flags.w & 0x800000u) != 0u) {
+        if anisotropy > 0.0 && (tangent_uvs != 0u || (flags & 0x800000u) != 0u) {
             let second = (tangent_uvs & MAP_SECOND_UV) != 0u;
             let tangents = uv_tangents(
                 dp1,
@@ -2852,7 +2873,7 @@ fn shade_main(input: VertexOut, front_facing: bool, grads: UvGrads) -> ShadedMai
             draw.sheen.w,
             sheen_color,
             sheen_roughness,
-            (draw.flags.w >> 12u) & 31u,
+            (flags >> 12u) & 31u,
             anisotropy,
             anisotropy_direction.x,
             anisotropy_direction.y,
@@ -2960,6 +2981,21 @@ fn apply_dither(color: vec4f, frag_pos: vec4f) -> vec4f {
     }
     let n = (fract(52.9829189 * fract(dot(frag_pos.xy, vec2f(0.06711056, 0.00583715)))) - 0.5) / 255.0;
     return vec4f(max(color.rgb + vec3f(n), vec3f(0.0)), color.a);
+}
+
+fn widened(input: VertexOutOpaqueNoCoat) -> VertexOut {
+    var out: VertexOut;
+    out.clip = input.clip;
+    out.world = input.world;
+    out.normal = input.normal;
+    out.uv = input.uv;
+    out.color = input.color;
+    return out;
+}
+
+@fragment
+fn fs_solid(input: VertexOutOpaqueNoCoat, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    return shade_surface(widened(input), front_facing, uv_grads_basic(input.uv), true).out;
 }
 
 @fragment

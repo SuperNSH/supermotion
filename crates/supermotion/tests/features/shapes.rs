@@ -140,6 +140,28 @@ fn svg_follows_reactive_src_accessor() {
     assert!(blue(second.at(50, 50)), "frame 1 paints the blue svg: {:?}", second.at(50, 50));
 }
 
+#[test]
+fn sources_read_once_do_not_fill_the_js_heap() {
+    for kind in ["svg", "path"] {
+        let still = still("many-sources.tsx", Some(serde_json::json!({ "kind": kind })), 0)
+            .unwrap_or_else(|error| panic!("330 MB of {kind} sources pass through a 256 MB heap: {error}"));
+        assert!(red(still.at(8, 8)));
+    }
+}
+
+#[test]
+fn an_svg_drawn_as_an_image_keeps_its_percent_signs() {
+    let still = still("svg-as-image.tsx", None, 0).expect("the SVG draws");
+    assert!(red(still.at(25, 50)), "the left half: {:?}", still.at(25, 50));
+    assert!(blue(still.at(75, 50)), "the right half: {:?}", still.at(75, 50));
+}
+
+#[test]
+fn a_path_reads_its_shape_once_a_frame() {
+    let still = still("path-read-once.tsx", None, 2).expect("the path draws");
+    assert!(red(still.at(50, 50)), "the first reading is the one drawn: {:?}", still.at(50, 50));
+}
+
 type Probe = (usize, usize, fn([u8; 4]) -> bool);
 
 fn close(a: [u8; 4], b: [u8; 4]) -> bool {

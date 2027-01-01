@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use nsh_scene::display::Pixels;
+use nsh_scene::display::{PixelBytes, Pixels};
 use skia_safe::{
     AlphaType, BlendMode, Color, ColorSpace, ColorType, Data, FilterMode, Image, ImageInfo, Matrix, MipmapMode, Paint,
     RuntimeEffect, SamplingOptions, Surface, TileMode,
@@ -633,11 +633,32 @@ fn embeds_icc_profile(bytes: &[u8]) -> bool {
     holds(bytes, b"ICC_PROFILE\0")
 }
 
+/// Like [`rasterize_svg_pixels`], but the thread that first needs the pixels reads and draws the SVG.
+pub fn lazy_svg_pixels(svg: &str, fonts: &FontRegistry, (width, height): (u32, u32)) -> Result<Pixels, String> {
+    check_svg_size(width, height)?;
+    // why: a font registered after this must not change the picture, whichever thread draws it and when.
+    let (svg, fonts) = (svg.as_bytes().to_vec(), fonts.snapshot());
+    let rgba = PixelBytes::lazy(move || {
+        let (_, _, rgba) = rasterize_svg(&svg, Some(&fonts), Some((width, height)))?;
+        Ok(rgba)
+    });
+    Ok(Pixels { width, height, rgba, premultiplied: true })
+}
+
 pub fn rasterize_svg_pixels(
     svg_bytes: &[u8],
     fonts: Option<&FontRegistry>,
     target_size: Option<(u32, u32)>,
 ) -> Result<Pixels, String> {
+    let (width, height, rgba) = rasterize_svg(svg_bytes, fonts, target_size)?;
+    Ok(Pixels { width, height, rgba: rgba.into(), premultiplied: true })
+}
+
+fn rasterize_svg(
+    svg_bytes: &[u8],
+    fonts: Option<&FontRegistry>,
+    target_size: Option<(u32, u32)>,
+) -> Result<(u32, u32, Vec<u8>), String> {
     let raw: Cow<'_, [u8]> = if svg_bytes.starts_with(&[0x1f, 0x8b]) {
         Cow::Owned(canvas::decompress_svgz(svg_bytes)?)
     } else {
@@ -652,16 +673,8 @@ pub fn rasterize_svg_pixels(
     let named = name_font_in_svg(&raw, family.as_deref());
     let mut dom = canvas::load_svg(&named, font_mgr).ok_or("RuntimeShader: invalid SVG document")?;
     let (src_w, src_h) = svg_intrinsic_size(&dom)?;
-    let (width, height) = match target_size {
-        Some((w, h)) if w > 0 && h > 0 => (w, h),
-        Some((w, h)) => {
-            return Err(format!("RuntimeShader: SVG size must be positive, got {w}x{h}"));
-        }
-        None => (src_w.round().max(1.0) as u32, src_h.round().max(1.0) as u32),
-    };
-    if width > MAX_DIMENSION || height > MAX_DIMENSION {
-        return Err(format!("RuntimeShader: SVG size {width}x{height} exceeds {MAX_DIMENSION}x{MAX_DIMENSION}"));
-    }
+    let (width, height) = target_size.unwrap_or_else(|| (src_w.round().max(1.0) as u32, src_h.round().max(1.0) as u32));
+    check_svg_size(width, height)?;
     dom.set_container_size((src_w, src_h));
     let mut surface = raster_n32_premul((width as i32, height as i32))
         .ok_or_else(|| format!("RuntimeShader: cannot allocate {width}x{height} SVG surface"))?;
@@ -671,8 +684,17 @@ pub fn rasterize_svg_pixels(
         canvas.scale((width as f32 / src_w, height as f32 / src_h));
         dom.render(canvas);
     }
-    let rgba = read_surface_rgba(&mut surface, width, height)?;
-    Ok(Pixels { width, height, rgba: Arc::new(rgba).into(), premultiplied: true })
+    Ok((width, height, read_surface_rgba(&mut surface, width, height)?))
+}
+
+fn check_svg_size(width: u32, height: u32) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err(format!("RuntimeShader: SVG size must be positive, got {width}x{height}"));
+    }
+    if width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(format!("RuntimeShader: SVG size {width}x{height} exceeds {MAX_DIMENSION}x{MAX_DIMENSION}"));
+    }
+    Ok(())
 }
 
 fn svg_intrinsic_size(dom: &svg::Dom) -> Result<(f32, f32), String> {

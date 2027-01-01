@@ -47,16 +47,22 @@ type Pair =
 
 const SAMPLES = 64;
 const CACHE_LIMIT = 256;
+const CACHE_CHARACTERS = 1 << 20;
 const DEFAULT_TENSION = 0.5;
 const IDENTITY: AffineMatrix = [1, 0, 0, 1, 0, 0];
 const parsedCache = new Map<string, PathData>();
+let parsedCharacters = 0;
 const measureCache = new WeakMap<object, Measure>();
 const boundsCache = new WeakMap<object, PathBounds>();
 
-function remember<T>(cache: Map<string, T>, key: string, value: T): T {
-  if (cache.size >= CACHE_LIMIT) cache.clear();
-  cache.set(key, value);
-  return value;
+function rememberParsed(d: string, data: PathData): PathData {
+  parsedCharacters += d.length;
+  if (parsedCache.size >= CACHE_LIMIT || parsedCharacters > CACHE_CHARACTERS) {
+    parsedCache.clear();
+    parsedCharacters = d.length;
+  }
+  parsedCache.set(d, data);
+  return data;
 }
 
 function resolve(path: PathInput): PathData {
@@ -69,7 +75,7 @@ export function parsePath(d: string): PathData {
   if (typeof d !== "string") throw new Error(`parsePath: d must be a string, got ${String(d)}`);
   const hit = parsedCache.get(d);
   if (hit !== undefined) return hit;
-  return remember(parsedCache, d, readCommands(d));
+  return rememberParsed(d, readCommands(d));
 }
 
 function readCommands(text: string): PathData {
@@ -146,6 +152,12 @@ function curveRange(p: readonly number[], t0: number, t1: number): number[] {
   return splitCubic(upToEnd, t0 / t1).right;
 }
 
+const SAMPLE_WEIGHTS: readonly (readonly [number, number, number, number])[] = Array.from({ length: SAMPLES + 1 }, (_, i) => {
+  const t = i / SAMPLES;
+  const u = 1 - t;
+  return [u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t];
+});
+
 function measureData(data: PathData): Measure {
   const spans: Span[] = [];
   let total = 0;
@@ -161,11 +173,13 @@ function measureData(data: PathData): Measure {
       let lx = px;
       let ly = py;
       for (let i = 1; i <= SAMPLES; i++) {
-        const point = cubicPoint(points, i / SAMPLES);
-        length += Math.hypot(point.x - lx, point.y - ly);
+        const [a, b, c, d] = SAMPLE_WEIGHTS[i];
+        const x = a * px + b * curve[0] + c * curve[2] + d * curve[4];
+        const y = a * py + b * curve[1] + c * curve[3] + d * curve[5];
+        length += Math.hypot(x - lx, y - ly);
         table.push(length);
-        lx = point.x;
-        ly = point.y;
+        lx = x;
+        ly = y;
       }
       spans.push({ points, start: total, length, table, subStart, subEnd: 0, sub: index, closed: sub.closed });
       total += length;
