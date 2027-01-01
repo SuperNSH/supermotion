@@ -2,8 +2,8 @@
 
 ## [Unreleased]
 
-- `supermotion`: a scene whose inline array callbacks only read outer values now runs its script on several workers. One that changes an array, map or set that outlives the frame still gets one. Pixels do not change.
 - `nsh-render`: on Vulkan, animated blurs and drop shadows read back as RGBA, as `--frame-hashes` does, come out the same for any number of paint workers. A semaphore that Skia had signalled and nothing had waited on was used again, so a blur could start before its layer was drawn.
+- `supermotion`: a scene whose inline array callbacks only read outer values now runs its script on several workers. One that changes an array, map or set that outlives the frame still gets one. Pixels do not change.
 - `supermotion`: a render that keeps the script on one worker says why in its warnings.
 - `supermotion`, `nsh-media`: H.264, HEVC, VP9 and AV1 renders with sound encode the video while the sound is still being mixed, and join the two at the end. This needs about twice the temporary disk space.
 - `supermotion`: an `<Svg>` or path string that changes on every frame no longer fills the script's 256 MB heap. The two caches that kept the last 256 sources now also stop at 1 million characters. Pixels do not change.
@@ -11,7 +11,7 @@
 - `supermotion-3d`: on macOS, instanced meshes and meshes with maps that use no special material feature draw with a smaller shader. Pixels do not change.
 - `supermotion`: `<Path>` calls `d` once a frame, not twice, and a whole stroke in one colour is no longer measured. Pixels do not change.
 - `nsh-render`, `supermotion`: an inline SVG image of a `<RuntimeShader>` with a `width` and `height` is drawn by the paint worker that needs it, not by the script worker. **Rust API:** new `runtime_shader::lazy_svg_pixels`. Pixels do not change.
-- `supermotion`, `nsh-render`, `supermotion-3d`: a GPU render on Linux takes about 0.8 s less to start and finish on an NVIDIA A100. The Vulkan device opens 5 queues instead of 16, and it opens while the scene is bundled; the NVIDIA driver is loaded once instead of three times. Pixels do not change.
+- `supermotion`, `nsh-render`, `supermotion-3d`: a GPU render on Linux takes about 0.8 s less to start and finish on an NVIDIA A100. The Vulkan device opens 5 queues instead of 16, and it opens while the scene is bundled; the NVIDIA driver is loaded once instead of three times. **Rust API:** new `SharedGpuContext::open_early`. Pixels do not change.
 - `supermotion-3d`: on Vulkan the compiled 3D scene shaders are saved on disk, so the first 3D render after an update no longer compiles them again when the shaders and the driver are the same. A saved file that grows past 64 MB is deleted and started again. Pixels do not change.
 - `supermotion-3d`: the 3D shaders that one frame needs are compiled side by side, except on DirectX 12. On an NVIDIA A100 a first 3D render with no saved shaders takes 1 to 5 s less. Pixels do not change.
 
