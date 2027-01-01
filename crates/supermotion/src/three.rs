@@ -4055,7 +4055,9 @@ mount(() => <Composition id="grid" width={64} height={36} fps={10} durationInFra
             writer.write_image_data(&raw).expect("image data");
             writer.finish().expect("finish");
         }
-        assert!(stored_png.len() > fast_png.len(), "stored PNG should remain uncompressed");
+        let flat = vec![0; raw.len()];
+        let flat_png = super::encode_embed_png(width, height, &flat).expect("flat png");
+        assert!(flat_png.len() > flat.len(), "stored PNG should remain uncompressed");
 
         let fonts = nsh_render::FontRegistry::new(false);
         for svg in [
