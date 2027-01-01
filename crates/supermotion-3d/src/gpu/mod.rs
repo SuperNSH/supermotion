@@ -7,12 +7,12 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
 };
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use wgpu::util::DeviceExt;
@@ -360,6 +360,7 @@ pub struct GpuRenderer {
     pipeline_cache: Option<wgpu::PipelineCache>,
     pipeline_cache_path: Option<PathBuf>,
     pipeline_cache_digest: Mutex<[u8; 32]>,
+    unsaved_pipelines: AtomicBool,
     max_immediate_size: u32,
     peak_vram_bytes: AtomicU64,
     tracked_vram_bytes: AtomicU64,
@@ -463,6 +464,19 @@ struct PipelineKey {
     stencil: Option<StencilState>,
     depth_format: wgpu::TextureFormat,
     soft: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ScenePass {
+    Main,
+    Reflected,
+    Focus,
+}
+
+impl ScenePass {
+    fn compiled_key(self, key: PipelineKey) -> PipelineKey {
+        PipelineKey { clipped: key.clipped || self == Self::Reflected, ..key }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1707,6 +1721,7 @@ impl GpuRenderer {
             pipeline_cache,
             pipeline_cache_path,
             pipeline_cache_digest: Mutex::new(initial_cache_digest),
+            unsaved_pipelines: AtomicBool::new(false),
             max_immediate_size,
             peak_vram_bytes: AtomicU64::new(0),
             tracked_vram_bytes: AtomicU64::new(0),
@@ -1725,7 +1740,7 @@ impl GpuRenderer {
         let Some(data) = cache.get_data() else {
             return;
         };
-        if data.is_empty() || data.len() > MAX_PIPELINE_CACHE_BYTES {
+        if data.is_empty() {
             return;
         }
         let digest = *blake3::hash(&data).as_bytes();
@@ -3104,6 +3119,7 @@ impl GpuRenderer {
         let mut shader_bytes: Vec<u8> = Vec::new();
         let mut instance_floats: Vec<f32> = Vec::new();
         let mut pipelines: FxHashMap<PipelineKey, wgpu::RenderPipeline> = FxHashMap::default();
+        let mut wanted: Vec<(ScenePass, PipelineKey)> = Vec::new();
         let mut custom_map: FxHashMap<CustomPipelineKey, usize> = FxHashMap::default();
         let mut custom_pipelines: Vec<wgpu::RenderPipeline> = Vec::new();
         let mut custom_shaders: Vec<(CustomPipelineKey, &ShaderMaterial)> = Vec::new();
@@ -3508,7 +3524,7 @@ impl GpuRenderer {
                             );
                             (Some((idx, offset)), sm)
                         } else {
-                            pipelines.entry(pipeline_key).or_insert_with(|| cache.pipeline(self, pipeline_key));
+                            wanted.push((ScenePass::Main, pipeline_key));
                             (None, None)
                         };
                         let draw_offset = draw_bytes.len() as u32;
@@ -3628,7 +3644,7 @@ impl GpuRenderer {
                             (Some(pair), sm)
                         } else {
                             let pkey = draw_pipeline_key(samples, pipeline, material, scene_clipped, depth_format);
-                            pipelines.entry(pkey).or_insert_with(|| cache.pipeline(self, pkey));
+                            wanted.push((ScenePass::Main, pkey));
                             (None, None)
                         };
                         push_instanced_draws(
@@ -3913,7 +3929,7 @@ impl GpuRenderer {
                             push_custom_params(&mut shader_bytes, shader, transparent, mat.blending, shader_alignment);
                         (Some((idx, offset)), sm)
                     } else {
-                        pipelines.entry(pipeline_key).or_insert_with(|| cache.pipeline(self, pipeline_key));
+                        wanted.push((ScenePass::Main, pipeline_key));
                         (None, None)
                     };
                     let draw_offset = draw_bytes.len() as u32;
@@ -4009,7 +4025,7 @@ impl GpuRenderer {
         if !reflector_quads.is_empty() {
             let (forward, right, up) = camera_basis(&scene.camera);
             let mut cache = self.cache_write();
-            pipelines.entry(reflector_key).or_insert_with(|| cache.pipeline(self, reflector_key));
+            wanted.push((ScenePass::Main, reflector_key));
             for draw in &draws {
                 if matches!(
                     draw.pipeline,
@@ -4026,9 +4042,7 @@ impl GpuRenderer {
                     }
                     continue;
                 }
-                reflect_pipelines
-                    .entry(draw.pipeline_key)
-                    .or_insert_with(|| cache.reflected_pipeline(self, draw.pipeline_key));
+                wanted.push((ScenePass::Reflected, draw.pipeline_key));
             }
             let empty_maps = cache.draw_maps(&self.device, &self.queue, &Material::default());
             drop(cache);
@@ -4088,8 +4102,7 @@ impl GpuRenderer {
             soft: false,
         };
         if !contacts.is_empty() {
-            let mut cache = self.cache_write();
-            pipelines.entry(contact_key).or_insert_with(|| cache.pipeline(self, contact_key));
+            wanted.push((ScenePass::Main, contact_key));
         }
         let contacts: Vec<_> = contacts
             .into_iter()
@@ -4202,14 +4215,20 @@ impl GpuRenderer {
                         }
                         continue;
                     }
-                    focus_pipelines
-                        .entry(draw.pipeline_key)
-                        .or_insert_with(|| cache.focus_pipeline(self, draw.pipeline_key));
+                    wanted.push((ScenePass::Focus, draw.pipeline_key));
                 }
-                for &key in extra_keys {
-                    focus_pipelines.entry(key).or_insert_with(|| cache.focus_pipeline(self, key));
-                }
+                wanted.extend(extra_keys.iter().map(|&key| (ScenePass::Focus, key)));
             }
+        }
+        for ((pass, key), pipeline) in self.scene_pipelines(wanted) {
+            match pass {
+                ScenePass::Main => pipelines.insert(key, pipeline),
+                ScenePass::Reflected => reflect_pipelines.insert(key, pipeline),
+                ScenePass::Focus => focus_pipelines.insert(key, pipeline),
+            };
+        }
+        if self.unsaved_pipelines.swap(false, Ordering::Relaxed) {
+            self.save_pipeline_cache();
         }
         let full_dims = (width * factor, height * factor);
         let dof_half = active_dof.is_some_and(|dof| dof_use_half(dof, full_dims));
@@ -5674,7 +5693,55 @@ impl GpuRenderer {
         }
     }
 
+    fn scene_pipelines(
+        &self,
+        mut wanted: Vec<(ScenePass, PipelineKey)>,
+    ) -> Vec<((ScenePass, PipelineKey), wgpu::RenderPipeline)> {
+        let mut seen = FxHashSet::default();
+        wanted.retain(|&want| seen.insert(want));
+        seen.clear();
+        let lookup = |cache: &Cache| -> Option<Vec<_>> {
+            wanted.iter().map(|&(pass, key)| Some(((pass, key), cache.scene_pipeline(pass, key)?))).collect()
+        };
+        let cached = lookup(&self.cache_read());
+        if let Some(found) = cached {
+            return found;
+        }
+        let mut cache = self.cache_write();
+        let missing: Vec<_> = wanted
+            .iter()
+            .map(|&(pass, key)| (pass, pass.compiled_key(key)))
+            .filter(|&(pass, key)| cache.scene_pipeline(pass, key).is_none() && seen.insert((pass, key)))
+            .collect();
+        for ((pass, key), pipeline) in missing.iter().zip(self.compile_scene_pipelines(&missing)) {
+            cache.scene_pipelines_mut(*pass).insert(*key, pipeline);
+        }
+        lookup(&cache).expect("every missing pipeline was just compiled")
+    }
+
+    fn compile_scene_pipelines(&self, keys: &[(ScenePass, PipelineKey)]) -> Vec<wgpu::RenderPipeline> {
+        let compile = |&(pass, key): &(ScenePass, PipelineKey)| match pass {
+            ScenePass::Main => self.scene_pipeline(key, false, false),
+            ScenePass::Reflected => self.scene_pipeline(key, true, false),
+            ScenePass::Focus => self.scene_pipeline(key, false, true),
+        };
+        // why: concurrent DX12 FXC pipeline compilation triggers heap corruption (0xc0000374) on Windows.
+        if keys.len() < 2 || self.device.adapter_info().backend == wgpu::Backend::Dx12 {
+            return keys.iter().map(compile).collect();
+        }
+        let at_once = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let mut pipelines = Vec::with_capacity(keys.len());
+        for batch in keys.chunks(at_once) {
+            std::thread::scope(|scope| {
+                let threads: Vec<_> = batch.iter().map(|key| scope.spawn(move || compile(key))).collect();
+                pipelines.extend(threads.into_iter().map(|thread| thread.join().expect("scene pipeline thread")));
+            });
+        }
+        pipelines
+    }
+
     fn scene_pipeline(&self, key: PipelineKey, reflected: bool, mrt: bool) -> wgpu::RenderPipeline {
+        self.unsaved_pipelines.store(true, Ordering::Relaxed);
         let samples = key.samples;
         let kind = key.kind;
         let clipped = key.clipped;
@@ -8901,20 +8968,22 @@ impl Cache {
         DrawMaps { textures, sampler_keys, samplers, surface }
     }
 
-    fn pipeline(&mut self, renderer: &GpuRenderer, key: PipelineKey) -> wgpu::RenderPipeline {
-        self.pipelines.entry(key).or_insert_with(|| renderer.scene_pipeline(key, false, false)).clone()
+    fn scene_pipeline(&self, pass: ScenePass, key: PipelineKey) -> Option<wgpu::RenderPipeline> {
+        match pass {
+            ScenePass::Main => &self.pipelines,
+            ScenePass::Reflected => &self.reflected_pipelines,
+            ScenePass::Focus => &self.focus_pipelines,
+        }
+        .get(&pass.compiled_key(key))
+        .cloned()
     }
 
-    fn reflected_pipeline(&mut self, renderer: &GpuRenderer, key: PipelineKey) -> wgpu::RenderPipeline {
-        let reflected_key = PipelineKey { clipped: true, ..key };
-        self.reflected_pipelines
-            .entry(reflected_key)
-            .or_insert_with(|| renderer.scene_pipeline(reflected_key, true, false))
-            .clone()
-    }
-
-    fn focus_pipeline(&mut self, renderer: &GpuRenderer, key: PipelineKey) -> wgpu::RenderPipeline {
-        self.focus_pipelines.entry(key).or_insert_with(|| renderer.scene_pipeline(key, false, true)).clone()
+    fn scene_pipelines_mut(&mut self, pass: ScenePass) -> &mut FxHashMap<PipelineKey, wgpu::RenderPipeline> {
+        match pass {
+            ScenePass::Main => &mut self.pipelines,
+            ScenePass::Reflected => &mut self.reflected_pipelines,
+            ScenePass::Focus => &mut self.focus_pipelines,
+        }
     }
 
     fn get_custom_pipeline(&self, key: &CustomPipelineKey) -> Option<wgpu::RenderPipeline> {
@@ -8937,6 +9006,7 @@ impl Cache {
         }
         let wgsl = compose_custom_wgsl(shader);
         let pipe = renderer.compile_custom_pipeline(&wgsl, key)?;
+        renderer.unsaved_pipelines.store(true, Ordering::Relaxed);
         self.custom_pipeline_compiles += 1;
         while self.custom_pipelines.len() >= MAX_CUSTOM_PIPELINES {
             let Some((_, oldest)) = self.custom_order.pop_first() else {
@@ -11939,7 +12009,12 @@ fn load_pipeline_cache_bytes(path: &Path) -> Option<Vec<u8>> {
 
 fn write_pipeline_cache_bytes(path: &Path, payload: &[u8]) -> bool {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    if payload.is_empty() || payload.len() > MAX_PIPELINE_CACHE_BYTES {
+    if payload.is_empty() {
+        return false;
+    }
+    // why: the driver never drops old entries, so a full file is deleted for the next run to start a new one.
+    if payload.len() > MAX_PIPELINE_CACHE_BYTES {
+        let _ = fs::remove_file(path);
         return false;
     }
     let Some(dir) = path.parent() else {
@@ -12795,6 +12870,45 @@ mod tests {
     }
 
     #[test]
+    fn scene_pipelines_are_saved_while_the_renderer_is_alive() {
+        let Some(adapter) = adapter() else {
+            return;
+        };
+        let features = adapter.features() & wgpu::Features::PIPELINE_CACHE;
+        if features.is_empty() {
+            return;
+        }
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: features,
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .expect("device");
+        let mut renderer = GpuRenderer::new(&device, &queue).expect("renderer");
+        assert!(renderer.pipeline_cache.is_some(), "a device with PIPELINE_CACHE has a pipeline cache");
+        let sphere = Arc::new(primitive("sphere", &[0.6]).expect("sphere"));
+        let scene = |double_sided| Scene {
+            objects: vec![Object::Mesh {
+                mesh: sphere.clone(),
+                matrix: Mat4::IDENTITY,
+                material: Material { double_sided, ..Material::default() },
+            }],
+            ..Scene::default()
+        };
+        renderer.encode_and_submit(&scene(false), 32, 32).expect("gpu");
+
+        let dir = std::env::temp_dir().join(format!("supermotion-scene-pipelines-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("cache.bin");
+        renderer.pipeline_cache_path = Some(path.clone());
+        *renderer.pipeline_cache_digest.lock().expect("digest") = [0; 32];
+        renderer.encode_and_submit(&scene(true), 32, 32).expect("gpu");
+        let saved = super::load_pipeline_cache_bytes(&path).is_some();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(saved, "the scene's pipelines were not saved");
+    }
+
+    #[test]
     fn opaque_line_uses_alpha_test_pipeline() {
         let Some((device, queue)) = open_device() else {
             return;
@@ -13523,6 +13637,10 @@ mod tests {
         std::fs::write(&path, &corrupt).expect("write corrupt");
         assert!(super::load_pipeline_cache_bytes(&path).is_none());
         assert!(!path.exists());
+
+        assert!(super::write_pipeline_cache_bytes(&path, payload));
+        assert!(!super::write_pipeline_cache_bytes(&path, &vec![1; super::MAX_PIPELINE_CACHE_BYTES + 1]));
+        assert!(!path.exists(), "a full cache file must not block every later save");
         let _ = std::fs::remove_dir_all(&dir);
 
         let base = wgpu::AdapterInfo {
