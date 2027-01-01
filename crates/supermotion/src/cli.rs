@@ -2404,6 +2404,10 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
         say!("{note}");
     }
     let use_studio_tracks = !audio_only && args.cache.is_none();
+    let opens_gpu = Renderer::from(args.renderer) == Renderer::Gpu && !audio_only;
+    let _gpu = opens_gpu.then(nsh_render::SharedGpuContext::open_early);
+    // why: the warnings about unknown props parse the whole TSX library, which fits beside bundling.
+    std::thread::spawn(crate::props::components);
     let mut compiled = CompiledEntry::new(&args.entry, extensions, args.fps, use_studio_tracks);
     let scale = compiled.scale_of(args.composition.as_deref(), args.size, args.scale, args.draft)?;
     let encoding = encoding_of(&args)?;

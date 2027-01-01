@@ -34,7 +34,7 @@ pub use fonts::{DEFAULT_FONT_FAMILY, FontRegistry, SERIF_FONT_FAMILY, TextOutlin
 pub use gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame};
 #[cfg(target_os = "linux")]
 pub use gpu_context::VulkanExternalBuffer;
-pub use gpu_context::{GpuAdapterInfo, NO_GANESH, QueueGuard, SharedGpuContext};
+pub use gpu_context::{EarlyOpen, GpuAdapterInfo, NO_GANESH, QueueGuard, SharedGpuContext};
 pub use gpu_view::{GPU_VIEW_FRAME, GpuViewTextures, GpuViews};
 pub use gpu_yuv::{
     DecodeMatrix, DecodeParams, DecodePlaneFormat, DecodeToneMapping, DecodeTransfer, YuvRead, decode_to_rgba,
