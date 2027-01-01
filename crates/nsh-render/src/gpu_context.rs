@@ -232,10 +232,32 @@ impl Drop for GaneshContext<'_> {
     }
 }
 
+static SHARED: OnceLock<Result<SharedGpuContext, String>> = OnceLock::new();
+
+// why: a process that exits while a Vulkan driver opens a device can crash, so the drop waits for the open.
+#[must_use]
+pub struct EarlyOpen {
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for EarlyOpen {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 impl SharedGpuContext {
     pub fn get() -> Result<&'static SharedGpuContext, String> {
-        static SHARED: OnceLock<Result<SharedGpuContext, String>> = OnceLock::new();
         SHARED.get_or_init(Self::open).as_ref().map_err(Clone::clone)
+    }
+
+    pub fn open_early() -> EarlyOpen {
+        let thread = std::thread::Builder::new().name("nsh-render-gpu-open".into()).spawn(|| {
+            let _ = Self::get().and_then(Self::ganesh_available);
+        });
+        EarlyOpen { thread: thread.ok() }
     }
 
     fn open() -> Result<Self, String> {
@@ -1142,6 +1164,19 @@ mod tests {
 
     fn shared() -> &'static SharedGpuContext {
         SharedGpuContext::get().expect("this machine has a GPU adapter")
+    }
+
+    #[test]
+    fn an_early_open_has_finished_once_it_is_dropped() {
+        drop(SharedGpuContext::open_early());
+        assert!(SHARED.get().is_some());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn painters_share_at_most_four_vulkan_queues_of_their_own() {
+        let Some(native) = &shared().native else { return };
+        assert!(native.pool.queues.len() <= 5, "{} queues", native.pool.queues.len());
     }
 
     #[test]

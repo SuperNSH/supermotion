@@ -2709,6 +2709,12 @@ mod tests {
         if mse == 0.0 { f64::INFINITY } else { 10.0 * (255.0 * 255.0 / mse).log10() }
     }
 
+    fn mean_rgba(rgba: &[u8]) -> [usize; 4] {
+        [0, 1, 2, 3].map(|channel| {
+            rgba.iter().skip(channel).step_by(4).map(|&value| usize::from(value)).sum::<usize>() * 4 / rgba.len()
+        })
+    }
+
     fn run_parity_suite(device: &wgpu::Device, queue: &wgpu::Queue, label: &str) {
         if !device_supports(device) {
             return;
@@ -2763,7 +2769,11 @@ mod tests {
             let repeat = render_once();
             assert_eq!(gpu.rgba, repeat.rgba, "{label}/{name}: GPU path trace must be deterministic");
             let db = psnr(&cpu.rgba, &gpu.rgba);
-            assert!(db >= min_db, "{label}/{name}: GPU/CPU path parity too low ({db:.2} dB < {min_db:.1} dB)");
+            let means = [mean_rgba(&cpu.rgba), mean_rgba(&gpu.rgba)];
+            assert!(
+                db >= min_db,
+                "{label}/{name}: GPU/CPU path parity too low ({db:.2} dB < {min_db:.1} dB), mean RGBA on CPU and GPU {means:?}"
+            );
         }
     }
 

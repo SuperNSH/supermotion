@@ -207,6 +207,16 @@ impl FontRegistry {
         mgr
     }
 
+    pub(crate) fn snapshot(&self) -> Self {
+        let fonts = self.lock().clone();
+        Self {
+            id: NEXT_FONT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
+            system_fonts: self.system_fonts,
+            version: AtomicU32::new(fonts.len() as u32),
+            fonts: Mutex::new(fonts),
+        }
+    }
+
     pub(crate) fn emoji_family(&self) -> Option<Arc<str>> {
         self.lock().iter().find(|font| font.drawable && font.has_colour).map(|font| font.family.clone())
     }

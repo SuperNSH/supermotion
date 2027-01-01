@@ -7519,6 +7519,77 @@ mod tests {
         assert!(Arc::ptr_eq(&retired[0], &first_tex));
     }
 
+    fn moving_blurs_scene(frame: u32) -> DisplayList {
+        let mut list = DisplayList::new(SceneSize::new(1920.0, 1080.0), 1.0, Rgba::new(16, 24, 40, 255));
+        let shadow =
+            LayerFilter::DropShadow { offset_x: 0.0, offset_y: 12.0, sigma: 18.0, color: Rgba::new(0, 0, 0, 255) };
+        for (filter, rect, color) in [
+            (
+                LayerFilter::Blur { sigma: 14.0 },
+                SceneRect::new(180.0 + frame as f32 * 3.0, 240.0, 520.0, 360.0),
+                Rgba::new(14, 165, 233, 255),
+            ),
+            (
+                LayerFilter::Blur { sigma: 9.0 },
+                SceneRect::new(1340.0, 340.0, 300.0, 200.0),
+                Rgba::new(249, 115, 22, 255),
+            ),
+            (shadow, SceneRect::new(340.0, 850.0, 200.0 + frame as f32 * 4.0, 90.0), Rgba::new(163, 230, 53, 255)),
+        ] {
+            list.push(DisplayItem::SaveLayerFilter { filters: vec![filter] });
+            list.push(DisplayItem::FillRRect(Box::new(FillRRectItem {
+                rect,
+                radii: Radii::uniform(24.0),
+                paint: Fill::solid(color),
+            })));
+            list.push(DisplayItem::Restore);
+        }
+        list
+    }
+
+    #[test]
+    fn concurrent_gpu_painters_read_back_identical_rgba_frames_of_moving_blurs() {
+        let Ok(mut reference) = Painter::with_gpu() else {
+            return;
+        };
+        if !reference.gpu_context().is_some_and(SharedGpuContext::is_multi_queue) {
+            return;
+        }
+        const FRAMES: u32 = 48;
+        const WORKERS: u32 = 4;
+        let bytes = 1920 * 1080 * 4;
+        let expected: Vec<Vec<u8>> = (0..FRAMES)
+            .map(|frame| {
+                let mut out = vec![0u8; bytes];
+                reference.paint(&moving_blurs_scene(frame), &mut out).expect("reference frame");
+                out
+            })
+            .collect();
+        drop(reference);
+
+        let caches = Painter::new_shared_caches();
+        let wrong = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for worker in 0..WORKERS {
+                let (caches, expected, wrong) = (&caches, &expected, &wrong);
+                scope.spawn(move || {
+                    let mut painter = Painter::with_gpu().expect("worker painter");
+                    painter.attach_shared_caches(caches);
+                    let mut out = vec![0u8; bytes];
+                    for step in 0..FRAMES {
+                        let frame = (step + worker * FRAMES / WORKERS) % FRAMES;
+                        painter.paint(&moving_blurs_scene(frame), &mut out).expect("worker frame");
+                        if out != expected[frame as usize] {
+                            wrong.lock().expect("no worker panicked").push((worker, frame));
+                        }
+                    }
+                });
+            }
+        });
+        let wrong = wrong.into_inner().expect("no worker panicked");
+        assert!(wrong.is_empty(), "{} (worker, frame) pairs differ: {wrong:?}", wrong.len());
+    }
+
     #[test]
     fn concurrent_gpu_painters_produce_bit_identical_yuv_and_blended_frames() {
         let Ok(mut reference) = Painter::with_gpu() else {

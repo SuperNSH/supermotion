@@ -9,7 +9,8 @@ use nsh_render::{
     FontRegistry, SkiaImage, SkiaImageContext, SkiaImageSource,
     runtime_shader::{
         ChildImage, CoordSpace, Filter, RuntimeShaderSpec, Tile, UniformDesc, UniformType, UniformValue,
-        decode_image_pixels, inspect_uniforms, parse_color, rasterize_svg_pixels, render_on_gpu, render_rgba, validate,
+        decode_image_pixels, inspect_uniforms, lazy_svg_pixels, parse_color, rasterize_svg_pixels, render_on_gpu,
+        render_rgba, validate,
     },
 };
 use nsh_scene::{
@@ -417,10 +418,12 @@ impl SkslShaders {
             return Ok((cached.pixels, cached.hash));
         }
         self.note_animation(svg.as_bytes());
-        let pixels = Arc::new(
-            rasterize_svg_pixels(svg.as_bytes(), Some(fonts), target_size)
-                .map_err(|message| Error::invalid(format!("RuntimeShader: image {name:?}: {message}")))?,
-        );
+        let pixels = match target_size {
+            Some(size) => lazy_svg_pixels(svg, fonts, size),
+            None => rasterize_svg_pixels(svg.as_bytes(), Some(fonts), None),
+        };
+        let pixels =
+            Arc::new(pixels.map_err(|message| Error::invalid(format!("RuntimeShader: image {name:?}: {message}")))?);
         let asset = CachedAsset { hash: cache_key.clone(), pixels: pixels.clone() };
         self.lock().cache_asset(cache_key.clone(), asset);
         Ok((pixels, cache_key))

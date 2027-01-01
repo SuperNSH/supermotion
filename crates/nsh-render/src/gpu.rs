@@ -445,8 +445,9 @@ pub(crate) fn device_limits(adapter: wgpu::Limits) -> wgpu::Limits {
     wgpu::Limits { max_non_sampler_bindings: adapter.max_non_sampler_bindings.min(65_536), ..adapter }
 }
 
+// why: NVIDIA takes about 30 ms to open and close each queue, and painters gain nothing past four of their own.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-const MAX_VULKAN_QUEUES: usize = 16;
+const MAX_VULKAN_QUEUES: usize = 5;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 static QUEUE_PRIORITIES: [f32; MAX_VULKAN_QUEUES] = [1.0; MAX_VULKAN_QUEUES];

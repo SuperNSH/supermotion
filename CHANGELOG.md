@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+- `nsh-render`: on Vulkan, animated blurs and drop shadows read back as RGBA, as `--frame-hashes` does, come out the same for any number of paint workers. A semaphore that Skia had signalled and nothing had waited on was used again, so a blur could start before its layer was drawn.
+- `supermotion`: a scene whose inline array callbacks only read outer values now runs its script on several workers. One that changes an array, map or set that outlives the frame still gets one. Pixels do not change.
+- `supermotion`: a render that keeps the script on one worker says why in its warnings.
+- `supermotion`, `nsh-media`: H.264, HEVC, VP9 and AV1 renders with sound encode the video while the sound is still being mixed, and join the two at the end. This needs more temporary disk space.
+- `supermotion`: an `<Svg>` or path string that changes on every frame no longer fills the script's memory. The two caches that keep recent sources now also have a size limit. Pixels do not change.
+- `supermotion`: an `<Svg>` without `draw` that has to be drawn as one image is no longer turned into paths first, and base64 images inside an SVG are skipped over, not searched. Wrong path data or gradient settings in such an SVG are therefore no longer an error in the script. Pixels do not change.
+- `supermotion-3d`: on macOS, instanced meshes and meshes with maps that use no special material feature draw with a smaller shader. Pixels do not change.
+- `supermotion`: `<Path>` calls `d` once a frame, not twice, and a whole stroke in one colour is no longer measured. Pixels do not change.
+- `nsh-render`, `supermotion`: an inline SVG image of a `<RuntimeShader>` with a `width` and `height` is drawn by the paint worker that needs it, not by the script worker. **Rust API:** new `runtime_shader::lazy_svg_pixels`. Pixels do not change.
+- `supermotion`, `nsh-render`, `supermotion-3d`: a short GPU render on Linux takes 0.8 to 1.0 s less on an NVIDIA A100. The Vulkan device opens 5 queues instead of 16, and it opens while the scene is bundled; the NVIDIA driver is no longer loaded and unloaded twice before use. **Rust API:** new `SharedGpuContext::open_early`. Pixels do not change.
+- `supermotion-3d`: on Vulkan the compiled 3D scene shaders are saved on disk, so the first 3D render after an update no longer compiles them again when the shaders and the driver are the same. A saved file that grows too large is deleted and started again. Pixels do not change.
+- `supermotion-3d`: the 3D shaders that one frame needs are compiled side by side, except on DirectX 12. On an NVIDIA A100 a first 3D render with no saved shaders takes 1 to 5 s less. Pixels do not change.
+- `supermotion-3d`: on a software graphics device (Mesa's llvmpipe, Windows' WARP) the GPU renderer filters mipmapped image maps the way the CPU renderer does, instead of leaving it to the driver; **pixels change** there. Graphics cards keep their driver's filtering.
+- `supermotion-3d`: on DX12 the 3D shaders are compiled on a thread with a larger stack, because compiling them could overflow the stack on Windows.
+
 ## [0.2.4] - 2027-01-01
 
 - `supermotion`: a render with a missing `<Audio src>` file returns the error instead of sometimes hanging; a paint worker that finds the frame pump stopped now stops the other paint workers too.
@@ -111,7 +126,7 @@
 - `supermotion`: `supermotion add` copies one of 66 ready-made items (captions, lower thirds, titles, text looks, app and social scenes, ads, backgrounds, 3D scenes) or an item of your own into the project, with `--diff` and `--dry-run`. The MCP server has `add` for official names and folders.
 - `supermotion`: Templates `promo`, `listing` and `slideshow`.
 - `supermotion`: `TabletFrame`, camera cutouts on `PhoneFrame`, `TextBox`, `useUnit`, `SeamlessLoop` and `cursorZoom`.
-- `supermotion`: `physics()` simulates rigid bodies with joints, kinematic bodies and flat scenes, cloth that can tear, soft ropes, jellies, balloons and wind, once, and saves the result: `<Composition bakes>`, `useBake`, `<Mesh baked>`, a sound on each impact. The preview window bakes too. `catenary` hangs a rope without a simulation. Physics was run on macOS (Apple silicon) only.
+- `supermotion`: `physics()` simulates rigid bodies with joints, kinematic bodies and flat scenes, cloth that can tear, soft ropes, jellies, balloons and wind, once, and saves the result: `<Composition bakes>`, `useBake`, `<Mesh baked>`, a sound on each impact. The preview window bakes too. `catenary` hangs a rope without a simulation.
 - `supermotion`: `shatter` cuts a card or a pane into pieces that `physics()` can throw. Joints take `multibody` and a moving `goal` for ragdolls and arms, `vehicle` puts wheels on a body, and a model's own shape can be a collider.
 - `supermotion`: `<Mesh subdivide>` smooths a blocky shape or model, `chain` on a `reach` entry bends tails and spines, and `<Mesh fur>` and `subsurface` materials draw fur and skin.
 - `supermotion`: `proceduralTexture` draws wood, marble, brick or concrete without a picture file; `Scene3D lens` bends the frame like a real lens, `<LensFlare3D>` adds a flare drawn over the scene, `<Volume3D>` draws a cloud, smoke or fire, and `camera={{ projection: "equirect" }}` renders a 360 panorama.

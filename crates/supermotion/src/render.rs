@@ -1903,9 +1903,11 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     let overlap_audio = needs_audio_pass
         && !silent
         && !null_encoder
+        // why: the sound is added by copying the finished video, which is proven only for the codecs --segments joins.
         && matches!(
             &config.mode,
-            Mode::Video { backend, .. } if *backend == Backend::Ffmpeg || (*backend == Backend::Auto && ffmpeg_installed())
+            Mode::Video { backend, codec: Codec::H264 | Codec::Hevc | Codec::Vp9 | Codec::Av1, .. }
+                if *backend == Backend::Ffmpeg || (*backend == Backend::Auto && ffmpeg_installed())
         );
     let mut pending_audio = if overlap_audio {
         Some(spawn_audio_pass(
@@ -2086,7 +2088,10 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     {
         log::warn!(target: USER_LOG_TARGET, "{warning}");
     }
-    let seg_threads = segment_threads(window, cores);
+    // why: x264 writes its thread count into the stream, so it must not follow --concurrency as the window does.
+    let seg_threads = segment_threads(segment_window(config.segments, counts.len(), usize::MAX, cores), cores);
+    // why: ffmpeg wants its audio inputs when it starts, so a sound still being collected is added to the finished video.
+    let split_audio = counts.len() == 1 && pending_audio.is_some();
     let failures: FailureSlot = Arc::default();
     let mut partial: Option<PartialVideo> = None;
     let mut segment_dir: Option<PartialVideo> = None;
@@ -2118,7 +2123,8 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             partial = Some(PartialVideo { path: temp.clone(), cancel: config.cancel.clone(), keep: false });
             config.cancel.open_partial(temp.clone());
             let segmented = counts.len() > 1;
-            let (files, directory): (Vec<PathBuf>, Option<PathBuf>) = if segmented {
+            let extension = output.extension().and_then(OsStr::to_str).unwrap_or_default();
+            let directory = if segmented || split_audio {
                 let parent = output.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
                 let directory = tempfile::Builder::new()
                     .prefix(&format!("{}{}-", crate::leftovers::SEGMENTS_PREFIX, std::process::id()))
@@ -2128,7 +2134,11 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 segment_dir =
                     Some(PartialVideo { path: directory.clone(), cancel: config.cancel.clone(), keep: false });
                 config.cancel.open_partial(directory.clone());
-                let extension = output.extension().and_then(OsStr::to_str).unwrap_or_default();
+                Some(directory)
+            } else {
+                None
+            };
+            let files: Vec<PathBuf> = if let Some(directory) = directory.as_ref().filter(|_| segmented) {
                 let trackable = config.extensions.ui_sets().len() == Extensions::default().ui_sets().len();
                 if cache.is_some() && !trackable {
                     log::warn!(
@@ -2170,6 +2180,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                         crf: *crf,
                         bitrate: *bitrate,
                         pixel_format: pix_fmt,
+                        threads: seg_threads,
                         encoding,
                         alpha_background,
                         motion_blur: config.motion_blur.or(meta.motion_blur),
@@ -2222,15 +2233,14 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                     };
                     let files = commits.files();
                     segment_commits = Some(Arc::new(commits));
-                    (files, Some(directory))
+                    files
                 } else {
-                    let files = (0..counts.len())
-                        .map(|index| directory.join(format!("segment-{index:03}.{extension}")))
-                        .collect();
-                    (files, Some(directory))
+                    (0..counts.len()).map(|index| directory.join(format!("segment-{index:03}.{extension}"))).collect()
                 }
+            } else if let Some(directory) = &directory {
+                vec![directory.join(format!("video.{extension}"))]
             } else {
-                (vec![temp.clone()], None)
+                vec![temp.clone()]
             };
             let mut settings = VideoSettings {
                 codec: *codec,
@@ -2257,7 +2267,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             }
             let range_start_s = f64::from(range.start) / meta.fps;
             let range_duration_s = f64::from(range.count()) / meta.fps;
-            let mut deferred_audio = pending_audio.take().map(|pending| {
+            let deferred_audio = pending_audio.take().map(|pending| {
                 Box::new(DeferredAudio {
                     pending,
                     studio_audio: studio_audio.clone(),
@@ -2285,9 +2295,13 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 joined.validate().map_err(Error::Media)?;
                 let container = Container::from_path(output).map_err(Error::Media)?;
                 let audio_path = directory.join(format!("audio.{}", container.temp_audio_extension()));
-                if let Some(deferred) = deferred_audio.take() {
+                settings.spherical = None;
+                settings.subtitles.clear();
+                if let Some(deferred) = deferred_audio {
+                    let mix_duration_s = if segmented { range_duration_s } else { joined.duration_s() };
                     pending_seg_audio = Some(spawn_segment_audio_from_deferred(
                         deferred,
+                        mix_duration_s,
                         audio_path,
                         container,
                         encoding.audio_bitrate,
@@ -2308,7 +2322,7 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
                 joined.loudness = settings.loudness.clone();
                 join = Some(JoinPlan { config: joined, files: files.clone(), list: directory.join("segments.txt") });
             }
-            LaneTarget::Video { settings, files, inputs, segmented, deferred_audio }
+            LaneTarget::Video { settings, files, inputs, segmented }
         }
         Mode::Sequence { dir, format, pattern, .. } => LaneTarget::Frames {
             sink: Sink::Sequence {
@@ -2350,6 +2364,8 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             opaque: !alpha_background,
             #[cfg(target_os = "linux")]
             renderer: config.renderer,
+            #[cfg(target_os = "linux")]
+            direct_nvenc: !split_audio,
             #[cfg(target_os = "macos")]
             apple_pool: Arc::new(OnceLock::new()),
         };
@@ -2365,6 +2381,9 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
             studio.is_some(),
             stepper.declares_bakes(),
         );
+        if let Some(warning) = serial_step_warning(&bundle, range.count(), stepper.samples(), cores) {
+            log::warn!(target: USER_LOG_TARGET, "{warning}");
+        }
         let warned_auto_gpu = Arc::new(AtomicBool::new(false));
         let mut cpu_slow_gate = CpuSlowGate::new(config.renderer, config.allow_slow_cpu, config.interactive_cpu_prompt);
         let mut emit_frame = |frame: u32, stepped: Option<Stepped>| -> Result<(), Error> {
@@ -2483,7 +2502,6 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
         };
         if stepped.is_err() || failures.failed.load(Ordering::Acquire) {
             failures.failed.store(true, Ordering::Release);
-            lanes.abort_audio();
             if let Some(audio_job) = pending_seg_audio.as_ref() {
                 audio_job.abort();
             }
@@ -2522,7 +2540,8 @@ fn run_pass(mut config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, 
     if let Some(mut guard) = partial.take() {
         if let Some(plan) = join.take() {
             let encode_started = Instant::now();
-            join_segments_with_audio(&plan.config, &plan.files, &plan.list, pre_encoded_audio.as_deref())
+            let cancelled = || config.cancel.is_cancelled();
+            join_segments_with_audio(&plan.config, &plan.files, &plan.list, pre_encoded_audio.as_deref(), cancelled)
                 .map_err(Error::Media)?;
             profiler.add_encode(encode_started.elapsed());
         }
@@ -3650,17 +3669,9 @@ struct DeferredAudio {
 }
 
 enum LaneTarget {
-    Video {
-        settings: VideoSettings,
-        files: Vec<PathBuf>,
-        inputs: Vec<AudioInput>,
-        segmented: bool,
-        deferred_audio: Option<Box<DeferredAudio>>,
-    },
+    Video { settings: VideoSettings, files: Vec<PathBuf>, inputs: Vec<AudioInput>, segmented: bool },
     Null,
-    Frames {
-        sink: Sink,
-    },
+    Frames { sink: Sink },
 }
 
 #[derive(Clone)]
@@ -3683,6 +3694,9 @@ struct LaneShared {
     opaque: bool,
     #[cfg(target_os = "linux")]
     renderer: Renderer,
+    // why: direct NVENC writes video only, and a render whose sound is added later keeps the encoder it had with sound.
+    #[cfg(target_os = "linux")]
+    direct_nvenc: bool,
     #[cfg(target_os = "macos")]
     apple_pool: Arc<OnceLock<nsh_media::ApplePixelPool>>,
 }
@@ -3716,7 +3730,6 @@ struct Lanes {
     shared: LaneShared,
     queue: Option<Arc<ChunkScheduler<Task>>>,
     painters: Vec<thread::JoinHandle<()>>,
-    audio_abort: Option<Arc<AtomicBool>>,
 }
 
 impl Lanes {
@@ -3782,7 +3795,6 @@ impl Lanes {
             shared,
             queue: Some(queue),
             painters,
-            audio_abort: None,
         })
     }
 
@@ -3829,11 +3841,10 @@ impl Lanes {
     fn spawn(&mut self, lane: usize) -> Result<Lane, Error> {
         let (first, total) = (self.first[lane], self.total[lane]);
         let (sink, pump) = match &mut self.target {
-            LaneTarget::Video { settings, files, inputs, segmented, deferred_audio } => {
+            LaneTarget::Video { settings, files, inputs, segmented } => {
                 let segmented = *segmented;
                 let position = segmented.then_some((lane, self.total.len()));
                 let mut encoder = settings.encoder(&files[lane], total, position);
-                let deferred = if !segmented { deferred_audio.take() } else { None };
                 let (job_sender, jobs) = mpsc::sync_channel::<FrameJob>(self.painters.len() * 2);
                 let done = LaneDone { lane, sender: self.done_sender.clone() };
                 let events = self.shared.events.clone();
@@ -3843,137 +3854,59 @@ impl Lanes {
                 let (hashes, flatten) = (self.shared.hashes, self.shared.flatten);
                 #[cfg(target_os = "linux")]
                 let mut nvenc_pool: Option<Arc<OnceLock<nsh_media::NvencPixelPool>>> = None;
-                let pump = if let Some(deferred) = deferred {
-                    self.audio_abort = Some(deferred.pending.abort.clone());
-                    #[cfg(target_os = "macos")]
-                    let apple_pool = self.shared.apple_pool.clone();
-                    #[cfg(target_os = "macos")]
-                    let layout = self.shared.layout;
-                    #[cfg(target_os = "linux")]
-                    let (nvenc_pool_for_pump, renderer, opaque) = {
-                        let cell = Arc::new(OnceLock::new());
-                        nvenc_pool = Some(Arc::clone(&cell));
-                        (cell, self.shared.renderer, self.shared.opaque)
-                    };
-                    thread::Builder::new()
-                        .name(format!("supermotion-pump-{lane}"))
-                        .spawn(move || {
-                            let _done = done;
-                            let run = || -> Result<(), Error> {
-                                let (mut clips, audio_meta) = deferred.pending.finish()?;
-                                clips.extend(deferred.studio_audio);
-                                if audio_meta != deferred.expected_meta {
-                                    return Err(Error::Metadata(format!(
-                                        "composition `{}` resolved differently in the audio pre-pass and the frames",
-                                        audio_meta.id
-                                    )));
-                                }
-                                let mut videos = VideoFrames::new(deferred.assets.clone(), deferred.decoders);
-                                let (inputs, loudness) = span_audio(
-                                    &clips,
-                                    &deferred.assets,
-                                    &mut videos,
-                                    &audio_meta,
-                                    deferred.range_start_s,
-                                    deferred.range_duration_s,
-                                )?;
-                                encoder.audio = inputs;
-                                encoder.loudness = loudness;
-                                encoder.validate().map_err(Error::Media)?;
-                                #[cfg(target_os = "linux")]
-                                let spawned = match try_spawn_nvenc_direct(&encoder, renderer, hashes, flatten, opaque)
-                                {
-                                    Some(direct) => {
-                                        if let Some(pool) = direct.zero_copy_nvenc_pool() {
-                                            let _ = nvenc_pool_for_pump.set(pool);
-                                        }
-                                        direct
-                                    }
-                                    None => Encoder::spawn(encoder)?,
-                                };
-                                #[cfg(not(target_os = "linux"))]
-                                let spawned = Encoder::spawn(encoder)?;
-                                profiler.set_encoder_used(spawned.encoder_name());
-                                #[cfg(target_os = "macos")]
-                                if let Some(pool) = choose_zero_copy_pool(
-                                    segmented,
-                                    flatten,
-                                    hashes,
-                                    layout,
-                                    || spawned.zero_copy_pool(),
-                                    || spawned.zero_copy_420v_pool(),
-                                ) {
-                                    let _ = apple_pool.set(pool);
-                                }
-                                let _ = events.send(Event::Encoders(vec![spawned.cancel_handle()]));
-                                let writer = OrderedWriter::new(spawned, 16)?;
-                                pump_frames(
-                                    writer, jobs, hashes, first, total, events, cancel, &failures, flatten, profiler,
-                                )
-                                .map(|_| ())
-                            };
-                            if let Err(error) = run() {
-                                record_failure(&failures, error);
-                            }
-                        })
-                        .map_err(|error| Error::io("spawning the frame pump thread", error))?
-                } else {
-                    if !segmented {
-                        encoder.audio = std::mem::take(inputs);
-                    }
-                    encoder.validate().map_err(Error::Media)?;
-                    #[cfg(target_os = "linux")]
-                    let spawned = match try_spawn_nvenc_direct(
-                        &encoder,
-                        self.shared.renderer,
-                        hashes,
-                        self.shared.flatten,
-                        self.shared.opaque,
-                    ) {
-                        Some(direct) => {
-                            if let Some(pool) = direct.zero_copy_nvenc_pool() {
-                                let cell = Arc::new(OnceLock::new());
-                                let _ = cell.set(pool);
-                                nvenc_pool = Some(cell);
-                            }
-                            direct
+                if !segmented {
+                    encoder.audio = std::mem::take(inputs);
+                }
+                encoder.validate().map_err(Error::Media)?;
+                #[cfg(target_os = "linux")]
+                let direct = self.shared.direct_nvenc.then(|| {
+                    try_spawn_nvenc_direct(&encoder, self.shared.renderer, hashes, flatten, self.shared.opaque)
+                });
+                #[cfg(target_os = "linux")]
+                let spawned = match direct.flatten() {
+                    Some(direct) => {
+                        if let Some(pool) = direct.zero_copy_nvenc_pool() {
+                            let cell = Arc::new(OnceLock::new());
+                            let _ = cell.set(pool);
+                            nvenc_pool = Some(cell);
                         }
-                        None => Encoder::spawn(encoder)?,
-                    };
-                    #[cfg(not(target_os = "linux"))]
-                    let spawned = Encoder::spawn(encoder)?;
-                    self.shared.profiler.set_encoder_used(spawned.encoder_name());
-                    #[cfg(target_os = "macos")]
-                    if let Some(pool) = choose_zero_copy_pool(
-                        segmented,
-                        self.shared.flatten,
-                        hashes,
-                        self.shared.layout,
-                        || spawned.zero_copy_pool(),
-                        || spawned.zero_copy_420v_pool(),
-                    ) {
-                        let _ = self.shared.apple_pool.set(pool);
+                        direct
                     }
-                    let _ = self.shared.events.send(Event::Encoders(vec![spawned.cancel_handle()]));
-                    let writer = OrderedWriter::new(spawned, 16)?;
-                    let segments = self.shared.segments.clone();
-                    thread::Builder::new()
-                        .name(format!("supermotion-pump-{lane}"))
-                        .spawn(move || {
-                            let _done = done;
-                            let pumped = pump_frames(
-                                writer, jobs, hashes, first, total, events, cancel, &failures, flatten, profiler,
-                            );
-                            let committed = pumped.and_then(|complete| match segments {
-                                Some(segments) if complete => segments.commit(lane),
-                                _ => Ok(()),
-                            });
-                            if let Err(error) = committed {
-                                record_failure(&failures, error);
-                            }
-                        })
-                        .map_err(|error| Error::io("spawning the frame pump thread", error))?
+                    None => Encoder::spawn(encoder)?,
                 };
+                #[cfg(not(target_os = "linux"))]
+                let spawned = Encoder::spawn(encoder)?;
+                self.shared.profiler.set_encoder_used(spawned.encoder_name());
+                #[cfg(target_os = "macos")]
+                if let Some(pool) = choose_zero_copy_pool(
+                    segmented,
+                    self.shared.flatten,
+                    hashes,
+                    self.shared.layout,
+                    || spawned.zero_copy_pool(),
+                    || spawned.zero_copy_420v_pool(),
+                ) {
+                    let _ = self.shared.apple_pool.set(pool);
+                }
+                let _ = self.shared.events.send(Event::Encoders(vec![spawned.cancel_handle()]));
+                let writer = OrderedWriter::new(spawned, 16)?;
+                let segments = self.shared.segments.clone();
+                let pump = thread::Builder::new()
+                    .name(format!("supermotion-pump-{lane}"))
+                    .spawn(move || {
+                        let _done = done;
+                        let pumped = pump_frames(
+                            writer, jobs, hashes, first, total, events, cancel, &failures, flatten, profiler,
+                        );
+                        let committed = pumped.and_then(|complete| match segments {
+                            Some(segments) if complete => segments.commit(lane),
+                            _ => Ok(()),
+                        });
+                        if let Err(error) = committed {
+                            record_failure(&failures, error);
+                        }
+                    })
+                    .map_err(|error| Error::io("spawning the frame pump thread", error))?;
                 (
                     Sink::Pump {
                         sender: job_sender,
@@ -4017,12 +3950,6 @@ impl Lanes {
             .as_ref()
             .ok_or_else(|| Error::engine(PAINTERS_STOPPED))?
             .push_task(lane, task, tight, gpu_only, failures, cancel)
-    }
-
-    fn abort_audio(&self) {
-        if let Some(abort) = &self.audio_abort {
-            abort.store(true, Ordering::Release);
-        }
     }
 
     fn abort(&self) {
@@ -5345,6 +5272,7 @@ struct SegmentKeyParams<'a> {
     crf: Option<u8>,
     bitrate: Option<u64>,
     pixel_format: PixelFormat,
+    threads: Option<u32>,
     encoding: &'a Encoding,
     alpha_background: bool,
     motion_blur: Option<MotionBlur>,
@@ -5507,6 +5435,7 @@ fn segment_cache_key(params: &SegmentKeyParams<'_>, start_frame: u32, end_frame:
     put_str(&mut hasher, codec_tag(params.codec));
     put_opt_u64(&mut hasher, params.crf.map(u64::from));
     put_str(&mut hasher, params.pixel_format.as_str());
+    put_opt_u64(&mut hasher, params.threads.map(u64::from));
     hasher.update(params.font_fingerprint);
     put_str(&mut hasher, params.extension);
     put_opt_u64(&mut hasher, params.bitrate);
@@ -5744,6 +5673,46 @@ fn is_forbidden_parallel_only_prop(name: &str) -> bool {
     matches!(name, "onLayout" | "playbackRate")
 }
 
+// why: these run the callback before returning, so its writes belong to the caller. Receivers are not type-checked.
+fn is_sync_array_method(name: &str) -> bool {
+    matches!(
+        name,
+        "forEach"
+            | "map"
+            | "reduce"
+            | "reduceRight"
+            | "filter"
+            | "some"
+            | "every"
+            | "find"
+            | "findIndex"
+            | "findLast"
+            | "findLastIndex"
+            | "flatMap"
+            | "sort"
+            | "toSorted"
+    )
+}
+
+fn is_mutating_method(name: &str) -> bool {
+    matches!(
+        name,
+        "push"
+            | "pop"
+            | "shift"
+            | "unshift"
+            | "splice"
+            | "sort"
+            | "reverse"
+            | "fill"
+            | "copyWithin"
+            | "set"
+            | "add"
+            | "delete"
+            | "clear"
+    )
+}
+
 fn is_forbidden_direct_seek_member(name: &str) -> bool {
     matches!(
         name,
@@ -5837,17 +5806,36 @@ impl AnalysisImports {
     }
 }
 
+struct FnScope {
+    parent: Option<usize>,
+    depth: usize,
+    inline: bool,
+    name: Option<String>,
+}
+
 struct RegionAnalysisScan<'b> {
     imports: &'b mut AnalysisImports,
     fn_depth: usize,
     scopes: Vec<Vec<(String, usize)>>,
+    inline_callbacks: FxHashSet<u32>,
+    bound_names: FxHashMap<u32, String>,
+    fns: Vec<FnScope>,
+    current_fn: Option<usize>,
+    callees: FxHashSet<u32>,
+    calls: Vec<(String, Option<usize>)>,
+    escaped: FxHashSet<String>,
+    pending_writes: Vec<(String, usize, Option<usize>)>,
     in_template_call: usize,
     needs_layout: bool,
     direct_seek_ok: bool,
-    parallel_pure_ok: bool,
+    refusal: Option<String>,
 }
 
 impl RegionAnalysisScan<'_> {
+    fn refuse(&mut self, why: String) {
+        self.refusal.get_or_insert(why);
+    }
+
     fn declare(&mut self, name: &str) {
         if let Some(scope) = self.scopes.last_mut() {
             scope.push((name.to_owned(), self.fn_depth));
@@ -5881,33 +5869,109 @@ impl RegionAnalysisScan<'_> {
         }
     }
 
+    fn declared_depth(&self, name: &str) -> Option<usize> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.iter().rev().find(|(declared, _)| declared == name).map(|&(_, depth)| depth))
+    }
+
     fn check_mutation(&mut self, root: &str) {
-        for scope in self.scopes.iter().rev() {
-            if let Some(&(_, depth)) = scope.iter().rev().find(|(name, _)| name == root) {
-                if depth < self.fn_depth {
-                    self.parallel_pure_ok = false;
+        if self.declared_depth(root).unwrap_or(0) < self.fn_depth {
+            self.refuse(format!("an inner function writes to `{root}`, which is declared outside it"));
+        }
+    }
+
+    // why: an array that outlives the function changing it is only safe when that function cannot run later than its owner.
+    fn check_method_mutation(&mut self, root: &str) {
+        let owner = self.declared_depth(root).unwrap_or(0);
+        if self.fn_depth > 0 && owner == 0 {
+            self.refuse(format!("`{root}` is declared at module level and changed in place inside a function"));
+        } else if owner < self.fn_depth {
+            self.pending_writes.push((root.to_owned(), owner, self.current_fn));
+        }
+    }
+
+    fn enter_fn(&mut self, start: u32, name: Option<String>) {
+        let inline = self.inline_callbacks.contains(&start);
+        self.fn_depth += usize::from(!inline);
+        let name = name.or_else(|| self.bound_names.remove(&start));
+        self.fns.push(FnScope { parent: self.current_fn, depth: self.fn_depth, inline, name });
+        self.current_fn = Some(self.fns.len() - 1);
+    }
+
+    fn leave_fn(&mut self) {
+        if let Some(scope) = self.current_fn.map(|id| &self.fns[id]) {
+            let (parent, inline) = (scope.parent, scope.inline);
+            self.current_fn = parent;
+            self.fn_depth -= usize::from(!inline);
+        }
+    }
+
+    // why: confined means every use of the function's name is a call from code that is itself confined to its owner.
+    fn settle_method_writes(&mut self) {
+        let mut confined: Vec<bool> =
+            self.fns.iter().map(|f| f.name.as_ref().is_some_and(|name| !self.escaped.contains(name))).collect();
+        let stays = |confined: &[bool], mut at: Option<usize>, owner: usize| {
+            while let Some(id) = at {
+                let f = &self.fns[id];
+                if f.depth <= owner {
+                    break;
                 }
-                return;
+                if !f.inline && !confined[id] {
+                    return false;
+                }
+                at = f.parent;
+            }
+            true
+        };
+        loop {
+            let mut changed = false;
+            for id in 0..self.fns.len() {
+                let f = &self.fns[id];
+                let Some(name) = f.name.as_ref().filter(|_| confined[id]) else { continue };
+                let owner = f.parent.map_or(0, |parent| self.fns[parent].depth);
+                if self.calls.iter().any(|(callee, site)| callee == name && !stays(&confined, *site, owner)) {
+                    confined[id] = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
             }
         }
-        if self.fn_depth > 0 {
-            self.parallel_pure_ok = false;
+        let unsafe_root = self
+            .pending_writes
+            .iter()
+            .find(|(_, owner, writer)| !stays(&confined, *writer, *owner))
+            .map(|(root, ..)| root.clone());
+        if let Some(root) = unsafe_root {
+            self.refuse(format!("`{root}` is changed in place by a function that can run again later"));
         }
+    }
+
+    fn mark_inline_callback(&mut self, arg: Option<&oxc::ast::ast::Argument<'_>>) {
+        let start = match arg {
+            Some(oxc::ast::ast::Argument::ArrowFunctionExpression(arrow)) => arrow.span.start,
+            Some(oxc::ast::ast::Argument::FunctionExpression(func)) => func.span.start,
+            _ => return,
+        };
+        self.inline_callbacks.insert(start);
     }
 
     fn check_prop_name(&mut self, name: &str) {
         if name == "onLayout" {
             self.needs_layout = true;
-            self.parallel_pure_ok = false;
+            self.refuse("it uses onLayout".into());
         } else if name.starts_with("scrollTo") {
             self.needs_layout = true;
             self.direct_seek_ok = false;
-            self.parallel_pure_ok = false;
+            self.refuse("it uses scrollTo".into());
         } else if is_forbidden_direct_seek_prop(name) {
             self.direct_seek_ok = false;
-            self.parallel_pure_ok = false;
+            self.refuse(format!("it uses the `{name}` prop"));
         } else if is_forbidden_parallel_only_prop(name) {
-            self.parallel_pure_ok = false;
+            self.refuse(format!("it uses the `{name}` prop"));
         }
     }
 
@@ -5915,10 +5979,10 @@ impl RegionAnalysisScan<'_> {
         if tag == "scroll" {
             self.needs_layout = true;
             self.direct_seek_ok = false;
-            self.parallel_pure_ok = false;
+            self.refuse("it uses a scroll view".into());
         } else if matches!(tag, "shadertransition" | "screentransition") {
             self.direct_seek_ok = false;
-            self.parallel_pure_ok = false;
+            self.refuse(format!("it uses <{tag}>"));
         }
     }
 }
@@ -5935,17 +5999,6 @@ fn expression_root<'a>(expr: &'a oxc::ast::ast::Expression<'a>) -> Option<&'a st
     }
 }
 
-fn assignment_target_root<'a>(target: &'a oxc::ast::ast::AssignmentTarget<'a>) -> Option<&'a str> {
-    use oxc::ast::ast::AssignmentTarget;
-    match target {
-        AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.as_str()),
-        AssignmentTarget::StaticMemberExpression(member) => expression_root(&member.object),
-        AssignmentTarget::ComputedMemberExpression(member) => expression_root(&member.object),
-        AssignmentTarget::PrivateFieldExpression(member) => expression_root(&member.object),
-        _ => None,
-    }
-}
-
 fn simple_target_root<'a>(target: &'a oxc::ast::ast::SimpleAssignmentTarget<'a>) -> Option<&'a str> {
     use oxc::ast::ast::SimpleAssignmentTarget;
     match target {
@@ -5953,17 +6006,6 @@ fn simple_target_root<'a>(target: &'a oxc::ast::ast::SimpleAssignmentTarget<'a>)
         SimpleAssignmentTarget::StaticMemberExpression(member) => expression_root(&member.object),
         SimpleAssignmentTarget::ComputedMemberExpression(member) => expression_root(&member.object),
         SimpleAssignmentTarget::PrivateFieldExpression(member) => expression_root(&member.object),
-        _ => None,
-    }
-}
-
-fn for_left_root<'a>(left: &'a oxc::ast::ast::ForStatementLeft<'a>) -> Option<&'a str> {
-    use oxc::ast::ast::ForStatementLeft;
-    match left {
-        ForStatementLeft::AssignmentTargetIdentifier(id) => Some(id.name.as_str()),
-        ForStatementLeft::StaticMemberExpression(member) => expression_root(&member.object),
-        ForStatementLeft::ComputedMemberExpression(member) => expression_root(&member.object),
-        ForStatementLeft::PrivateFieldExpression(member) => expression_root(&member.object),
         _ => None,
     }
 }
@@ -5987,6 +6029,11 @@ impl<'a> oxc::ast_visit::Visit<'a> for RegionAnalysisScan<'_> {
 
     fn visit_identifier_reference(&mut self, it: &oxc::ast::ast::IdentifierReference<'a>) {
         let raw = it.name.as_str();
+        if self.callees.remove(&it.span.start) {
+            self.calls.push((raw.to_owned(), self.current_fn));
+        } else {
+            self.escaped.insert(raw.to_owned());
+        }
         if self.is_shadowed(raw) {
             return;
         }
@@ -5994,7 +6041,7 @@ impl<'a> oxc::ast_visit::Visit<'a> for RegionAnalysisScan<'_> {
         if raw == "requestAnimationFrame" || base == "requestAnimationFrame" {
             self.needs_layout = true;
             self.direct_seek_ok = false;
-            self.parallel_pure_ok = false;
+            self.refuse("it uses requestAnimationFrame".into());
             return;
         }
         if raw == "onLayout" || raw.starts_with("scrollTo") {
@@ -6002,19 +6049,19 @@ impl<'a> oxc::ast_visit::Visit<'a> for RegionAnalysisScan<'_> {
             if raw.starts_with("scrollTo") {
                 self.direct_seek_ok = false;
             }
-            self.parallel_pure_ok = false;
+            self.refuse(format!("it uses `{raw}`"));
             return;
         }
         if self.imports.forbidden_direct.contains(raw) || is_forbidden_direct_seek_ident(base) {
             self.direct_seek_ok = false;
-            self.parallel_pure_ok = false;
+            self.refuse(format!("it uses `{raw}`"));
             if base == "Scroll" {
                 self.needs_layout = true;
             }
             return;
         }
         if self.imports.forbidden_parallel.contains(raw) || is_forbidden_parallel_only_ident(base) {
-            self.parallel_pure_ok = false;
+            self.refuse(format!("it uses `{raw}`"));
         }
     }
 
@@ -6024,14 +6071,14 @@ impl<'a> oxc::ast_visit::Visit<'a> for RegionAnalysisScan<'_> {
             && !self.is_shadowed("Date")
         {
             self.direct_seek_ok = false;
-            self.parallel_pure_ok = false;
+            self.refuse("it reads the wall clock with new Date".into());
         }
         oxc::ast_visit::walk::walk_new_expression(self, it);
     }
 
     fn visit_await_expression(&mut self, it: &oxc::ast::ast::AwaitExpression<'a>) {
         self.direct_seek_ok = false;
-        self.parallel_pure_ok = false;
+        self.refuse("it has async code (await)".into());
         oxc::ast_visit::walk::walk_await_expression(self, it);
     }
 
@@ -6046,21 +6093,21 @@ impl<'a> oxc::ast_visit::Visit<'a> for RegionAnalysisScan<'_> {
                 )
             {
                 self.direct_seek_ok = false;
-                self.parallel_pure_ok = false;
+                self.refuse(format!("it uses `{obj_name}.{prop}`"));
             }
         }
         if prop == "onLayout" {
             self.needs_layout = true;
-            self.parallel_pure_ok = false;
+            self.refuse("it uses onLayout".into());
         } else if prop == "requestAnimationFrame" || prop.starts_with("scrollTo") {
             self.needs_layout = true;
             self.direct_seek_ok = false;
-            self.parallel_pure_ok = false;
+            self.refuse(format!("it uses `.{prop}`"));
         } else if is_forbidden_direct_seek_member(prop) {
             self.direct_seek_ok = false;
-            self.parallel_pure_ok = false;
+            self.refuse(format!("it uses `.{prop}`"));
         } else if matches!(prop, "Loop" | "SeamlessLoop" | "Freeze") {
-            self.parallel_pure_ok = false;
+            self.refuse(format!("it uses `.{prop}`"));
         }
         oxc::ast_visit::walk::walk_static_member_expression(self, it);
     }
@@ -6070,11 +6117,11 @@ impl<'a> oxc::ast_visit::Visit<'a> for RegionAnalysisScan<'_> {
             let value = lit.value.as_str();
             if value == "onLayout" {
                 self.needs_layout = true;
-                self.parallel_pure_ok = false;
+                self.refuse("it uses onLayout".into());
             } else if value.starts_with("scrollTo") {
                 self.needs_layout = true;
                 self.direct_seek_ok = false;
-                self.parallel_pure_ok = false;
+                self.refuse("it uses scrollTo".into());
             }
         }
         oxc::ast_visit::walk::walk_computed_member_expression(self, it);
@@ -6099,8 +6146,26 @@ impl<'a> oxc::ast_visit::Visit<'a> for RegionAnalysisScan<'_> {
     }
 
     fn visit_call_expression(&mut self, it: &oxc::ast::ast::CallExpression<'a>) {
+        if let oxc::ast::ast::Expression::StaticMemberExpression(member) = &it.callee {
+            let method = member.property.name.as_str();
+            if is_mutating_method(method)
+                && let Some(root) = expression_root(&member.object)
+            {
+                self.check_method_mutation(root);
+            }
+            if is_sync_array_method(method) {
+                self.mark_inline_callback(it.arguments.first());
+            } else if method == "from"
+                && let oxc::ast::ast::Expression::Identifier(object) = &member.object
+                && object.name.as_str() == "Array"
+                && !self.is_shadowed("Array")
+            {
+                self.mark_inline_callback(it.arguments.get(1));
+            }
+        }
         let mut entered_template = false;
         if let oxc::ast::ast::Expression::Identifier(callee) = &it.callee {
+            self.callees.insert(callee.span.start);
             let callee_name = callee.name.as_str();
             if !self.is_shadowed(callee_name) {
                 match self.imports.rt_helper(callee_name) {
@@ -6120,7 +6185,7 @@ impl<'a> oxc::ast_visit::Visit<'a> for RegionAnalysisScan<'_> {
                     }
                     Some("cond") => {
                         self.direct_seek_ok = false;
-                        self.parallel_pure_ok = false;
+                        self.refuse("it has a conditional branch that keeps state (nsh cond)".into());
                     }
                     _ if base_ident(callee_name) == "hostComponent" => {
                         if let Some(oxc::ast::ast::Argument::StringLiteral(lit)) = it.arguments.get(1) {
@@ -6136,11 +6201,11 @@ impl<'a> oxc::ast_visit::Visit<'a> for RegionAnalysisScan<'_> {
                 let value = lit.value.as_str();
                 if value == "onLayout" {
                     self.needs_layout = true;
-                    self.parallel_pure_ok = false;
+                    self.refuse("it uses onLayout".into());
                 } else if value.starts_with("scrollTo") {
                     self.needs_layout = true;
                     self.direct_seek_ok = false;
-                    self.parallel_pure_ok = false;
+                    self.refuse("it uses scrollTo".into());
                 }
             }
         }
@@ -6154,6 +6219,18 @@ impl<'a> oxc::ast_visit::Visit<'a> for RegionAnalysisScan<'_> {
         for declarator in &it.declarations {
             for ident in declarator.id.get_binding_identifiers() {
                 self.declare(ident.name.as_str());
+            }
+            if let oxc::ast::ast::BindingPattern::BindingIdentifier(id) = &declarator.id {
+                let start = match &declarator.init {
+                    Some(oxc::ast::ast::Expression::ArrowFunctionExpression(arrow)) => Some(arrow.span.start),
+                    Some(oxc::ast::ast::Expression::FunctionExpression(func)) if !func.generator => {
+                        Some(func.span.start)
+                    }
+                    _ => None,
+                };
+                if let Some(start) = start {
+                    self.bound_names.insert(start, id.name.to_string());
+                }
             }
         }
         oxc::ast_visit::walk::walk_variable_declaration(self, it);
@@ -6169,12 +6246,14 @@ impl<'a> oxc::ast_visit::Visit<'a> for RegionAnalysisScan<'_> {
     fn visit_function(&mut self, it: &oxc::ast::ast::Function<'a>, flags: oxc::syntax::scope::ScopeFlags) {
         if it.r#async {
             self.direct_seek_ok = false;
-            self.parallel_pure_ok = false;
+            self.refuse("it has an async function".into());
         }
         if let Some(id) = &it.id {
             self.declare(id.name.as_str());
         }
-        self.fn_depth += 1;
+        let name =
+            (it.is_declaration() && !it.generator).then(|| it.id.as_ref().map(|id| id.name.to_string())).flatten();
+        self.enter_fn(it.span.start, name);
         self.scopes.push(Vec::new());
         self.declare_params(&it.params);
         if let Some(body) = &it.body {
@@ -6182,15 +6261,15 @@ impl<'a> oxc::ast_visit::Visit<'a> for RegionAnalysisScan<'_> {
         }
         oxc::ast_visit::walk::walk_function(self, it, flags);
         self.scopes.pop();
-        self.fn_depth -= 1;
+        self.leave_fn();
     }
 
     fn visit_arrow_function_expression(&mut self, it: &oxc::ast::ast::ArrowFunctionExpression<'a>) {
         if it.r#async {
             self.direct_seek_ok = false;
-            self.parallel_pure_ok = false;
+            self.refuse("it has an async function".into());
         }
-        self.fn_depth += 1;
+        self.enter_fn(it.span.start, None);
         self.scopes.push(Vec::new());
         self.declare_params(&it.params);
         if let oxc::ast::ast::ArrowFunctionBody::FunctionBody(body) = &it.body {
@@ -6198,7 +6277,7 @@ impl<'a> oxc::ast_visit::Visit<'a> for RegionAnalysisScan<'_> {
         }
         oxc::ast_visit::walk::walk_arrow_function_expression(self, it);
         self.scopes.pop();
-        self.fn_depth -= 1;
+        self.leave_fn();
     }
 
     fn visit_block_statement(&mut self, it: &oxc::ast::ast::BlockStatement<'a>) {
@@ -6216,9 +6295,6 @@ impl<'a> oxc::ast_visit::Visit<'a> for RegionAnalysisScan<'_> {
 
     fn visit_for_in_statement(&mut self, it: &oxc::ast::ast::ForInStatement<'a>) {
         self.scopes.push(Vec::new());
-        if let Some(root) = for_left_root(&it.left) {
-            self.check_mutation(root);
-        }
         oxc::ast_visit::walk::walk_for_in_statement(self, it);
         self.scopes.pop();
     }
@@ -6226,12 +6302,9 @@ impl<'a> oxc::ast_visit::Visit<'a> for RegionAnalysisScan<'_> {
     fn visit_for_of_statement(&mut self, it: &oxc::ast::ast::ForOfStatement<'a>) {
         if it.r#await {
             self.direct_seek_ok = false;
-            self.parallel_pure_ok = false;
+            self.refuse("it has a for await loop".into());
         }
         self.scopes.push(Vec::new());
-        if let Some(root) = for_left_root(&it.left) {
-            self.check_mutation(root);
-        }
         oxc::ast_visit::walk::walk_for_of_statement(self, it);
         self.scopes.pop();
     }
@@ -6247,24 +6320,50 @@ impl<'a> oxc::ast_visit::Visit<'a> for RegionAnalysisScan<'_> {
         self.scopes.pop();
     }
 
-    fn visit_assignment_expression(&mut self, it: &oxc::ast::ast::AssignmentExpression<'a>) {
-        if let Some(root) = assignment_target_root(&it.left) {
+    // why: assignments, updates, loop heads and destructuring patterns all reach their targets through these two.
+    fn visit_simple_assignment_target(&mut self, it: &oxc::ast::ast::SimpleAssignmentTarget<'a>) {
+        if let Some(root) = simple_target_root(it) {
             self.check_mutation(root);
         }
-        oxc::ast_visit::walk::walk_assignment_expression(self, it);
+        oxc::ast_visit::walk::walk_simple_assignment_target(self, it);
     }
 
-    fn visit_update_expression(&mut self, it: &oxc::ast::ast::UpdateExpression<'a>) {
-        if let Some(root) = simple_target_root(&it.argument) {
-            self.check_mutation(root);
-        }
-        oxc::ast_visit::walk::walk_update_expression(self, it);
+    fn visit_assignment_target_property_identifier(
+        &mut self,
+        it: &oxc::ast::ast::AssignmentTargetPropertyIdentifier<'a>,
+    ) {
+        self.check_mutation(it.binding.name.as_str());
+        oxc::ast_visit::walk::walk_assignment_target_property_identifier(self, it);
     }
+}
+
+fn bundle_wide_refusal(bundle: &Bundle, imports_list: bool) -> Option<String> {
+    let code = bundle.code();
+    let why = if bundle.extensions.ui_sets().len() > 2 {
+        "it uses extra native UI sets"
+    } else if code.contains("gpuView") || code.contains("GpuView") || crate::webgpu_views::uses_webgpu(code) {
+        "it draws with a GPU view or WebGPU"
+    } else if code.contains("font-register") {
+        "it registers fonts while running"
+    } else if code.contains("transitionSeries") {
+        "it uses transitionSeries"
+    } else if imports_list {
+        "it imports a list view from nsh"
+    } else if code.contains("function Loop(") {
+        "it uses <Loop>"
+    } else if code.contains("function SeamlessLoop(") {
+        "it uses <SeamlessLoop>"
+    } else if code.contains("function Freeze(") {
+        "it uses <Freeze>"
+    } else {
+        return None;
+    };
+    Some(why.into())
 }
 
 fn ensure_bundle_region_analysis(bundle: &Bundle) {
     if bundle.analysis.can_direct_seek.get().is_some()
-        && bundle.analysis.can_parallel_step.get().is_some()
+        && bundle.analysis.parallel_refusal.get().is_some()
         && bundle.analysis.needs_layout_for_audio.get().is_some()
     {
         return;
@@ -6277,12 +6376,7 @@ fn ensure_bundle_region_analysis(bundle: &Bundle) {
         && !code.contains("font-register")
         && !code.contains("transitionSeries")
         && !imports_list;
-    let mut parallel_pure_ok = direct_seek_ok
-        && !crate::webgpu_views::uses_webgpu(code)
-        && !code.contains("GpuView")
-        && !code.contains("function Loop(")
-        && !code.contains("function SeamlessLoop(")
-        && !code.contains("function Freeze(");
+    let mut refusal = bundle_wide_refusal(bundle, imports_list);
 
     let mut imports = AnalysisImports::from_bundle_code(code);
     for range in bundle.user_region_ranges() {
@@ -6292,26 +6386,38 @@ fn ensure_bundle_region_analysis(bundle: &Bundle) {
         if !parsed.diagnostics.is_empty() {
             needs_layout = true;
             direct_seek_ok = false;
-            parallel_pure_ok = false;
+            refusal.get_or_insert_with(|| "its code could not be analysed".into());
             break;
         }
         let mut scan = RegionAnalysisScan {
             imports: &mut imports,
             fn_depth: 0,
             scopes: vec![Vec::new()],
+            inline_callbacks: FxHashSet::default(),
+            bound_names: FxHashMap::default(),
+            fns: Vec::new(),
+            current_fn: None,
+            callees: FxHashSet::default(),
+            calls: Vec::new(),
+            escaped: FxHashSet::default(),
+            pending_writes: Vec::new(),
             in_template_call: 0,
             needs_layout,
             direct_seek_ok,
-            parallel_pure_ok,
+            refusal,
         };
         oxc::ast_visit::Visit::visit_program(&mut scan, &parsed.program);
+        scan.settle_method_writes();
         needs_layout = scan.needs_layout;
         direct_seek_ok = scan.direct_seek_ok;
-        parallel_pure_ok = scan.parallel_pure_ok;
+        refusal = scan.refusal;
     }
     let _ = bundle.analysis.needs_layout_for_audio.set(needs_layout);
     let _ = bundle.analysis.can_direct_seek.set(direct_seek_ok);
-    let _ = bundle.analysis.can_parallel_step.set(direct_seek_ok && parallel_pure_ok);
+    if !direct_seek_ok {
+        refusal.get_or_insert_with(|| "its frames cannot be reached without playing the ones before".into());
+    }
+    let _ = bundle.analysis.parallel_refusal.set(refusal);
 }
 
 fn bundle_needs_layout_for_audio(bundle: &Bundle) -> bool {
@@ -6351,10 +6457,7 @@ fn parallel_driver_count(
     _has_studio: bool,
     _has_bakes: bool,
 ) -> usize {
-    if (!bundle.studio && bundle.code().contains("registerSequence")) || !bundle_can_parallel_step(bundle) {
-        return 1;
-    }
-    if bundle.code().contains(crate::video::CARRIER) {
+    if serial_step_reason(bundle).is_some() {
         return 1;
     }
     let total_steps = total_frames.saturating_mul(samples);
@@ -6367,9 +6470,30 @@ fn parallel_driver_count(
         .clamp(1, MULTI_DRIVER_CAP)
 }
 
+fn serial_step_reason(bundle: &Bundle) -> Option<&str> {
+    if !bundle.studio && bundle.code().contains("registerSequence") {
+        Some("it uses <Sequence>")
+    } else if let Some(why) = bundle_parallel_refusal(bundle) {
+        Some(why)
+    } else {
+        bundle.code().contains(crate::video::CARRIER).then_some("it uses <Video>")
+    }
+}
+
+// why: a short render would have used one worker anyway, so only a lost speed-up is reported.
+fn serial_step_warning(bundle: &Bundle, total_frames: u32, samples: u32, cores: usize) -> Option<String> {
+    let long_enough = total_frames.saturating_mul(samples) >= MULTI_DRIVER_MIN_STEPS && cores >= 4;
+    let why = serial_step_reason(bundle).filter(|_| long_enough)?;
+    Some(format!("the scene's script ran on one worker: {why}"))
+}
+
 pub(crate) fn bundle_can_parallel_step(bundle: &Bundle) -> bool {
+    bundle_parallel_refusal(bundle).is_none()
+}
+
+fn bundle_parallel_refusal(bundle: &Bundle) -> Option<&str> {
     ensure_bundle_region_analysis(bundle);
-    *bundle.analysis.can_parallel_step.get().expect("bundle analysis initialized")
+    bundle.analysis.parallel_refusal.get().expect("bundle analysis initialized").as_deref()
 }
 
 #[derive(Clone)]
@@ -6900,6 +7024,7 @@ impl Drop for PendingSegmentAudio {
 
 fn spawn_segment_audio_from_deferred(
     deferred: Box<DeferredAudio>,
+    mix_duration_s: f64,
     output: PathBuf,
     container: Container,
     bitrate: Option<u64>,
@@ -6929,7 +7054,7 @@ fn spawn_segment_audio_from_deferred(
                 if inputs.is_empty() {
                     return Ok(None);
                 }
-                encode_segment_audio(&output, container, &inputs, duration_s, bitrate, loudness.as_ref(), || {
+                encode_segment_audio(&output, container, &inputs, mix_duration_s, bitrate, loudness.as_ref(), || {
                     cancel.is_cancelled() || thread_abort.load(Ordering::Acquire)
                 })
                 .map_err(Error::Media)?;
@@ -8652,6 +8777,8 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
             opaque: false,
             #[cfg(target_os = "linux")]
             renderer: Renderer::Auto,
+            #[cfg(target_os = "linux")]
+            direct_nvenc: true,
             #[cfg(target_os = "macos")]
             apple_pool: Arc::default(),
         }
@@ -8759,6 +8886,45 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
             assert_eq!((height as f32 * scale).round() as u32 % 2, 0, "{width}x{height}");
             assert!((scale - 0.5).abs() < 0.01, "{width}x{height}: {scale}");
         }
+    }
+
+    #[test]
+    fn a_render_says_once_why_its_script_ran_on_one_worker() {
+        crate::app_log::print_to_stderr();
+        let warnings = |body: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let entry = dir.path().join("video.tsx");
+            let source = format!(
+                r#"import {{ mount, View }} from "nsh";
+import {{ Composition, useCurrentFrame }} from "supermotion";
+let seen = 0;
+function Scene() {{
+  const frame = useCurrentFrame();
+  return <View style={{{{ width: {body}, height: 10 }}}} />;
+}}
+mount(() => <Composition id="main" width={{64}} height={{64}} fps={{30}} durationInFrames={{96}} component={{Scene}} />);
+"#
+            );
+            std::fs::write(&entry, source).unwrap();
+            let bundle = Arc::new(
+                crate::bundle::compile_with(&entry, &CompileOptions { studio: true, ..CompileOptions::default() })
+                    .expect("bundle compiles"),
+            );
+            let mut job = RenderJob::new(&entry, dir.path().join("out.mp4"));
+            job.null_encoder = true;
+            job.renderer = Renderer::Cpu;
+            let summary = render_with_bundle(&job, bundle, false, |_| {}).expect("render succeeds");
+            summary.warnings.into_iter().filter(|warning| warning.contains("one worker")).collect::<Vec<_>>()
+        };
+        if std::thread::available_parallelism().map_or(1, usize::from) >= 4 {
+            assert_eq!(
+                warnings("(seen += frame())"),
+                [
+                    "the scene's script ran on one worker: an inner function writes to `seen`, which is declared outside it"
+                ]
+            );
+        }
+        assert!(warnings("frame() + seen").is_empty());
     }
 
     #[test]
@@ -9115,6 +9281,7 @@ mount(() => <Composition id="a" width={64} height={64} fps={30} durationInFrames
             crf: Some(18),
             bitrate: None,
             pixel_format: PixelFormat::Yuv420p,
+            threads: Some(12),
             encoding: &enc,
             alpha_background: false,
             motion_blur: None,
@@ -9131,6 +9298,7 @@ mount(() => <Composition id="a" width={64} height={64} fps={30} durationInFrames
         assert_ne!(key, segment_cache_key(&SegmentKeyParams { crf: Some(22), ..base }, 0, 29));
         assert_ne!(key, segment_cache_key(&SegmentKeyParams { pixel_format: PixelFormat::Yuv444p, ..base }, 0, 29));
         assert_ne!(key, segment_cache_key(&SegmentKeyParams { codec: Codec::Hevc, ..base }, 0, 29));
+        assert_ne!(key, segment_cache_key(&SegmentKeyParams { threads: Some(6), ..base }, 0, 29));
         assert_ne!(key, segment_cache_key(&SegmentKeyParams { props_json: br#"{"a":2}"#, ..base }, 0, 29));
         assert_ne!(key, segment_cache_key(&SegmentKeyParams { font_fingerprint: &[3u8; 32], ..base }, 0, 29));
 
@@ -9162,6 +9330,7 @@ mount(() => <Composition id="a" width={64} height={64} fps={30} durationInFrames
             crf: None,
             bitrate: None,
             pixel_format: PixelFormat::Yuv420p,
+            threads: None,
             encoding: &Encoding::default(),
             alpha_background: false,
             motion_blur: None,
@@ -10834,7 +11003,35 @@ mount(() => <Composition id="pure" width={64} height={64} fps={30} durationInFra
         );
         assert!(bundle_can_parallel_step(&pure), "pure declarative composition allows parallel stepping");
 
-        let rejected: [(&str, &str); 11] = [
+        let inline = compile_case("inline-callbacks", INLINE_CALLBACK_SCENE);
+        assert!(bundle_can_parallel_step(&inline), "inline array callbacks may write their caller's locals");
+
+        let builder = compile_case(
+            "call-only-helpers",
+            r##"
+import { mount, View } from "nsh";
+import { Composition, useCurrentFrame } from "supermotion";
+function build() {
+  const sounds: number[] = [];
+  const push = (t: number) => sounds.push(t);
+  function twice(t: number) {
+    push(t);
+    push(t);
+  }
+  [1, 2].forEach((t) => twice(t));
+  return sounds;
+}
+const SOUNDS = build();
+function Scene() {
+  const frame = useCurrentFrame();
+  return <View style={{ width: frame() + SOUNDS.length, height: 10 }} />;
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+        );
+        assert!(bundle_can_parallel_step(&builder), "helpers that are only ever called may fill their caller's arrays");
+
+        let rejected: [(&str, &str); 20] = [
             (
                 "loop",
                 r##"
@@ -10944,12 +11141,222 @@ function Scene() { return <View onLayout={() => {}} />; }
 mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
 "##,
             ),
+            (
+                "module-push",
+                r##"
+import { mount, View } from "nsh";
+import { Composition } from "supermotion";
+const seen: number[] = [];
+function Scene() {
+  seen.push(1);
+  return <View style={{ width: seen.length, height: 10 }} />;
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "module-map-set",
+                r##"
+import { mount, View } from "nsh";
+import { Composition } from "supermotion";
+const cache = new Map<string, number>();
+function Scene() {
+  cache.set("width", (cache.get("width") ?? 0) + 1);
+  return <View style={{ width: cache.get("width"), height: 10 }} />;
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "module-array-destructuring",
+                r##"
+import { mount, View } from "nsh";
+import { Composition } from "supermotion";
+let low = 1;
+let high = 2;
+function Scene() {
+  [low, high] = [high, low];
+  return <View style={{ width: low, height: 10 }} />;
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "module-object-destructuring",
+                r##"
+import { mount, View } from "nsh";
+import { Composition } from "supermotion";
+let width = 1;
+function Scene() {
+  ({ width } = { width: width + 1 });
+  return <View style={{ width, height: 10 }} />;
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "callback-module-write",
+                r##"
+import { mount, View } from "nsh";
+import { Composition } from "supermotion";
+let total = 0;
+function Scene() {
+  [1, 2].forEach((n) => (total += n));
+  return <View style={{ width: total, height: 10 }} />;
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "component-array-pushed-by-jsx-closure",
+                r##"
+import { mount, View } from "nsh";
+import { Composition, useCurrentFrame } from "supermotion";
+function Scene() {
+  const frame = useCurrentFrame();
+  const trail: number[] = [];
+  const grow = () => {
+    trail.push(frame());
+    return trail.length;
+  };
+  return <View style={{ width: grow(), height: 10 }} />;
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "mutating-helper-escapes",
+                r##"
+import { mount, View } from "nsh";
+import { Composition, useCurrentFrame } from "supermotion";
+function Scene() {
+  const frame = useCurrentFrame();
+  const seen: number[] = [];
+  const add = () => seen.push(frame());
+  const measure = (step: () => number) => step();
+  return <View style={{ width: measure(add), height: 10 }} />;
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "mutating-helper-called-by-escaping-closure",
+                r##"
+import { mount, View } from "nsh";
+import { Composition, useCurrentFrame } from "supermotion";
+function Scene() {
+  const frame = useCurrentFrame();
+  const seen: number[] = [];
+  function add() {
+    return seen.push(1);
+  }
+  return <View style={{ width: add() + frame(), height: 10 }} />;
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
+            (
+                "callback-escaping-closure",
+                r##"
+import { mount, View } from "nsh";
+import { Composition } from "supermotion";
+
+function Scene() {
+  let count = 0;
+  const bumps = [1].map(() => () => ++count);
+  return <View style={{ width: bumps[0](), height: 10 }} />;
+}
+mount(() => <Composition id="c" width={64} height={64} fps={30} durationInFrames={20} component={Scene} />);
+"##,
+            ),
         ];
 
         for (name, source) in rejected {
             let bundle = compile_case(name, source);
             assert!(!bundle_can_parallel_step(&bundle), "{name} must be rejected by bundle_can_parallel_step");
         }
+    }
+
+    fn stepped_keys(bundle: &Arc<Bundle>, driver_count: usize, last: u32) -> Vec<(u32, [u8; 32])> {
+        let answers = KitAnswers::default();
+        let shared_fonts = Arc::new(FontRegistry::new(false));
+        let images = ImageStore::default();
+        let decoders = DecoderKill::default();
+        let cancel = Cancel::new();
+        let frames = Some(FrameRange::new(0, last).unwrap().into());
+        let mut primary = Stepper::start_with_runtime(
+            bundle,
+            StepSetup {
+                scale: 1.0,
+                props: None,
+                composition: None,
+                motion_blur: None,
+                system_fonts: false,
+                decoders: decoders.clone(),
+                gpu: None,
+                gpu_views: false,
+                warnings: false,
+                delay_timeout: Duration::from_secs(10),
+                images: images.clone(),
+            },
+            StepRuntime {
+                answers: answers.clone(),
+                shared_fonts: Some(shared_fonts.clone()),
+                audio_pass: false,
+                frames,
+                gpu_active: false,
+                shared_bakes: None,
+                shared_three_assets: None,
+            },
+            || false,
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        if driver_count == 1 {
+            for frame in 0..=last {
+                let stepped = primary.step(frame, true).unwrap().unwrap();
+                out.push((frame, stepped.key));
+            }
+        } else {
+            let extra = ParallelDriverSetup {
+                bundle: bundle.clone(),
+                scale: 1.0,
+                props: None,
+                composition: None,
+                motion_blur: None,
+                system_fonts: false,
+                decoders,
+                gpu: None,
+                gpu_active: false,
+                delay_timeout: Duration::from_secs(10),
+                images,
+                answers,
+                shared_bakes: None,
+                shared_fonts,
+                shared_three_assets: Some(primary.three.shared_assets()),
+                frames,
+                cancel,
+                strict_gpu: false,
+            };
+            let profiler = Profiler::default();
+            run_parallel_stepping(
+                driver_count,
+                &mut primary,
+                extra,
+                0,
+                last,
+                4,
+                &|_| true,
+                &|| false,
+                &profiler,
+                &mut |frame, stepped| {
+                    out.push((frame, stepped.expect("painted frame").key));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        out
     }
 
     #[test]
@@ -10993,94 +11400,66 @@ mount(() => <Composition id="det" width={128} height={64} fps={30} durationInFra
         );
         assert!(bundle_can_parallel_step(&bundle), "test scene must support parallel stepping");
 
-        let collect = |driver_count: usize| -> Vec<(u32, [u8; 32])> {
-            let answers = KitAnswers::default();
-            let shared_fonts = Arc::new(FontRegistry::new(false));
-            let images = ImageStore::default();
-            let decoders = DecoderKill::default();
-            let cancel = Cancel::new();
-            let frames = Some(FrameRange::new(0, 23).unwrap().into());
-            let mut primary = Stepper::start_with_runtime(
-                &bundle,
-                StepSetup {
-                    scale: 1.0,
-                    props: None,
-                    composition: None,
-                    motion_blur: None,
-                    system_fonts: false,
-                    decoders: decoders.clone(),
-                    gpu: None,
-                    gpu_views: false,
-                    warnings: false,
-                    delay_timeout: Duration::from_secs(10),
-                    images: images.clone(),
-                },
-                StepRuntime {
-                    answers: answers.clone(),
-                    shared_fonts: Some(shared_fonts.clone()),
-                    audio_pass: false,
-                    frames,
-                    gpu_active: false,
-                    shared_bakes: None,
-                    shared_three_assets: None,
-                },
-                || false,
-            )
-            .unwrap();
-            let mut out = Vec::new();
-            if driver_count == 1 {
-                for frame in 0..=23 {
-                    let stepped = primary.step(frame, true).unwrap().unwrap();
-                    out.push((frame, stepped.key));
-                }
-            } else {
-                let extra = ParallelDriverSetup {
-                    bundle: bundle.clone(),
-                    scale: 1.0,
-                    props: None,
-                    composition: None,
-                    motion_blur: None,
-                    system_fonts: false,
-                    decoders,
-                    gpu: None,
-                    gpu_active: false,
-                    delay_timeout: Duration::from_secs(10),
-                    images,
-                    answers,
-                    shared_bakes: None,
-                    shared_fonts,
-                    shared_three_assets: Some(primary.three.shared_assets()),
-                    frames,
-                    cancel,
-                    strict_gpu: false,
-                };
-                let profiler = Profiler::default();
-                run_parallel_stepping(
-                    driver_count,
-                    &mut primary,
-                    extra,
-                    0,
-                    23,
-                    4,
-                    &|_| true,
-                    &|| false,
-                    &profiler,
-                    &mut |frame, stepped| {
-                        out.push((frame, stepped.expect("painted frame").key));
-                        Ok(())
-                    },
-                )
-                .unwrap();
-            }
-            out
-        };
-
-        let baseline = collect(1);
+        let baseline = stepped_keys(&bundle, 1, 23);
         assert_eq!(baseline.len(), 24);
         for drivers in [2, 3, 4] {
-            let actual = collect(drivers);
+            let actual = stepped_keys(&bundle, drivers, 23);
             assert_eq!(actual, baseline, "K={drivers} must produce bit-identical frame keys to K=1");
         }
+    }
+
+    const INLINE_CALLBACK_SCENE: &str = r##"
+import { mount, View } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "supermotion";
+
+const TABLE: number[] = [];
+[3, 1, 2].forEach((n) => TABLE.push(n));
+
+function smoothed(rows: number[][]) {
+  const out = new Array(2).fill(0);
+  for (let i = 0; i < rows.length; i++) rows[i].forEach((v, k) => (out[k] += v));
+  return out;
+}
+
+function Scene() {
+  const frame = useCurrentFrame();
+  const width = () => {
+    let total = 0;
+    TABLE.forEach((n) => {
+      total += n + frame();
+    });
+    const seen: number[] = [];
+    const keep = (n: number) => seen.push(n);
+    TABLE.map((n) => keep(n));
+    Array.from({ length: 3 }, () => total++);
+    let [low, high] = smoothed([[frame(), 1], [2, 3]]);
+    [low, high] = [high, low];
+    return total + seen.length + low + high;
+  };
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#0f172a" }}>
+      <View style={{ position: "absolute", left: 0, top: 8, width: width(), height: 16, backgroundColor: "#38bdf8" }} />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="inline" width={256} height={64} fps={30} durationInFrames={48} component={Scene} />);
+"##;
+
+    #[test]
+    fn inline_callback_writes_step_identically_on_one_and_eight_drivers() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("inline-callbacks.tsx");
+        std::fs::write(&entry, INLINE_CALLBACK_SCENE).unwrap();
+        let bundle = Arc::new(
+            crate::bundle::compile_with(&entry, &CompileOptions { studio: true, ..CompileOptions::default() }).unwrap(),
+        );
+        assert_eq!(parallel_driver_count(&bundle, 240, 1, 16, false, false), 8);
+
+        let baseline = stepped_keys(&bundle, 1, 47);
+        assert_eq!(baseline.len(), 48);
+        assert_ne!(baseline[0].1, baseline[1].1, "the scene must change between frames");
+        assert_eq!(stepped_keys(&bundle, 8, 47), baseline);
     }
 
     #[test]
