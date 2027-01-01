@@ -8890,6 +8890,7 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
 
     #[test]
     fn a_render_says_once_why_its_script_ran_on_one_worker() {
+        crate::app_log::print_to_stderr();
         let warnings = |body: &str| {
             let dir = tempfile::tempdir().unwrap();
             let entry = dir.path().join("video.tsx");
