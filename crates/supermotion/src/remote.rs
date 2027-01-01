@@ -372,6 +372,18 @@ fn tls_config() -> ureq::tls::TlsConfig {
         .build()
 }
 
+pub(crate) fn one_shot_agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .max_redirects(0)
+            .user_agent(USER_AGENT)
+            .proxy(None)
+            .tls_config(tls_config())
+            .timeout_global(Some(timeout))
+            .build(),
+    )
+}
+
 fn shared_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {

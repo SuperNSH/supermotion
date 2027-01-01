@@ -24,7 +24,7 @@ use crate::{
     init::{Aspect, Style, Template, listing, scaffold_styled},
     light_mix, mcp, pdf,
     prep::{self, Filter, SlowMode, Strength},
-    registry, render, report, review, runner, show, skill,
+    registry, render, report, review, runner, show, skill, telemetry,
     timespec::{self, TimeList, TimePoint, TimeRange},
     types::{refresh_types, unused_tsconfig},
     voice,
@@ -172,6 +172,11 @@ enum Cmd {
     Cache {
         #[command(subcommand)]
         command: CacheCmd,
+    },
+    #[command(about = "Turn the launch ping off or on, or say whether it is on.")]
+    Telemetry {
+        #[command(subcommand)]
+        command: TelemetryCmd,
     },
     #[command(about = "Serve the commands as MCP tools over stdio: JSON-RPC, one message per line.")]
     Mcp,
@@ -482,6 +487,16 @@ enum FontsCmd {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum TelemetryCmd {
+    #[command(about = "Send no launch pings from this user account.")]
+    Off,
+    #[command(about = "Send launch pings again.")]
+    On,
+    #[command(about = "Say whether launch pings are sent, and if not, why.")]
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -1762,6 +1777,7 @@ fn needs_engine_thread(command: &Cmd) -> bool {
         | Cmd::Prep { .. }
         | Cmd::Fonts { .. }
         | Cmd::Cache { .. }
+        | Cmd::Telemetry { .. }
         | Cmd::Skill(_)
         | Cmd::Audio { command: AudioCmd::Beats { .. } | AudioCmd::Sfx { .. } } => false,
     }
@@ -1902,6 +1918,7 @@ fn command_json(command: &Cmd) -> bool {
         | Cmd::Transcribe(_)
         | Cmd::Lipsync(_)
         | Cmd::Prep { .. }
+        | Cmd::Telemetry { .. }
         | Cmd::Mcp => false,
     }
 }
@@ -1944,6 +1961,7 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         | Cmd::Prep { .. }
         | Cmd::Fonts { .. }
         | Cmd::Cache { .. }
+        | Cmd::Telemetry { .. }
         | Cmd::Mcp => None,
     }
 }
@@ -2049,6 +2067,7 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &mut MaybeExtensions) -> 
         Cmd::Prep { command } => run_prep(command).map(|()| ExitCode::SUCCESS),
         Cmd::Fonts { command } => run_fonts(command).map(|()| ExitCode::SUCCESS),
         Cmd::Cache { command } => run_cache(command).map(|()| ExitCode::SUCCESS),
+        Cmd::Telemetry { command } => run_telemetry(command).map(|()| ExitCode::SUCCESS),
         Cmd::Mcp => run_mcp(extensions.get()).map(|()| ExitCode::SUCCESS),
         Cmd::Strip(args) => run_strip(args, extensions.get()).map(|()| ExitCode::SUCCESS),
         Cmd::Lights(args) => run_lights(args, extensions.get()).map(|()| ExitCode::SUCCESS),
@@ -3757,6 +3776,19 @@ fn fonts_add_json(family: &str, dir: &Path, files: &[PathBuf], bytes: u64, licen
         "bytes": bytes,
         "licence": licence,
     })
+}
+
+fn run_telemetry(command: TelemetryCmd) -> Result<(), Error> {
+    match command {
+        TelemetryCmd::Off => telemetry::save(false)?,
+        TelemetryCmd::On => telemetry::save(true)?,
+        TelemetryCmd::Status => {}
+    }
+    match telemetry::off_reason() {
+        Some(reason) => out!("telemetry is off: {reason}"),
+        None => out!("telemetry is on"),
+    }
+    Ok(())
 }
 
 fn run_cache(command: CacheCmd) -> Result<(), Error> {

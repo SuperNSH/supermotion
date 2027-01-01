@@ -1561,6 +1561,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    os.environ["SUPERMOTION_TELEMETRY"] = "0"
     if args.quick:
         args.warmup = 0
         args.runs = 1

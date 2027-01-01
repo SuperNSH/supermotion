@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+## [0.2.5] - 2027-01-02
+
+- `supermotion`: each launch sends one ping with the supermotion version, the operating system and its version, the architecture, the CPU model, the core count, the memory in GB and the GPU models. It has no id, command, argument or path, and the command does not wait for it. The server stores an approximate location (country, region and city) derived from the IP address, and does not store the address. `supermotion telemetry off`, `SUPERMOTION_TELEMETRY=0` or `DO_NOT_TRACK=1` turns it off, and nothing is sent when `CI` is set.
 - `supermotion`: `shaderMaterial` passes `renderOrder` and `depthWrite` to the material instead of dropping them; **pixels change** for scenes that already passed them, and a `renderOrder` that is not a whole number, ignored before, now fails.
 - `supermotion`: a video render (`render`, `batch`, MCP) refused for an odd size now names a scale that gives even sides, or an even size when `--size` was given.
 - `supermotion`: `find` answers `vfx` and ranks `cameraPath3D` and `shake3` for `camera motion`; the `material.alphaMap`, `material.depthWrite` and `material.renderOrder` examples use `alphaMode: "blend"` in place of the ignored `transparent`.

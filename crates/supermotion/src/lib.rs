@@ -53,6 +53,8 @@ pub mod studio_edits;
 mod studio_host;
 mod suggest;
 mod svg_motion;
+#[doc(hidden)]
+pub mod telemetry;
 mod three;
 pub mod timespec;
 mod track;
