@@ -925,12 +925,14 @@ mod tests {
     use super::*;
     use crate::{blend, gpu::SHARED_TEXTURE_USAGES};
 
-    fn finishes(done: &AtomicBool) -> bool {
+    // why: another thread's wgpu poll can take the done callback and run it after wait_submission returns.
+    fn finishes(shared: &SharedGpuContext, done: &AtomicBool) -> bool {
         let started = std::time::Instant::now();
         while !done.load(Ordering::Acquire) {
             if started.elapsed() > std::time::Duration::from_secs(10) {
                 return false;
             }
+            let _ = shared.device().poll(wgpu::PollType::Poll);
             std::thread::yield_now();
         }
         true
@@ -1236,7 +1238,7 @@ mod tests {
         let outcome = super::blend(shared, &mut ext_held, &ext_batch, &mut Vec::new()).expect("ext blend");
         assert!(!ext_held.as_ref().expect("buffers").target_full);
         shared.wait_submission(outcome.submission.expect("submission")).expect("wait ext");
-        assert!(finishes(&outcome.done.expect("done")));
+        assert!(finishes(shared, &outcome.done.expect("done")));
 
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("blend ext readback"),
@@ -1376,7 +1378,7 @@ mod tests {
             let outcome = super::blend(shared, &mut bi_held, &bi_batch, &mut Vec::new()).expect("fused biplanar");
             assert!(!bi_held.as_ref().expect("buffers").target_full);
             shared.wait_submission(outcome.submission.expect("sub")).expect("wait fused biplanar");
-            assert!(finishes(&outcome.done.expect("done")));
+            assert!(finishes(shared, &outcome.done.expect("done")));
             assert_eq!(read_tex(&fused_y, width, height, 1), read_tex(&ref_y, width, height, 1));
             assert_eq!(read_tex(&fused_uv, uv_w, uv_h, 2), read_tex(&ref_uv, uv_w, uv_h, 2));
         }
@@ -1403,7 +1405,7 @@ mod tests {
             let outcome = super::blend(shared, &mut bgra_held, &bgra_batch, &mut Vec::new()).expect("fused bgra");
             assert!(!bgra_held.as_ref().expect("buffers").target_full);
             shared.wait_submission(outcome.submission.expect("sub")).expect("wait fused bgra");
-            assert!(finishes(&outcome.done.expect("done")));
+            assert!(finishes(shared, &outcome.done.expect("done")));
             let got_bgra = read_tex(&bgra, width, height, 4);
             let mut ref_rgba = vec![0u8; (width * height * 4) as usize];
             let rgba_batch =

@@ -11,7 +11,7 @@ supermotion renders a TSX composition to MP4, MOV, WebM, GIF, WebP, APNG, or PNG
 
 1. `supermotion find "what you want or what looks wrong"`: the component, setting or fix, with an example to paste.
 2. `supermotion show NAME`: its props, types and guide page.
-3. `supermotion check video.tsx`, then `supermotion still video.tsx --frame 1s -o out/still.png --renderer gpu`. Look at the picture before rendering the video.
+3. `supermotion check video.tsx`, then `mkdir -p out && supermotion still video.tsx --frame 1s -o out/still.png --renderer gpu`. Look at the picture before rendering the video.
 
 | The picture | Do this |
 |---|---|
