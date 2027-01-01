@@ -130,7 +130,7 @@
     "kind": "component",
     "one_line": "Draws many points in 3D as dots that face the camera, each with optional colour and size.",
     "plain": ["starry sky around the object", "floating dust specks", "cloud of tiny dots", "scatter data points in space"],
-    "technical": ["point cloud", "point sprites", "particle field"],
+    "technical": ["vfx points", "point cloud", "point sprites", "particle field"],
     "related": ["Sprite3D", "gridInstances"],
     "example": "<Points3D positions={[[0,0,0],[0.5,0.3,0],[-0.4,0.6,0.2]]} size={0.05} color=\"#ffffff\" />"
   },
@@ -409,7 +409,7 @@
     "kind": "component",
     "one_line": "A fading ribbon behind a moving edge, drawn from where its two ends were in the last frames.",
     "plain": ["sword trail", "swoosh behind a blade", "streak behind a moving object", "fading ribbon in 3d"],
-    "technical": ["ribbon trail", "weapon trail"],
+    "technical": ["vfx trail", "ribbon trail", "weapon trail"],
     "related": ["CustomMesh3D", "hitStop", "Line3D"],
     "example": "<Trail3D base={(at) => [Math.sin(at / 8), 1, 0]} tip={(at) => [3 * Math.sin(at / 8), 2, 0]} frames={8} color=\"#7dd3fc\" />"
   },
@@ -426,7 +426,7 @@
     "name": "cameraPath3D",
     "kind": "function",
     "one_line": "Moves a 3D camera smoothly through positions, targets and lens angles at set frames.",
-    "plain": ["fly the camera through points", "camera follows a curved path", "camera path with keyframes", "smooth camera flight"],
+    "plain": ["camera motion", "fly the camera through points", "camera follows a curved path", "camera path with keyframes", "smooth camera flight"],
     "technical": ["camera spline", "camera keyframes"],
     "related": ["Camera3D.position", "catmullRom3", "orbit", "shake3"],
     "example": "const fly = cameraPath3D([{ frame: 0, position: [0, 2, 9], target: [0, 1, 0] }, { frame: 60, position: [6, 3, 5], target: [0, 1, 0] }]); const camera = () => fly(frame());"
@@ -821,9 +821,9 @@
   {
     "name": "shaderMaterial",
     "kind": "function",
-    "one_line": "A surface drawn by your own WGSL fragment shader, with uniforms and time; GPU renderer only.",
+    "one_line": "A surface drawn by your own WGSL fragment shader, with uniforms, time, renderOrder and depthWrite; GPU renderer only.",
     "plain": ["write my own surface effect", "hologram or scanline look", "animated pattern on a shape", "custom gpu code for colour", "bend a 3d model", "move points with a shader"],
-    "technical": ["wgsl", "fragment shader", "uniforms", "vertex shader"],
+    "technical": ["vfx shader", "wgsl", "fragment shader", "uniforms", "vertex shader"],
     "related": ["materials", "sceneTexture", "Mesh"],
     "example": "<Mesh geometry=\"sphere\" material={shaderMaterial(\"fn shade_custom(input: CustomInput) -> vec4f { return vec4f(input.uv, 1.0, 1.0); }\", { time: frame() / 30 })} />"
   },
@@ -831,7 +831,7 @@
     "name": "shake3",
     "kind": "function",
     "one_line": "Shakes a 3D camera with seeded noise on its position, target and roll, all the time or after each hit.",
-    "plain": ["impact shake", "handheld 3d camera", "camera shake when something hits", "shake from bake events", "earthquake camera"],
+    "plain": ["camera motion", "impact shake", "handheld 3d camera", "camera shake when something hits", "shake from bake events", "earthquake camera"],
     "technical": ["camera trauma", "screen shake"],
     "related": ["Shake3D", "cameraPath3D", "hitStop", "useBake"],
     "example": "const rush = shake3({ seed: 7, amp: 0.4, hits: [{ frame: 30, strength: 1 }] }); const camera = () => rush(frame(), { position: [0, 2, 8], target: [0, 1, 0] });"
@@ -4855,7 +4855,7 @@
     "kind": "component",
     "one_line": "Cloud, smoke or fire in a lit box inside a 3D scene.",
     "plain": ["clouds to fly through", "smoke", "fire", "flames", "fog puff", "steam rising", "campfire"],
-    "technical": ["volumetrics", "raymarching", "participating media"],
+    "technical": ["vfx", "volumetrics", "raymarching", "participating media"],
     "related": ["Scene3D", "Water3D", "Light"],
     "example": "<Volume3D kind=\"cloud\" size={[4, 2, 3]} density={1.2} seed={3} time={() => frame() / fps} />"
   },
@@ -5179,7 +5179,7 @@
     "kind": "component",
     "one_line": "Throws out particles inside a 3D scene: sparks that bounce, smoke that rises, a trail behind a moving object.",
     "plain": ["sparks bouncing on the ground", "3d particle fountain", "smoke puffs rising in 3d", "trail behind a flying ship"],
-    "technical": ["3d particle emitter", "particle system"],
+    "technical": ["vfx", "3d particle emitter", "particle system"],
     "related": ["Points3D", "Emitter", "Volume3D"],
     "example": "<Emitter3D rate={120} life={1.5} speed={[2, 5]} gravity={9.8} floor={{ y: 0 }} shape=\"streak\" colors={[\"#ffd27a\"]} />"
   },
@@ -5696,7 +5696,7 @@
     "plain": ["cutout opacity from texture", "greyscale alpha mask map", "transparency pattern image", "fade parts with mask map"],
     "technical": ["alpha mask texture", "opacity map"],
     "related": ["material.alphaMode", "material.alphaTest"],
-    "example": "material={{ transparent: true, alphaMap: \"assets/mask.png\" }}"
+    "example": "material={{ alphaMode: \"blend\", alphaMap: \"assets/mask.png\" }}"
   },
   {
     "name": "material.alphaTest",
@@ -5741,7 +5741,7 @@
     "plain": ["stop writing depth buffer", "translucent glow without z occlusion", "disable z buffer writes", "force depth write on blend"],
     "technical": ["depth buffer write", "z write toggle"],
     "related": ["material.colorWrite", "material.renderOrder"],
-    "example": "material={{ transparent: true, depthWrite: false }}"
+    "example": "material={{ alphaMode: \"blend\", opacity: 0.6, depthWrite: true }}"
   },
   {
     "name": "material.dithering",
@@ -5813,7 +5813,7 @@
     "plain": ["draw mesh after others", "control 3d draw priority", "layer transparent meshes manually", "sort draw order explicitly"],
     "technical": ["explicit render order", "draw sort key"],
     "related": ["material.depthWrite", "material.stencil"],
-    "example": "material={{ transparent: true, renderOrder: 10 }}"
+    "example": "material={{ alphaMode: \"blend\", renderOrder: 10 }}"
   },
   {
     "name": "material.stencil",

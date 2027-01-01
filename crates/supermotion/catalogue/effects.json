@@ -58,7 +58,7 @@
     "kind": "component",
     "one_line": "Applies a 2D camera (x, y, zoom, rotation) to the CameraLayer elements inside it. Each prop is a number or a function returning one.",
     "plain": ["zoom into part of the screen", "move the whole view sideways", "tilt the whole scene", "pretend a camera is filming"],
-    "technical": ["2d virtual camera", "pan and zoom"],
+    "technical": ["2d camera motion", "2d virtual camera", "pan and zoom"],
     "related": ["CameraLayer", "cameraPath", "KenBurns"],
     "example": "<Camera zoom={() => 1 + frame() * 0.002}><CameraLayer>{scene}</CameraLayer></Camera>"
   },
@@ -103,7 +103,7 @@
     "kind": "component",
     "one_line": "Applies a chain of Fx effects to its children, optionally split at a position (number or function) so only one side is processed.",
     "plain": ["put a filter on a video", "stack several filters together", "before and after split screen", "change how the footage looks", "glow that looks like real light", "brighter natural blur", "no muddy blur colours", "realistic glowing light"],
-    "technical": ["effect chain", "post processing", "split view comparison", "linear-light blending", "gamma correct blur"],
+    "technical": ["vfx", "effect chain", "post processing", "split view comparison", "linear-light blending", "gamma correct blur"],
     "related": ["Fx", "Loupe", "Layer"],
     "example": "<Effects chain={[Fx.vignette(), Fx.grain()]} split={0.5} splitSide=\"left\"><Video src=\"clip.mp4\" /></Effects>"
   },
@@ -130,7 +130,7 @@
     "kind": "function",
     "one_line": "Object of visual effect builders (Fx.blur, Fx.bloom and so on) that each return an Effect for the Effects chain.",
     "plain": ["list of video filters", "what filters can i use", "instagram style filters", "make footage look different"],
-    "technical": ["effect builders", "shader effects"],
+    "technical": ["vfx filters", "effect builders", "shader effects"],
     "related": ["Effects", "Fx.blur", "Fx.tint"],
     "example": "import { Fx } from \"supermotion\"; <Effects chain={[Fx.blur(4), Fx.bloom({ intensity: 0.5 })]}>{children}</Effects>"
   },
@@ -1507,7 +1507,7 @@
     "kind": "component",
     "one_line": "Rising flames that layer over your content",
     "plain": ["add flames", "campfire at the bottom", "something burning", "fire behind the title"],
-    "technical": ["procedural fire shader", "fbm noise"],
+    "technical": ["fire vfx", "procedural fire shader", "fbm noise"],
     "related": ["Smoke", "Clouds", "Embers"],
     "example": "<Fire density={0.6} />"
   },
@@ -1516,7 +1516,7 @@
     "kind": "component",
     "one_line": "Drifting smoke or fog with see-through gaps",
     "plain": ["add smoke", "fog over the scene", "steam rising", "misty background"],
-    "technical": ["procedural smoke shader", "domain-warped fbm"],
+    "technical": ["smoke vfx", "procedural smoke shader", "domain-warped fbm"],
     "related": ["Fire", "Clouds"],
     "example": "<Smoke density={0.4} />"
   },

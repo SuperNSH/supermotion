@@ -2430,6 +2430,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.allow_software_gpu = args.allow_software_gpu;
     job.allow_slow_cpu = args.allow_slow_cpu;
     job.scale = scale;
+    job.sized = args.size.is_some();
     job.fps = args.fps;
     job.props = source.props;
     job.studio = source.studio;

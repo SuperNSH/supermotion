@@ -2266,6 +2266,28 @@ mount(() => <Composition id="main" width={{320}} height={{180}} fps={{30}} durat
     }
 
     #[test]
+    fn render_tool_advises_a_scale_that_gives_even_sides() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().canonicalize().expect("canonical");
+        std::fs::write(
+            root.join("video.tsx"),
+            r#"import { mount } from "nsh";
+import { AbsoluteFill, Composition } from "supermotion";
+mount(() => <Composition id="v" component={AbsoluteFill} width={1000} height={562} fps={30} durationInFrames={2} />);
+"#,
+        )
+        .expect("the entry");
+        let render =
+            |scale: f64| call_in(&root, "render", json!({ "entry": "video.tsx", "output": "out.mp4", "scale": scale }));
+        let (err, text) = render(0.5);
+        assert!(err, "{text}");
+        let text = text.as_str().expect("an error message");
+        let (_, rest) = text.split_once("; a scale of ").unwrap_or_else(|| panic!("no scale advised: {text}"));
+        let (err, report) = render(rest.split(' ').next().unwrap().parse().expect("a number"));
+        assert!(!err, "{report}");
+    }
+
+    #[test]
     fn every_tool_that_reads_an_entry_takes_a_studio_document_inside_the_folder() {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = dir.path().canonicalize().expect("canonical");
