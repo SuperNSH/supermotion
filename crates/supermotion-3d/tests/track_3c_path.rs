@@ -64,6 +64,12 @@ mod gpu_path_tests {
         if mse == 0.0 { f64::INFINITY } else { 10.0 * (255.0 * 255.0 / mse).log10() }
     }
 
+    fn mean_rgba(rgba: &[u8]) -> [usize; 4] {
+        [0, 1, 2, 3].map(|channel| {
+            rgba.iter().skip(channel).step_by(4).map(|&value| usize::from(value)).sum::<usize>() * 4 / rgba.len()
+        })
+    }
+
     fn ssim(a: &[u8], b: &[u8]) -> f64 {
         let n = a.len() as f64;
         let mean_a = a.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
@@ -234,7 +240,8 @@ mod gpu_path_tests {
         assert_eq!(gpu_a, gpu_b, "textured GPU path trace must be deterministic");
         let db = psnr(&cpu.rgba, &gpu_a);
         let sim = ssim(&cpu.rgba, &gpu_a);
-        assert!(db >= 40.0, "PBR textured path parity too low: {db:.2} dB");
+        let means = [mean_rgba(&cpu.rgba), mean_rgba(&gpu_a)];
+        assert!(db >= 40.0, "PBR textured path parity too low: {db:.2} dB, mean RGBA on CPU and GPU {means:?}");
         assert!(sim >= 0.995, "PBR textured path SSIM too low: {sim:.5}");
     }
 
@@ -271,7 +278,8 @@ mod gpu_path_tests {
         let gpu_env = gpu_render(&renderer, &device, &queue, &env_scene, 96, 72);
         let db_env = psnr(&cpu_env.rgba, &gpu_env);
         let sim_env = ssim(&cpu_env.rgba, &gpu_env);
-        assert!(db_env >= 40.0, "env_map path parity too low: {db_env:.2} dB");
+        let means = [mean_rgba(&cpu_env.rgba), mean_rgba(&gpu_env)];
+        assert!(db_env >= 40.0, "env_map path parity too low: {db_env:.2} dB, mean RGBA on CPU and GPU {means:?}");
         assert!(sim_env >= 0.995, "env_map path SSIM too low: {sim_env:.5}");
 
         let sky_json = r#"{
@@ -348,7 +356,8 @@ mod gpu_path_tests {
         let cpu_denoised = render(&base_scene, 96, 72, 4).expect("cpu denoised");
         let db = psnr(&cpu_denoised.rgba, &gpu_denoised_a);
         let sim = ssim(&cpu_denoised.rgba, &gpu_denoised_a);
-        assert!(db >= 35.0, "denoised GPU/CPU parity too low: {db:.2} dB");
+        let means = [mean_rgba(&cpu_denoised.rgba), mean_rgba(&gpu_denoised_a)];
+        assert!(db >= 35.0, "denoised GPU/CPU parity too low: {db:.2} dB, mean RGBA on CPU and GPU {means:?}");
         assert!(sim >= 0.985, "denoised GPU/CPU SSIM too low: {sim:.5}");
 
         let mut noisy_scene = base_scene.clone();
@@ -436,7 +445,9 @@ mod gpu_path_tests {
         let mut no_fog = scene.clone();
         no_fog.fog = None;
         let gpu_no_fog = gpu_render(&renderer, &device, &queue, &no_fog, 96, 72);
-        assert_ne!(gpu_a, gpu_no_fog, "volumetric fog must affect GPU path traced output");
+        let mean = mean_rgba(&gpu_a);
+        // why: GitHub's Windows runner goes silent on the 250 KB line assert_ne prints for two equal pictures.
+        assert!(gpu_a != gpu_no_fog, "volumetric fog must affect GPU path traced output, mean RGBA {mean:?}");
 
         let mut raster_scene = scene;
         raster_scene.path = None;
@@ -446,6 +457,7 @@ mod gpu_path_tests {
 
         let mut seed_changed = no_fog.clone();
         seed_changed.path = Some(path_trace(16, 2, 4, false));
-        assert_ne!(gpu_no_fog, gpu_render(&renderer, &device, &queue, &seed_changed, 96, 72));
+        let other_seed = gpu_render(&renderer, &device, &queue, &seed_changed, 96, 72);
+        assert!(gpu_no_fog != other_seed, "the seed must affect GPU path traced output");
     }
 }
