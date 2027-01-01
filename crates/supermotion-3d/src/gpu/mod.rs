@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
 };
@@ -360,6 +360,7 @@ pub struct GpuRenderer {
     pipeline_cache: Option<wgpu::PipelineCache>,
     pipeline_cache_path: Option<PathBuf>,
     pipeline_cache_digest: Mutex<[u8; 32]>,
+    unsaved_pipelines: AtomicBool,
     max_immediate_size: u32,
     peak_vram_bytes: AtomicU64,
     tracked_vram_bytes: AtomicU64,
@@ -1707,6 +1708,7 @@ impl GpuRenderer {
             pipeline_cache,
             pipeline_cache_path,
             pipeline_cache_digest: Mutex::new(initial_cache_digest),
+            unsaved_pipelines: AtomicBool::new(false),
             max_immediate_size,
             peak_vram_bytes: AtomicU64::new(0),
             tracked_vram_bytes: AtomicU64::new(0),
@@ -1725,7 +1727,7 @@ impl GpuRenderer {
         let Some(data) = cache.get_data() else {
             return;
         };
-        if data.is_empty() || data.len() > MAX_PIPELINE_CACHE_BYTES {
+        if data.is_empty() {
             return;
         }
         let digest = *blake3::hash(&data).as_bytes();
@@ -4211,6 +4213,9 @@ impl GpuRenderer {
                 }
             }
         }
+        if self.unsaved_pipelines.swap(false, Ordering::Relaxed) {
+            self.save_pipeline_cache();
+        }
         let full_dims = (width * factor, height * factor);
         let dof_half = active_dof.is_some_and(|dof| dof_use_half(dof, full_dims));
         let dof = active_dof.map(|dof| dof_uniform(dof, &camera, full_dims.1 as f32, layered));
@@ -5675,6 +5680,7 @@ impl GpuRenderer {
     }
 
     fn scene_pipeline(&self, key: PipelineKey, reflected: bool, mrt: bool) -> wgpu::RenderPipeline {
+        self.unsaved_pipelines.store(true, Ordering::Relaxed);
         let samples = key.samples;
         let kind = key.kind;
         let clipped = key.clipped;
@@ -8937,6 +8943,7 @@ impl Cache {
         }
         let wgsl = compose_custom_wgsl(shader);
         let pipe = renderer.compile_custom_pipeline(&wgsl, key)?;
+        renderer.unsaved_pipelines.store(true, Ordering::Relaxed);
         self.custom_pipeline_compiles += 1;
         while self.custom_pipelines.len() >= MAX_CUSTOM_PIPELINES {
             let Some((_, oldest)) = self.custom_order.pop_first() else {
@@ -11939,7 +11946,12 @@ fn load_pipeline_cache_bytes(path: &Path) -> Option<Vec<u8>> {
 
 fn write_pipeline_cache_bytes(path: &Path, payload: &[u8]) -> bool {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    if payload.is_empty() || payload.len() > MAX_PIPELINE_CACHE_BYTES {
+    if payload.is_empty() {
+        return false;
+    }
+    // why: the driver never drops old entries, so a full file is deleted for the next run to start a new one.
+    if payload.len() > MAX_PIPELINE_CACHE_BYTES {
+        let _ = fs::remove_file(path);
         return false;
     }
     let Some(dir) = path.parent() else {
@@ -12795,6 +12807,45 @@ mod tests {
     }
 
     #[test]
+    fn scene_pipelines_are_saved_while_the_renderer_is_alive() {
+        let Some(adapter) = adapter() else {
+            return;
+        };
+        let features = adapter.features() & wgpu::Features::PIPELINE_CACHE;
+        if features.is_empty() {
+            return;
+        }
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: features,
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .expect("device");
+        let mut renderer = GpuRenderer::new(&device, &queue).expect("renderer");
+        assert!(renderer.pipeline_cache.is_some(), "a device with PIPELINE_CACHE has a pipeline cache");
+        let sphere = Arc::new(primitive("sphere", &[0.6]).expect("sphere"));
+        let scene = |double_sided| Scene {
+            objects: vec![Object::Mesh {
+                mesh: sphere.clone(),
+                matrix: Mat4::IDENTITY,
+                material: Material { double_sided, ..Material::default() },
+            }],
+            ..Scene::default()
+        };
+        renderer.encode_and_submit(&scene(false), 32, 32).expect("gpu");
+
+        let dir = std::env::temp_dir().join(format!("supermotion-scene-pipelines-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("cache.bin");
+        renderer.pipeline_cache_path = Some(path.clone());
+        *renderer.pipeline_cache_digest.lock().expect("digest") = [0; 32];
+        renderer.encode_and_submit(&scene(true), 32, 32).expect("gpu");
+        let saved = super::load_pipeline_cache_bytes(&path).is_some();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(saved, "the scene's pipelines were not saved");
+    }
+
+    #[test]
     fn opaque_line_uses_alpha_test_pipeline() {
         let Some((device, queue)) = open_device() else {
             return;
@@ -13523,6 +13574,10 @@ mod tests {
         std::fs::write(&path, &corrupt).expect("write corrupt");
         assert!(super::load_pipeline_cache_bytes(&path).is_none());
         assert!(!path.exists());
+
+        assert!(super::write_pipeline_cache_bytes(&path, payload));
+        assert!(!super::write_pipeline_cache_bytes(&path, &vec![1; super::MAX_PIPELINE_CACHE_BYTES + 1]));
+        assert!(!path.exists(), "a full cache file must not block every later save");
         let _ = std::fs::remove_dir_all(&dir);
 
         let base = wgpu::AdapterInfo {
