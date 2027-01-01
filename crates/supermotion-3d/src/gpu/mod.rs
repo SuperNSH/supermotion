@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use wgpu::util::DeviceExt;
@@ -464,6 +464,19 @@ struct PipelineKey {
     stencil: Option<StencilState>,
     depth_format: wgpu::TextureFormat,
     soft: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ScenePass {
+    Main,
+    Reflected,
+    Focus,
+}
+
+impl ScenePass {
+    fn compiled_key(self, key: PipelineKey) -> PipelineKey {
+        PipelineKey { clipped: key.clipped || self == Self::Reflected, ..key }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3106,6 +3119,7 @@ impl GpuRenderer {
         let mut shader_bytes: Vec<u8> = Vec::new();
         let mut instance_floats: Vec<f32> = Vec::new();
         let mut pipelines: FxHashMap<PipelineKey, wgpu::RenderPipeline> = FxHashMap::default();
+        let mut wanted: Vec<(ScenePass, PipelineKey)> = Vec::new();
         let mut custom_map: FxHashMap<CustomPipelineKey, usize> = FxHashMap::default();
         let mut custom_pipelines: Vec<wgpu::RenderPipeline> = Vec::new();
         let mut custom_shaders: Vec<(CustomPipelineKey, &ShaderMaterial)> = Vec::new();
@@ -3510,7 +3524,7 @@ impl GpuRenderer {
                             );
                             (Some((idx, offset)), sm)
                         } else {
-                            pipelines.entry(pipeline_key).or_insert_with(|| cache.pipeline(self, pipeline_key));
+                            wanted.push((ScenePass::Main, pipeline_key));
                             (None, None)
                         };
                         let draw_offset = draw_bytes.len() as u32;
@@ -3630,7 +3644,7 @@ impl GpuRenderer {
                             (Some(pair), sm)
                         } else {
                             let pkey = draw_pipeline_key(samples, pipeline, material, scene_clipped, depth_format);
-                            pipelines.entry(pkey).or_insert_with(|| cache.pipeline(self, pkey));
+                            wanted.push((ScenePass::Main, pkey));
                             (None, None)
                         };
                         push_instanced_draws(
@@ -3915,7 +3929,7 @@ impl GpuRenderer {
                             push_custom_params(&mut shader_bytes, shader, transparent, mat.blending, shader_alignment);
                         (Some((idx, offset)), sm)
                     } else {
-                        pipelines.entry(pipeline_key).or_insert_with(|| cache.pipeline(self, pipeline_key));
+                        wanted.push((ScenePass::Main, pipeline_key));
                         (None, None)
                     };
                     let draw_offset = draw_bytes.len() as u32;
@@ -4011,7 +4025,7 @@ impl GpuRenderer {
         if !reflector_quads.is_empty() {
             let (forward, right, up) = camera_basis(&scene.camera);
             let mut cache = self.cache_write();
-            pipelines.entry(reflector_key).or_insert_with(|| cache.pipeline(self, reflector_key));
+            wanted.push((ScenePass::Main, reflector_key));
             for draw in &draws {
                 if matches!(
                     draw.pipeline,
@@ -4028,9 +4042,7 @@ impl GpuRenderer {
                     }
                     continue;
                 }
-                reflect_pipelines
-                    .entry(draw.pipeline_key)
-                    .or_insert_with(|| cache.reflected_pipeline(self, draw.pipeline_key));
+                wanted.push((ScenePass::Reflected, draw.pipeline_key));
             }
             let empty_maps = cache.draw_maps(&self.device, &self.queue, &Material::default());
             drop(cache);
@@ -4090,8 +4102,7 @@ impl GpuRenderer {
             soft: false,
         };
         if !contacts.is_empty() {
-            let mut cache = self.cache_write();
-            pipelines.entry(contact_key).or_insert_with(|| cache.pipeline(self, contact_key));
+            wanted.push((ScenePass::Main, contact_key));
         }
         let contacts: Vec<_> = contacts
             .into_iter()
@@ -4204,14 +4215,17 @@ impl GpuRenderer {
                         }
                         continue;
                     }
-                    focus_pipelines
-                        .entry(draw.pipeline_key)
-                        .or_insert_with(|| cache.focus_pipeline(self, draw.pipeline_key));
+                    wanted.push((ScenePass::Focus, draw.pipeline_key));
                 }
-                for &key in extra_keys {
-                    focus_pipelines.entry(key).or_insert_with(|| cache.focus_pipeline(self, key));
-                }
+                wanted.extend(extra_keys.iter().map(|&key| (ScenePass::Focus, key)));
             }
+        }
+        for ((pass, key), pipeline) in self.scene_pipelines(wanted) {
+            match pass {
+                ScenePass::Main => pipelines.insert(key, pipeline),
+                ScenePass::Reflected => reflect_pipelines.insert(key, pipeline),
+                ScenePass::Focus => focus_pipelines.insert(key, pipeline),
+            };
         }
         if self.unsaved_pipelines.swap(false, Ordering::Relaxed) {
             self.save_pipeline_cache();
@@ -5677,6 +5691,53 @@ impl GpuRenderer {
                 &mut bound_mesh,
             );
         }
+    }
+
+    fn scene_pipelines(
+        &self,
+        mut wanted: Vec<(ScenePass, PipelineKey)>,
+    ) -> Vec<((ScenePass, PipelineKey), wgpu::RenderPipeline)> {
+        let mut seen = FxHashSet::default();
+        wanted.retain(|&want| seen.insert(want));
+        seen.clear();
+        let lookup = |cache: &Cache| -> Option<Vec<_>> {
+            wanted.iter().map(|&(pass, key)| Some(((pass, key), cache.scene_pipeline(pass, key)?))).collect()
+        };
+        let cached = lookup(&self.cache_read());
+        if let Some(found) = cached {
+            return found;
+        }
+        let mut cache = self.cache_write();
+        let missing: Vec<_> = wanted
+            .iter()
+            .map(|&(pass, key)| (pass, pass.compiled_key(key)))
+            .filter(|&(pass, key)| cache.scene_pipeline(pass, key).is_none() && seen.insert((pass, key)))
+            .collect();
+        for ((pass, key), pipeline) in missing.iter().zip(self.compile_scene_pipelines(&missing)) {
+            cache.scene_pipelines_mut(*pass).insert(*key, pipeline);
+        }
+        lookup(&cache).expect("every missing pipeline was just compiled")
+    }
+
+    fn compile_scene_pipelines(&self, keys: &[(ScenePass, PipelineKey)]) -> Vec<wgpu::RenderPipeline> {
+        let compile = |&(pass, key): &(ScenePass, PipelineKey)| match pass {
+            ScenePass::Main => self.scene_pipeline(key, false, false),
+            ScenePass::Reflected => self.scene_pipeline(key, true, false),
+            ScenePass::Focus => self.scene_pipeline(key, false, true),
+        };
+        // why: concurrent DX12 FXC pipeline compilation triggers heap corruption (0xc0000374) on Windows.
+        if keys.len() < 2 || self.device.adapter_info().backend == wgpu::Backend::Dx12 {
+            return keys.iter().map(compile).collect();
+        }
+        let at_once = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let mut pipelines = Vec::with_capacity(keys.len());
+        for batch in keys.chunks(at_once) {
+            std::thread::scope(|scope| {
+                let threads: Vec<_> = batch.iter().map(|key| scope.spawn(move || compile(key))).collect();
+                pipelines.extend(threads.into_iter().map(|thread| thread.join().expect("scene pipeline thread")));
+            });
+        }
+        pipelines
     }
 
     fn scene_pipeline(&self, key: PipelineKey, reflected: bool, mrt: bool) -> wgpu::RenderPipeline {
@@ -8907,20 +8968,22 @@ impl Cache {
         DrawMaps { textures, sampler_keys, samplers, surface }
     }
 
-    fn pipeline(&mut self, renderer: &GpuRenderer, key: PipelineKey) -> wgpu::RenderPipeline {
-        self.pipelines.entry(key).or_insert_with(|| renderer.scene_pipeline(key, false, false)).clone()
+    fn scene_pipeline(&self, pass: ScenePass, key: PipelineKey) -> Option<wgpu::RenderPipeline> {
+        match pass {
+            ScenePass::Main => &self.pipelines,
+            ScenePass::Reflected => &self.reflected_pipelines,
+            ScenePass::Focus => &self.focus_pipelines,
+        }
+        .get(&pass.compiled_key(key))
+        .cloned()
     }
 
-    fn reflected_pipeline(&mut self, renderer: &GpuRenderer, key: PipelineKey) -> wgpu::RenderPipeline {
-        let reflected_key = PipelineKey { clipped: true, ..key };
-        self.reflected_pipelines
-            .entry(reflected_key)
-            .or_insert_with(|| renderer.scene_pipeline(reflected_key, true, false))
-            .clone()
-    }
-
-    fn focus_pipeline(&mut self, renderer: &GpuRenderer, key: PipelineKey) -> wgpu::RenderPipeline {
-        self.focus_pipelines.entry(key).or_insert_with(|| renderer.scene_pipeline(key, false, true)).clone()
+    fn scene_pipelines_mut(&mut self, pass: ScenePass) -> &mut FxHashMap<PipelineKey, wgpu::RenderPipeline> {
+        match pass {
+            ScenePass::Main => &mut self.pipelines,
+            ScenePass::Reflected => &mut self.reflected_pipelines,
+            ScenePass::Focus => &mut self.focus_pipelines,
+        }
     }
 
     fn get_custom_pipeline(&self, key: &CustomPipelineKey) -> Option<wgpu::RenderPipeline> {
