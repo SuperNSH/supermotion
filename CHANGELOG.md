@@ -7,7 +7,7 @@
 - `supermotion`, `nsh-media`: H.264, HEVC, VP9 and AV1 renders with sound encode the video while the sound is still being mixed, and join the two at the end. This needs about twice the temporary disk space.
 - `supermotion`: an `<Svg>` or path string that changes on every frame no longer fills the script's 256 MB heap. The two caches that kept the last 256 sources now also stop at 1 million characters. Pixels do not change.
 - `supermotion`: an `<Svg>` without `draw` that has to be drawn as one image is no longer turned into paths first, and base64 images inside an SVG are skipped over, not searched. Wrong path data or gradient settings in such an SVG are therefore no longer an error in the script. Pixels do not change.
-- `supermotion-3d`: on the GPU, instanced meshes and meshes with maps that use no special material feature draw with a smaller shader. Pixels do not change.
+- `supermotion-3d`: on macOS, instanced meshes and meshes with maps that use no special material feature draw with a smaller shader. Pixels do not change.
 - `supermotion`: `<Path>` calls `d` once a frame, not twice, and a whole stroke in one colour is no longer measured. Pixels do not change.
 - `nsh-render`, `supermotion`: an inline SVG image of a `<RuntimeShader>` with a `width` and `height` is drawn by the paint worker that needs it, not by the script worker. **Rust API:** new `runtime_shader::lazy_svg_pixels`. Pixels do not change.
 - `supermotion`, `nsh-render`, `supermotion-3d`: a GPU render on Linux takes about 0.8 s less to start and finish on an NVIDIA A100. The Vulkan device opens 5 queues instead of 16, and it opens while the scene is bundled; the NVIDIA driver is loaded once instead of three times. Pixels do not change.

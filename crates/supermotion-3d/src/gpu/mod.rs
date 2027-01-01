@@ -9607,7 +9607,9 @@ fn material_clipped(material: &Material) -> bool {
 
 fn uses_solid_shader(kind: PipelineKind, material: &Material) -> bool {
     let maps = [&material.emissive_map, &material.normal_map, &material.roughness_map, &material.ao_map];
-    matches!(kind, PipelineKind::OpaqueInstanced | PipelineKind::AlphaTest)
+    // why: on NVIDIA's Vulkan driver this shader rounds differently from fs_main, so frames would change.
+    cfg!(target_os = "macos")
+        && matches!(kind, PipelineKind::OpaqueInstanced | PipelineKind::AlphaTest)
         && !matches!(material.alpha_mode, AlphaMode::Mask { .. })
         && !material.wireframe
         && !material.unlit
@@ -12897,6 +12899,7 @@ mod tests {
         assert!(prepared.draws[0].camera_dist_sq <= prepared.draws[1].camera_dist_sq);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn solid_instanced_and_mapped_meshes_match_the_general_shader_bit_for_bit() {
         let Some((device, queue)) = open_device() else {
