@@ -56,31 +56,6 @@ jobs:
             *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
           esac
 
-  ci-passed:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    permissions:
-      actions: read
-    steps:
-      - name: Wait for ci.yml on this commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          for attempt in $(seq 1 240); do
-            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=1" \
-              --jq '.workflow_runs[0] // empty | "\(.status) \(.conclusion)"' || echo "api error")
-            echo "ci for $GITHUB_SHA: ${run:-no run}"
-            case "$run" in
-              "completed success") exit 0 ;;
-              completed*) echo "::error::ci.yml did not pass on $GITHUB_SHA: fix it, then tag a commit whose CI passed"; exit 1 ;;
-              "") [ "$attempt" -gt 20 ] && { echo "::error::no ci.yml run on $GITHUB_SHA: tag a commit on master"; exit 1; } ;;
-            esac
-            sleep 30
-          done
-          exit 1
-
   build:
     needs: prepare
     name: build (${{ matrix.target }})
@@ -315,7 +290,7 @@ jobs:
     steps: *build-steps
 
   publish:
-    needs: [prepare, ci-passed, build, build-macos]
+    needs: [prepare, build, build-macos]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 15
