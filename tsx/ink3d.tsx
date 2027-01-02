@@ -88,11 +88,13 @@ fn ink_other_id(p: vec2f, id: f32) -> f32 {
   let f = grid - corner;
   let low = vec2f(0.5) / pixels;
   let high = vec2f(1.0) - low;
-  var differs = vec4f(0.0);
-  for (var i = 0; i < 4; i++) {
-    let texel = (corner + vec2f(f32(i & 1), f32(i >> 1u)) + vec2f(0.5)) / pixels;
-    differs[i] = select(0.0, 1.0, ink_id(clamp(texel, low, high)) != id);
-  }
+  let ids = vec4f(
+    ink_id(clamp((corner + vec2f(0.5, 0.5)) / pixels, low, high)),
+    ink_id(clamp((corner + vec2f(1.5, 0.5)) / pixels, low, high)),
+    ink_id(clamp((corner + vec2f(0.5, 1.5)) / pixels, low, high)),
+    ink_id(clamp((corner + vec2f(1.5, 1.5)) / pixels, low, high)),
+  );
+  let differs = select(vec4f(0.0), vec4f(1.0), ids != vec4f(id));
   return mix(mix(differs.x, differs.y, f.x), mix(differs.z, differs.w, f.x), f.y);
 }
 

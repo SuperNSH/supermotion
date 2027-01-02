@@ -444,6 +444,27 @@ fn a_program_whose_uniforms_do_not_fit_fails_the_paint() {
     assert!(error.to_string().contains("uniforms"), "{error}");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn a_shader_the_driver_cannot_compile_is_refused_by_name() {
+    let Some(gpu) = gpu() else { return };
+    let source = "fn shade(uv: vec2f) -> vec4f {
+        var big: array<vec4f, 3000000>;
+        let i = u32(uv.x * 1e6);
+        big[i] = vec4f(uv, 0.0, 1.0);
+        return big[i / 2u];
+    }";
+    let mut list = list(8, 8, Rgba::BLACK);
+    list.push(DisplayItem::ShaderFill {
+        item: Box::new(item(layer(source, ShaderRole::Fill), 8.0, 8.0)),
+        radii: Radii::uniform(0.0),
+    });
+    // why: how much stack a shader may use is up to the Mac's GPU, so one that draws it is fine too.
+    if let Err(error) = paint(&mut painter(&gpu), &list) {
+        assert!(error.to_string().contains("the GPU refused the shader"), "{error}");
+    }
+}
+
 #[test]
 fn a_list_with_a_shader_fails_without_a_gpu_handle() {
     let mut painter = Painter::new();
