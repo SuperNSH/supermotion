@@ -164,11 +164,12 @@ fn read_single_bake_bytes(cache: &Path) -> Vec<u8> {
 }
 
 fn has_hardware_gpu() -> bool {
-    let ok = nsh_render::SharedGpuContext::get().is_ok();
+    // why: the GPU renderer needs Metal or Vulkan, and a Windows runner has only a Dx12 adapter.
+    let ready = nsh_render::SharedGpuContext::get().and_then(|shared| shared.ganesh_available());
     let required =
         cfg!(target_os = "macos") || std::env::var_os("NSH_REQUIRE_GPU").is_some_and(|value| !value.is_empty());
-    assert!(ok || !required, "expected a GPU adapter via SharedGpuContext");
-    ok
+    assert!(ready.is_ok() || !required, "expected a GPU for the GPU renderer: {ready:?}");
+    ready.is_ok()
 }
 
 fn run_still(entry: &Path, cache: &Path, out: &Path, rule: &str, renderer: &str) {

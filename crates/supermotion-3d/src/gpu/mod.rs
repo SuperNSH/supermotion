@@ -76,6 +76,7 @@ pub enum PathFallbackReason {
     FrameTooLarge { width: u32, height: u32 },
     MaskedLights,
     DeviceUnsupported,
+    DirectX12,
     SceneBuildUnsupported,
     RayQueryFallback,
     NonColorOutput,
@@ -103,6 +104,9 @@ impl std::fmt::Display for PathFallbackReason {
             }
             Self::MaskedLights => write!(f, "a Light has only or except"),
             Self::DeviceUnsupported => write!(f, "GPU device limits do not support path tracing"),
+            Self::DirectX12 => {
+                write!(f, "the GPU path tracer draws a black picture on DirectX 12; a Vulkan driver lets the GPU trace")
+            }
             Self::SceneBuildUnsupported => write!(f, "scene could not be built for GPU path tracing"),
             Self::RayQueryFallback => write!(f, "EXPERIMENTAL_RAY_QUERY unavailable; using software BVH"),
             Self::NonColorOutput => write!(f, "non-color output pass requested"),
@@ -2120,11 +2124,11 @@ impl GpuRenderer {
         })
     }
 
-    fn path_tracer(&self) -> Option<&path::GpuPathTracer> {
-        if !path::device_supports(&self.device) {
-            return None;
+    fn path_tracer(&self) -> std::result::Result<&path::GpuPathTracer, PathFallbackReason> {
+        if let Some(reason) = path::device_refusal(self.device.adapter_info().backend, &self.device.limits()) {
+            return Err(reason);
         }
-        Some(self.path_tracer.get_or_init(|| {
+        Ok(self.path_tracer.get_or_init(|| {
             let tracer = path::GpuPathTracer::new(&self.device, self.pipeline_cache.as_ref());
             self.save_pipeline_cache();
             tracer
@@ -2290,7 +2294,7 @@ impl GpuRenderer {
                     {
                         return Ok(None);
                     }
-                    let Some(tracer) = self.path_tracer() else {
+                    let Ok(tracer) = self.path_tracer() else {
                         return Ok(None);
                     };
                     let inputs = path::PathTraceInputs { world, materials, scene, lens, size, settings };
@@ -2831,8 +2835,9 @@ impl GpuRenderer {
         if let Some(reason) = explain_scene_gpu_path(scene, settings) {
             return Ok(Err(reason));
         }
-        let Some(tracer) = self.path_tracer() else {
-            return Ok(Err(PathFallbackReason::DeviceUnsupported));
+        let tracer = match self.path_tracer() {
+            Ok(tracer) => tracer,
+            Err(reason) => return Ok(Err(reason)),
         };
         let Some((world, materials, lens)) = build_path_scene(scene, (width, height), settings)? else {
             return Ok(Err(PathFallbackReason::SceneBuildUnsupported));
@@ -2895,8 +2900,9 @@ impl GpuRenderer {
             }
             settings_list.push(settings);
         }
-        let Some(tracer) = self.path_tracer() else {
-            return Ok(Err(PathFallbackReason::DeviceUnsupported));
+        let tracer = match self.path_tracer() {
+            Ok(tracer) => tracer,
+            Err(reason) => return Ok(Err(reason)),
         };
         let mut built = Vec::with_capacity(scenes.len());
         for (&scene, &settings) in scenes.iter().zip(&settings_list) {
@@ -6072,6 +6078,8 @@ impl GpuRenderer {
             if key.instanced { &instanced_layout } else { &single_layout };
         let front_face = if key.pass == CustomPass::Reflection { wgpu::FrontFace::Cw } else { wgpu::FrontFace::Ccw };
         let pipe_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        // why: a shader the driver's compiler refuses (FXC on DX12) is an internal error, not a validation one.
+        let compiler_scope = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
         let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("supermotion-3d custom material"),
             layout: Some(layout),
@@ -6088,7 +6096,8 @@ impl GpuRenderer {
             multiview_mask: None,
             cache: self.pipeline_cache.as_ref(),
         });
-        if let Some(error) = pollster::block_on(pipe_scope.pop()) {
+        let refused = pollster::block_on(compiler_scope.pop());
+        if let Some(error) = pollster::block_on(pipe_scope.pop()).or(refused) {
             return Err(Error::new(format!("Material: custom shader pipeline rejected: {error}")));
         }
         Ok(pipeline)
@@ -13758,7 +13767,7 @@ mod tests {
             adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() }),
         )
         .expect("device");
-        if !super::path::device_supports(&device) {
+        if super::path::device_refusal(device.adapter_info().backend, &device.limits()).is_some() {
             return;
         }
         let renderer = GpuRenderer::new(&device, &queue).expect("renderer");
@@ -13839,6 +13848,17 @@ mod tests {
             / cpu_blur.rgba.len() as f64;
         let blur_psnr = if blur_mse == 0.0 { 99.0 } else { 10.0 * (255.0f64 * 255.0 / blur_mse).log10() };
         assert!(blur_psnr >= 37.0, "GPU-resident path motion blur parity too low: {blur_psnr:.2} dB");
+    }
+
+    #[test]
+    fn directx_12_and_small_devices_leave_path_tracing_to_the_cpu() {
+        let refusal = super::path::device_refusal;
+        let roomy = wgpu::Limits::default();
+        assert_eq!(refusal(wgpu::Backend::Dx12, &roomy), Some(super::PathFallbackReason::DirectX12));
+        assert_eq!(refusal(wgpu::Backend::Vulkan, &roomy), None);
+        assert_eq!(refusal(wgpu::Backend::Metal, &roomy), None);
+        let small = wgpu::Limits { max_storage_buffers_per_shader_stage: 0, ..roomy };
+        assert_eq!(refusal(wgpu::Backend::Vulkan, &small), Some(super::PathFallbackReason::DeviceUnsupported));
     }
 
     #[test]
