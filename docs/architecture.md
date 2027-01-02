@@ -583,7 +583,8 @@ Release binaries build with thin LTO (`lto = "thin"`, `codegen-units = 1`, `stri
 prerelease, which every push to `master` replaces, builds with the `latest` profile: no LTO, and 16 codegen units for the
 `supermotion` crate. After a code change that compiles in 251 s on GitHub's Intel Mac, against 1,070 s. On one Linux machine
 both builds rendered within 4% of each other; on the Intel Mac the `latest` one was up to 11% slower in a 3D scene.
-`release.yml` publishes the Linux and Windows archives first and adds the macOS ones when GitHub's Macs have built them. It
+A `v*` tag publishes a versioned release once all six builds pass their smoke test. It does not wait for the full tests, which
+run on `master` beside it. For `latest`, `release.yml` publishes the Linux and Windows archives first and adds the macOS ones when GitHub's Macs have built them. It
 builds the Linux binary in an `ubuntu:22.04` container and fails if it needs a glibc newer than 2.35, so the
 runner's own version does not decide which systems it runs on. Dev builds keep line tables for this workspace's crates and
 no debug info for dependencies.
