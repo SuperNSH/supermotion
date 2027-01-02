@@ -62,6 +62,15 @@ macro_rules! out {
     }};
 }
 
+pub(crate) fn command_name(typed: Option<&std::ffi::OsStr>) -> String {
+    let Some(typed) = typed.and_then(std::ffi::OsStr::to_str) else { return "none".to_owned() };
+    match <Cli as clap::CommandFactory>::command().find_subcommand(typed) {
+        Some(command) => command.get_name().to_owned(),
+        None if typed.starts_with('-') => "none".to_owned(),
+        None => "other".to_owned(),
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "supermotion", version, about = "Headless video for Native Shell (NSH) apps, authored in TSX")]
 struct Cli {

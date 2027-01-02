@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.2.6] - 2027-01-02
+
+- `supermotion`: the launch ping also holds the subcommand (no arguments), the coding agent that ran it, the FFmpeg major version, and whether it is the first ping ever, the first today or a later one. The date of the last ping is kept in `telemetry-seen` in the config folder. It still has no id.
+
 ## [0.2.5] - 2027-01-02
 
 - `supermotion`: each launch sends one ping with the supermotion version, the operating system and its version, the architecture, the CPU model, the core count, the memory in GB and the GPU models. It has no id, command, argument or path, and the command does not wait for it. The server stores an approximate location (country, region and city) derived from the IP address, and does not store the address. `supermotion telemetry off`, `SUPERMOTION_TELEMETRY=0` or `DO_NOT_TRACK=1` turns it off, and nothing is sent when `CI` is set.

@@ -823,8 +823,12 @@ Each launch of `supermotion` sends one ping to `ping.supermotion.fyi`, from a se
 - the CPU model and the number of logical cores
 - the memory in GB
 - the GPU models
+- the subcommand, such as `render` or `mcp`, without its arguments
+- the coding agent that ran it, if one can be told from the environment
+- the FFmpeg major version
+- whether this is the first ping from this config folder, or the first one today. For this the date of the last ping is kept in `supermotion/telemetry-seen` there
 
-It holds no install id, command, argument, path, host name or user name.
+It holds no install id, argument, path, host name or user name.
 
 The server derives your approximate location (country, region and city) from your IP address and stores that. The IP address itself is not stored.
 
