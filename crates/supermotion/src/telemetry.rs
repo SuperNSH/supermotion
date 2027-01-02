@@ -1,4 +1,5 @@
 mod machine;
+mod usage;
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -21,7 +22,7 @@ pub fn is_sender() -> bool {
 pub fn launched() {
     let counted = std::env::args_os().nth(1).is_none_or(|arg| !UNCOUNTED_COMMANDS.iter().any(|name| arg == *name));
     if counted && off_reason().is_none() {
-        let _ = spawn_sender();
+        let _ = spawn_sender(&crate::cli::command_name(std::env::args_os().nth(1).as_deref()));
     }
 }
 
@@ -93,22 +94,26 @@ fn saved_off() -> bool {
 }
 
 fn off_marker() -> Option<PathBuf> {
+    config_folder().map(|folder| folder.join("telemetry-off"))
+}
+
+fn config_folder() -> Option<PathBuf> {
     let folder = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|path| path.is_absolute());
     let config = if cfg!(windows) {
         folder("APPDATA")
     } else {
         folder("XDG_CONFIG_HOME").or_else(|| folder("HOME").map(|home| home.join(".config")))
     };
-    config.map(|config| config.join("supermotion").join("telemetry-off"))
+    config.map(|config| config.join("supermotion"))
 }
 
 #[cfg(unix)]
-fn spawn_sender() -> std::io::Result<()> {
+fn spawn_sender(command: &str) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
     let mut sender = Command::new(std::env::current_exe()?)
-        .arg(SENDER_ARG)
+        .args([SENDER_ARG, command])
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -122,7 +127,7 @@ fn spawn_sender() -> std::io::Result<()> {
 
 // why: std starts a child with every inheritable handle, so a program reading our output would wait for the sender too.
 #[cfg(windows)]
-fn spawn_sender() -> std::io::Result<()> {
+fn spawn_sender(command: &str) -> std::io::Result<()> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
@@ -132,7 +137,7 @@ fn spawn_sender() -> std::io::Result<()> {
 
     let program = HSTRING::from(std::env::current_exe()?.as_os_str());
     let folder = HSTRING::from(std::env::temp_dir().as_os_str());
-    let mut line: Vec<u16> = format!("supermotion {SENDER_ARG}").encode_utf16().chain([0]).collect();
+    let mut line: Vec<u16> = format!("supermotion {SENDER_ARG} {command}").encode_utf16().chain([0]).collect();
     let startup =
         STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, dwFlags: STARTF_USESTDHANDLES, ..Default::default() };
     let mut started = PROCESS_INFORMATION::default();
@@ -168,7 +173,10 @@ fn post() -> Result<(), ureq::Error> {
         },
         None => None,
     };
-    let body = machine::describe().to_string();
+    let command = std::env::args().nth(2).unwrap_or_else(|| "none".to_owned());
+    let mut body = machine::describe();
+    usage::add(&mut body, &command, config_folder().as_deref());
+    let body = body.to_string();
     remote::one_shot_agent(SEND_TIMEOUT)
         .post(endpoint.as_deref().unwrap_or(ENDPOINT))
         .content_type("application/json")

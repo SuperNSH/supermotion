@@ -3191,7 +3191,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-media"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "blake3",
  "block2",
@@ -3236,7 +3236,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-render"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "ash",
  "base64 0.23.1",
@@ -3265,7 +3265,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-scene"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "blake3",
  "nsh-core",
@@ -6347,7 +6347,7 @@ dependencies = [
 
 [[package]]
 name = "supermotion"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -6404,7 +6404,7 @@ dependencies = [
 
 [[package]]
 name = "supermotion-3d"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "base64 0.23.1",
  "basisu",

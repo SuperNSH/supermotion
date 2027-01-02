@@ -96,7 +96,22 @@ fn a_launch_sends_one_ping_with_only_the_listed_fields_and_prints_nothing() {
     assert!(ping.headers.contains("content-type: application/json\r\n"), "{}", ping.headers);
     let mut fields: Vec<_> = ping.body.as_object().unwrap().keys().map(String::as_str).collect();
     fields.sort_unstable();
-    assert_eq!(fields, ["arch", "cores", "cpu", "gpus", "os", "os_version", "ram_gb", "version"]);
+    let listed = [
+        "agent",
+        "arch",
+        "command",
+        "cores",
+        "cpu",
+        "ffmpeg",
+        "gpus",
+        "os",
+        "os_version",
+        "ram_gb",
+        "version",
+        "visit",
+    ];
+    assert_eq!(fields, listed);
+    assert_eq!(ping.body["command"], "skill");
     assert_eq!(ping.body["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(ping.body["os"], std::env::consts::OS);
     assert_eq!(ping.body["arch"], std::env::consts::ARCH);
@@ -168,4 +183,28 @@ fn a_server_that_never_answers_does_not_hold_the_command_or_its_output() {
     let (accepted, connections) = channel();
     std::thread::spawn(move || accepted.send(listener.accept().is_ok()));
     assert!(connections.recv_timeout(PATIENCE).unwrap());
+}
+
+#[test]
+fn a_ping_says_which_agent_ran_it_and_whether_this_machine_was_seen_today() {
+    let home = tempfile::tempdir().unwrap();
+    let (url, pings) = server();
+    let sent = |args: &[&str]| {
+        let mut command = supermotion(home.path(), &url, args);
+        for name in ["CLAUDECODE", "CLAUDE_CODE", "AI_AGENT", "AGENT", "CODEX_THREAD_ID", "CURSOR_AGENT"] {
+            command.env_remove(name);
+        }
+        run(command.env("CODEX_THREAD_ID", "a").env("FFMPEG", home.path().join("missing")));
+        pings.recv_timeout(PATIENCE).unwrap().body
+    };
+    let first = sent(&["--version"]);
+    assert_eq!(
+        (&first["command"], &first["agent"], &first["ffmpeg"]),
+        (&"none".into(), &"codex".into(), &"none".into())
+    );
+    assert_eq!(first["visit"], "new");
+    let second = sent(&["--help"]);
+    assert_eq!(second["visit"], "repeat");
+    std::fs::write(home.path().join("supermotion").join("telemetry-seen"), "1").unwrap();
+    assert_eq!(sent(&["--version"])["visit"], "daily");
 }
