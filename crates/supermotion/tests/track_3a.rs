@@ -535,7 +535,12 @@ mount(() => <Composition id="clamped" width={160} height={160} fps={30} duration
 
 #[test]
 fn strict_gpu_rejects_path_caustics_fallback_and_gpu_warns_without_strict() {
-    if nsh_render::SharedGpuContext::get().is_err() {
+    // why: the GPU renderer needs Metal or Vulkan, and a Windows runner has only a Dx12 adapter.
+    let ready = nsh_render::SharedGpuContext::get().and_then(|shared| shared.ganesh_available());
+    let required =
+        cfg!(target_os = "macos") || std::env::var_os("NSH_REQUIRE_GPU").is_some_and(|value| !value.is_empty());
+    assert!(ready.is_ok() || !required, "expected a GPU for the GPU renderer: {ready:?}");
+    if ready.is_err() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();

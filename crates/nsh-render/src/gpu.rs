@@ -369,8 +369,10 @@ impl Gpu {
         if let Some(pipeline) = self.pipelines.read().unwrap_or_else(PoisonError::into_inner).get(&key) {
             return Ok(Arc::clone(pipeline));
         }
-        // why: wgpu 30 error scopes are per thread, so this scope sees only this program's errors.
+        // why: wgpu 30 error scopes are per thread, so these see only this program's errors, and a shader the
+        // driver's compiler refuses (FXC on DX12) is an internal error, not a validation one.
         let scope = device.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let compiler_scope = device.device.push_error_scope(wgpu::ErrorFilter::Internal);
         let module = device.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nsh shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(shader.wgsl())),
@@ -400,10 +402,11 @@ impl Gpu {
             multiview_mask: None,
             cache: device.shared.wgpu_pipeline_cache(),
         });
-        let pipeline = match pollster::block_on(scope.pop()) {
-            Some(error) => return Err(format!("the GPU refused the shader: {error}")),
-            None => Arc::new(pipeline),
-        };
+        let refused = pollster::block_on(compiler_scope.pop());
+        if let Some(error) = pollster::block_on(scope.pop()).or(refused) {
+            return Err(format!("the GPU refused the shader: {error}"));
+        }
+        let pipeline = Arc::new(pipeline);
         device.shared.save_wgpu_pipeline_cache();
         self.pipelines.write().unwrap_or_else(PoisonError::into_inner).insert(key, Arc::clone(&pipeline));
         Ok(pipeline)

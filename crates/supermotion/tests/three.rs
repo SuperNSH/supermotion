@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
-use supermotion::{FrameRange, FramesJob, MotionBlur, Renderer, compositions, render_frames};
+use nsh_scene::display::DisplayItem;
+use supermotion::{Driver, FrameRange, FramesJob, MotionBlur, Renderer, compositions, render_frames};
 use tempfile::TempDir;
+use wgpu::naga;
 
 const TILE: (usize, usize) = (48, 36);
 const FORMS: [&str; 4] = ["inline", "function", "spread", "conditional"];
@@ -508,6 +510,80 @@ fn the_shot_helpers_draw_the_same_at_any_worker_count_and_a_door_onto_itself_sho
         let same = draw("same-place", renderer, 1);
         let alike = likeness(&plain[0], &same[0]);
         assert!(alike >= 39.0, "a door onto itself is {alike:.1} dB from the plain scene under {renderer:?}");
+    }
+}
+
+fn writes_a_vector_by_index(module: &naga::Module) -> bool {
+    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+        .validate(module)
+        .expect("a valid shader");
+    let picks_lane = |function: &naga::Function, types: &naga::valid::FunctionInfo, pointer| {
+        let naga::Expression::Access { base, .. } = function.expressions[pointer] else { return false };
+        match types[base].ty.inner_with(&module.types) {
+            naga::TypeInner::Pointer { base, .. } => {
+                matches!(module.types[*base].inner, naga::TypeInner::Vector { .. })
+            }
+            naga::TypeInner::ValuePointer { size, .. } => size.is_some(),
+            _ => false,
+        }
+    };
+    fn stores(block: &naga::Block, found: &mut Vec<naga::Handle<naga::Expression>>) {
+        for statement in block {
+            match statement {
+                naga::Statement::Store { pointer, .. } => found.push(*pointer),
+                naga::Statement::Block(inner) => stores(inner, found),
+                naga::Statement::If { accept, reject, .. } => {
+                    stores(accept, found);
+                    stores(reject, found);
+                }
+                naga::Statement::Switch { cases, .. } => cases.iter().for_each(|case| stores(&case.body, found)),
+                naga::Statement::Loop { body, continuing, .. } => {
+                    stores(body, found);
+                    stores(continuing, found);
+                }
+                _ => {}
+            }
+        }
+    }
+    module.functions.iter().any(|(handle, function)| {
+        let mut pointers = Vec::new();
+        stores(&function.body, &mut pointers);
+        pointers.into_iter().any(|pointer| picks_lane(function, &info[handle], pointer))
+    })
+}
+
+// why: DX12's FXC compiler refuses a loop that writes a vector's lane by index (X3500, X3511).
+#[test]
+fn the_ink_shader_writes_no_vector_lane_by_index() {
+    let sample = "fn lanes() -> f32 { var v = vec4f(0.0); for (var i = 0; i < 4; i++) { v[i] = 1.0; } return v.x; }";
+    assert!(writes_a_vector_by_index(&naga::front::wgsl::parse_str(sample).expect("the sample parses")));
+
+    let stage = Stage::new();
+    let size = nsh_core::Size::new(nsh_core::Points(128.0), nsh_core::Points(96.0));
+    let bundle = supermotion::compile(&stage.entry("helpers3d.tsx")).expect("bundles");
+    let mut driver = Driver::start(&bundle, size, 1.0, nsh_core::ApproxTextEngine).expect("starts");
+    driver.select(Some("ink")).expect("selects ink");
+    let mut scene = nsh_scene::Scene::new(size, 1.0);
+    let mut batches = driver.take_pending();
+    batches.extend(driver.step(0).expect("steps").batches);
+    batches.iter().for_each(|batch| {
+        scene.apply(batch);
+    });
+    let list = scene.display_list();
+    let sources: Vec<&str> = list
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::ShaderFill { item, .. }
+            | DisplayItem::ShaderBackdrop { item }
+            | DisplayItem::SaveLayerShader { item } => Some(item.shader.wgsl()),
+            _ => None,
+        })
+        .collect();
+    assert!(sources.iter().any(|wgsl| wgsl.contains("fn ink_other_id")), "{} shaders, none of them ink", sources.len());
+    for wgsl in sources {
+        let module = naga::front::wgsl::parse_str(wgsl).expect("the shader parses");
+        assert!(!writes_a_vector_by_index(&module), "{wgsl}");
     }
 }
 

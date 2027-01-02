@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- `supermotion-3d`: on DirectX 12 the CPU does the path tracing and a warning says so, because the GPU path tracer drew a black picture there. With `SUPERMOTION_STRICT_GPU=1` it is an error. This affected `supermotion lights`, its camera sheets and the Studio preview on Windows PCs without a Vulkan driver; `--renderer gpu` already refused DirectX 12. **Rust API:** new `PathFallbackReason::DirectX12`.
+- `supermotion`: the `Ink3D` shader no longer writes a vector by a loop's index, which the DirectX 12 shader compiler refuses. Pixels do not change.
+- `nsh-render`, `supermotion-3d`: a shader that the graphics driver's compiler refuses fails with the compiler's message, not with `Tried to wait using a submission index`.
+- `nsh-media`: on Windows, `--hardware auto` no longer warns about NVENC, Quick Sync or AMF on a PC without that vendor's driver. A driver that is there and fails still gets a warning.
+
 ## [0.2.6] - 2027-01-02
 
 - `supermotion`: the launch ping also holds the subcommand (no arguments), the coding agent that ran it, the FFmpeg major version, and whether it is the first ping ever, the first today or a later one. The date of the last ping is kept in `telemetry-seen` in the config folder. It still has no id.

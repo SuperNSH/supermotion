@@ -560,16 +560,20 @@ fn ray_query_wgsl() -> String {
     source
 }
 
-pub(crate) fn device_supports(device: &wgpu::Device) -> bool {
-    let limits = device.limits();
-    limits.max_storage_buffers_per_shader_stage >= STORAGE_BUFFERS
+pub(crate) fn device_refusal(backend: wgpu::Backend, limits: &wgpu::Limits) -> Option<super::PathFallbackReason> {
+    // why: on DX12 (seen on WARP) the tracer compiles without an error and every pixel comes out black.
+    if backend == wgpu::Backend::Dx12 {
+        return Some(super::PathFallbackReason::DirectX12);
+    }
+    let fits = limits.max_storage_buffers_per_shader_stage >= STORAGE_BUFFERS
         && limits.max_compute_invocations_per_workgroup >= WORKGROUP * WORKGROUP
         && limits.max_compute_workgroup_size_x >= WORKGROUP
         && limits.max_compute_workgroup_size_y >= WORKGROUP
         && limits.max_storage_buffer_binding_size >= 16
         && limits.max_bind_groups >= 2
         && limits.max_sampled_textures_per_shader_stage >= 2
-        && limits.max_samplers_per_shader_stage >= 2
+        && limits.max_samplers_per_shader_stage >= 2;
+    (!fits).then_some(super::PathFallbackReason::DeviceUnsupported)
 }
 
 pub(crate) fn frame_fits_settings(device: &wgpu::Device, (width, height): (u32, u32), denoise: bool) -> bool {
@@ -2716,7 +2720,7 @@ mod tests {
     }
 
     fn run_parity_suite(device: &wgpu::Device, queue: &wgpu::Queue, label: &str) {
-        if !device_supports(device) {
+        if device_refusal(device.adapter_info().backend, &device.limits()).is_some() {
             return;
         }
         let queue = &SubmitQueue { queue: queue.clone(), guard: None };

@@ -2248,8 +2248,9 @@ fn hw_encoder_usable(hardware: Hardware, encoder: &'static str, pix_fmt: &'stati
     let result = probe_hw_encoder_with(&binary, hardware, encoder, pix_fmt);
     let usable = result.is_ok();
     if let Err(detail) = result {
-        log::warn!(
+        log::log!(
             target: USER_LOG_TARGET,
+            probe_failure_level(cfg!(windows), &detail),
             "{} probe for {encoder} ({pix_fmt}) failed: {detail}; falling back to next encoder",
             hardware_label(hardware)
         );
@@ -2286,13 +2287,29 @@ fn nvenc_usable(encoder: &'static str, pix_fmt: &'static str) -> bool {
     let usable = result.is_ok();
     if let Err(detail) = result {
         let hint = nvenc_failure_hint(&detail).map_or_else(String::new, |text| format!(" ({text})"));
-        log::warn!(
+        log::log!(
             target: USER_LOG_TARGET,
+            probe_failure_level(cfg!(windows), &detail),
             "NVENC probe for {encoder} ({pix_fmt}) failed: {detail}{hint}; falling back to software encoder"
         );
     }
     cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, usable);
     usable
+}
+
+// why: Windows ffmpeg builds list every vendor's encoder, so a PC without that vendor's driver fails its probe.
+fn probe_failure_level(on_windows: bool, detail: &str) -> log::Level {
+    const DRIVER_ABSENT: [&str; 4] = [
+        "Cannot load nvcuda.dll",
+        "Cannot load nvEncodeAPI64.dll",
+        "DLL amfrt64.dll failed to open",
+        "Error creating a MFX session: -9",
+    ];
+    if on_windows && DRIVER_ABSENT.iter().any(|sign| detail.contains(sign)) {
+        log::Level::Debug
+    } else {
+        log::Level::Warn
+    }
 }
 
 fn nvenc_failure_hint(stderr: &str) -> Option<&'static str> {
@@ -5502,6 +5519,22 @@ mod tests {
         let missing = dir.path().join("nonexistent");
         assert!(!has_dri_render_device_in(None, &missing));
         assert!(has_dri_render_device_in(Some("/custom/renderD128"), &missing));
+    }
+
+    #[test]
+    fn only_a_missing_windows_driver_keeps_a_failed_probe_quiet() {
+        for absent in [
+            "[h264_nvenc @ 000001f48b128bc0] Cannot load nvcuda.dll",
+            "[h264_nvenc @ 000001f48b128bc0] Cannot load nvEncodeAPI64.dll",
+            "[AMF @ 000002dc02939b00] DLL amfrt64.dll failed to open",
+            "[h264_qsv @ 00000204f3532540] Error creating a MFX session: -9.",
+        ] {
+            assert_eq!(probe_failure_level(true, absent), log::Level::Debug, "{absent}");
+            assert_eq!(probe_failure_level(false, absent), log::Level::Warn, "{absent}");
+        }
+        for broken in ["OpenEncodeSessionEx failed: out of memory", "No capable devices found"] {
+            assert_eq!(probe_failure_level(true, broken), log::Level::Warn, "{broken}");
+        }
     }
 
     #[test]

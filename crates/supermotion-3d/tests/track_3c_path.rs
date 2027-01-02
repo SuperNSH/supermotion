@@ -178,10 +178,14 @@ mod gpu_path_tests {
     ) -> Vec<u8> {
         let img = renderer.encode_and_submit(scene, w, h).expect("gpu render");
         let fallback = renderer.take_path_fallback();
-        assert!(
-            matches!(fallback, None | Some(PathFallbackReason::RayQueryFallback)),
-            "unexpected fallback to CPU path tracer: {fallback:?}"
-        );
+        if device.adapter_info().backend == wgpu::Backend::Dx12 {
+            assert_eq!(fallback, Some(PathFallbackReason::DirectX12));
+        } else {
+            assert!(
+                matches!(fallback, None | Some(PathFallbackReason::RayQueryFallback)),
+                "unexpected fallback to CPU path tracer: {fallback:?}"
+            );
+        }
         img.read(device, queue).expect("readback").rgba
     }
 
@@ -437,6 +441,13 @@ mod gpu_path_tests {
         ];
         scene.camera.position = Vec3::new(0.0, 0.8, 3.6);
         scene.camera.target = Vec3::new(0.0, 0.0, 0.0);
+
+        // why: the CPU takes over path tracing on DX12, and it traces no fog.
+        if device.adapter_info().backend == wgpu::Backend::Dx12 {
+            let Err(refused) = renderer.encode_and_submit(&scene, 96, 72) else { panic!("fog is refused") };
+            assert!(refused.message().contains("path mode does not draw fog"), "{}", refused.message());
+            return;
+        }
 
         let gpu_a = gpu_render(&renderer, &device, &queue, &scene, 96, 72);
         let gpu_b = gpu_render(&renderer, &device, &queue, &scene, 96, 72);
